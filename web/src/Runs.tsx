@@ -1,7 +1,17 @@
+import {
+  EmptyPage,
+  GitCompare,
+  NavArrowDown,
+  NavArrowUp,
+  Refresh,
+  Search,
+  ViewColumns3,
+} from "iconoir-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { api, type RunRow, type StreamMessage, useFetch, useStream } from "./api";
 import { fmtDuration, fmtNum, loadSetting, saveSetting, shortId } from "./format";
-import { BackendChip, Flags, StateBadge, Status } from "./ui";
+import { useSettings } from "./settings";
+import { BackendChip, Flags, ProjectMarker, StateBadge, Status } from "./ui";
 
 type SortKey = { column: string; descending: boolean };
 
@@ -25,6 +35,7 @@ function defaultColumns(metricKeys: string[]): string[] {
 }
 
 export function Runs() {
+  const { setScope, charts } = useSettings();
   const [project, setProject] = useState<string>(() => loadSetting("project", ""));
   const [state, setState] = useState("");
   const [query, setQuery] = useState("");
@@ -33,12 +44,17 @@ export function Runs() {
   const [selected, setSelected] = useState<string[]>([]);
   const [chosen, setChosen] = useState<string[] | null>(() => loadSetting<string[] | null>("columns", null));
   const [choosing, setChoosing] = useState(false);
+  const [refresh, setRefresh] = useState(0);
   const [, tick] = useState(0);
+
+  useEffect(() => {
+    setScope(project || null);
+  }, [project, setScope]);
 
   const projects = useFetch(() => api.projects(), []);
   const runs = useFetch(
     () => api.runs({ project, state, q: query, archived, limit: 500 }),
-    [project, state, query, archived],
+    [project, state, query, archived, refresh],
   );
   const { data, setData } = runs;
 
@@ -60,7 +76,7 @@ export function Runs() {
     },
     [data, setData, project, state, archived],
   );
-  useStream(onMessage);
+  useStream(onMessage, charts.live);
 
   // Running durations tick once a second without refetching anything.
   const anyRunning = data?.runs.some((row) => row.state === "running") ?? false;
@@ -85,6 +101,15 @@ export function Runs() {
     return list;
   }, [data, sort]);
 
+  const sortArrow = (column: string) =>
+    sort.column === column ? (
+      sort.descending ? (
+        <NavArrowDown className="icon" aria-hidden="true" />
+      ) : (
+        <NavArrowUp className="icon" aria-hidden="true" />
+      )
+    ) : null;
+
   const header = (column: string, label: string, numeric = false) => (
     <th
       className={numeric ? "num sortable" : "sortable"}
@@ -94,8 +119,7 @@ export function Runs() {
         className="th-button"
         onClick={() => setSort({ column, descending: sort.column === column ? !sort.descending : true })}
       >
-        {label}
-        {sort.column === column ? (sort.descending ? " ▾" : " ▴") : ""}
+        {label} {sortArrow(column)}
       </button>
     </th>
   );
@@ -112,7 +136,7 @@ export function Runs() {
     <main>
       <div className="toolbar">
         <label>
-          project{" "}
+          project <ProjectMarker project={project || null} />
           <select
             value={project}
             onChange={(e) => {
@@ -137,18 +161,28 @@ export function Runs() {
             ))}
           </select>
         </label>
-        <input
-          type="search"
-          placeholder="Search name, id, config…"
-          aria-label="Search runs"
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-        />
+        <span className="search-wrap">
+          <Search className="icon" aria-hidden="true" />
+          <input
+            type="search"
+            placeholder="Search name, id, config…"
+            aria-label="Search runs"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+          />
+        </span>
         <label>
           <input type="checkbox" checked={archived} onChange={(e) => setArchived(e.target.checked)} /> archived
         </label>
         <span className="spacer" />
+        {!charts.live && (
+          <button onClick={() => setRefresh((n) => n + 1)}>
+            <Refresh className="icon" aria-hidden="true" />
+            Refresh
+          </button>
+        )}
         <button onClick={() => setChoosing(!choosing)} aria-expanded={choosing}>
+          <ViewColumns3 className="icon" aria-hidden="true" />
           Columns
         </button>
         <a
@@ -156,6 +190,7 @@ export function Runs() {
           aria-disabled={selected.length < 2}
           href={selected.length < 2 ? undefined : `#/compare?runs=${selected.join(",")}`}
         >
+          <GitCompare className="icon" aria-hidden="true" />
           Compare{selected.length ? ` (${selected.length})` : ""}
         </a>
       </div>
@@ -186,7 +221,8 @@ export function Runs() {
       <Status loading={runs.loading && !data} error={runs.error} />
       {data && rows.length === 0 && (
         <div className="notice">
-          No runs match. Start one with <code>tt run -- python train.py</code>
+          <EmptyPage className="icon" aria-hidden="true" /> No runs match. Start one with{" "}
+          <code>tt run -- python train.py</code>
         </div>
       )}
       {data && rows.length > 0 && (
@@ -208,8 +244,7 @@ export function Runs() {
                       className="th-button"
                       onClick={() => setSort({ column, descending: sort.column === column ? !sort.descending : true })}
                     >
-                      {column.slice(2)}
-                      {sort.column === column ? (sort.descending ? " ▾" : " ▴") : ""}
+                      {column.slice(2)} {sortArrow(column)}
                     </button>
                   </th>
                 ))}
@@ -232,7 +267,13 @@ export function Runs() {
                   </td>
                   <td>
                     <a href={`#/runs/${row.id}`}>{row.name ?? row.id}</a>
-                    {row.project && !project && <span className="muted"> · {row.project}</span>}
+                    {row.project && (
+                      <span className="muted">
+                        {" "}
+                        · <ProjectMarker project={row.project} />
+                        {row.project}
+                      </span>
+                    )}
                   </td>
                   <td className="mono" title={row.id}>
                     {shortId(row.id)}

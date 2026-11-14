@@ -1,9 +1,50 @@
+import {
+  CheckCircle,
+  Clock,
+  InfoCircle,
+  Pause,
+  Play,
+  WarningCircle,
+  WarningTriangle,
+  XmarkCircle,
+} from "iconoir-react";
 import type { ReactNode } from "react";
 import type { Breakdown, RunRow, RunState } from "./api";
-import { fmtMs, phaseColor } from "./format";
+import { isHexColor } from "./colors";
+import { fmtMs } from "./format";
+import { useSettings } from "./settings";
 
-export function StateBadge({ state }: { state: RunState }) {
-  return <span className={`badge state-${state}`}>{state}</span>;
+export function ProjectMarker({ project }: { project?: string | null }) {
+  const { scope, projectAccent, projectAccents } = useSettings();
+  if (!project) return null;
+  const color = scope === project && projectAccent ? projectAccent : projectAccents[project];
+  if (!color || !isHexColor(color)) return null;
+  return <i className="project-dot" style={{ background: color }} aria-hidden="true" />;
+}
+
+export function DisabledViewNotice({ name }: { name: string }) {
+  return (
+    <main>
+      <div className="notice info">
+        <InfoCircle className="icon" aria-hidden="true" /> The <strong>{name}</strong> view is turned off in{" "}
+        <a href="#/settings">Settings</a>.
+      </div>
+    </main>
+  );
+}
+
+export function StateBadge({ state }: { state: RunState | string }) {
+  let icon = <Clock className="icon" aria-hidden="true" />;
+  if (state === "running") icon = <Play className="icon" aria-hidden="true" />;
+  else if (state === "finished" || state === "done") icon = <CheckCircle className="icon" aria-hidden="true" />;
+  else if (state === "failed") icon = <XmarkCircle className="icon" aria-hidden="true" />;
+  else if (state === "stopped" || state === "cancelled") icon = <Pause className="icon" aria-hidden="true" />;
+  return (
+    <span className={`badge state-${state}`}>
+      {icon}
+      {state}
+    </span>
+  );
 }
 
 /** The backend that actually ran. A fallback is shown on the chip itself. */
@@ -12,6 +53,7 @@ export function BackendChip({ run }: { run: Pick<RunRow, "backend" | "fallback_f
   if (run.fallback_from) {
     return (
       <span className="chip warn" title={`${run.fallback_from} was requested but was not available`}>
+        <WarningTriangle className="icon" aria-hidden="true" />
         {run.backend} ← {run.fallback_from}
       </span>
     );
@@ -35,6 +77,7 @@ export function Flags({ flags }: { flags: string[] }) {
     <span className="flags">
       {flags.map((flag) => (
         <span key={flag} className="chip warn">
+          <WarningTriangle className="icon" aria-hidden="true" />
           {FLAG_LABELS[flag] ?? flag}
         </span>
       ))}
@@ -43,8 +86,20 @@ export function Flags({ flags }: { flags: string[] }) {
 }
 
 export function Status({ loading, error }: { loading: boolean; error: string | null }) {
-  if (error) return <div className="notice error">Could not load: {error}</div>;
-  if (loading) return <div className="notice">Loading…</div>;
+  if (error) {
+    return (
+      <div className="notice error">
+        <WarningCircle className="icon" aria-hidden="true" /> Could not load: {error}
+      </div>
+    );
+  }
+  if (loading) {
+    return (
+      <div className="notice">
+        <Clock className="icon" aria-hidden="true" /> Loading…
+      </div>
+    );
+  }
   return null;
 }
 
@@ -86,6 +141,7 @@ export function breakdownParts(breakdown: Breakdown): { name: string; seconds: n
 
 /** One horizontal stacked bar of mean step time. `scale` is the widest total on the page. */
 export function StepBar({ breakdown, scale, label }: { breakdown: Breakdown; scale?: number; label?: ReactNode }) {
+  const { phaseColor } = useSettings();
   const parts = breakdownParts(breakdown);
   const total = breakdown.total ?? 0;
   if (parts.length === 0) return <div className="muted">no step timing recorded</div>;
@@ -111,6 +167,7 @@ export function StepBar({ breakdown, scale, label }: { breakdown: Breakdown; sca
 }
 
 export function PhaseLegend({ names }: { names: string[] }) {
+  const { phaseColor } = useSettings();
   return (
     <div className="legend">
       {names.map((name, index) => (

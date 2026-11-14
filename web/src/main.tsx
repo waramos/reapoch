@@ -1,40 +1,29 @@
+import {
+  Activity,
+  AntennaOff,
+  AntennaSignal,
+  Computer,
+  Cpu,
+  Cube,
+  HalfMoon,
+  Palette,
+  Pause,
+  Settings as SettingsIcon,
+  SunLight,
+  TaskList,
+  WarningTriangle,
+} from "iconoir-react";
 import { StrictMode, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { useStreamStatus } from "./api";
 import { Compare } from "./Compare";
-import { loadSetting, saveSetting } from "./format";
 import { Hardware } from "./Hardware";
 import { Models, Queue } from "./Queue";
 import { RunDetail } from "./RunDetail";
 import { Runs } from "./Runs";
+import { Settings, SettingsProvider, useSettings } from "./settings";
 import "./style.css";
-
-type Theme = "light" | "dark";
-
-function systemTheme(): Theme {
-  return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
-}
-
-function useTheme(): [Theme, () => void] {
-  const [stored, setStored] = useState<Theme | null>(() => loadSetting<Theme | null>("theme", null));
-  const [system, setSystem] = useState<Theme>(systemTheme);
-  useEffect(() => {
-    const query = window.matchMedia("(prefers-color-scheme: dark)");
-    const update = () => setSystem(systemTheme());
-    query.addEventListener("change", update);
-    return () => query.removeEventListener("change", update);
-  }, []);
-  const theme = stored ?? system;
-  useEffect(() => {
-    document.documentElement.dataset.theme = theme;
-  }, [theme]);
-  const toggle = () => {
-    const next: Theme = theme === "dark" ? "light" : "dark";
-    setStored(next);
-    saveSetting("theme", next);
-  };
-  return [theme, toggle];
-}
+import { DisabledViewNotice } from "./ui";
 
 function useHash(): string {
   const [hash, setHash] = useState(window.location.hash);
@@ -46,10 +35,17 @@ function useHash(): string {
   return hash;
 }
 
+const THEME_LABELS: Record<string, string> = {
+  system: "System",
+  light: "Light",
+  dark: "Dark",
+  custom: "Custom",
+};
+
 function App() {
-  const [theme, toggleTheme] = useTheme();
+  const { ui, views, charts, themeKey, cycleTheme, offlineError } = useSettings();
   const hash = useHash();
-  const live = useStreamStatus();
+  const live = useStreamStatus(charts.live);
   const [path, query = ""] = hash.replace(/^#/, "").split("?");
   const parts = path.split("/").filter(Boolean);
   const params = new URLSearchParams(query);
@@ -57,20 +53,35 @@ function App() {
   let view = <Runs />;
   let current = "runs";
   if (parts[0] === "runs" && parts[1]) {
-    view = <RunDetail id={decodeURIComponent(parts[1])} theme={theme} />;
+    view = <RunDetail id={decodeURIComponent(parts[1])} theme={themeKey} />;
   } else if (parts[0] === "compare") {
     const ids = (params.get("runs") ?? "").split(",").filter(Boolean);
-    view = <Compare ids={ids} theme={theme} />;
+    view = <Compare ids={ids} theme={themeKey} />;
   } else if (parts[0] === "hardware") {
-    view = <Hardware />;
     current = "hardware";
+    view = views.hardware ? <Hardware /> : <DisabledViewNotice name="Hardware" />;
   } else if (parts[0] === "queue") {
-    view = <Queue />;
     current = "queue";
+    view = views.queue ? <Queue /> : <DisabledViewNotice name="Queue" />;
   } else if (parts[0] === "models") {
-    view = <Models />;
     current = "models";
+    view = views.models ? <Models /> : <DisabledViewNotice name="Models" />;
+  } else if (parts[0] === "settings") {
+    current = "settings";
+    view = <Settings />;
   }
+
+  const themeLabel = THEME_LABELS[ui.theme] ?? ui.theme;
+  const themeIcon =
+    ui.theme === "light" ? (
+      <SunLight className="icon" aria-hidden="true" />
+    ) : ui.theme === "dark" ? (
+      <HalfMoon className="icon" aria-hidden="true" />
+    ) : ui.theme === "custom" ? (
+      <Palette className="icon" aria-hidden="true" />
+    ) : (
+      <Computer className="icon" aria-hidden="true" />
+    );
 
   return (
     <>
@@ -80,27 +91,68 @@ function App() {
         </a>
         <nav aria-label="Main">
           <a href="#/" aria-current={current === "runs" ? "page" : undefined}>
+            <Activity className="icon" aria-hidden="true" />
             Runs
           </a>
-          <a href="#/queue" aria-current={current === "queue" ? "page" : undefined}>
-            Queue
-          </a>
-          <a href="#/models" aria-current={current === "models" ? "page" : undefined}>
-            Models
-          </a>
-          <a href="#/hardware" aria-current={current === "hardware" ? "page" : undefined}>
-            Hardware
+          {views.queue && (
+            <a href="#/queue" aria-current={current === "queue" ? "page" : undefined}>
+              <TaskList className="icon" aria-hidden="true" />
+              Queue
+            </a>
+          )}
+          {views.models && (
+            <a href="#/models" aria-current={current === "models" ? "page" : undefined}>
+              <Cube className="icon" aria-hidden="true" />
+              Models
+            </a>
+          )}
+          {views.hardware && (
+            <a href="#/hardware" aria-current={current === "hardware" ? "page" : undefined}>
+              <Cpu className="icon" aria-hidden="true" />
+              Hardware
+            </a>
+          )}
+          <a href="#/settings" aria-current={current === "settings" ? "page" : undefined}>
+            <SettingsIcon className="icon" aria-hidden="true" />
+            Settings
           </a>
         </nav>
         <span className="spacer" />
-        <span className={`live ${live ? "on" : "off"}`} title={live ? "Receiving live updates" : "Reconnecting…"}>
-          <i />
-          {live ? "live" : "offline"}
+        <span
+          className={`live ${charts.live && live ? "on" : "off"}`}
+          title={
+            !charts.live
+              ? "Live updates are turned off in Settings"
+              : live
+                ? "Receiving live updates"
+                : "Reconnecting…"
+          }
+        >
+          <i aria-hidden="true" />
+          {!charts.live ? (
+            <Pause className="icon" aria-hidden="true" />
+          ) : live ? (
+            <AntennaSignal className="icon" aria-hidden="true" />
+          ) : (
+            <AntennaOff className="icon" aria-hidden="true" />
+          )}
+          {!charts.live ? "paused" : live ? "live" : "offline"}
         </span>
-        <button onClick={toggleTheme} aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} theme`}>
-          {theme === "dark" ? "Light" : "Dark"}
+        <button
+          onClick={cycleTheme}
+          aria-label={`Theme: ${themeLabel}. Click to cycle theme`}
+          title={`Current theme: ${themeLabel} (click to cycle)`}
+        >
+          {themeIcon}
+          {themeLabel}
         </button>
       </header>
+      {offlineError && (
+        <div className="settings-fallback-banner" role="status">
+          <WarningTriangle className="icon" aria-hidden="true" /> Settings could not be loaded ({offlineError}); using
+          built-in defaults.
+        </div>
+      )}
       {view}
     </>
   );
@@ -108,6 +160,8 @@ function App() {
 
 createRoot(document.getElementById("root") as HTMLElement).render(
   <StrictMode>
-    <App />
+    <SettingsProvider>
+      <App />
+    </SettingsProvider>
   </StrictMode>,
 );

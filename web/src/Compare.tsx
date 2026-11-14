@@ -1,7 +1,9 @@
+import { EmptyPage, InfoCircle } from "iconoir-react";
 import { useEffect, useState } from "react";
 import { api, type DiffRow, type MetricSeries, useFetch } from "./api";
 import { Chart, type Line } from "./Chart";
-import { colorFor, fmtDuration, fmtMs, fmtNum, shortId, show } from "./format";
+import { fmtDuration, fmtMs, fmtNum, shortId, show } from "./format";
+import { useSettings } from "./settings";
 import {
   BackendChip,
   breakdownParts,
@@ -47,30 +49,40 @@ function DiffTable({ rows, labels, onlyDiffs }: { rows: DiffRow[]; labels: React
 }
 
 export function Compare({ ids, theme }: { ids: string[]; theme: string }) {
+  const { seriesColor, charts, setScope } = useSettings();
   const comparison = useFetch(() => api.compare(ids), [ids.join(",")]);
   const [series, setSeries] = useState<Record<string, Record<string, MetricSeries>>>({});
   const [xMode, setXMode] = useState<"step" | "time">("step");
-  const [smooth, setSmooth] = useState(0);
+  const [smooth, setSmooth] = useState(() => charts.smoothing);
   const [logY, setLogY] = useState(false);
   const [onlyDiffs, setOnlyDiffs] = useState(true);
 
   useEffect(() => {
+    setScope(null);
+  }, [setScope]);
+
+  useEffect(() => {
+    setSmooth(charts.smoothing);
+  }, [charts.smoothing]);
+
+  useEffect(() => {
     let cancelled = false;
     setSeries({});
-    Promise.all(ids.map((id) => api.metrics(id, 1500).then((body) => [id, body.series] as const)))
+    Promise.all(ids.map((id) => api.metrics(id, charts.max_points).then((body) => [id, body.series] as const)))
       .then((entries) => !cancelled && setSeries(Object.fromEntries(entries)))
       .catch(() => undefined);
     return () => {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ids.join(",")]);
+  }, [ids.join(","), charts.max_points]);
 
   if (ids.length < 2) {
     return (
       <main>
         <div className="notice">
-          Select two or more runs on the <a href="#/">runs page</a> to compare them.
+          <EmptyPage className="icon" aria-hidden="true" /> Select two or more runs on the <a href="#/">runs page</a> to
+          compare them.
         </div>
       </main>
     );
@@ -86,7 +98,7 @@ export function Compare({ ids, theme }: { ids: string[]; theme: string }) {
 
   const labels = data.runs.map((run, index) => (
     <a key={run.id} href={`#/runs/${run.id}`} className="run-label">
-      <i style={{ background: colorFor(index) }} />
+      <i style={{ background: seriesColor(index) }} />
       {run.name ?? shortId(run.id)}
     </a>
   ));
@@ -107,6 +119,7 @@ export function Compare({ ids, theme }: { ids: string[]; theme: string }) {
         </div>
       </div>
       <div className={`notice ${data.what_changed.length ? "info" : ""}`}>
+        <InfoCircle className="icon" aria-hidden="true" />{" "}
         {data.what_changed.length ? (
           <>
             These runs differ in: <strong>{data.what_changed.join(", ")}</strong>. Everything else that was recorded
@@ -188,7 +201,7 @@ export function Compare({ ids, theme }: { ids: string[]; theme: string }) {
                   return [
                     {
                       label: run.name ?? shortId(run.id),
-                      color: colorFor(index),
+                      color: seriesColor(index),
                       x: xMode === "step" ? found.step : found.t.map((t) => t - origin),
                       y: found.value,
                     },

@@ -1,4 +1,24 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Archive,
+  ControlSlider,
+  Cpu,
+  EmptyPage,
+  Folder,
+  GitBranch,
+  GraphUp,
+  List,
+  Microscope,
+  OpenNewWindow,
+  Pause,
+  Refresh,
+  ShieldCheck,
+  TerminalTag,
+  Timer,
+  WarningCircle,
+  WarningTriangle,
+  Xmark,
+} from "iconoir-react";
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
   type MetricSeries,
@@ -11,7 +31,9 @@ import {
 } from "./api";
 import { AnalysisTab, LineageTab } from "./Analysis";
 import { Chart, type Line } from "./Chart";
-import { colorFor, flatten, fmtBytes, fmtDuration, fmtMs, fmtNum, fmtTime, phaseColor, show } from "./format";
+import type { ViewKey } from "./colors";
+import { flatten, fmtBytes, fmtDuration, fmtMs, fmtNum, fmtTime, show } from "./format";
+import { useSettings } from "./settings";
 import {
   BackendChip,
   breakdownParts,
@@ -20,6 +42,7 @@ import {
   groupKeys,
   KeyValues,
   PhaseLegend,
+  ProjectMarker,
   Section,
   StateBadge,
   Status,
@@ -28,6 +51,19 @@ import {
 
 const TABS = ["Metrics", "System", "Step time", "Analysis", "Logs", "Config", "Provenance", "Lineage", "Files", "Events"] as const;
 type Tab = (typeof TABS)[number];
+
+const TAB_DEFS: { name: Tab; view: ViewKey; icon: ReactNode }[] = [
+  { name: "Metrics", view: "metrics", icon: <GraphUp className="icon" aria-hidden="true" /> },
+  { name: "System", view: "system", icon: <Cpu className="icon" aria-hidden="true" /> },
+  { name: "Step time", view: "step_time", icon: <Timer className="icon" aria-hidden="true" /> },
+  { name: "Analysis", view: "analysis", icon: <Microscope className="icon" aria-hidden="true" /> },
+  { name: "Logs", view: "logs", icon: <TerminalTag className="icon" aria-hidden="true" /> },
+  { name: "Config", view: "config", icon: <ControlSlider className="icon" aria-hidden="true" /> },
+  { name: "Provenance", view: "provenance", icon: <ShieldCheck className="icon" aria-hidden="true" /> },
+  { name: "Lineage", view: "lineage", icon: <GitBranch className="icon" aria-hidden="true" /> },
+  { name: "Files", view: "files", icon: <Folder className="icon" aria-hidden="true" /> },
+  { name: "Events", view: "events", icon: <List className="icon" aria-hidden="true" /> },
+];
 
 const SYSTEM_CHARTS: { title: string; keys: string[]; unit: string }[] = [
   { title: "GPU utilisation", keys: ["gpu/util", "proc/gpu_util"], unit: "%" },
@@ -44,38 +80,99 @@ const SYSTEM_CHARTS: { title: string; keys: string[]; unit: string }[] = [
 const fmtElapsed = (seconds: number) => fmtDuration(seconds);
 
 export function RunDetail({ id, theme }: { id: string; theme: string }) {
-  const detail = useFetch(() => api.detail(id), [id]);
+  const { scope, setScope, views, charts } = useSettings();
+  const [refreshTick, setRefreshTick] = useState(0);
+  const detail = useFetch(() => api.detail(id), [id, refreshTick]);
   const [tab, setTab] = useState<Tab>("Metrics");
   const [metrics, setMetrics] = useState<Record<string, MetricSeries>>({});
+  const [metricsLoaded, setMetricsLoaded] = useState(false);
   const [system, setSystem] = useState<Record<string, SystemSeries>>({});
+  const [systemLoaded, setSystemLoaded] = useState(false);
   const [row, setRow] = useState<RunRow | null>(null);
   const [xMode, setXMode] = useState<"step" | "time">("step");
-  const [smooth, setSmooth] = useState(0);
+  const [smooth, setSmooth] = useState(() => charts.smoothing);
   const [logY, setLogY] = useState(false);
   const [stopAsked, setStopAsked] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [, tick] = useState(0);
 
+  const metricsLoadedRef = useRef(false);
+  metricsLoadedRef.current = metricsLoaded;
+  const systemLoadedRef = useRef(false);
+  systemLoadedRef.current = systemLoaded;
+
+  useEffect(() => {
+    setSmooth(charts.smoothing);
+  }, [charts.smoothing]);
+
   useEffect(() => {
     setMetrics({});
+    setMetricsLoaded(false);
     setSystem({});
+    setSystemLoaded(false);
     setRow(null);
     setStopAsked(false);
+  }, [id, charts.max_points]);
+
+  const { data, setData } = detail;
+  const run = row ?? data?.run ?? null;
+
+  const targetScope = run?.project && run.project.trim() !== "" ? run.project.trim() : null;
+  useEffect(() => {
+    if (run) setScope(targetScope);
+  }, [run, targetScope, setScope]);
+
+  const visibleTabs = useMemo(() => TAB_DEFS.filter((t) => views[t.view]), [views]);
+  const activeTab: Tab | null = visibleTabs.some((t) => t.name === tab) ? tab : (visibleTabs[0]?.name ?? null);
+  const scopeReady = Boolean(data && run) && scope === targetScope;
+
+  // Fetch metrics only when the Metrics tab is first shown (or refreshed).
+  useEffect(() => {
+    if (!scopeReady || activeTab !== "Metrics" || !views.metrics || metricsLoaded) return;
     let cancelled = false;
-    api.metrics(id).then((body) => !cancelled && setMetrics(body.series)).catch(() => undefined);
-    api.system(id).then((body) => !cancelled && setSystem(body.series)).catch(() => undefined);
+    api
+      .metrics(id, charts.max_points)
+      .then((body) => {
+        if (!cancelled) {
+          setMetrics(body.series);
+          setMetricsLoaded(true);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setMetricsLoaded(true);
+      });
     return () => {
       cancelled = true;
     };
-  }, [id]);
+  }, [id, scopeReady, activeTab, views.metrics, metricsLoaded, charts.max_points]);
 
-  const { data, setData } = detail;
+  // Fetch system telemetry only when the System tab is first shown (or refreshed).
+  useEffect(() => {
+    if (!scopeReady || activeTab !== "System" || !views.system || systemLoaded) return;
+    let cancelled = false;
+    api
+      .system(id, charts.max_points)
+      .then((body) => {
+        if (!cancelled) {
+          setSystem(body.series);
+          setSystemLoaded(true);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setSystemLoaded(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [id, scopeReady, activeTab, views.system, systemLoaded, charts.max_points]);
+
   const onMessage = useCallback(
     (message: StreamMessage) => {
       if (message.type === "error" || message.run !== id) return;
       if (message.type === "run") {
         setRow(message.row);
       } else if (message.type === "scalars") {
+        if (!metricsLoadedRef.current || !views.metrics) return;
         setMetrics((current) => {
           const next = { ...current };
           for (const record of message.records) {
@@ -91,6 +188,7 @@ export function RunDetail({ id, theme }: { id: string; theme: string }) {
           return next;
         });
       } else if (message.type === "system") {
+        if (!systemLoadedRef.current || !views.system) return;
         setSystem((current) => {
           const next = { ...current };
           for (const record of message.records) {
@@ -102,14 +200,14 @@ export function RunDetail({ id, theme }: { id: string; theme: string }) {
           return next;
         });
       } else if (message.type === "events" && data) {
+        if (!views.events) return;
         setData({ ...data, events: [...data.events, ...message.records] });
       }
     },
-    [id, data, setData],
+    [id, data, setData, views.metrics, views.system, views.events],
   );
-  useStream(onMessage);
+  useStream(onMessage, charts.live);
 
-  const run = row ?? data?.run ?? null;
   const running = run?.state === "running";
   useEffect(() => {
     if (!running) return;
@@ -121,7 +219,8 @@ export function RunDetail({ id, theme }: { id: string; theme: string }) {
     return (
       <main>
         <div className="notice error">
-          Run <code>{id}</code> could not be loaded ({detail.error}). <a href="#/">Back to runs</a>
+          <WarningCircle className="icon" aria-hidden="true" /> Run <code>{id}</code> could not be loaded (
+          {detail.error}). <a href="#/">Back to runs</a>
         </div>
       </main>
     );
@@ -140,6 +239,12 @@ export function RunDetail({ id, theme }: { id: string; theme: string }) {
   };
   const annotate = (change: Record<string, unknown>) =>
     act(api.annotate(id, change).then((result) => setRow({ ...run, ...result })));
+
+  const refreshManual = () => {
+    setRefreshTick((n) => n + 1);
+    if (metricsLoaded || activeTab === "Metrics") setMetricsLoaded(false);
+    if (systemLoaded || activeTab === "System") setSystemLoaded(false);
+  };
 
   const duration =
     run.duration_s ?? (running && run.started_at ? Date.now() / 1000 - run.started_at : null);
@@ -161,17 +266,32 @@ export function RunDetail({ id, theme }: { id: string; theme: string }) {
           <Flags flags={run.flags.filter((f) => f !== "backend_fallback")} />
         </div>
         <div className="run-actions">
+          {!charts.live && (
+            <button onClick={refreshManual}>
+              <Refresh className="icon" aria-hidden="true" />
+              Refresh
+            </button>
+          )}
           {running && (
             <button disabled={stopAsked} onClick={() => { setStopAsked(true); act(api.stop(id)); }}>
+              <Pause className="icon" aria-hidden="true" />
               {stopAsked ? "Stop requested" : "Stop"}
             </button>
           )}
-          <button onClick={() => annotate({ archived: !run.archived })}>{run.archived ? "Unarchive" : "Archive"}</button>
+          <button onClick={() => annotate({ archived: !run.archived })}>
+            <Archive className="icon" aria-hidden="true" />
+            {run.archived ? "Unarchive" : "Archive"}
+          </button>
         </div>
       </div>
       <div className="run-sub muted">
         <span className="mono">{run.id}</span>
-        <span>{run.project}</span>
+        {run.project && (
+          <span>
+            <ProjectMarker project={run.project} />
+            {run.project}
+          </span>
+        )}
         {run.group && <span>group {run.group}</span>}
         <span>{run.device_name ?? "device not recorded"}</span>
         <span>{run.framework}</span>
@@ -180,16 +300,22 @@ export function RunDetail({ id, theme }: { id: string; theme: string }) {
         <span>{fmtNum(run.last_step)} steps</span>
       </div>
 
-      {actionError && <div className="notice error">{actionError}</div>}
+      {actionError && (
+        <div className="notice error">
+          <WarningCircle className="icon" aria-hidden="true" /> {actionError}
+        </div>
+      )}
       {run.fallback_from && (
         <div className="notice warn">
-          <strong>Backend fallback.</strong> This run asked for <code>{run.fallback_from}</code>, which was not available
-          in its environment, and ran on <code>{run.backend}</code> instead.
+          <WarningTriangle className="icon" aria-hidden="true" /> <strong>Backend fallback.</strong> This run asked for{" "}
+          <code>{run.fallback_from}</code>, which was not available in its environment, and ran on{" "}
+          <code>{run.backend}</code> instead.
         </div>
       )}
       {fallbackOps.length > 0 && (
         <div className="notice warn">
-          <strong>Some operators ran on the CPU.</strong> The backend does not support{" "}
+          <WarningTriangle className="icon" aria-hidden="true" /> <strong>Some operators ran on the CPU.</strong> The
+          backend does not support{" "}
           {fallbackOps.map((op, index) => (
             <span key={op}>
               {index > 0 && ", "}
@@ -201,13 +327,15 @@ export function RunDetail({ id, theme }: { id: string; theme: string }) {
       )}
       {run.flags.includes("oom") && (
         <div className="notice error">
-          <strong>Out of memory.</strong> The run failed with an out-of-memory error. Peak process VRAM was{" "}
+          <WarningCircle className="icon" aria-hidden="true" /> <strong>Out of memory.</strong> The run failed with an
+          out-of-memory error. Peak process VRAM was{" "}
           {fmtNum(run.peaks["proc/vram_mb"] ?? run.peaks["gpu/vram_used_mb"])} MB.
         </div>
       )}
       {run.failure && (
         <div className="notice error">
-          <strong>{run.failure.type}:</strong> {run.failure.message}
+          <WarningCircle className="icon" aria-hidden="true" /> <strong>{run.failure.type}:</strong>{" "}
+          {run.failure.message}
           {run.failure.stderr && <pre className="log small">{run.failure.stderr}</pre>}
         </div>
       )}
@@ -229,15 +357,23 @@ export function RunDetail({ id, theme }: { id: string; theme: string }) {
 
       <Annotations run={run} annotate={annotate} />
 
-      <nav className="tabs" aria-label="Run sections">
-        {TABS.map((name) => (
-          <button key={name} className={tab === name ? "active" : undefined} onClick={() => setTab(name)}>
-            {name}
-          </button>
-        ))}
-      </nav>
+      {visibleTabs.length > 0 ? (
+        <nav className="tabs" aria-label="Run sections">
+          {visibleTabs.map(({ name, icon }) => (
+            <button key={name} className={activeTab === name ? "active" : undefined} onClick={() => setTab(name)}>
+              {icon}
+              {name}
+            </button>
+          ))}
+        </nav>
+      ) : (
+        <div className="notice">
+          <EmptyPage className="icon" aria-hidden="true" /> All run tabs are turned off in{" "}
+          <a href="#/settings">Settings</a>.
+        </div>
+      )}
 
-      {tab === "Metrics" && (
+      {activeTab === "Metrics" && (
         <MetricsTab
           metrics={metrics}
           startedAt={run.started_at}
@@ -251,15 +387,15 @@ export function RunDetail({ id, theme }: { id: string; theme: string }) {
           running={running}
         />
       )}
-      {tab === "System" && <SystemTab system={system} run={run} theme={theme} />}
-      {tab === "Step time" && <TimingTab id={id} theme={theme} running={running} />}
-      {tab === "Analysis" && <AnalysisTab id={id} theme={theme} />}
-      {tab === "Lineage" && <LineageTab id={id} />}
-      {tab === "Logs" && <LogsTab id={id} running={running} />}
-      {tab === "Config" && <ConfigTab detail={data} />}
-      {tab === "Provenance" && <ProvenanceTab detail={data} />}
-      {tab === "Files" && <FilesTab id={id} detail={data} />}
-      {tab === "Events" && <EventsTab detail={data} />}
+      {activeTab === "System" && <SystemTab system={system} run={run} theme={theme} />}
+      {activeTab === "Step time" && <TimingTab id={id} theme={theme} running={running} live={charts.live} />}
+      {activeTab === "Analysis" && <AnalysisTab id={id} theme={theme} />}
+      {activeTab === "Lineage" && <LineageTab id={id} />}
+      {activeTab === "Logs" && <LogsTab id={id} running={running} live={charts.live} />}
+      {activeTab === "Config" && <ConfigTab detail={data} />}
+      {activeTab === "Provenance" && <ProvenanceTab detail={data} />}
+      {activeTab === "Files" && <FilesTab id={id} detail={data} />}
+      {activeTab === "Events" && <EventsTab detail={data} />}
     </main>
   );
 }
@@ -274,8 +410,12 @@ function Annotations({ run, annotate }: { run: RunRow; annotate: (change: Record
         {run.tags.map((name) => (
           <span key={name} className="chip">
             {name}
-            <button aria-label={`Remove tag ${name}`} onClick={() => annotate({ remove_tags: [name] })}>
-              ×
+            <button
+              aria-label={`Remove tag ${name}`}
+              title={`Remove tag ${name}`}
+              onClick={() => annotate({ remove_tags: [name] })}
+            >
+              <Xmark className="icon" aria-hidden="true" />
             </button>
           </span>
         ))}
@@ -314,10 +454,12 @@ function MetricsTab(props: {
   theme: string;
   running: boolean;
 }) {
+  const { seriesColor } = useSettings();
   const keys = Object.keys(props.metrics).sort();
   if (keys.length === 0) {
     return (
       <div className="notice">
+        <EmptyPage className="icon" aria-hidden="true" />{" "}
         {props.running ? "Waiting for the first metric…" : "This run logged no metrics."} Log them with{" "}
         <code>run.log({"{"}"train/loss": loss{"}"})</code>
       </div>
@@ -333,7 +475,7 @@ function MetricsTab(props: {
             {members.map((key) => {
               const series = props.metrics[key];
               const x = props.xMode === "step" ? series.step : series.t.map((t) => t - origin);
-              const line: Line = { label: key, color: colorFor(0), x, y: series.value };
+              const line: Line = { label: key, color: seriesColor(0), x, y: series.value };
               const last = [...series.value].reverse().find((v) => v !== null);
               return (
                 <figure key={key} className="chart-card">
@@ -367,6 +509,7 @@ const PEAK_LABELS: Record<string, string> = {
 };
 
 function SystemTab({ system, run, theme }: { system: Record<string, SystemSeries>; run: RunRow; theme: string }) {
+  const { seriesColor } = useSettings();
   const keys = Object.keys(system);
   const origin = run.started_at ?? Math.min(...keys.map((key) => system[key].t[0] ?? Infinity));
   const charts = SYSTEM_CHARTS.filter((chart) => chart.keys.some((key) => system[key]?.t.length));
@@ -382,14 +525,18 @@ function SystemTab({ system, run, theme }: { system: Record<string, SystemSeries
           ))}
         </div>
       )}
-      {charts.length === 0 && <div className="notice">No telemetry was recorded for this run.</div>}
+      {charts.length === 0 && (
+        <div className="notice">
+          <EmptyPage className="icon" aria-hidden="true" /> No telemetry was recorded for this run.
+        </div>
+      )}
       <div className="chart-grid">
         {charts.map((chart) => {
           const lines: Line[] = chart.keys
             .filter((key) => system[key]?.t.length)
             .map((key, index) => ({
               label: key,
-              color: key === "gpu/vram_total_mb" ? "#999999" : colorFor(index),
+              color: key === "gpu/vram_total_mb" ? "#999999" : seriesColor(index),
               dash: key === "gpu/vram_total_mb",
               x: system[key].t.map((t) => t - origin),
               y: system[key].value,
@@ -414,14 +561,15 @@ function SystemTab({ system, run, theme }: { system: Record<string, SystemSeries
   );
 }
 
-function TimingTab({ id, theme, running }: { id: string; theme: string; running: boolean }) {
+function TimingTab({ id, theme, running, live }: { id: string; theme: string; running: boolean; live: boolean }) {
+  const { phaseColor } = useSettings();
   const [refresh, setRefresh] = useState(0);
   const timing = useFetch(() => api.timing(id), [id, refresh]);
   useEffect(() => {
-    if (!running) return;
+    if (!running || !live) return;
     const timer = window.setInterval(() => setRefresh((n) => n + 1), 5000);
     return () => window.clearInterval(timer);
-  }, [running]);
+  }, [running, live]);
   const lines = useMemo<Line[]>(() => {
     const records = (timing.data?.records ?? []).filter((record) => !record.warmup);
     const names = [...new Set(records.flatMap((record) => Object.keys(record.phases)))];
@@ -436,7 +584,7 @@ function TimingTab({ id, theme, running }: { id: string; theme: string; running:
       })),
       { label: "other", color: phaseColor("other", 0), x: steps, y: records.map((r) => r.other * 1000) },
     ];
-  }, [timing.data]);
+  }, [timing.data, phaseColor]);
 
   if (!timing.data) return <Status loading={timing.loading} error={timing.error} />;
   const breakdown = timing.data.breakdown;
@@ -444,8 +592,9 @@ function TimingTab({ id, theme, running }: { id: string; theme: string; running:
   if (parts.length === 0) {
     return (
       <div className="notice">
-        No step timing was recorded. Wrap the loop with <code>for batch in run.timed(loader)</code> and the step body
-        with <code>with run.phase("transfer")</code> and <code>with run.phase("compute")</code>.
+        <EmptyPage className="icon" aria-hidden="true" /> No step timing was recorded. Wrap the loop with{" "}
+        <code>for batch in run.timed(loader)</code> and the step body with <code>with run.phase("transfer")</code> and{" "}
+        <code>with run.phase("compute")</code>.
       </div>
     );
   }
@@ -453,6 +602,14 @@ function TimingTab({ id, theme, running }: { id: string; theme: string; running:
   const outside = breakdown.outside_compute;
   return (
     <>
+      {!live && (
+        <div className="controls">
+          <button onClick={() => setRefresh((n) => n + 1)}>
+            <Refresh className="icon" aria-hidden="true" />
+            Refresh
+          </button>
+        </div>
+      )}
       <div className="tiles">
         <div className="tile">
           <div className="tile-label">Mean step</div>
@@ -508,8 +665,9 @@ function TimingTab({ id, theme, running }: { id: string; theme: string; running:
   );
 }
 
-function LogsTab({ id, running }: { id: string; running: boolean }) {
+function LogsTab({ id, running, live }: { id: string; running: boolean; live: boolean }) {
   const [stream, setStream] = useState<"stdout" | "stderr">("stdout");
+  const [refresh, setRefresh] = useState(0);
   const [text, setText] = useState("");
   const [error, setError] = useState<string | null>(null);
   const box = useRef<HTMLPreElement>(null);
@@ -528,12 +686,12 @@ function LogsTab({ id, running }: { id: string; running: boolean }) {
         })
         .catch((reason: unknown) => !cancelled && setError(String(reason)));
     load();
-    const timer = running ? window.setInterval(load, 2000) : undefined;
+    const timer = running && live ? window.setInterval(load, 2000) : undefined;
     return () => {
       cancelled = true;
       if (timer) window.clearInterval(timer);
     };
-  }, [id, stream, running]);
+  }, [id, stream, running, live, refresh]);
 
   useEffect(() => {
     const element = box.current;
@@ -548,9 +706,19 @@ function LogsTab({ id, running }: { id: string; running: boolean }) {
             {name}
           </button>
         ))}
-        {running && <span className="muted small">refreshing every 2 s</span>}
+        {running && live && <span className="muted small">refreshing every 2 s</span>}
+        {!live && (
+          <button onClick={() => setRefresh((n) => n + 1)}>
+            <Refresh className="icon" aria-hidden="true" />
+            Refresh
+          </button>
+        )}
       </div>
-      {error && <div className="notice error">{error}</div>}
+      {error && (
+        <div className="notice error">
+          <WarningCircle className="icon" aria-hidden="true" /> {error}
+        </div>
+      )}
       <pre
         className="log"
         ref={box}
@@ -569,7 +737,13 @@ function LogsTab({ id, running }: { id: string; running: boolean }) {
 function ConfigTab({ detail }: { detail: Detail }) {
   const flat = flatten(detail.config);
   const overrides = detail.provenance.config_sources?.overrides ?? {};
-  if (Object.keys(flat).length === 0) return <div className="notice">This run has no config.</div>;
+  if (Object.keys(flat).length === 0) {
+    return (
+      <div className="notice">
+        <EmptyPage className="icon" aria-hidden="true" /> This run has no config.
+      </div>
+    );
+  }
   return (
     <table className="data narrow">
       <thead>
@@ -738,7 +912,7 @@ function FilesTab({ id, detail }: { id: string; detail: Detail }) {
                   )}
                   <figcaption>
                     <a href={url} target="_blank" rel="noreferrer" className="mono">
-                      {entry.file}
+                      {entry.file} <OpenNewWindow className="icon" aria-hidden="true" />
                     </a>{" "}
                     <span className="muted small">
                       {entry.kind} · {fmtBytes(entry.size)}

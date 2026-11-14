@@ -76,18 +76,6 @@ export function median(values: number[]): number | null {
   return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
 }
 
-export const SERIES_COLORS = ["#0072B2", "#E69F00", "#009E73", "#CC79A7", "#56B4E9", "#D55E00"];
-export const colorFor = (index: number): string => SERIES_COLORS[index % SERIES_COLORS.length];
-
-export const PHASE_COLORS: Record<string, string> = {
-  data: "#E69F00",
-  transfer: "#56B4E9",
-  compute: "#0072B2",
-  other: "#999999",
-};
-export const phaseColor = (name: string, index: number): string =>
-  PHASE_COLORS[name] ?? ["#009E73", "#CC79A7", "#D55E00"][index % 3];
-
 export function loadSetting<T>(key: string, fallback: T): T {
   try {
     const raw = localStorage.getItem(`tt.${key}`);

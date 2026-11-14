@@ -1,26 +1,34 @@
+import {
+  Clock,
+  EmptyPage,
+  Play,
+  Refresh,
+  WarningCircle,
+  WarningTriangle,
+  Xmark,
+} from "iconoir-react";
 import { useEffect, useState } from "react";
-import { api, type Job, type Model, useFetch } from "./api";
+import { api, type Model, useFetch } from "./api";
 import { fmtBytes, fmtDuration, fmtNum, fmtTime, shortId } from "./format";
-import { Section, Status } from "./ui";
-
-const JOB_STATE_CLASS: Record<Job["state"], string> = {
-  queued: "state-created",
-  running: "state-running",
-  done: "state-finished",
-  failed: "state-failed",
-  stopped: "state-stopped",
-  cancelled: "state-stale",
-};
+import { useSettings } from "./settings";
+import { Section, StateBadge, Status } from "./ui";
 
 export function Queue() {
+  const { setScope, charts } = useSettings();
   const [refresh, setRefresh] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const queue = useFetch(() => api.queue(), [refresh]);
-  // The queue is not part of the event stream, so this page polls while it is open.
+
   useEffect(() => {
+    setScope(null);
+  }, [setScope]);
+
+  // The queue is not part of the event stream, so this page polls while live updates are on.
+  useEffect(() => {
+    if (!charts.live) return;
     const timer = window.setInterval(() => setRefresh((n) => n + 1), 3000);
     return () => window.clearInterval(timer);
-  }, []);
+  }, [charts.live]);
 
   const jobs = [...(queue.data?.jobs ?? [])].reverse();
   const waiting = jobs.filter((job) => job.state === "queued").length;
@@ -37,22 +45,42 @@ export function Queue() {
           <h1>Queue</h1>
           {queue.data &&
             (queue.data.worker ? (
-              <span className="badge state-running">worker running</span>
+              <span className="badge state-running">
+                <Play className="icon" aria-hidden="true" />
+                worker running
+              </span>
             ) : (
-              <span className="badge state-stale">no worker</span>
+              <span className="badge state-stale">
+                <Clock className="icon" aria-hidden="true" />
+                no worker
+              </span>
             ))}
         </div>
+        {!charts.live && (
+          <div className="run-actions">
+            <button onClick={() => setRefresh((n) => n + 1)}>
+              <Refresh className="icon" aria-hidden="true" />
+              Refresh
+            </button>
+          </div>
+        )}
       </div>
       <Status loading={queue.loading && !queue.data} error={queue.error} />
-      {error && <div className="notice error">{error}</div>}
+      {error && (
+        <div className="notice error">
+          <WarningCircle className="icon" aria-hidden="true" /> {error}
+        </div>
+      )}
       {queue.data && !queue.data.worker && waiting > 0 && (
         <div className="notice warn">
-          {waiting} job(s) are waiting and no worker is running. Start one with <code>tt queue run</code>
+          <WarningTriangle className="icon" aria-hidden="true" /> {waiting} job(s) are waiting and no worker is running.
+          Start one with <code>tt queue run</code>
         </div>
       )}
       {queue.data && jobs.length === 0 && (
         <div className="notice">
-          The queue is empty. Add a job with <code>tt queue add -- python train.py</code> or a sweep with{" "}
+          <EmptyPage className="icon" aria-hidden="true" /> The queue is empty. Add a job with{" "}
+          <code>tt queue add -- python train.py</code> or a sweep with{" "}
           <code>tt sweep --grid lr=1e-3,3e-4 -- python train.py</code>
         </div>
       )}
@@ -76,7 +104,7 @@ export function Queue() {
               {jobs.map((job) => (
                 <tr key={job.id}>
                   <td>
-                    <span className={`badge ${JOB_STATE_CLASS[job.state]}`}>{job.state}</span>
+                    <StateBadge state={job.state} />
                   </td>
                   <td className="mono" title={job.id}>
                     {shortId(job.id)}
@@ -97,7 +125,14 @@ export function Queue() {
                     {job.started_at ? fmtDuration((job.ended_at ?? Date.now() / 1000) - job.started_at) : "–"}
                   </td>
                   <td className="nowrap small">{fmtTime(job.created)}</td>
-                  <td>{job.state === "queued" && <button onClick={() => cancel(job.id)}>Cancel</button>}</td>
+                  <td>
+                    {job.state === "queued" && (
+                      <button onClick={() => cancel(job.id)}>
+                        <Xmark className="icon" aria-hidden="true" />
+                        Cancel
+                      </button>
+                    )}
+                  </td>
                 </tr>
               ))}
             </tbody>
@@ -109,6 +144,10 @@ export function Queue() {
 }
 
 export function Models() {
+  const { setScope } = useSettings();
+  useEffect(() => {
+    setScope(null);
+  }, [setScope]);
   const models = useFetch<Model[]>(() => api.models(), []);
   return (
     <main>
@@ -120,7 +159,7 @@ export function Models() {
       <Status loading={models.loading} error={models.error} />
       {models.data && models.data.length === 0 && (
         <div className="notice">
-          No models registered. Promote a run's checkpoint with{" "}
+          <EmptyPage className="icon" aria-hidden="true" /> No models registered. Promote a run's checkpoint with{" "}
           <code>tt promote &lt;run&gt; --as &lt;name&gt; --metric val/loss</code>
         </div>
       )}

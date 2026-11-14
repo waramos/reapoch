@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef } from "react";
 import uPlot from "uplot";
 import "uplot/dist/uPlot.min.css";
 import { ema, fmtNum } from "./format";
+import { useSettings } from "./settings";
 
 export interface Line {
   label: string;
@@ -20,7 +21,7 @@ interface Props {
   smooth?: number;
   xFormat?: (value: number) => string;
   /** Changes when the colour theme changes, so the chart is rebuilt with new colours. */
-  theme: string;
+  theme?: string;
 }
 
 function cssVar(name: string): string {
@@ -43,7 +44,9 @@ function clean(x: number[], ys: (number | null)[][]): [number[], (number | null)
   return [outX, outY];
 }
 
-export function Chart({ lines, height = 220, xLabel, logY = false, smooth = 0, xFormat, theme }: Props) {
+export function Chart({ lines, height: propHeight, xLabel, logY = false, smooth = 0, xFormat, theme }: Props) {
+  const { charts, themeKey } = useSettings();
+  const height = propHeight ?? charts.height;
   const container = useRef<HTMLDivElement>(null);
   const plot = useRef<uPlot | null>(null);
 
@@ -57,8 +60,8 @@ export function Chart({ lines, height = 220, xLabel, logY = false, smooth = 0, x
     return tables.length === 1 ? tables[0] : uPlot.join(tables);
   }, [lines, logY, smooth]);
 
-  // Rebuild only when the set of series or an option changes; new points just update data.
-  const shape = JSON.stringify([lines.map((l) => [l.label, l.color, l.dash]), logY, smooth > 0, theme, height]);
+  // Rebuild when the set of series, options, palette or theme changes; new points just update data.
+  const shape = JSON.stringify([lines.map((l) => [l.label, l.color, l.dash]), logY, smooth > 0, theme, themeKey, height]);
 
   useEffect(() => {
     const element = container.current;

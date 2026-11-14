@@ -1,6 +1,8 @@
-import { useMemo, useState } from "react";
+import { EmptyPage } from "iconoir-react";
+import { useEffect, useMemo, useState } from "react";
 import { api, type RunRow, useFetch } from "./api";
-import { colorFor, fmtNum, median, show } from "./format";
+import { fmtNum, median, show } from "./format";
+import { useSettings } from "./settings";
 import { BackendChip, Flags, KeyValues, Section, Status } from "./ui";
 
 interface Group {
@@ -12,6 +14,10 @@ interface Group {
 }
 
 export function Hardware() {
+  const { seriesColor, setScope } = useSettings();
+  useEffect(() => {
+    setScope(null);
+  }, [setScope]);
   const meta = useFetch(() => api.meta(), []);
   const runs = useFetch(() => api.runs({ limit: 2000 }), []);
   const metricKeys = runs.data?.metric_keys ?? [];
@@ -86,9 +92,10 @@ export function Hardware() {
         }
       >
         {ranked.length === 0 && runs.data && (
-          <p className="muted">
-            No run has recorded a backend yet. Call <code>select_device(run)</code> in the training script.
-          </p>
+          <div className="notice">
+            <EmptyPage className="icon" aria-hidden="true" /> No run has recorded a backend yet. Call{" "}
+            <code>select_device(run)</code> in the training script.
+          </div>
         )}
         {ranked.length > 0 && (
           <>
@@ -103,7 +110,7 @@ export function Hardware() {
                     <div className="bar-track">
                       <div
                         className="bar"
-                        style={{ width: `${value && top ? (100 * value) / top : 0}%`, background: colorFor(index) }}
+                        style={{ width: `${value && top ? (100 * value) / top : 0}%`, background: seriesColor(index) }}
                       />
                     </div>
                     <div className="bar-value num">{fmtNum(value)}</div>

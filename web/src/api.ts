@@ -1,6 +1,90 @@
 // Types and calls for the tracker API. The contract is docs/api.md.
 
 import { useEffect, useState } from "react";
+import type {
+  CustomTheme,
+  Density,
+  DivergingMap,
+  SequentialMap,
+  SeriesSetting,
+  ThemeMode,
+  UiCharts,
+  UiColors,
+  UiSettings,
+  UiViews,
+} from "./colors";
+
+export type {
+  CustomTheme,
+  Density,
+  DivergingMap,
+  SequentialMap,
+  SeriesSetting,
+  ThemeMode,
+  UiCharts,
+  UiColors,
+  UiSettings,
+  UiViews,
+};
+
+export interface PartialUiSettings {
+  theme?: ThemeMode;
+  accent?: string;
+  density?: Density;
+  custom_theme?: Partial<CustomTheme>;
+  colors?: Partial<UiColors>;
+  views?: Partial<UiViews>;
+  charts?: Partial<UiCharts>;
+}
+
+export interface ConfigLayer {
+  name: string;
+  exists: boolean;
+  tracked: boolean;
+  trusted: boolean;
+}
+
+export interface CaptureSettings {
+  telemetry: boolean;
+  telemetry_interval: number;
+  step_timing: boolean;
+  timing_every: number;
+  stdout: boolean;
+  git_patch: boolean;
+  packages: boolean;
+  env_vars: boolean;
+  host_details: boolean;
+}
+
+export interface CheckpointSettings {
+  keep_last: number;
+  best_metric: string;
+  mode: string;
+}
+
+export interface GcSettings {
+  older_than_days: number;
+  keep_last: number;
+  keep_best: boolean;
+  trash_days: number;
+}
+
+export interface SettingsResponse {
+  ui: UiSettings;
+  ui_defaults: UiSettings;
+  overrides: {
+    global: PartialUiSettings;
+    project: PartialUiSettings;
+  };
+  project_ui: PartialUiSettings;
+  palettes: Record<string, string[]>;
+  capture: CaptureSettings;
+  checkpoints: CheckpointSettings;
+  gc: GcSettings;
+  layers: ConfigLayer[];
+  warnings: string[];
+  store_free_bytes: number | null;
+}
 
 export type RunState = "created" | "running" | "finished" | "failed" | "stopped" | "stale";
 
@@ -252,8 +336,11 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
   if (!response.ok) {
     let detail = response.statusText;
     try {
-      const body = (await response.json()) as { detail?: string };
-      if (body.detail) detail = body.detail;
+      const body = (await response.json()) as { detail?: unknown; problems?: unknown; error?: unknown };
+      if (typeof body.detail === "string") detail = body.detail;
+      else if (Array.isArray(body.detail)) detail = body.detail.map(String).join("; ");
+      else if (Array.isArray(body.problems)) detail = body.problems.map(String).join("; ");
+      else if (typeof body.error === "string") detail = body.error;
     } catch {
       // keep the status text
     }
@@ -277,9 +364,10 @@ export const api = {
     );
   },
   detail: (id: string) => request<RunDetail>(`api/runs/${enc(id)}`),
-  metrics: (id: string, maxPoints = 3000) =>
+  metrics: (id: string, maxPoints = 2000) =>
     request<{ series: Record<string, MetricSeries> }>(`api/runs/${enc(id)}/metrics?max_points=${maxPoints}`),
-  system: (id: string) => request<{ series: Record<string, SystemSeries> }>(`api/runs/${enc(id)}/system`),
+  system: (id: string, maxPoints = 1000) =>
+    request<{ series: Record<string, SystemSeries> }>(`api/runs/${enc(id)}/system?max_points=${maxPoints}`),
   timing: (id: string) =>
     request<{ records: TimingRecord[]; breakdown: Breakdown }>(`api/runs/${enc(id)}/timing`),
   logs: (id: string, stream: "stdout" | "stderr") =>
@@ -302,16 +390,25 @@ export const api = {
   models: () => request<Model[]>("api/models"),
   artifactUrl: (id: string, file: string) =>
     `api/runs/${enc(id)}/artifacts/${file.split("/").map(enc).join("/")}`,
+  settings: (project?: string | null) =>
+    request<SettingsResponse>(project ? `api/settings?project=${enc(project)}` : "api/settings"),
+  saveUiSettings: (body: { scope: "global" | "project"; project?: string; values: PartialUiSettings | null }) =>
+    request<SettingsResponse>("api/settings/ui", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
 };
 
 // --- live event stream -------------------------------------------------------
-// One EventSource is shared by every component. It reconnects by itself.
+// One EventSource is shared by every component when ui.charts.live is enabled.
 
 type Listener = (message: StreamMessage) => void;
 const listeners = new Set<Listener>();
 const statusListeners = new Set<(connected: boolean) => void>();
 let source: EventSource | null = null;
 let connected = false;
+let streamEnabled = false;
 
 function setConnected(value: boolean): void {
   connected = value;
@@ -319,7 +416,7 @@ function setConnected(value: boolean): void {
 }
 
 function ensureStream(): void {
-  if (source) return;
+  if (source || !streamEnabled) return;
   source = new EventSource("api/stream");
   source.onopen = () => setConnected(true);
   source.onerror = () => setConnected(false);
@@ -333,28 +430,43 @@ function ensureStream(): void {
   };
 }
 
-/** Subscribe to live messages for the lifetime of a component. */
-export function useStream(listener: Listener): void {
-  useEffect(() => {
+/** Enable or disable the shared EventSource according to `ui.charts.live`. */
+export function setStreamEnabled(enabled: boolean): void {
+  streamEnabled = enabled;
+  if (!enabled) {
+    if (source) {
+      source.close();
+      source = null;
+    }
+    setConnected(false);
+  } else if (listeners.size > 0 || statusListeners.size > 0) {
     ensureStream();
+  }
+}
+
+/** Subscribe to live messages for the lifetime of a component. */
+export function useStream(listener: Listener, enabled = true): void {
+  useEffect(() => {
+    if (!enabled) return;
     listeners.add(listener);
+    ensureStream();
     return () => {
       listeners.delete(listener);
     };
-  }, [listener]);
+  }, [listener, enabled]);
 }
 
-export function useStreamStatus(): boolean {
+export function useStreamStatus(enabled = true): boolean {
   const [value, setValue] = useState(connected);
   useEffect(() => {
-    ensureStream();
     statusListeners.add(setValue);
     setValue(connected);
+    if (enabled) ensureStream();
     return () => {
       statusListeners.delete(setValue);
     };
-  }, []);
-  return value;
+  }, [enabled]);
+  return enabled && value;
 }
 
 /** Fetch on mount and whenever `deps` change, with loading and error states. */

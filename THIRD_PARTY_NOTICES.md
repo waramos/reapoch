@@ -23,6 +23,7 @@ at the versions pinned in `web/package-lock.json`.
 | React DOM (`react-dom`) | 18.3.1 | MIT | Facebook, Inc. and its affiliates |
 | Scheduler (`scheduler`) | 0.23.2 | MIT | Facebook, Inc. and its affiliates |
 | uPlot (`uplot`) | 1.6.32 | MIT | Leon Sorokin |
+| Iconoir (`iconoir-react`), the icons the dashboard uses | 7.12.2 | MIT | Daniel Martin |
 | Vite (`vite`), module-preload helper only | 5.4.21 | MIT | VoidZero Inc. and Vite contributors |
 
 Facebook, Inc. has since been renamed Meta Platforms, Inc.; the name above is
@@ -148,6 +149,35 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
+### Iconoir 7.12.2
+
+Source: <https://github.com/iconoir-icons/iconoir>. Only the icons the
+dashboard imports are in the bundle.
+
+```text
+MIT License
+
+Copyright (c) 2021 Daniel Martin
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
 ### Vite 5.4.21
 
 Source: <https://github.com/vitejs/vite>. Vite is the build tool. The only
@@ -186,16 +216,33 @@ values, written out in `src/training_tracker/analysis/__init__.py`,
 `web/src/`. Their designers are
 acknowledged here, and the terms are given where there are any.
 
-### viridis and magma
+### viridis, magma, inferno and plasma
 
-The `viridis` and `magma` colour maps belong to the family of perceptually
-uniform maps (viridis, magma, inferno and plasma) created for Matplotlib by
-Stéfan van der Walt and Nathaniel J. Smith, with Eric Firing for viridis. The
-authors released them under the CC0 1.0 public-domain dedication
-(<https://creativecommons.org/publicdomain/zero/1.0/>). The project
-interpolates between five colours sampled from each map.
+These perceptually uniform colour maps were created for Matplotlib by Stéfan
+van der Walt and Nathaniel J. Smith, with Eric Firing for viridis. The authors
+released them under the CC0 1.0 public-domain dedication
+(<https://creativecommons.org/publicdomain/zero/1.0/>). The Python code
+interpolates between five colours sampled from `viridis` and `magma`; the
+dashboard interpolates between seven sampled from each of the four.
 
 Source: <https://bids.github.io/colormap/>
+
+### cividis
+
+The dashboard's `cividis` map interpolates between seven colours sampled from
+cividis, a variant of viridis adjusted for colour-vision deficiency by Jamie R.
+Nuñez, Christopher R. Anderton and Ryan S. Renslow, "Optimizing colormaps with
+consideration for color vision deficiency to enable accurate interpretation of
+scientific data", PLoS ONE 13(7), 2018.
+
+Source: <https://doi.org/10.1371/journal.pone.0199239>
+
+### Maps and themes made for this project
+
+The dashboard's `greys` map, its three diverging maps (`blue-orange`,
+`blue-red`, `purple-green`) and its preset themes are colour values chosen for
+this project. `blue-orange` is built around the blue and orange of the
+Okabe-Ito palette below.
 
 ### Okabe-Ito palette
 

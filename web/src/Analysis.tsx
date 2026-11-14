@@ -1,28 +1,19 @@
+import {
+  CheckCircle,
+  EmptyPage,
+  RefreshDouble,
+  ShieldCheck,
+  WarningCircle,
+  WarningTriangle,
+} from "iconoir-react";
 import { useEffect, useRef, useState } from "react";
 import { api, type AnalysisRecord, type Lineage, type LineageNode, type ReproResult, useFetch, type VerifyResult } from "./api";
+import { ReportView } from "./Blocks";
 import { Chart, type Line } from "./Chart";
-import { colorFor, fmtBytes, fmtNum, fmtTime, shortId, show } from "./format";
+import { gradientCss, textOn } from "./colors";
+import { fmtBytes, fmtNum, fmtTime, shortId, show } from "./format";
+import { useSettings } from "./settings";
 import { KeyValues, Section, Status } from "./ui";
-
-// --- colour scales -----------------------------------------------------------
-
-const VIRIDIS = [
-  [68, 1, 84],
-  [59, 82, 139],
-  [33, 145, 140],
-  [94, 201, 98],
-  [253, 231, 37],
-];
-
-function viridis(t: number): string {
-  const scaled = Math.min(1, Math.max(0, t)) * (VIRIDIS.length - 1);
-  const low = Math.min(VIRIDIS.length - 2, Math.floor(scaled));
-  const weight = scaled - low;
-  const channel = (i: number) => Math.round(VIRIDIS[low][i] * (1 - weight) + VIRIDIS[low + 1][i] * weight);
-  return `rgb(${channel(0)},${channel(1)},${channel(2)})`;
-}
-
-const LABEL_COLORS = ["#0072B2", "#E69F00", "#009E73", "#CC79A7", "#56B4E9", "#D55E00", "#F0E442", "#999999", "#882255", "#44AA99"];
 
 const num = (value: unknown): number | null => (typeof value === "number" && Number.isFinite(value) ? value : null);
 
@@ -38,6 +29,7 @@ interface Surface {
 }
 
 function SurfaceMap({ surface }: { surface: Surface }) {
+  const { sequential } = useSettings();
   const canvas = useRef<HTMLCanvasElement>(null);
   const [logScale, setLogScale] = useState(true);
   const [hover, setHover] = useState<string | null>(null);
@@ -63,7 +55,7 @@ function SurfaceMap({ surface }: { surface: Surface }) {
     for (let i = 0; i < rows; i++) {
       for (let j = 0; j < cols; j++) {
         const value = surface.loss[i][j];
-        context.fillStyle = value === null ? "#888888" : viridis(scale(value));
+        context.fillStyle = value === null ? "#888888" : sequential(scale(value));
         // Row 0 is the smallest y, drawn at the bottom so the y axis points up.
         context.fillRect(j * cellW, height - (i + 1) * cellH, Math.ceil(cellW), Math.ceil(cellH));
       }
@@ -97,7 +89,7 @@ function SurfaceMap({ surface }: { surface: Surface }) {
       context.lineTo(px(0), py(0) + 6);
       context.stroke();
     }
-  }, [surface, logScale, low, high]);
+  }, [surface, logScale, low, high, sequential]);
 
   const onMove = (event: React.MouseEvent<HTMLCanvasElement>) => {
     const box = event.currentTarget.getBoundingClientRect();
@@ -126,7 +118,7 @@ function SurfaceMap({ surface }: { surface: Surface }) {
         </div>
       </div>
       <div className="surface-side small">
-        <div className="colorbar" style={{ background: `linear-gradient(to top, ${[0, 0.25, 0.5, 0.75, 1].map(viridis).join(",")})` }} />
+        <div className="colorbar" style={{ background: gradientCss(sequential, "to top") }} />
         <div className="colorbar-labels num">
           <span>{fmtNum(high)}</span>
           <span>{fmtNum(low)}</span>
@@ -154,6 +146,7 @@ function SurfaceMap({ surface }: { surface: Surface }) {
 // --- scatter -------------------------------------------------------------------
 
 function Scatter({ points, labels }: { points: number[][]; labels: number[] | null }) {
+  const { seriesColor, palette } = useSettings();
   const canvas = useRef<HTMLCanvasElement>(null);
   const width = 440;
   const height = 380;
@@ -169,7 +162,7 @@ function Scatter({ points, labels }: { points: number[][]; labels: number[] | nu
     points.forEach((point, index) => {
       const x = pad + ((point[0] - x0) / (x1 - x0 || 1)) * (width - 2 * pad);
       const y = height - pad - ((point[1] - y0) / (y1 - y0 || 1)) * (height - 2 * pad);
-      context.fillStyle = labels ? LABEL_COLORS[classes.indexOf(labels[index]) % LABEL_COLORS.length] : "#0072B2";
+      context.fillStyle = labels ? seriesColor(classes.indexOf(labels[index])) : seriesColor(0);
       context.globalAlpha = 0.7;
       context.beginPath();
       context.arc(x, y, 2.2, 0, 2 * Math.PI);
@@ -177,7 +170,7 @@ function Scatter({ points, labels }: { points: number[][]; labels: number[] | nu
     });
     context.globalAlpha = 1;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [points, labels]);
+  }, [points, labels, palette]);
   return (
     <div className="surface">
       <canvas ref={canvas} width={width} height={height} className="scatter" role="img" aria-label="Embedding scatter plot" />
@@ -185,7 +178,7 @@ function Scatter({ points, labels }: { points: number[][]; labels: number[] | nu
         <div className="legend column">
           {classes.map((label, index) => (
             <span key={label}>
-              <i style={{ background: LABEL_COLORS[index % LABEL_COLORS.length] }} />
+              <i style={{ background: seriesColor(index) }} />
               class {label}
             </span>
           ))}
@@ -212,6 +205,7 @@ function Tiles({ items }: { items: [string, string, string?][] }) {
 }
 
 function Result({ id, record, theme }: { id: string; record: AnalysisRecord; theme: string }) {
+  const { sequential, diverging, seriesColor } = useSettings();
   const data = record.data;
   const image = (key: string) => api.artifactUrl(id, `analysis/${record.name}/${key}.png`);
 
@@ -220,7 +214,7 @@ function Result({ id, record, theme }: { id: string; record: AnalysisRecord; the
       const x = data.x as number[];
       const loss = data.loss as (number | null)[];
       const markers = (data.markers ?? []) as { x: number; label: string }[];
-      const line: Line = { label: "loss", color: colorFor(0), x, y: loss };
+      const line: Line = { label: "loss", color: seriesColor(0), x, y: loss };
       const barrier = num(data.barrier);
       return (
         <>
@@ -247,7 +241,10 @@ function Result({ id, record, theme }: { id: string; record: AnalysisRecord; the
             ]}
           />
           {data.double_backward === false && (
-            <div className="notice warn">This backend could not differentiate twice, so the Hessian figures are missing. The first-order sharpness is still valid.</div>
+            <div className="notice warn">
+              <WarningTriangle className="icon" aria-hidden="true" /> This backend could not differentiate twice, so the
+              Hessian figures are missing. The first-order sharpness is still valid.
+            </div>
           )}
           {notes.map((note) => (
             <p key={note} className="muted small">
@@ -287,21 +284,25 @@ function Result({ id, record, theme }: { id: string; record: AnalysisRecord; the
       const items = data.items as { index: number; tokens: string[]; scores: number[]; label: string | null; target: number | null; score: number }[];
       return (
         <>
-          {items.map((item) => (
-            <p key={item.index} className="tokens">
-              <span className="label">{item.label ?? (item.target !== null ? `target ${item.target}` : "output")}</span>
-              {item.tokens.map((token, index) => {
-                const score = item.scores[index] ?? 0;
-                const colour = score >= 0 ? `rgba(213,94,0,${Math.abs(score) * 0.8})` : `rgba(0,114,178,${Math.abs(score) * 0.8})`;
-                return (
-                  <span key={index} style={{ background: colour }} title={`${fmtNum(score, 3)}`}>
-                    {token}
-                  </span>
-                );
-              })}
-            </p>
-          ))}
-          <p className="muted small">Orange tokens push the output up, blue tokens push it down. Hover for the value.</p>
+          {items.map((item) => {
+            const peak = Math.max(1, ...item.scores.map((s) => Math.abs(s ?? 0)));
+            return (
+              <p key={item.index} className="tokens">
+                <span className="label">{item.label ?? (item.target !== null ? `target ${item.target}` : "output")}</span>
+                {item.tokens.map((token, index) => {
+                  const score = item.scores[index] ?? 0;
+                  const t = 0.5 + 0.5 * (score / peak);
+                  const colour = diverging(t);
+                  return (
+                    <span key={index} style={{ background: colour, color: textOn(colour) }} title={`${fmtNum(score, 3)}`}>
+                      {token}
+                    </span>
+                  );
+                })}
+              </p>
+            );
+          })}
+          <p className="muted small">Positive scores push the output up, negative scores push it down. Hover for the value.</p>
         </>
       );
     }
@@ -327,11 +328,14 @@ function Result({ id, record, theme }: { id: string; record: AnalysisRecord; the
                 {rows.map((row, i) => (
                   <tr key={row}>
                     <th scope="row">{row}</th>
-                    {matrix[i].map((value, j) => (
-                      <td key={j} className="num" style={{ background: viridis(value), color: value > 0.6 ? "#000" : "#fff" }}>
-                        {value.toFixed(2)}
-                      </td>
-                    ))}
+                    {matrix[i].map((value, j) => {
+                      const bg = sequential(value);
+                      return (
+                        <td key={j} className="num" style={{ background: bg, color: textOn(bg) }}>
+                          {value.toFixed(2)}
+                        </td>
+                      );
+                    })}
                   </tr>
                 ))}
               </tbody>
@@ -378,7 +382,7 @@ function Result({ id, record, theme }: { id: string; record: AnalysisRecord; the
       const spectrum = (data.spectrum ?? {}) as Record<string, number[]>;
       const lines: Line[] = Object.entries(spectrum).map(([layer, values], index) => ({
         label: layer,
-        color: colorFor(index),
+        color: seriesColor(index),
         x: values.map((_, i) => i + 1),
         y: values,
       }));
@@ -401,7 +405,13 @@ function Result({ id, record, theme }: { id: string; record: AnalysisRecord; the
                   <td className="num">{layer.dim}</td>
                   <td className="num">{fmtNum(layer.effective_rank, 3)}</td>
                   <td className="num">{fmtNum(layer.participation_ratio, 3)}</td>
-                  <td>{layer.collapsed && <span className="chip warn">collapsed</span>}</td>
+                  <td>
+                    {layer.collapsed && (
+                      <span className="chip warn">
+                        <WarningTriangle className="icon" aria-hidden="true" /> collapsed
+                      </span>
+                    )}
+                  </td>
                 </tr>
               ))}
             </tbody>
@@ -453,7 +463,7 @@ function Result({ id, record, theme }: { id: string; record: AnalysisRecord; the
               <div key={index} className="bar-row">
                 <div className="bar-label short">z{index}</div>
                 <div className="bar-track">
-                  <div className="bar" style={{ width: `${(100 * value) / peak}%`, background: colorFor(0) }} />
+                  <div className="bar" style={{ width: `${(100 * value) / peak}%`, background: seriesColor(0) }} />
                 </div>
                 <div className="bar-value num">{fmtNum(value, 3)}</div>
               </div>
@@ -471,6 +481,8 @@ function Result({ id, record, theme }: { id: string; record: AnalysisRecord; the
         </>
       );
     }
+    case "report":
+      return <ReportView data={data} imageUrl={image} theme={theme} />;
     default:
       return <pre className="log small">{JSON.stringify(data, null, 2)}</pre>;
   }
@@ -488,6 +500,7 @@ const KIND_TITLES: Record<string, string> = {
   embedding_2d: "Embedding",
   ssl: "Self-supervised quality",
   latent: "Latent space",
+  report: "Report",
 };
 
 export function AnalysisTab({ id, theme }: { id: string; theme: string }) {
@@ -508,27 +521,34 @@ export function AnalysisTab({ id, theme }: { id: string; theme: string }) {
   if (list.data.length === 0) {
     return (
       <div className="notice">
-        No analyses yet. Run them against this run's checkpoint with <code>tt analyze {shortId(id)} --spec analysis_spec.py</code>. The spec file
-        rebuilds the model and says which loss and data to study.
+        <EmptyPage className="icon" aria-hidden="true" /> No analyses yet. Run them against this run's checkpoint with{" "}
+        <code>tt analyze {shortId(id)} --spec analysis_spec.py</code>. The spec file rebuilds the model and says which
+        loss and data to study.
       </div>
     );
   }
   return (
     <>
-      {records.map((record) => (
-        <Section
-          key={record.name}
-          title={`${KIND_TITLES[record.kind] ?? record.kind}${record.kind === "attribution" ? `: ${String(record.data.method).replace(/_/g, " ")}` : ""}`}
-          aside={
-            <span className="muted small">
-              {record.name} · step {record.step ?? "–"} · {record.backend ?? "–"}
-              {record.seconds !== null && ` · ${record.seconds.toFixed(1)} s`} · {fmtTime(record.created)}
-            </span>
-          }
-        >
-          <Result id={id} record={record} theme={theme} />
-        </Section>
-      ))}
+      {records.map((record) => {
+        const heading =
+          record.kind === "report"
+            ? record.title || "Report"
+            : `${KIND_TITLES[record.kind] ?? record.kind}${record.kind === "attribution" ? `: ${String(record.data.method).replace(/_/g, " ")}` : ""}`;
+        return (
+          <Section
+            key={record.name}
+            title={heading}
+            aside={
+              <span className="muted small">
+                {record.name} · step {record.step ?? "–"} · {record.backend ?? "–"}
+                {record.seconds !== null && ` · ${record.seconds.toFixed(1)} s`} · {fmtTime(record.created)}
+              </span>
+            }
+          >
+            <Result id={id} record={record} theme={theme} />
+          </Section>
+        );
+      })}
     </>
   );
 }
@@ -598,7 +618,11 @@ export function LineageTab({ id }: { id: string }) {
 
   return (
     <>
-      {error && <div className="notice error">{error}</div>}
+      {error && (
+        <div className="notice error">
+          <WarningCircle className="icon" aria-hidden="true" /> {error}
+        </div>
+      )}
       <div className="columns">
         <Section title="Built from">
           <ul className="tree root">
@@ -660,6 +684,7 @@ export function LineageTab({ id }: { id: string }) {
         title="Integrity"
         aside={
           <button disabled={busy !== null} onClick={() => act("verify", () => api.verify(id), setVerify)}>
+            <ShieldCheck className="icon" aria-hidden="true" />
             {busy === "verify" ? "Checking…" : "Verify files"}
           </button>
         }
@@ -667,10 +692,14 @@ export function LineageTab({ id }: { id: string }) {
         {verify === null ? (
           <p className="muted">Recomputes the hash of every checkpoint, artifact and registered copy and compares it with the hash recorded when it was written.</p>
         ) : verify.ok ? (
-          <div className="notice ok">{verify.files_checked} file(s) checked. All match their recorded hashes.</div>
+          <div className="notice ok">
+            <CheckCircle className="icon" aria-hidden="true" /> {verify.files_checked} file(s) checked. All match their
+            recorded hashes.
+          </div>
         ) : (
           <div className="notice error">
-            {verify.problems.length} problem(s) in {verify.files_checked} file(s):
+            <WarningCircle className="icon" aria-hidden="true" /> {verify.problems.length} problem(s) in{" "}
+            {verify.files_checked} file(s):
             <ul>
               {verify.problems.map((problem) => (
                 <li key={problem}>{problem}</li>
@@ -684,6 +713,7 @@ export function LineageTab({ id }: { id: string }) {
         title="Reproducibility"
         aside={
           <button disabled={busy !== null} onClick={() => act("repro", () => api.repro(id), setRepro)}>
+            <RefreshDouble className="icon" aria-hidden="true" />
             {busy === "repro" ? "Checking…" : "Check against now"}
           </button>
         }
