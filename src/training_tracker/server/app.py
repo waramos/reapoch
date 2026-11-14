@@ -9,6 +9,10 @@ name, and requests sent by a page on another site, are refused. Artifacts are
 served as inert files, because a run can be imported from a bundle that someone
 else made. Responses leave out the details that identify this machine: they
 are what people screenshot and paste.
+
+The server starts no program for a request unless it was started with
+`tt serve --allow-actions`, which lets the dashboard create environments and
+start their interpreters. Those routes are in `envs_api.py`.
 """
 
 from __future__ import annotations
@@ -20,6 +24,7 @@ import math
 import re
 import shutil
 import socket
+import sys
 import threading
 import webbrowser
 from collections.abc import Callable
@@ -40,6 +45,7 @@ from fastapi.staticfiles import StaticFiles
 
 from .. import __version__, settings
 from .._util import json_line, now, pid_alive, private_mkdir, read_json, safe_join
+from ..envs import JobManager
 from ..launcher import queue as job_queue
 from ..paths import queue_dir, runs_dir, tt_home
 from ..probes.hardware import system_info
@@ -57,6 +63,7 @@ from ..store.shareable import (
     shareable_provenance,
     shareable_status,
 )
+from . import envs_api
 from .indexer import Indexer
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -352,13 +359,28 @@ class Broadcaster:
 
 
 def create_app(
-    home: Path | None = None, poll_interval: float = 1.0, allow_any_host: bool = False
+    home: Path | None = None,
+    poll_interval: float = 1.0,
+    allow_any_host: bool = False,
+    allow_actions: bool = False,
+    programs: envs_api.Programs | None = None,
 ) -> FastAPI:
+    """The dashboard server for one store.
+
+    `allow_actions` is what `tt serve --allow-actions` turns on: the dashboard
+    may then create environments and start their interpreters. Only the caller
+    can turn it on: no setting and no environment variable is read for it. It
+    is refused together with `allow_any_host`. `programs` are the tools found
+    at start-up; left out, they are looked for when a route first needs them.
+    """
+    if allow_actions and allow_any_host:
+        raise ValueError("actions are offered on a loopback address only")
     indexer = Indexer(home)
     broadcaster = Broadcaster()
     stop = threading.Event()
     store = Path(home) if home is not None else tt_home()
     redact = _Redactor(store)
+    env_jobs = JobManager(store)
 
     class PublicJSONResponse(SafeJSONResponse):
         """JSON without non-finite numbers, the store path or home directories."""
@@ -381,6 +403,8 @@ def create_app(
         thread.start()
         yield
         stop.set()
+        # A package manager must not go on running after the dashboard is gone.
+        await asyncio.to_thread(env_jobs.close)
         thread.join(timeout=5.0)
         indexer.close()
 
@@ -477,6 +501,8 @@ def create_app(
                 for _ in effective.warnings
             ],
             "store_free_bytes": free,
+            # Whether this dashboard may start anything: `tt serve --allow-actions`.
+            "actions": allow_actions,
         }
 
     @app.get("/api/settings")
@@ -692,6 +718,15 @@ def create_app(
             )
         return listed
 
+    envs_api.attach(
+        app,
+        store=store,
+        actions=allow_actions,
+        programs=programs,
+        jobs=env_jobs,
+        respond=PublicJSONResponse,
+    )
+
     @app.get("/api/stream")
     async def stream(request: Request) -> StreamingResponse:
         client = broadcaster.subscribe()
@@ -738,19 +773,45 @@ def create_app(
     return app
 
 
-def serve(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = True) -> int:
+def serve(
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    open_browser: bool = True,
+    allow_actions: bool = False,
+) -> int:
     import uvicorn
 
     loopback = host in _LOOPBACK_HOSTS
+    if allow_actions and not loopback:
+        # Without authentication, anyone who can reach the address could use them.
+        print(
+            f"[tt] --allow-actions is refused together with --host {host}: a dashboard that "
+            "can create environments and start their interpreters is offered on this machine "
+            "only (127.0.0.1, localhost or ::1).",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 2
     if not loopback:
         print(
             f"[tt] WARNING: binding to {host}. The dashboard has no authentication; anyone "
             "who can reach this address can read your runs and stop them.",
             flush=True,
         )
-    app = create_app(allow_any_host=not loopback)
+    app = create_app(
+        allow_any_host=not loopback,
+        allow_actions=allow_actions,
+        # Looked for now, once: a request can never make the server look again.
+        programs=envs_api.find_programs(),
+    )
     url = f"http://{'127.0.0.1' if host in ('0.0.0.0', '::') else host}:{port}"
     print(f"[tt] dashboard at {url}  (store: {tt_home()})", flush=True)
+    if allow_actions:
+        print(
+            "[tt] actions are on: this dashboard can create environments and start their "
+            "interpreters.",
+            flush=True,
+        )
     if open_browser:
         threading.Timer(1.0, lambda: webbrowser.open(url)).start()
     uvicorn.run(app, host=host, port=port, log_level="warning")

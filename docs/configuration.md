@@ -309,7 +309,7 @@ The two `keep_last` settings read differently at zero. `[checkpoints] keep_last 
 
 ### `[ui]`
 
-How the dashboard looks. These are portable, and they are the only settings the dashboard can change.
+How the dashboard looks. These are portable, and they are the only settings the dashboard's Settings page can change. One other setting can be written from the dashboard, and only when it was started with `tt serve --allow-actions`: a job that creates an environment can make it the environment of a built-in backend, in the global file (see [environments.md](environments.md#from-the-dashboard)).
 
 | Setting | Type | Default | Limits | What it does |
 |---|---|---|---|---|

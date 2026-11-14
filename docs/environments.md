@@ -269,4 +269,36 @@ Creating an environment runs package managers, which download other people's cod
 - **Settings keep their rules.** `--register-as` can do nothing that `tt config set` would refuse.
 - **Deleting is guarded** as described above.
 
-The dashboard uses the same functions and is held to more, because a request from a browser is not something you typed. It cannot name a package index: indexes come from the table of builds only. It can create environments only in the store or inside a directory listed in the [`projects.roots`](configuration.md#projects) machine setting, and a path that leaves that directory, or passes through a link or a junction on the way, is refused. It can register an environment only for a built-in backend and only in your global settings file. [api.md](api.md) describes the server's side.
+## From the dashboard
+
+The dashboard has an Environments page: the environments the tracker knows, a form for a new one, and a preview of the steps that would run. What it may do depends on how the dashboard was started.
+
+```
+> tt serve                    # the page shows the plan and the command to copy; it starts nothing
+> tt serve --allow-actions    # the page can also create the environment and check it
+```
+
+**Why it is off by default.** Until now the dashboard could not start a program at all. Creating an environment runs a package manager, which downloads other people's code and runs its build scripts, and a request from a browser is not something you typed: a page on another site, or anything else that reaches the port, could send it. The server refuses such requests (see [api.md](api.md#security)), but a dashboard that cannot start anything does not depend on that. So you decide each time you start it.
+
+**What the flag is.** A command-line flag and nothing else. No settings file and no environment variable turns actions on, so a project that arrived from elsewhere cannot. `tt serve` prints one line when they are on. The flag is refused together with a `--host` that is not this machine (`127.0.0.1`, `localhost`, `::1`): the dashboard has no authentication, so on another address anyone who reaches it could use it.
+
+**What it allows.** Three things:
+
+- starting a job that creates an environment, and with it a project directory if you ask for one;
+- cancelling that job;
+- checking an environment, which starts its interpreter with one fixed script.
+
+One job runs at a time. It is stopped, together with every process it started, when you cancel it, when it has run for 30 minutes, and when the dashboard stops. Its log is kept in the store under `envs/.jobs`, is shown in the page with the store and home directories shortened, and is never part of an export.
+
+**What it never allows**, with the flag on or off. The dashboard uses the same functions as the command line and is held to more:
+
+- **No program of its own.** A request names one of the five tools. Which file that is was decided when `tt serve` started and looked on `PATH`; no request makes it look again, and none can give a path to a tool or an interpreter. For venv with a Python version other than the dashboard's own, the interpreter is a `pythonX.Y` that was on `PATH` at that moment. The command line also asks the `py` launcher on Windows; the dashboard does not, because it starts nothing in order to answer a request for a plan.
+- **No steps of its own.** The server builds the plan itself from the checked request, also when the page has just shown it one. Steps in a request are refused like any other unknown field.
+- **No package index.** `--index-url` exists on the command line only. From the dashboard, indexes come from the table of builds.
+- **No directory of its choice.** An environment goes into the store, under `envs`, or inside a directory listed in the [`projects.roots`](configuration.md#projects) machine setting. A request names a root by its number and a relative path below it. A path that is absolute, has a drive letter, holds `..`, or passes through a link or a junction on the way is refused, and the directory picker lists nothing else either.
+- **One setting, in one file.** "Use for backend" writes `backends.environments.NAME` for a built-in backend, to your global settings file, for the environment the same job created. It never writes to a project's `tt.toml` or `tt.local.toml`, and never approves a project.
+- **No removing.** There is no route that deletes an environment or forgets one. That stays `tt env remove`.
+
+A job that is cancelled or fails after its directory was made leaves that directory behind. If the environment was recorded by then, `tt env remove NAME --delete` removes it; a directory that was not recorded yet is yours to delete.
+
+[api.md](api.md#environments) has every route and the exact JSON.

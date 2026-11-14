@@ -155,6 +155,48 @@ def write_fake_tool(directory: Path, name: str, body: str = "", banner: str | No
     return program
 
 
+# A fake `venv` module, for the tests of jobs: creating a real environment
+# takes many seconds. What it does is chosen through environment variables:
+# say some lines, print a number of lines, wait with a child process of its
+# own (their process ids go into a file), end with an exit code.
+FAKE_VENV = """\
+import os, subprocess, sys, time
+target = sys.argv[1]
+os.makedirs(target)
+print("creating the environment in " + target)
+for line in os.environ.get("FAKE_VENV_SAYS", "").split("|"):
+    if line:
+        print(line)
+for number in range(int(os.environ.get("FAKE_VENV_LINES", "0"))):
+    print("line %d" % number)
+seconds = float(os.environ.get("FAKE_VENV_SLEEP", "0"))
+if seconds:
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(%r)" % seconds])
+    with open(os.environ["FAKE_VENV_PIDS"], "w") as handle:
+        handle.write("%d %d" % (os.getpid(), child.pid))
+    time.sleep(seconds)
+sys.exit(int(os.environ.get("FAKE_VENV_EXIT", "0")))
+"""
+
+
+def use_fake_venv(monkeypatch, directory: Path) -> Path:
+    """Make `python -m venv DIR` run `FAKE_VENV` in the processes this test starts.
+
+    The fake is a module called `venv` in a directory the test puts on
+    `PYTHONPATH`, which Python searches before its own library. The program
+    that runs is the real interpreter, so no wrapper stands in between: the
+    same on every platform, and on Windows nothing goes through cmd.exe.
+    Returns the file the fake writes its process ids to.
+    """
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "venv.py").write_text(FAKE_VENV, encoding="utf-8")
+    earlier = os.environ.get("PYTHONPATH")
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(filter(None, [str(directory), earlier])))
+    pids = directory / "pids.txt"
+    monkeypatch.setenv("FAKE_VENV_PIDS", str(pids))
+    return pids
+
+
 def calls(directory: Path) -> list[list[str]]:
     """The argument lists the fake tools in `directory` were called with, in order."""
     path = directory / "calls.jsonl"

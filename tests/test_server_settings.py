@@ -38,7 +38,9 @@ def test_settings_contract_has_no_machine_details(client, monkeypatch):
         "layers",
         "warnings",
         "store_free_bytes",
+        "actions",
     }
+    assert payload["actions"] is False, "off unless the server was started with --allow-actions"
     assert set(payload["layers"][0]) == {"name", "exists", "tracked", "trusted"}
     text = json.dumps(payload)
     for private in ("D:/", "example-user", "example-host", str(settings.config_dir())):

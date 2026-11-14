@@ -25,6 +25,17 @@ Reading is restricted as well as writing because `GET /api/runs/{id}/verify` has
 
 The server sends no `Access-Control-Allow-Origin` header, so a page on another origin can never read a response.
 
+### Actions
+
+By default no request can make the server start a program. `tt serve --allow-actions` lets the dashboard create environments and start their interpreters: it turns on `POST /api/envs/jobs`, `POST /api/envs/jobs/{id}/cancel` and `POST /api/envs/check`. Without the flag those three answer 403 with `{"detail": "actions are off: start the dashboard with tt serve --allow-actions"}`, and everything else under `/api/envs` still answers, so the page can show the plan and the command to copy.
+
+- The flag exists on the command line only. No settings file and no environment variable turns it on, so nothing that arrives with a project can.
+- It is refused together with a `--host` that is not a loopback address: `tt serve` then prints why and exits with status 2.
+- `tt serve` prints one line at start when actions are on. `GET /api/settings` and `GET /api/envs/tools` both say whether they are, in `actions`.
+- The checks in the table above apply to these routes like to any other.
+
+What a request can and cannot name with actions on is described under [Environments](#environments).
+
 ### Response headers
 
 Every response, including errors, carries:
@@ -101,6 +112,8 @@ Free text cannot be listed field by field: log tails, failure messages and their
 - anything of the form `C:\Users\NAME`, `/home/NAME` or `/Users/NAME` is replaced by `~`, because a run can come from another machine.
 
 Either path separator is recognised, single or doubled, in any letter case. Other paths in free text, such as a dataset directory in the config or a script's location in a traceback, are sent as recorded. This is a best effort: a script that prints a user name or a host name on its own, outside a path, will still show it in the log.
+
+The environment routes are covered by the same rule, and by nothing more: the argument lists of a plan, an environment's location, the label of a workspace root, the problems of a refused request and every line of a job's log go through it. So `D:/ml/demo` is sent as it is, and an environment in the store is at `<store>/envs/demo`. The log file of a job, in the store, keeps what the package manager printed. Where a tool is installed is never sent: in a step, the first argument is the tool's bare name, such as `uv` or `python`.
 
 Artifacts and their file names are sent as they are.
 
@@ -181,8 +194,18 @@ Arrays in one series have equal length. A `null` value is a gap; break the line 
 | `GET /api/settings` | `project` (optional) | Settings, below |
 | `PUT /api/settings/ui` | JSON body: `{scope, project?, values}` | Saves the dashboard's appearance and returns the settings for that scope: see Settings, below. 400 if anything in the body is not acceptable, and nothing is saved then. 415 if the body is not sent as `application/json`. |
 | `GET /api/stream` | | Server-sent events, below |
+| `GET /api/envs/tools` | | The tools found, the PyTorch builds, the workspace roots and whether actions are on: see [Environments](#environments) |
+| `GET /api/envs` | | `{envs: Env[]}`: the environments the tracker created or the settings name |
+| `POST /api/envs/plan` | JSON body: an environment request | `{request, location, steps, command, warnings}`. Runs nothing. 400 with a list of problems. |
+| `GET /api/envs/dirs` | `root` (the id of a workspace root), `path` (relative, default empty) | `{root, path, parent, dirs: [{name, project}], truncated}`. 400 for a path that is refused or does not exist. |
+| `POST /api/envs/jobs` | JSON body: an environment request | 201 `{job: EnvJob}`. Needs actions: 403 without. 400 with a list of problems, 409 while another job runs. |
+| `GET /api/envs/jobs` | | `{jobs: EnvJob[]}`, newest first, at most 20 |
+| `GET /api/envs/jobs/{id}` | | `{job: EnvJob}`, or 404 |
+| `GET /api/envs/jobs/{id}/log` | `after` (a line number, default 0) | `{lines: string[], next, done}`, or 404 |
+| `POST /api/envs/jobs/{id}/cancel` | | `{job: EnvJob}`. Needs actions: 403 without. 404 if unknown. |
+| `POST /api/envs/check` | JSON body: `{name}` | What the environment's interpreter reports. Needs actions: 403 without. 404 if nothing has that name. |
 
-The state-changing endpoints (`POST` and `PUT`) return 403 to a request from another site: see [Security](#security).
+The state-changing endpoints (`POST` and `PUT`) return 403 to a request from another site: see [Security](#security). `POST /api/envs/plan` changes nothing, but it is a `POST` and is checked like one.
 
 ### Names in URLs
 
@@ -194,6 +217,8 @@ A run id, a job id, an artifact path and an analysis name each become part of a 
 | Job id | The same shape. |
 | Artifact path | A relative path inside the run's `artifacts/` directory. Both `/` and `\` separate components. Refused: `..` or `.` as a component, an absolute path, a drive letter or any other `:`, a NUL character, a Windows device name such as `nul` or `con.png`, and a path that leaves the directory through a symbolic link or junction. |
 | Analysis name | A letter or digit followed by up to 99 letters, digits, `.`, `_` or `-`, and not a Windows device name. |
+| Environment job id | Exactly `YYYYMMDD-HHMMSS-xxxxxx` (digits, then six characters from `0-9a-f`). The server makes the id; the log file is named after the id it made, never after one from a URL. |
+| Directory of an environment or project | Never a path on its own: the id of a workspace root and a relative path below it, see [Environments](#environments). |
 
 The same checks apply to names read from files in a run directory, which may have been imported from a bundle that someone else made: the `name` of a line in `analysis/manifest.jsonl`, and the entries of `images` in an analysis record.
 
@@ -265,9 +290,12 @@ Artifact `kind` is one of `image`, `audio`, `model`, `report`, `data`, `patch`, 
   "capture": {...}, "checkpoints": {...}, "gc": {...},  // read-only
   "layers": [{name, exists, tracked, trusted}],         // the settings files: global, project, local
   "warnings": string[],
-  "store_free_bytes": number | null
+  "store_free_bytes": number | null,
+  "actions": boolean                                    // whether tt serve was started with --allow-actions
 }
 ```
+
+`ui.views.environments` shows or hides the Environments page, like the other entries of `views`. `actions` is not a setting: see [Actions](#actions).
 
 `capture`, `checkpoints`, `gc` and `layers` describe the settings in effect in the directory `tt serve` was started in. No path appears in the response. A layer is given by its name only. `warnings` has one fixed sentence for each value or file that was ignored, never the warning's own text, which can quote a settings file; `tt config validate` prints the text. `checkpoints.best_metric` is cut to what follows its last `/` or `\`, so `val/loss` is sent as `loss`, and the user name and host name are replaced by `<redacted>` in it.
 
@@ -284,6 +312,117 @@ Artifact `kind` is one of `image`, `audio`, `model`, `report`, `data`, `patch`, 
 - 400 with `{"detail": string[]}` if the body has a key other than these three, lacks `scope` or `values`, or holds a value that is not acceptable. Nothing is saved in that case.
 
 The values are written to `ui.json` in the user's config directory, checked on the way in and again whenever the file is read. The server writes no other settings file. [configuration.md](configuration.md#the-dashboards-settings-page) lists the `[ui]` settings and the order in which they are combined.
+
+### Environments
+
+These routes are the dashboard's side of `tt env` and `tt project new`, which [environments.md](environments.md) describes. Looking is always allowed. Starting a job, cancelling it and checking an environment need [actions](#actions).
+
+`GET /api/envs/tools`
+
+```
+{
+  "actions": false,
+  "platform": "win32",
+  "tools": [{"name": "uv", "available": true, "version": "0.13.6", "site": "https://docs.astral.sh/uv/"},
+            {"name": "conda", "available": false, "version": null, "site": "https://docs.conda.io/"}],
+  "presets": [{"name": "cpu", "label": "PyTorch, CPU only", "available": true, "reason": null, "note": "...", "packages": ["torch", "torchvision"]}],
+  "python_versions": ["3.11", "3.12", "3.13", "3.14"],
+  "default_python": "3.12",
+  "roots": [{"id": "store", "label": "<store>/envs"}, {"id": "0", "label": "D:/ml"}],
+  "backends": ["rocm", "cuda", "directml", "cpu"],
+  "limits": {"max_packages": 40, "timeout_seconds": 1800}
+}
+```
+
+The five tools are always listed, found or not. They are looked for on `PATH` once, when `tt serve` starts, and asked for their version then; no request makes the server look again. A preset that cannot be used on this platform is listed with `available: false` and the `reason`. `roots` are the places an environment can go: the store, and each directory of the `projects.roots` setting under its position in that list. A label is the directory, with the store and the home directory shortened as everywhere else.
+
+`Env`, in `GET /api/envs`:
+
+```
+{"name": "demo", "managed": true, "tool": "uv", "kind": "venv", "location": "<store>/envs/demo",
+ "exists": true, "python": "3.12", "torch": "cpu", "created": 1731580000.0, "backends": ["cpu"]}
+```
+
+`managed` is true for an environment the tracker created. One that is only in `backends.environments` is listed under the name of its backend, with `tool`, `python`, `torch` and `created` null. `kind` is the launcher's kind: `venv`, `python` or `pixi`. `backends` are the backends that run in it.
+
+**The request**, the body of `POST /api/envs/plan` and `POST /api/envs/jobs`:
+
+```
+{"name": "demo", "tool": "uv", "python": "3.12", "torch": "cpu", "packages": ["einops"],
+ "root": "store", "path": "", "register_as": "cpu", "project": null}
+```
+
+| Field | Accepted |
+|---|---|
+| `name` | A letter or digit followed by up to 63 letters, digits, `.`, `_` or `-`; not a Windows device name; not the name of an environment that is recorded already |
+| `tool` | `uv`, `pixi`, `venv`, `conda` or `mamba`, and only one that was found at start-up |
+| `python` | `3.9` to `3.19`, written like that. venv needs an interpreter of that version: the server's own, or a `pythonX.Y` that was on `PATH` at start-up |
+| `torch` | The name of a preset that is available here, or `none` |
+| `packages` | At most 40 plain requirements: a name, optional extras in brackets, optional version specifiers. No address, path, option, space or environment marker |
+| `root` | A root id from `/api/envs/tools` |
+| `path` | With `root: "store"` it must be empty, and the environment goes to `envs/<name>` in the store. With a workspace root it is a relative path below that root, written with `/` |
+| `register_as` | `rocm`, `cuda`, `directml`, `cpu` or null |
+| `project` | null, or `{"name": ...}` to start a project in the directory `path` names, with the environment at its default place inside it. Needs a workspace root |
+
+Any other key is refused, so a request cannot bring its own steps, a path to a tool, an interpreter or a package index: the index of a PyTorch build comes from the preset table. A `path` is refused if it is absolute, has a drive letter or any other `:`, a backslash, an empty, `.` or `..` part, a part that Windows reads as a device or would rename, or if it passes through a symbolic link or a junction below the root. The directory must not exist yet, except for pixi, which may be given a directory without an environment in it.
+
+A request that is not acceptable gets 400 with `{"detail": string[]}`: every problem at once, each a sentence.
+
+`POST /api/envs/plan` answers with what would happen, and does none of it:
+
+```
+{
+  "request": { ...the request, with defaults filled in... },
+  "location": "<store>/envs/demo",
+  "steps": [
+    {"kind": "mkdir", "label": "Create the directory the environment goes into", "argv": [], "path": "<store>/envs"},
+    {"kind": "run", "label": "Create the environment", "argv": ["uv", "venv", "<store>/envs/demo", "--python", "3.12"], "path": null},
+    {"kind": "write", "label": "Mark the directory as created by the tracker", "argv": [], "path": "<store>/envs/demo/.tt-env.json"}
+  ],
+  "command": ["tt", "env", "create", "demo", "--tool", "uv", "--python", "3.12", "--torch", "cpu", "--with", "einops", "--register-as", "cpu"],
+  "warnings": ["..."]
+}
+```
+
+A step is a program to run (`run`, with its argument list), a file to write (`write`) or a directory to create (`mkdir`). `command` is the one `tt` command that asks for the same thing, for a dashboard that may not start it. Paths have the separators of the machine, so on Windows the location above reads `<store>\envs\demo`.
+
+`POST /api/envs/jobs` validates the same body again, builds the plan again and starts carrying it out. It never reads steps from the request. One job runs at a time. A job is stopped, with every process it started, when it is cancelled, when it has run for `limits.timeout_seconds`, and when the server stops.
+
+`EnvJob`:
+
+```
+{
+  "id": "20261114-101500-ab12cd",
+  "state": "running",                 // queued, running, done, failed, cancelled, timeout
+  "request": { ...the request... },
+  "location": "<store>/envs/demo",
+  "steps": [{"kind", "label", "argv", "path", "state", "exit_code"}],   // state: pending, running, done, failed, skipped
+  "current_step": 1,                  // the step in progress; null before the first and after the end
+  "created": 1731580000.0, "started": 1731580000.5, "ended": null,
+  "error": null,                      // one sentence when the job did not end as done
+  "registered": null,                 // {"backend": "cpu"} once the setting was written
+  "log_lines": 42
+}
+```
+
+`exit_code` is set for a `run` step that ended by itself. The step that was running when a job was cancelled or reached the limit is `failed`, and the steps after a failure are `skipped`. Jobs are not part of the event stream; poll them. The last 20 are remembered until the server stops. `register_as` makes the job's last step write `backends.environments.<backend>` to the global settings file, for the environment this job created. A job writes no other setting and no other settings file, wherever `tt serve` was started.
+
+`GET /api/envs/jobs/{id}/log?after=N` returns `{"lines": [...], "next": 57, "done": false}`: the lines after line `N`, at most 500 per call, each cut to 2000 characters. Ask again with `after` set to `next`. `done` is true once the job has ended and its last line has been returned. The log holds a line for each step, the command of a `run` step, and what the command printed; it is kept in `<store>/envs/.jobs/<id>.log`, is never part of an export, and is deleted when its job is no longer among the last 20.
+
+`GET /api/envs/dirs?root=0&path=projects` lists the directories in a directory below a workspace root, for a picker:
+
+```
+{"root": "0", "path": "projects", "parent": "", "dirs": [{"name": "vae", "project": true}], "truncated": false}
+```
+
+Only directories are listed, at most 500, without links, junctions and names that start with a dot. `project` says whether the directory holds a `tt.toml`. `parent` is null at the root. The store has nothing to pick, so `root` must be a workspace root.
+
+`POST /api/envs/check` with `{"name": "demo"}` starts the interpreter of an environment, found by its name or by the name of a backend, with one fixed script, and returns what it reported:
+
+```
+{"name": "demo", "ok": true, "python": "3.12.7", "torch": "2.9.0+cpu", "backend": "cpu", "device": "cpu",
+ "tracker_importable": true, "error": null}
+```
 
 ### Event stream
 

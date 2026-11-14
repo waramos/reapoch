@@ -663,9 +663,9 @@ The indexer polls. For each active run it compares file sizes with the `offsets`
 
 ### API
 
-The API serves the run list, one run's record, metric and telemetry series, timing, log tails, artifacts, analysis results, lineage, verification and reproduction checks, comparisons, the queue, the model registry, the settings the dashboard needs, and a live event stream. Four endpoints change state: stopping a run, annotating a run, cancelling a queued job, and saving the dashboard's appearance. [docs/api.md](docs/api.md) is the reference for every endpoint and object.
+The API serves the run list, one run's record, metric and telemetry series, timing, log tails, artifacts, analysis results, lineage, verification and reproduction checks, comparisons, the queue, the model registry, the settings the dashboard needs, and a live event stream. Four endpoints change state: stopping a run, annotating a run, cancelling a queued job, and saving the dashboard's appearance. The routes under `/api/envs` (`server/envs_api.py`) are the dashboard's side of creating environments: the tools found, the environments known, the directories below the workspace roots and the plan for a request are always answered; starting a job, cancelling it and checking an environment are answered only when the server was started with `tt serve --allow-actions`. [docs/api.md](docs/api.md) is the reference for every endpoint and object.
 
-Every write goes to a file in the run directory or the queue directory, never only to the database. The files stay authoritative. The one exception is the dashboard's appearance, which is saved to `ui.json` in the user's config directory. That endpoint accepts appearance settings only: what a run records, where the store is and which programs are started cannot be changed through the API.
+Every write goes to a file in the run directory or the queue directory, never only to the database. The files stay authoritative. The one exception is the dashboard's appearance, which is saved to `ui.json` in the user's config directory. That endpoint accepts appearance settings only: what a run records, where the store is and which programs are started cannot be changed through the API. An environment job, when actions are on, writes what its plan lists: the environment, its marker and registry entry, the files of a new project, and at most one setting, the environment of a built-in backend in the global settings file. Jobs live in memory (`envs/jobs.py`), one at a time, with their logs under `envs/.jobs` in the store.
 
 ### Protections
 
@@ -674,6 +674,9 @@ There is no authentication, so anything that can send the server a request can r
 - **Requests from other web sites are refused.** The `Host` header must name the local machine, which stops DNS rebinding. A request that a browser marks as cross-site is refused, for reads under `/api/` as well as for writes. A request with a body must be JSON. No cross-origin permission header is sent. Every response carries a content security policy under which the dashboard loads nothing from another origin.
 - **Names from URLs are checked before they become paths.** A run id, a job id, an artifact path and an analysis name must each have the expected shape and stay inside their directory. The same checks apply to names read from files in a run directory, because a run can be imported.
 - **Artifacts are served as inert files**, with a fixed media type chosen from the extension and a sandboxing policy. Images and audio of a few known types are displayed; everything else, including HTML and SVG, is a download.
+
+
+Beyond those three, no request starts a program unless the dashboard was started to allow it. `--allow-actions` is a command-line flag only, never a setting or an environment variable, and is refused together with a `--host` that is not a loopback address. With it, a request still names no program, package index or step of its own: it names a tool that was found on `PATH` at start-up and a directory as the id of a workspace root with a relative path, and the server builds the plan itself (docs/environments.md).
 
 Responses also leave out what identifies the machine, by the rules `tt export` uses (section 19).
 
@@ -810,8 +813,8 @@ training-tracker/
     launcher/               cli, supervisor, envspec, queue and sweeps, registry and
                             lineage commands, `tt config`, `tt gc`, `tt env`, `tt project`
     envs/                   creating environments and projects: tools, PyTorch presets,
-                            validation, plan, runner, registry (docs/environments.md)
-    server/                 indexer, app, built dashboard under static/
+                            validation, plan, runner, jobs, registry (docs/environments.md)
+    server/                 indexer, app, envs_api, built dashboard under static/
     report/                 static HTML and Markdown reports, log-entry drafts
     trainer/                the optional Trainer
     analysis/               loss-landscape, attribution, representation and

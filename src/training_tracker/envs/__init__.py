@@ -17,12 +17,14 @@ The work is split so that each part can be trusted on its own:
     checker.py    `check`: starts an environment's interpreter and asks what it has
     probe.py      the script `check` runs inside the environment
     scaffold.py   the files of a new project
+    jobs.py       `JobManager`: a plan run as a job with a log, for the dashboard
 
 Both the command line (`tt env`, `tt project`) and the dashboard go through
 the same functions: `this_machine`, `validate_request`, `plan`, `run_plan`.
 """
 
 from .checker import check
+from .jobs import Busy, JobManager
 from .model import (
     BACKENDS,
     DEFAULT_PYTHON,
@@ -72,7 +74,9 @@ __all__ = [
     "REGISTRY_FILE",
     "TIMEOUT_S",
     "TOOLS",
+    "Busy",
     "Found",
+    "JobManager",
     "Machine",
     "PlanResult",
     "Preset",
