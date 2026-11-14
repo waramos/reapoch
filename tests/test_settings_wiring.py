@@ -275,6 +275,48 @@ def test_required_intent_checked_before_launch(monkeypatch, key, flag):
         cli.main(["run", "--", "python", "train.py"])
 
 
+@pytest.mark.parametrize("command", [["queue", "add"], ["sweep", "--grid", "lr=0.1,0.2"]])
+@pytest.mark.parametrize(
+    "key,flag", [("require_question", "--question"), ("require_prediction", "--predict")]
+)
+@pytest.mark.parametrize("blank", [[], [" "]])
+def test_queued_intent_requirements_match_run(monkeypatch, command, key, flag, blank):
+    from training_tracker.launcher import queue
+
+    settings.global_config_path().write_text(f"[run]\n{key} = true\n", encoding="utf-8")
+    monkeypatch.setattr(queue, "add", lambda *a, **k: pytest.fail("must not queue"))
+    options = [flag, *blank] if blank else []
+    with pytest.raises(SystemExit) as error:
+        cli.main([*command, *options, "--", "python", "train.py"])
+    assert str(error.value) == f"tt run: this project requires {flag}"
+
+
+@pytest.mark.parametrize(
+    "command,count", [(["queue", "add"], 1), (["sweep", "--grid", "lr=0.1,0.2"], 2)]
+)
+def test_queued_launches_accept_required_intent(monkeypatch, command, count):
+    from training_tracker.launcher import queue
+
+    settings.global_config_path().write_text(
+        "[run]\nrequire_question = true\nrequire_prediction = true\n", encoding="utf-8"
+    )
+    requests = []
+
+    def add(request, **kwargs):
+        requests.append(request)
+        return {"id": "queued"}
+
+    monkeypatch.setattr(queue, "add", add)
+    assert (
+        cli.main(
+            [*command, "--question", "why?", "--predict", "lower loss", "--", "python", "train.py"]
+        )
+        == 0
+    )
+    assert len(requests) == count
+    assert all(r.question == "why?" and r.prediction == "lower loss" for r in requests)
+
+
 @pytest.mark.parametrize("explicit,expected", [(None, True), (False, False), (True, True)])
 def test_supervisor_strict_interval_and_project_defaults(
     store, monkeypatch, capture_stubs, explicit, expected

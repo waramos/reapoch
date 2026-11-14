@@ -146,6 +146,7 @@ def command_from_args(args: argparse.Namespace, usage: str) -> list[str]:
 
 def build_requests(args: argparse.Namespace, command: list[str]) -> list[LaunchRequest]:
     """One launch request per requested backend, sharing a group when there are several."""
+    _require_intent(args)
     backends: list[str | None] = (
         [b.strip() for b in args.backend.split(",")] if args.backend else [None]
     )
@@ -180,7 +181,8 @@ def build_requests(args: argparse.Namespace, command: list[str]) -> list[LaunchR
     return requests
 
 
-def cmd_run(args: argparse.Namespace) -> int:
+def _require_intent(args: argparse.Namespace) -> None:
+    """Apply the same project requirements to immediate and queued launches."""
     from .. import settings
 
     effective = settings.load()
@@ -188,6 +190,10 @@ def cmd_run(args: argparse.Namespace) -> int:
         raise SystemExit("tt run: this project requires --question")
     if effective.get("run.require_prediction") and not (args.predict or "").strip():
         raise SystemExit("tt run: this project requires --predict")
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    _require_intent(args)
     command = command_from_args(args, "tt run")
     worst = 0
     for request in build_requests(args, command):
@@ -834,7 +840,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="write a bundle of a run for sharing; `tt export --help` says what it holds",
         description=(
             "Write a zip of one run. By default the bundle is made for sharing. It leaves out "
-            "checkpoints, stdout.log, stderr.log and the uncommitted diff. From the run's "
+            "checkpoints, learned analysis dictionaries, stdout.log, stderr.log and the "
+            "uncommitted diff. From the run's "
             "records it drops the `local` block of provenance.json, recorded environment "
             "variables that hold a path, the working directory, the host name, process ids, "
             "the stderr tail of a failure and the command line kept with a relaunch event. It "
@@ -854,7 +861,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--checkpoints",
         action="store_true",
-        help="include checkpoint files; they are large, and are copied without being searched",
+        help="include checkpoints and learned analysis dictionaries; they can retain training "
+        "information and are copied without being searched",
     )
     p.add_argument(
         "--include-packages",

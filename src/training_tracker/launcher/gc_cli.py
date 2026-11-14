@@ -168,7 +168,13 @@ def register(sub: Any) -> None:
     )
     p.add_argument("--apply", action="store_true", help="delete; without this nothing is deleted")
     p.add_argument("--older-than", type=float, metavar="DAYS", help="only runs that ended before")
-    p.add_argument("--keep-last", type=int, metavar="N", help="newest checkpoints kept per run")
+    p.add_argument(
+        "--keep-last",
+        type=int,
+        metavar="N",
+        help="newest checkpoints kept per run; 0 keeps none for being new "
+        "(unlike [checkpoints] keep_last = 0, which keeps every checkpoint during training)",
+    )
     p.add_argument("--no-keep-best", action="store_true", help="do not keep the best checkpoint")
     p.add_argument("--trash-days", type=float, metavar="DAYS", help="empty trash older than this")
     p.add_argument("--project", metavar="NAME", help="only this project; leaves the trash alone")

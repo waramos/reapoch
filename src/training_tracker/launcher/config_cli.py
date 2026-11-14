@@ -38,6 +38,8 @@ def _origin(effective: settings.Settings, key: str) -> str:
     but is displayed part by part, `backends.environments.rocm.venv`, so the
     layer is looked up under the key and then under each of its parents.
     """
+    if key == "store":
+        return effective.store_source()
     while key:
         if key in effective.sources:
             return effective.sources[key]
@@ -90,7 +92,10 @@ def _validate(effective: settings.Settings) -> list[str]:
     problems = list(effective.warnings)
     if not effective.store().parent.is_dir():
         problems.append("store: parent directory does not exist")
-    for name, spec in envspec.configured_backends().items():
+    # Reuse the quiet snapshot: loading settings again would emit the same
+    # warnings this command is about to print.
+    for name, entry in effective.section("backends.environments").items():
+        spec = envspec.from_config(entry, Path.cwd())
         if spec.kind == "venv":
             path = envspec.venv_python(spec.path)
         elif spec.kind == "python":
@@ -112,19 +117,21 @@ def cmd_config(args: argparse.Namespace) -> int:
     action = args.action
     try:
         if action == "show":
+            values = {**effective.values, "store": str(effective.store())}
+            sources = {**effective.sources, "store": effective.store_source()}
             if args.json:
                 payload = (
-                    effective.values
+                    values
                     if not args.origin
                     else {
-                        "values": effective.values,
-                        "sources": effective.sources,
+                        "values": values,
+                        "sources": sources,
                         "warnings": effective.warnings,
                     }
                 )
                 print(json.dumps(_without_home(payload), indent=2))
             else:
-                for key, value in flatten(effective.values).items():
+                for key, value in flatten(values).items():
                     origin = f" ({_origin(effective, key)})" if args.origin else ""
                     print(f"{key} = {_display(value)}{origin}")
             if not (args.json and args.origin):
@@ -144,15 +151,19 @@ def cmd_config(args: argparse.Namespace) -> int:
             local = settings.find_local_file()
             root = local.parent if local is not None else _root()
             if action == "trust":
-                settings.trust_project(root)
-                print(
-                    f"Approved this project directory. Its {settings.LOCAL_FILE}, as long as "
-                    "git does not track it, may now choose where runs are stored, which "
-                    "interpreters are run, where datasets are and how the store is cleaned up."
-                )
+                if settings.trust_project(root):
+                    print(
+                        f"Approved this project directory. Its {settings.LOCAL_FILE}, as long as "
+                        "git does not track it, may now choose where runs are stored, which "
+                        "interpreters are run, where datasets are and how the store is cleaned up."
+                    )
+                else:
+                    print("This project directory is already approved.")
             else:
-                settings.untrust_project(root)
-                print("Withdrew approval of this project's machine settings.")
+                if settings.untrust_project(root):
+                    print("Withdrew approval of this project's machine settings.")
+                else:
+                    print("This project directory was not approved.")
         elif action == "get":
             missing = object()
             value = effective.get(args.key, missing)
@@ -190,7 +201,8 @@ def cmd_config(args: argparse.Namespace) -> int:
                 if approve:
                     settings.trust_project(path.parent)
             elif action == "unset":
-                settings.unset_value(path, key)
+                if not settings.unset_value(path, key):
+                    print(f"{key} was not set in the {kind} settings file.")
             else:
                 if kind == "local" and settings._git_tracks(path):
                     raise ValueError("tt.local.toml is tracked; untrack it before initializing")

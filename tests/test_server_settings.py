@@ -3,10 +3,12 @@
 import json
 
 import pytest
-from fastapi.testclient import TestClient
 
 from training_tracker import settings
-from training_tracker.server import app as server
+
+# The server is an optional part: environments without FastAPI skip these tests.
+TestClient = pytest.importorskip("fastapi.testclient").TestClient
+from training_tracker.server import app as server  # noqa: E402
 
 
 @pytest.fixture

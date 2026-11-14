@@ -72,7 +72,7 @@ The type comes from the extension alone, never from the file's content. An `<img
 
 Responses are what people screenshot and paste into issues, so they leave out what identifies the machine. Only the responses are affected: the files in the run directory are not changed.
 
-The rules for single fields are the ones `tt export` applies to a bundle. Both use `training_tracker/store/shareable.py`, so a field is treated the same way in a response and in an exported run. There are two differences. A response has `environment.package_count` in place of the package list. And a response keeps `failure.stderr`, the end of the run's error output, which an export leaves out together with the logs; here it goes through the free-text rules below, like the log itself.
+The rules for single fields are the ones `tt export` applies to a bundle. Both use `training_tracker/store/shareable.py`, so a field is treated the same way in a response and in an exported run. Responses and default exports both have `environment.package_count` in place of the package list; an export includes the list only with `--include-packages`. A response keeps `failure.stderr`, the end of the run's error output, which an export leaves out together with the logs; here it goes through the free-text rules below, like the log itself.
 
 Fields that are never sent:
 

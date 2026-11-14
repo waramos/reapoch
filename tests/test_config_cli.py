@@ -3,6 +3,7 @@
 import json
 import os
 import tomllib
+from pathlib import Path
 
 import pytest
 
@@ -146,3 +147,96 @@ def test_rm_resets_trash_age(store):
     os.utime(run.dir, (1, 1))
     assert main(["rm", run.id]) == 0
     assert (store / "trash" / run.id).stat().st_mtime > 1
+
+
+def test_trust_commands_distinguish_no_change(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("TT_PROJECT_DIR", str(tmp_path))
+    for command, message in (
+        ("untrust", "was not approved"),
+        ("trust", "Approved this project directory"),
+        ("trust", "already approved"),
+        ("untrust", "Withdrew approval"),
+        ("untrust", "was not approved"),
+    ):
+        assert main(["config", command]) == 0
+        assert message in capsys.readouterr().out
+
+
+def test_gc_help_and_templates_explain_zero_retention(capsys):
+    with pytest.raises(SystemExit) as error:
+        main(["gc", "--help"])
+    assert error.value.code == 0
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "0 keeps none for being new" in help_text
+    assert "[checkpoints] keep_last = 0, which keeps every checkpoint during training" in help_text
+    global_template = settings.template("global")
+    checkpoint_section = global_template.split("# [checkpoints]", 1)[1].split("# [gc]", 1)[0]
+    gc_section = global_template.split("# [gc]", 1)[1].split("# [ui]", 1)[0]
+    assert "0 keeps every checkpoint" in checkpoint_section
+    assert "0 keeps none for being new" in gc_section
+    assert "0 keeps every checkpoint during training" in settings.template("project")
+
+
+def test_unset_distinguishes_absent_key_and_leaves_other_settings(capsys):
+    path = settings.global_config_path()
+    main(["config", "unset", "capture.telemetry"])
+    assert "capture.telemetry was not set" in capsys.readouterr().out
+    assert not path.exists()
+    path.write_text("[capture]\npackages = false\ntelemetry = false\n", encoding="utf-8")
+    main(["config", "unset", "capture.telemetry"])
+    assert "was not set" not in capsys.readouterr().out
+    previous = path.read_bytes()
+    main(["config", "unset", "capture.telemetry"])
+    assert "capture.telemetry was not set" in capsys.readouterr().out
+    assert path.read_bytes() == previous
+    assert settings.load().get("capture.packages") is False
+
+
+def test_validate_prints_each_warning_once(store, capsys):
+    settings.global_config_path().write_text(
+        '[capture]\ntelemetry = "invalid"\nunknown_key = true\n', encoding="utf-8"
+    )
+    warnings = settings.load(refresh=True, quiet=True).warnings
+    assert len(warnings) == 2
+    assert main(["config", "validate"]) == 1
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    for warning in warnings:
+        assert (captured.out + captured.err).count(warning) == 1
+
+
+@pytest.mark.parametrize("source", ["default", "global", "local", "environment"])
+@pytest.mark.parametrize("json_output", [False, True])
+def test_show_effective_store_and_origin(monkeypatch, tmp_path, capsys, source, json_output):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    monkeypatch.delenv("TT_HOME", raising=False)
+    expected = home / ".training-tracker"
+    if source != "default":
+        settings.global_config_path().write_text('store = "global-store"\n', encoding="utf-8")
+        expected = settings.global_config_path().parent / "global-store"
+    if source == "local":
+        monkeypatch.setenv("TT_PROJECT_DIR", str(tmp_path))
+        (tmp_path / "tt.local.toml").write_text('store = "local-store"\n', encoding="utf-8")
+        settings.trust_project(tmp_path)
+        expected = tmp_path / "local-store"
+    if source == "environment":
+        expected = tmp_path / "env-store"
+        monkeypatch.setenv("TT_HOME", str(expected))
+    assert settings.load(quiet=True).store() == expected
+    file_value = settings.load(quiet=True).get("store")
+    args = ["--json"] if json_output else []
+    assert main(["config", "show", "--origin", *args]) == 0
+    output = capsys.readouterr().out
+    display = str(expected).replace(str(home), "~")
+    if json_output:
+        payload = json.loads(output)
+        assert payload["values"]["store"] == display
+        assert payload["sources"]["store"] == source
+        main(["config", "show", "--json"])
+        assert json.loads(capsys.readouterr().out)["store"] == display
+    else:
+        line = next(line for line in output.splitlines() if line.startswith("store ="))
+        assert line == f"store = {json.dumps(display)} ({source})"
+    assert settings.load(quiet=True).get("store") == file_value, "display must not mutate settings"

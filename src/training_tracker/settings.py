@@ -1010,7 +1010,7 @@ _GLOBAL_TEMPLATE = """\
 # Defaults for "tt gc", which frees disk space.
 # [gc]
 # older_than_days = 14.0     # leave runs that ended more recently than this alone
-# keep_last = 1              # checkpoints kept per run
+# keep_last = 1              # newest kept per run; 0 keeps none for being new
 # keep_best = true           # also keep the best checkpoint
 # trash_days = 30.0          # delete removed runs for good after this long
 
@@ -1048,7 +1048,7 @@ _PROJECT_TEMPLATE = """\
 # git_patch = true
 
 # [checkpoints]
-# keep_last = 3
+# keep_last = 3              # 0 keeps every checkpoint during training
 # best_metric = "val/loss"
 # mode = "min"
 
