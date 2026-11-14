@@ -808,7 +808,9 @@ training-tracker/
     torch/                  select_device, capability probes, smoke test, checkpoint I/O,
                             ONNX export
     launcher/               cli, supervisor, envspec, queue and sweeps, registry and
-                            lineage commands, `tt config`, `tt gc`
+                            lineage commands, `tt config`, `tt gc`, `tt env`, `tt project`
+    envs/                   creating environments and projects: tools, PyTorch presets,
+                            validation, plan, runner, registry (docs/environments.md)
     server/                 indexer, app, built dashboard under static/
     report/                 static HTML and Markdown reports, log-entry drafts
     trainer/                the optional Trainer
@@ -820,7 +822,7 @@ training-tracker/
   .githooks/pre-push        runs the scanner before a push
   .github/workflows/ci.yml
   tests/
-  docs/                     api.md, configuration.md
+  docs/                     api.md, configuration.md, environments.md, remote.md
 ```
 
 ### Packaging
@@ -834,7 +836,7 @@ The package is not published on a package index. It is installed from a clone of
 
 `server` is the only extra. The torch helpers, the Trainer and the analyses import torch, which is supplied by the training environment and never pinned by this package. A `torch` extra was in the original plan and was not added, because it would have declared nothing.
 
-A test (`tests/test_sdk_stdlib_only.py`) enforces that nothing under `sdk/`, `store/`, `probes/`, or `launcher/` imports a third-party package at module load, and that the SDK imports with site-packages switched off. CI runs it on every supported Python version. The original plan named import-linter for this; it is not used.
+A test (`tests/test_sdk_stdlib_only.py`) enforces that nothing under `sdk/`, `store/`, `probes/`, `launcher/` or `envs/` imports a third-party package at module load, and that the SDK imports with site-packages switched off. CI runs it on every supported Python version. The original plan named import-linter for this; it is not used.
 
 ### Tooling
 

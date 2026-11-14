@@ -41,6 +41,26 @@ def test_machine_key_targets_local_and_trusts_project(monkeypatch, tmp_path):
     assert settings.is_trusted(tmp_path)
 
 
+def test_workspace_roots_are_set_like_any_machine_setting(monkeypatch, tmp_path):
+    roots = [str(tmp_path / "ml"), str(tmp_path / "more")]
+    assert main(["config", "set", "projects.roots", json.dumps(roots)]) == 0
+    assert settings.load().get("projects.roots") == roots
+    data = tomllib.loads(settings.global_config_path().read_text(encoding="utf-8"))
+    assert data == {"projects": {"roots": roots}}
+
+    # Inside a project it is a machine setting: the local file, never tt.toml.
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.setenv("TT_PROJECT_DIR", str(project))
+    with pytest.raises(SystemExit, match="never tt.toml"):
+        main(["config", "set", "projects.roots", json.dumps(roots), "--project"])
+    assert main(["config", "set", "projects.roots", json.dumps(roots[:1])]) == 0
+    assert (project / "tt.local.toml").is_file() and not (project / "tt.toml").exists()
+    assert settings.load().get("projects.roots") == roots[:1]
+    with pytest.raises(SystemExit, match="must be a list of directories"):
+        main(["config", "set", "projects.roots", "D:/ml"])
+
+
 @pytest.mark.parametrize(
     "key,value", [("capture.telemetry", "7"), ("ui.accent", "red"), ("missing", "1")]
 )

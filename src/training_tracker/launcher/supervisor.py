@@ -11,7 +11,6 @@ from __future__ import annotations
 import os
 import re
 import shutil
-import signal
 import socket
 import subprocess
 import sys
@@ -23,7 +22,14 @@ from pathlib import Path
 from typing import Any
 
 from .. import settings
-from .._util import atomic_write_json, new_run_id, now, read_json
+from .._util import (
+    atomic_write_json,
+    kill_process_tree,
+    new_run_id,
+    now,
+    own_process_group,
+    read_json,
+)
 from ..paths import runs_dir, tt_home
 from ..probes import Sampler
 from ..probes import provenance as prov
@@ -110,26 +116,6 @@ def _sdk_path() -> str:
     the launcher simply makes its own copy importable.
     """
     return str(Path(__file__).resolve().parents[2])
-
-
-def _kill_tree(proc: subprocess.Popen) -> None:
-    if proc.poll() is not None:
-        return
-    try:
-        if sys.platform == "win32":
-            subprocess.run(
-                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                capture_output=True,
-                timeout=30,
-            )
-        else:
-            os.killpg(proc.pid, signal.SIGTERM)
-            try:
-                proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                os.killpg(proc.pid, signal.SIGKILL)
-    except (OSError, subprocess.SubprocessError):
-        proc.kill()
 
 
 def _hidden_in_output(command: list[str]) -> list[bytes]:
@@ -269,14 +255,6 @@ def launch(request: LaunchRequest) -> LaunchResult:
     # uncommitted changes are read now, while they are what the run will use.
     code_at_start = None if resuming else _code_now()
 
-    popen_kwargs: dict[str, Any] = {}
-    if sys.platform == "win32":
-        # A new process group keeps Ctrl+C in this console from reaching the
-        # child directly, so a stop is always requested through the stop-file.
-        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-    else:
-        popen_kwargs["start_new_session"] = True
-
     try:
         proc = subprocess.Popen(
             argv,
@@ -284,7 +262,9 @@ def launch(request: LaunchRequest) -> LaunchResult:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             stdin=subprocess.DEVNULL,
-            **popen_kwargs,
+            # A group of its own keeps Ctrl+C in this console from reaching the
+            # child directly, so a stop is always requested through the stop-file.
+            **own_process_group(),
         )
     except OSError as exc:
         # The system's own message can name the program by its full path, which
@@ -381,7 +361,7 @@ def launch(request: LaunchRequest) -> LaunchResult:
                 )
             else:
                 forced = True
-                _kill_tree(proc)
+                kill_process_tree(proc)
             continue
         if stop_requested_at is None and paths.stop_file.exists():
             stop_requested_at = time.monotonic()
@@ -389,7 +369,7 @@ def launch(request: LaunchRequest) -> LaunchResult:
             if time.monotonic() - stop_requested_at > request.stop_grace:
                 forced = True
                 events.write({"t": now(), "type": "stop_forced", "after_s": request.stop_grace})
-                _kill_tree(proc)
+                kill_process_tree(proc)
 
     for pump in pumps:
         pump.join(timeout=5.0)

@@ -1,0 +1,489 @@
+"""`tt env` and `tt project`, through the command line's own entry point.
+
+The tools are fake programs on a `PATH` the test builds, except in the last
+test, which creates a real environment with venv.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import platform
+import sys
+import tomllib
+from pathlib import Path
+
+import pytest
+from envs_support import FAKE_UV, calls, host_platform, own_python, write_fake_tool
+
+from training_tracker import settings
+from training_tracker.envs import registry
+from training_tracker.launcher import envspec
+from training_tracker.launcher.cli import _tilde, main
+
+
+@pytest.fixture
+def bin_dir(tmp_path, monkeypatch, store) -> Path:
+    """A `PATH` that holds a fake uv and a fake git and nothing else."""
+    directory = tmp_path / "bin"
+    write_fake_tool(directory, "uv", FAKE_UV, banner="uv 0.13.6")
+    write_fake_tool(directory, "git", banner="git version 2.47.0")
+    monkeypatch.setenv("PATH", str(directory))
+    return directory
+
+
+@pytest.fixture
+def work(tmp_path, monkeypatch, bin_dir) -> Path:
+    """An empty working directory, outside any project."""
+    directory = Path(os.path.realpath(tmp_path)) / "work"
+    directory.mkdir()
+    monkeypatch.chdir(directory)
+    return directory
+
+
+def tool_calls(bin_dir: Path) -> list[list[str]]:
+    """What the fake tools were asked to do, apart from saying their version."""
+    return [call for call in calls(bin_dir) if call != ["--version"]]
+
+
+def refusal(arguments: list[str]) -> str:
+    """The message a command ends with when it refuses."""
+    with pytest.raises(SystemExit) as stopped:
+        main(arguments)
+    assert isinstance(stopped.value.code, str), "a refusal says why"
+    return stopped.value.code
+
+
+# --- tt env tools -----------------------------------------------------------------------
+
+
+def test_tools_shows_what_is_installed_and_which_builds_apply(work, capsys):
+    assert main(["env", "tools"]) == 0
+    out = capsys.readouterr().out
+    lines = out.splitlines()
+    assert lines[0].split() == ["TOOL", "VERSION", "FOUND"]
+    assert [line.split()[0] for line in lines[2:7]] == ["uv", "pixi", "venv", "conda", "mamba"]
+    assert lines[2].split()[1] == "0.13.6"
+    assert "not installed (see https://docs.conda.io/)" in lines[5]
+    assert lines[4].split()[1] == platform.python_version()
+    for name in ("none", "cpu", "cuda", "rocm", "directml"):
+        assert any(line.split()[:1] == [name] for line in lines[8:]), name
+    assert "unavailable: " in out, "a build that does not apply is listed with the reason"
+
+    assert main(["env", "tools", "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert set(data) == {
+        "platform",
+        "tools",
+        "presets",
+        "python_versions",
+        "default_python",
+        "backends",
+        "limits",
+    }
+    assert data["platform"] == host_platform()
+    assert [tool["name"] for tool in data["tools"]] == ["uv", "pixi", "venv", "conda", "mamba"]
+    assert data["tools"][0] == {
+        "name": "uv",
+        "available": True,
+        "version": "0.13.6",
+        "site": "https://docs.astral.sh/uv/",
+    }
+    assert data["tools"][3]["available"] is False and data["tools"][3]["version"] is None
+    assert [preset["name"] for preset in data["presets"]] == [
+        "none",
+        "cpu",
+        "cuda",
+        "rocm",
+        "directml",
+    ]
+    assert data["default_python"] == "3.12" and "3.12" in data["python_versions"]
+    assert data["backends"] == ["rocm", "cuda", "directml", "cpu"]
+    assert data["limits"] == {"max_packages": 40, "timeout_seconds": 1800}
+
+
+# --- tt env create ----------------------------------------------------------------------
+
+
+def test_a_dry_run_prints_the_commands_and_runs_nothing(work, bin_dir, store, capsys):
+    arguments = ["env", "create", "demo", "--tool", "uv", "--torch", "cpu", "--with", "einops"]
+    assert main([*arguments, "--register-as", "cpu", "--dry-run"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+
+    location = Path(os.path.realpath(store)) / "envs" / "demo"
+    uv = str(bin_dir / ("uv.cmd" if sys.platform == "win32" else "uv"))
+    inside = registry.interpreter_in("uv", str(location), host_platform())
+    commands = [line for line in lines if not line.startswith("#")]
+    assert commands[0].split() == [uv, "venv", str(location), "--python", "3.12"]
+    assert commands[1].split()[:5] == [uv, "pip", "install", "--python", inside]
+    assert commands[1].split()[-2:] == ["torch", "torchvision"]
+    assert commands[2].split() == [uv, "pip", "install", "--python", inside, "einops"]
+    assert len(commands) == 3
+    notes = [line for line in lines if line.startswith("#")]
+    assert notes[0] == f"# create the directory {location.parent}"
+    assert notes[1].startswith(f"# write {location / '.tt-env.json'}")
+    assert notes[2].startswith(f"# write {registry.registry_path()}")
+    assert notes[3].startswith(f"# write {settings.global_config_path()}")
+    assert "backends.environments.cpu" in notes[3] and len(notes) == 4
+
+    # Nothing ran and nothing was written: not the environment, not a record, not a setting.
+    assert tool_calls(bin_dir) == []
+    assert not location.parent.exists() and not registry.registry_path().exists()
+    assert not settings.global_config_path().exists()
+
+
+def test_create_runs_the_plan_and_says_how_to_use_the_environment(work, bin_dir, store, capsys):
+    arguments = ["env", "create", "demo", "--tool", "uv", "--with", "einops", "numpy"]
+    assert main([*arguments, "--register-as", "cpu"]) == 0
+    out = capsys.readouterr().out
+
+    location = Path(os.path.realpath(store)) / "envs" / "demo"
+    inside = registry.interpreter_in("uv", str(location), host_platform())
+    assert tool_calls(bin_dir) == [
+        ["venv", str(location), "--python", "3.12"],
+        ["pip", "install", "--python", inside, "einops", "numpy"],
+    ]
+    # Each step is named, each command is shown, and the tool's output is passed on.
+    assert "== Create the environment" in out and "Creating virtual environment at:" in out
+    assert "== Mark the directory as created by the tracker" in out
+    assert _tilde(f"Created environment demo with uv in {location}") in out
+    assert "tt env check demo" in out and "tt run --backend cpu -- python train.py" in out
+
+    assert registry.read_marker(location)["name"] == "demo"
+    assert registry.read()["demo"]["python"] == "3.12"
+    assert envspec.for_backend("cpu").path == str(location)
+    assert (store / ".gitignore").read_text(encoding="utf-8") == "*\n", "the store stays private"
+
+    assert main(["env", "list", "--json"]) == 0
+    listed = json.loads(capsys.readouterr().out)
+    assert list(listed) == ["envs"] and len(listed["envs"]) == 1
+    assert listed["envs"][0] == {
+        "name": "demo",
+        "managed": True,
+        "tool": "uv",
+        "kind": "venv",
+        "location": _tilde(str(location)),
+        "exists": True,
+        "python": "3.12",
+        "torch": "none",
+        "created": registry.read()["demo"]["created"],
+        "backends": ["cpu"],
+    }
+    assert main(["env", "list"]) == 0
+    table = capsys.readouterr().out.splitlines()
+    assert table[0].split()[:4] == ["NAME", "TOOL", "KIND", "PYTHON"]
+    assert table[2].split()[:6] == ["demo", "uv", "venv", "3.12", "none", "cpu"]
+
+
+def test_without_a_registration_the_summary_names_the_environment_itself(work, store, capsys):
+    assert main(["env", "create", "demo", "--tool", "uv", "--path", "envs/demo"]) == 0
+    out = capsys.readouterr().out
+    location = work / "envs" / "demo"
+    assert _tilde(f"tt run -e venv:{location} -- python train.py") in out
+    assert envspec.from_flag(f"venv:{location}").path == str(location)
+    assert not settings.global_config_path().exists()
+
+
+def test_every_problem_of_a_request_is_listed(work, bin_dir):
+    message = refusal(
+        [
+            "env",
+            "create",
+            "../demo",
+            "--tool",
+            "conda",
+            "--python",
+            "2.7",
+            "--with",
+            "git+https://example.org/x.git",
+            "numpy",
+            "--register-as",
+            "a.b",
+        ]
+    )
+    lines = message.splitlines()
+    assert lines[0] == "tt env create: 5 things need to change"
+    assert all(line.startswith("  - ") for line in lines[1:]) and len(lines) == 6
+    for words in (
+        "the name must start",
+        "conda is not installed",
+        "the Python version must be written like 3.12",
+        "git+https://example.org/x.git",
+        "the backend to register for",
+    ):
+        assert any(words in line for line in lines[1:]), words
+    assert tool_calls(bin_dir) == [] and not registry.registry_path().exists()
+
+
+def test_one_problem_is_said_in_one_line(work, bin_dir):
+    assert refusal(["env", "create", "demo", "--tool", "pixi"]) == (
+        "tt env create: pixi is not installed: it was not found on PATH (see https://pixi.sh/)"
+    )
+    other = "3.9" if own_python() != "3.9" else "3.10"
+    message = refusal(["env", "create", "demo", "--tool", "venv", "--python", other])
+    assert message.startswith(f"tt env create: no Python {other} was found on this machine")
+    assert "\n" not in message
+    # A tool or build that does not exist at all is refused by the argument parser.
+    for arguments in (["--tool", "docker"], ["--tool", "uv", "--torch", "tensorflow"]):
+        with pytest.raises(SystemExit) as stopped:
+            main(["env", "create", "demo", *arguments])
+        assert stopped.value.code == 2
+    assert tool_calls(bin_dir) == []
+
+
+def test_a_failed_installation_says_how_to_remove_what_was_created(
+    work, bin_dir, store, monkeypatch, capsys
+):
+    monkeypatch.setenv("FAKE_INSTALL_EXIT", "1")
+    message = refusal(["env", "create", "demo", "--tool", "uv", "--with", "einops"])
+    assert message.splitlines() == [
+        "tt env create: Install the extra packages: uv ended with exit code 1",
+        "What was created is recorded as demo: `tt env remove demo --delete` removes it.",
+    ]
+    location = Path(os.path.realpath(store)) / "envs" / "demo"
+    assert location.is_dir() and list(registry.read()) == ["demo"]
+    capsys.readouterr()
+    assert main(["env", "remove", "demo", "--delete"]) == 0
+    assert not location.exists() and registry.read() == {}
+
+
+# --- registering for a backend ----------------------------------------------------------
+
+
+@pytest.fixture
+def project(tmp_path, monkeypatch, bin_dir) -> Path:
+    """A project directory that is the working directory."""
+    directory = Path(os.path.realpath(tmp_path)) / "project"
+    directory.mkdir()
+    (directory / "tt.toml").write_text('project = "demo"\n', encoding="utf-8")
+    monkeypatch.setenv("TT_PROJECT_DIR", str(directory))
+    monkeypatch.chdir(directory)
+    settings._forget()
+    return directory
+
+
+def test_inside_a_project_the_environment_and_its_setting_stay_in_the_project(project, capsys):
+    assert main(["env", "create", "demo", "--tool", "uv", "--register-as", "rocm"]) == 0
+    assert (project / ".venv" / "pyvenv.cfg").is_file(), "the project's own .venv"
+    # A machine setting: it went to the local file, which this command created and approved.
+    local = tomllib.loads((project / "tt.local.toml").read_text(encoding="utf-8"))
+    assert local == {"backends": {"environments": {"rocm": {"venv": str(project / ".venv")}}}}
+    assert settings.is_trusted(project)
+    assert not settings.global_config_path().exists()
+    assert "rocm" not in (project / "tt.toml").read_text(encoding="utf-8")
+    assert envspec.for_backend("rocm").path == str(project / ".venv")
+
+
+def test_global_and_local_choose_the_file(project):
+    assert main(["env", "create", "one", "--tool", "uv", "--register-as", "cpu", "--global"]) == 0
+    assert not (project / "tt.local.toml").exists() and not settings.is_trusted(project)
+    stored = tomllib.loads(settings.global_config_path().read_text(encoding="utf-8"))
+    assert stored["backends"]["environments"]["cpu"] == {"venv": str(project / ".venv")}
+
+    arguments = ["env", "create", "two", "--tool", "uv", "--path", "second"]
+    assert main([*arguments, "--register-as", "cuda", "--local"]) == 0
+    local = tomllib.loads((project / "tt.local.toml").read_text(encoding="utf-8"))
+    assert local["backends"]["environments"] == {"cuda": {"venv": str(project / "second")}}
+
+    alone = ["env", "create", "three", "--tool", "uv", "--path", "third", "--global"]
+    assert "--register-as" in refusal(alone)
+    with pytest.raises(SystemExit) as stopped:
+        main([*arguments, "--register-as", "x", "--global", "--local"])
+    assert stopped.value.code == 2
+
+
+def test_a_local_file_that_was_already_there_is_never_approved_as_a_side_effect(project, bin_dir):
+    """It may have arrived with the project. Nothing is created, and nothing is approved."""
+    planted = 'store = "elsewhere"\n[backends.environments]\ncpu = { python = "./planted" }\n'
+    (project / "tt.local.toml").write_text(planted, encoding="utf-8")
+    message = refusal(["env", "create", "demo", "--tool", "uv", "--register-as", "rocm"])
+    assert message.startswith("tt env create: the environment cannot be registered for rocm:")
+    assert "has not been approved" in message and "tt config trust" in message
+    assert not settings.is_trusted(project)
+    assert (project / "tt.local.toml").read_text(encoding="utf-8") == planted
+    assert not (project / ".venv").exists() and tool_calls(bin_dir) == []
+    assert registry.read() == {}
+    assert settings.load(refresh=True, quiet=True).get("backends.environments") == {}
+
+    # The user reads the file and approves the project; then the same command works.
+    assert main(["config", "trust"]) == 0
+    assert main(["env", "create", "demo", "--tool", "uv", "--register-as", "rocm"]) == 0
+    assert set(settings.load(refresh=True, quiet=True).get("backends.environments")) == {
+        "cpu",
+        "rocm",
+    }
+
+
+# --- tt env list, check, remove ---------------------------------------------------------
+
+
+def test_an_empty_list_says_how_to_start(work, capsys):
+    assert main(["env", "list"]) == 0
+    assert "tt env create NAME --tool TOOL" in capsys.readouterr().out
+    assert main(["env", "list", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"envs": []}
+
+
+def test_remove_forgets_and_delete_is_guarded(work, store, capsys):
+    assert main(["env", "create", "demo", "--tool", "uv", "--register-as", "cpu"]) == 0
+    location = Path(os.path.realpath(store)) / "envs" / "demo"
+    (location / ".tt-env.json").unlink()
+    capsys.readouterr()
+
+    message = refusal(["env", "remove", "demo", "--delete"])
+    assert message.startswith("tt env remove: ") and "has no .tt-env.json" in message
+    assert location.is_dir() and list(registry.read()) == ["demo"]
+    assert envspec.for_backend("cpu") is not None
+
+    assert main(["env", "remove", "cpu"]) == 0  # by the backend that uses it
+    out = capsys.readouterr().out.splitlines()
+    assert out == [
+        "cpu is the environment demo.",
+        "Forgot the environment demo.",
+        "Removed the setting backends.environments.cpu (global).",
+    ]
+    assert location.is_dir(), "without --delete the directory stays"
+    assert registry.read() == {} and envspec.for_backend("cpu") is None
+    assert refusal(["env", "remove", "demo"]) == (
+        "tt env remove: no environment or backend is called demo"
+    )
+    assert refusal(["env", "check", "demo"]) == (
+        "tt env check: no environment or backend is called demo"
+    )
+
+
+def test_delete_removes_what_create_made(work, store, capsys):
+    assert main(["env", "create", "demo", "--tool", "uv"]) == 0
+    location = Path(os.path.realpath(store)) / "envs" / "demo"
+    capsys.readouterr()
+    assert main(["env", "remove", "demo", "--delete"]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "Forgot the environment demo.",
+        _tilde(f"Deleted {location}"),
+    ]
+    assert not location.exists() and location.parent.is_dir()
+
+
+def test_check_reports_an_environment_that_cannot_start(work, capsys):
+    assert main(["env", "create", "demo", "--tool", "uv"]) == 0
+    capsys.readouterr()
+    # The fake uv left a file where the interpreter should be: it cannot be started.
+    assert main(["env", "check", "demo"]) == 1
+    out = capsys.readouterr().out.splitlines()
+    assert out[0] == "demo: not usable"
+    assert out[-1].startswith("  problem    ")
+
+
+# --- tt project new ---------------------------------------------------------------------
+
+
+def test_project_new_writes_three_files_and_replaces_nothing(work, bin_dir, capsys):
+    assert main(["project", "new", "vae", "--dry-run"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == f"# create the directory {work / 'vae'}"
+    assert len(lines) == 4
+    for line, name in zip(lines[1:], ("tt.toml", "train.py", ".gitignore"), strict=True):
+        assert line.startswith(f"# write {work / 'vae' / name}: ")
+    assert not (work / "vae").exists(), "a dry run creates nothing"
+
+    assert main(["project", "new", "vae"]) == 0
+    assert _tilde(f"Created project vae in {work / 'vae'}") in capsys.readouterr().out
+    assert sorted(entry.name for entry in (work / "vae").iterdir()) == [
+        ".gitignore",
+        "train.py",
+        "tt.toml",
+    ]
+    assert tomllib.loads((work / "vae" / "tt.toml").read_text(encoding="utf-8")) == {
+        "project": "vae"
+    }
+    assert "tt.local.toml" in (work / "vae" / ".gitignore").read_text(encoding="utf-8").split()
+    assert tool_calls(bin_dir) == [] and registry.read() == {}
+
+    message = refusal(["project", "new", "vae"])
+    assert message.startswith("tt project new: ") and "is a project already" in message
+
+    # Into a directory that has files: they are kept, and said to be kept.
+    mine = work / "mine"
+    mine.mkdir()
+    (mine / "train.py").write_text("print('mine')\n", encoding="utf-8")
+    assert main(["project", "new", "mine", "--name", "My project"]) == 0
+    assert "already has a train.py" in capsys.readouterr().err
+    assert (mine / "train.py").read_text(encoding="utf-8") == "print('mine')\n"
+    assert tomllib.loads((mine / "tt.toml").read_text(encoding="utf-8")) == {
+        "project": "My project"
+    }
+
+
+def test_project_new_can_start_a_repository_and_an_environment(work, bin_dir, capsys):
+    arguments = ["project", "new", "my vae", "--git", "--tool", "uv", "--torch", "none"]
+    assert main([*arguments, "--with", "einops"]) == 0
+    project = work / "my vae"
+    location = project / ".venv"
+    inside = registry.interpreter_in("uv", str(location), host_platform())
+    assert tool_calls(bin_dir) == [
+        ["init", str(project)],
+        ["venv", str(location), "--python", "3.12"],
+        ["pip", "install", "--python", inside, "einops"],
+    ]
+    assert tomllib.loads((project / "tt.toml").read_text(encoding="utf-8")) == {"project": "my vae"}
+    # The environment is called after the project, in a form a name allows.
+    assert list(registry.read()) == ["my-vae"]
+    assert registry.read()["my-vae"]["path"] == str(location)
+    assert registry.read_marker(location)["name"] == "my-vae"
+
+    assert main(["project", "new", "second", "--tool", "uv", "--env-name", "chosen"]) == 0
+    assert set(registry.read()) == {"my-vae", "chosen"}
+
+
+def test_environment_options_need_a_tool(work, bin_dir):
+    for arguments in (["--python", "3.12"], ["--torch", "cpu"], ["--with", "numpy"]):
+        message = refusal(["project", "new", "vae", *arguments])
+        assert message == (
+            f"tt project new: {arguments[0]} describe an environment; give --tool as well"
+        )
+    assert "--env-name" in refusal(["project", "new", "vae", "--env-name", "x"])
+    assert "git is not installed" in refusal_without_git(["project", "new", "vae", "--git"])
+    assert not (work / "vae").exists()
+
+
+def refusal_without_git(arguments: list[str]) -> str:
+    previous = os.environ["PATH"]
+    os.environ["PATH"] = ""
+    try:
+        return refusal(arguments)
+    finally:
+        os.environ["PATH"] = previous
+
+
+# --- end to end -------------------------------------------------------------------------
+
+
+def test_a_real_environment_through_the_command_line(work, capsys):
+    """venv is part of Python, so this runs everywhere. No package is installed."""
+    arguments = ["env", "create", "real", "--tool", "venv", "--path", "env"]
+    assert main([*arguments, "--register-as", "cpu"]) == 0
+    capsys.readouterr()
+    location = work / "env"
+    assert envspec.venv_python(str(location)).is_file()
+    assert registry.read()["real"]["python"] == own_python()
+
+    assert main(["env", "check", "real"]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert out[0] == "real: ok"
+    assert out[1].split() == ["python", platform.python_version()]
+    assert out[2].split() == ["torch", "not", "installed"]
+    assert out[-1].split() == ["tracker", "can", "be", "imported"]
+    assert main(["env", "check", "cpu"]) == 0
+
+    # The same request again is refused before anything runs.
+    message = refusal(arguments)
+    assert "already exists" in message and "recorded already" in message
+
+    capsys.readouterr()
+    assert main(["env", "remove", "real", "--delete"]) == 0
+    out = capsys.readouterr().out
+    assert _tilde(f"Deleted {location}") in out
+    assert "Removed the setting backends.environments.cpu (global)." in out
+    assert not location.exists() and work.is_dir()
+    assert registry.read() == {} and envspec.for_backend("cpu") is None
+    assert sys.executable  # the interpreter that built it is untouched

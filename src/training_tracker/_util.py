@@ -7,6 +7,7 @@ import json
 import math
 import os
 import secrets
+import signal
 import stat
 import subprocess
 import sys
@@ -112,6 +113,16 @@ def private_mkdir(path: Path) -> None:
 def is_windows_device(name: str) -> bool:
     """True if Windows would open a device instead of a file called `name`."""
     return name.split(".")[0].rstrip(" ").lower() in _WINDOWS_DEVICES
+
+
+def is_link(info: os.stat_result) -> bool:
+    """True for a symbolic link, and on Windows for a junction or other redirection.
+
+    `info` must come from `os.lstat`, which looks at the entry itself.
+    """
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & _REPARSE_POINT
+    )
 
 
 def safe_join(base: Path, name: str) -> Path | None:
@@ -265,6 +276,49 @@ def pid_alive(pid: int | None) -> bool:
     except PermissionError:
         return True
     return True
+
+
+def own_process_group() -> dict[str, Any]:
+    """Arguments for `subprocess.Popen` that give a child a process group of its own.
+
+    That is what lets `kill_process_tree` stop the child together with
+    everything it started. On Windows it also keeps Ctrl+C in this console from
+    reaching the child directly.
+    """
+    if sys.platform == "win32":
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    return {"start_new_session": True}
+
+
+def _taskkill() -> str:
+    """Windows' own taskkill by its full path.
+
+    Asked for by name alone, Windows would look in the working directory
+    before its own, and that may be a project that arrived from elsewhere.
+    """
+    root = os.environ.get("SystemRoot") or os.environ.get("windir") or "C:\\Windows"
+    return os.path.join(root, "System32", "taskkill.exe")
+
+
+def kill_process_tree(proc: subprocess.Popen) -> None:
+    """Stop a child started with `own_process_group()` and every process below it."""
+    if proc.poll() is not None:
+        return
+    try:
+        if sys.platform == "win32":
+            subprocess.run(
+                [_taskkill(), "/PID", str(proc.pid), "/T", "/F"],
+                capture_output=True,
+                timeout=30,
+            )
+        else:
+            os.killpg(proc.pid, signal.SIGTERM)
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+    except (OSError, subprocess.SubprocessError):
+        proc.kill()
 
 
 def run_git(

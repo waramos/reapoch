@@ -924,11 +924,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-o", "--output")
     p.set_defaults(func=cmd_log_entry)
 
-    # `tt queue`, `tt sweep`, `tt promote` and `tt models` live in their own modules.
-    from . import config_cli, gc_cli, queue_cli, registry_cli, trace_cli
+    # `tt queue`, `tt sweep`, `tt promote`, `tt models`, `tt env` and `tt project` live in
+    # their own modules.
+    from . import config_cli, env_cli, gc_cli, project_cli, queue_cli, registry_cli, trace_cli
 
     config_cli.register(sub)
+    env_cli.register(sub)
     gc_cli.register(sub)
+    project_cli.register(sub)
     queue_cli.register(sub)
     registry_cli.register(sub)
     trace_cli.register(sub)

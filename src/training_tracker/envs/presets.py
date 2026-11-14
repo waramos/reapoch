@@ -1,0 +1,213 @@
+"""The PyTorch builds an environment can be created with. Standard library only.
+
+One table. Every row is an install line from the project that publishes the
+build, looked up on the date in its comment. Nothing here is guessed: a build
+with no official install line by package name is left out, and the nearest
+row's note says so.
+
+To update the table, open each source again, change the rows and the dates,
+and update `tests/test_envs_plan.py`, which pins the argument lists.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+PLATFORM_NAMES = {"win32": "Windows", "linux": "Linux", "darwin": "macOS"}
+
+# The Python versions the current stable PyTorch (2.15.0) is published for.
+# Source: https://pytorch.org/get-started/locally/ ("Latest Stable PyTorch
+# requires Python 3.11 or later"), and the wheels listed under
+# https://download.pytorch.org/whl/ for the cpu, cu132, cu134 and rocm10.0
+# indexes, which are built for 3.11 to 3.15. Looked up 2026-11-14. The body
+# of the page still says 3.10 to 3.14; the note beside the selector and the
+# published wheels agree with each other, so they are what is used here.
+_TORCH_PYTHONS = ("3.11", "3.12", "3.13", "3.14", "3.15")
+
+
+@dataclass(frozen=True)
+class Preset:
+    """One install line: these packages, from this index, on these platforms."""
+
+    name: str
+    label: str
+    packages: tuple[str, ...]
+    index_url: str | None
+    platforms: tuple[str, ...]
+    pythons: tuple[str, ...]
+    note: str
+
+
+PRESETS: tuple[Preset, ...] = (
+    Preset("none", "No PyTorch", (), None, ("win32", "linux", "darwin"), (), ""),
+    # Source: https://pytorch.org/get-started/locally/ (Stable 2.15.0, Linux,
+    # Pip, Python, CPU): "pip3 install torch torchvision --index-url
+    # https://download.pytorch.org/whl/cpu". Looked up 2026-11-14.
+    Preset(
+        "cpu",
+        "PyTorch, CPU only",
+        ("torch", "torchvision"),
+        "https://download.pytorch.org/whl/cpu",
+        ("linux",),
+        _TORCH_PYTHONS,
+        "Uses no GPU. On Linux the CPU build comes from PyTorch's own package index.",
+    ),
+    # Source: https://pytorch.org/get-started/locally/ (Stable 2.15.0, Windows
+    # and Mac, Pip, Python, CPU / Default): "pip3 install torch torchvision".
+    # Looked up 2026-11-14.
+    Preset(
+        "cpu",
+        "PyTorch, CPU only",
+        ("torch", "torchvision"),
+        None,
+        ("win32", "darwin"),
+        _TORCH_PYTHONS,
+        "The default build. It uses no GPU on Windows; on a Mac with Apple silicon it can "
+        "also use the built-in GPU (MPS).",
+    ),
+    # Source: https://pytorch.org/get-started/locally/ (Stable 2.15.0, Linux,
+    # Pip, Python, CUDA 13.2): "pip3 install torch torchvision". The page also
+    # offers CUDA 13.4 from https://download.pytorch.org/whl/cu134. On macOS it
+    # says "CUDA is not available on MacOS". Looked up 2026-11-14.
+    Preset(
+        "cuda",
+        "PyTorch for NVIDIA CUDA",
+        ("torch", "torchvision"),
+        None,
+        ("linux",),
+        _TORCH_PYTHONS,
+        "The CUDA 13.2 build, which brings its own CUDA libraries and needs an NVIDIA GPU "
+        "and driver. For CUDA 13.4 add --index-url https://download.pytorch.org/whl/cu134.",
+    ),
+    # Source: https://pytorch.org/get-started/locally/ (Stable 2.15.0, Windows,
+    # Pip, Python, CUDA 13.2): "pip3 install torch torchvision --index-url
+    # https://download.pytorch.org/whl/cu132". Looked up 2026-11-14.
+    Preset(
+        "cuda",
+        "PyTorch for NVIDIA CUDA",
+        ("torch", "torchvision"),
+        "https://download.pytorch.org/whl/cu132",
+        ("win32",),
+        _TORCH_PYTHONS,
+        "The CUDA 13.2 build, which brings its own CUDA libraries and needs an NVIDIA GPU "
+        "and driver. For CUDA 13.4 add --index-url https://download.pytorch.org/whl/cu134.",
+    ),
+    # Source: https://pytorch.org/get-started/locally/ (Stable 2.15.0, Linux,
+    # Pip, Python, ROCm 10.0): "pip3 install torch torchvision --index-url
+    # https://download.pytorch.org/whl/rocm10.0". For Windows the same page
+    # says "ROCm is not available on Windows". Looked up 2026-11-14.
+    #
+    # ROCm on Windows has no row. AMD's own instructions, looked up 2026-11-14 at
+    # https://rocm.docs.amd.com/projects/radeon-ryzen/en/latest/docs/install/installrad/windows/install-pytorch.html
+    # install wheel files by their full address under
+    # https://repo.radeon.com/rocm/windows/, one set per ROCm release and for
+    # Python 3.12 only. That is not an install line by package name from an
+    # index, and it changes with every release, so it is not copied here.
+    Preset(
+        "rocm",
+        "PyTorch for AMD ROCm",
+        ("torch", "torchvision"),
+        "https://download.pytorch.org/whl/rocm10.0",
+        ("linux",),
+        _TORCH_PYTHONS,
+        "The ROCm 10.0 build for AMD GPUs on 64-bit Linux; ROCm itself must be installed. "
+        "For Windows, AMD publishes wheel files per ROCm release instead of a package "
+        "index: create the environment with no PyTorch and follow AMD's instructions.",
+    ),
+    # Source: https://learn.microsoft.com/en-us/windows/ai/directml/pytorch-windows
+    # (page dated 2026-09-08): "pip install torch-directml". The Python
+    # versions are those of the wheels of the current release, 0.2.5.dev240914,
+    # listed at https://pypi.org/project/torch-directml/#files (3.8 to 3.12),
+    # which requires torch 2.4.1 and installs it. Looked up 2026-11-14.
+    Preset(
+        "directml",
+        "PyTorch with DirectML",
+        ("torch-directml",),
+        None,
+        ("win32",),
+        ("3.9", "3.10", "3.11", "3.12"),
+        "For any DirectX 12 GPU on Windows. A public preview: torch-directml installs the "
+        "torch version it was built for (2.4.1) and has no build for Python 3.13 or newer.",
+    ),
+)
+
+NAMES = tuple(dict.fromkeys(preset.name for preset in PRESETS))
+
+
+def _rows(name: str) -> list[Preset]:
+    return [preset for preset in PRESETS if preset.name == name]
+
+
+def _only(platforms: tuple[str, ...]) -> str:
+    """`Linux only`, or `Windows and macOS only`."""
+    names = [PLATFORM_NAMES.get(platform, platform) for platform in platforms]
+    return " and ".join(names) + " only"
+
+
+def find(name: str, platform: str, python: str | None = None) -> tuple[Preset | None, str | None]:
+    """The row of a preset for this platform, or the reason there is none.
+
+    With `python`, a row that is not published for that Python version is
+    unavailable too.
+    """
+    rows = _rows(name)
+    if not rows:
+        return None, "unknown PyTorch preset; choose one of " + ", ".join(NAMES)
+    for row in rows:
+        if platform in row.platforms:
+            if python is not None and row.pythons and python not in row.pythons:
+                return None, f"needs Python {row.pythons[0]} to {row.pythons[-1]}"
+            return row, None
+    return None, _only(tuple(p for row in rows for p in row.platforms))
+
+
+def presets_for(platform: str, python: str | None = None) -> list[dict[str, Any]]:
+    """Every preset, with whether it can be used here and why not.
+
+    A preset that does not apply is still listed, so that the page can show it
+    disabled with the reason.
+    """
+    out = []
+    for name in NAMES:
+        row, reason = find(name, platform, python)
+        shown = row or _rows(name)[0]
+        out.append(
+            {
+                "name": name,
+                "label": shown.label,
+                "available": row is not None,
+                "reason": reason,
+                "note": shown.note,
+                "packages": list(shown.packages),
+            }
+        )
+    return out
+
+
+def _vendor(gpu: str | None) -> str | None:
+    """`nvidia` or `amd` from a GPU's name, or from its PCI vendor number on Linux."""
+    text = (gpu or "").lower()
+    if "nvidia" in text or "geforce" in text or text.startswith("0x10de"):
+        return "nvidia"
+    if "amd" in text or "radeon" in text or text.startswith("0x1002"):
+        return "amd"
+    return None
+
+
+def hardware_warning(name: str, gpu: str | None) -> str | None:
+    """What to say when a build is chosen for a GPU this machine does not seem to have.
+
+    `gpu` is the GPU's name, the empty string if the machine has none, and
+    None if that is not known, in which case nothing is said. Installing the
+    build is allowed either way: the machine may get the GPU later, and the
+    detection is a best effort.
+    """
+    if gpu is None:
+        return None
+    vendor = _vendor(gpu)
+    if name == "cuda" and vendor != "nvidia":
+        return "This machine has no NVIDIA GPU; the CUDA build will install but not use one."
+    if name == "rocm" and vendor != "amd":
+        return "This machine has no AMD GPU; the ROCm build will install but not use one."
+    return None

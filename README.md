@@ -61,7 +61,7 @@ tt serve                                              # dashboard at http://127.
 
 The dashboard has a Settings page for its appearance: the theme, the colours of plots, and which tabs and pages are shown. It can change nothing else.
 
-Other commands: `tt config` (settings, [below](#configuration)), `tt gc` (free disk space, [below](#free-disk-space)), `tt doctor`, `tt validate`, `tt tag`, `tt rm`, `tt export`, `tt import`, `tt report`, `tt log-entry`, `tt reindex`, `tt home`. Each has `--help`.
+Other commands: `tt config` (settings, [below](#configuration)), `tt env` and `tt project` (environments and new projects, [below](#create-an-environment)), `tt gc` (free disk space, [below](#free-disk-space)), `tt doctor`, `tt validate`, `tt tag`, `tt rm`, `tt export`, `tt import`, `tt report`, `tt log-entry`, `tt reindex`, `tt home`. Each has `--help`.
 
 `tt report <run...>` writes a self-contained HTML page and a Markdown companion, `tt-report_<timestamp>.html` and `.md`, into the current directory or the place given with `-o`.
 
@@ -212,6 +212,24 @@ It trains a small model on each configured backend, compares the numbers with th
 
 It also times mixed precision against full precision, because working is not the same as helping. On the RX 5700 XT under ROCm, mixed precision computes correctly and runs at 0.23x the speed of full precision on a convolutional model, since the card has no half-precision matrix hardware. The Trainer warns if you enable it on a backend where it was measured as slower.
 
+## Create an environment
+
+`tt env` creates the environment for a backend with uv, pixi, venv, conda or mamba, whichever is installed, and `tt project new` starts a project directory.
+
+```powershell
+tt env tools                                                    # which tools are installed, which PyTorch builds apply
+tt env create cuda-env --tool uv --torch cuda --dry-run         # print the commands, run nothing
+tt env create cuda-env --tool uv --torch cuda --register-as cuda
+tt env check cuda-env                                           # Python, torch and the backend torch sees
+tt env list
+tt env remove cuda-env --delete                                 # forget it and delete what was created
+tt project new D:/ml/vae --tool uv --torch cpu                  # tt.toml, train.py, .gitignore and an environment
+```
+
+`--torch` installs a PyTorch build from a short table: `cpu`, `cuda`, `rocm` (Linux) or `directml` (Windows). Each row is the install line of the project that publishes the build. `--register-as` writes the `[backends.environments]` entry, by the same rules as `tt config set`. The tracker itself is not installed into the environment.
+
+`tt env remove --delete` deletes a directory only if the tracker created it: the directory must be the one it recorded, must not be a link, and must still hold the marker file the tracker put there. [docs/environments.md](docs/environments.md) has every command, how each tool is driven, where the install lines come from, and the safety rules.
+
 ## Security and privacy
 
 The tracker itself makes no network calls. Runs are written to the store, which is `~/.training-tracker` unless the `store` setting or `TT_HOME` names another directory (`tt home` prints it), and nothing leaves it unless you export, report or copy it. A store still describes the machine it was made on. This section says what is recorded and what leaves when you share a run.
@@ -288,6 +306,7 @@ Working, with tests:
 - ROCm, DirectML, CUDA and CPU backends, with capability probing and the smoke test.
 - Windows telemetry for CPU, RAM, GPU utilisation and per-process VRAM.
 - Layered settings with `tt config`: a global file, a committed project file and an uncommitted local one, with machine settings kept out of committed files and project approval.
+- Creating environments with `tt env` and projects with `tt project new`. The commands for every tool are checked by tests on every platform; creating one for real is tested with venv, and with uv and the first step of pixi where they are installed.
 - Switches for what a run records, and `tt gc` for freeing disk space, with a dry run by default.
 - The index database, the HTTP API with a live event stream, and the dashboard (runs, run detail, compare, queue, models, hardware, settings).
 - Portable run bundles, static HTML reports, and experiment-log drafts.
@@ -299,6 +318,7 @@ Known limits:
 
 - **Linux is untested.** The code avoids Windows-only mechanisms, the Linux GPU probe is tested against a fake sysfs tree, and CI is set up to run the tests on Ubuntu, but no training run has been made on Linux.
 - **CUDA is untested.** It shares its implementation with ROCm, which is tested.
+- **`tt env create` has installed no PyTorch build in a test.** Tests never download packages. The install commands are the ones the PyTorch and Microsoft pages give, and were not run. conda and mamba were not installed on the development machine, so their commands follow their documentation only.
 - **No GPU temperature or power on Windows.**
 - **ONNX export is tested on CPU only**, with ONNX Runtime's CPU provider. It needs the `onnx` and `onnxruntime` packages in the training environment.
 - **Mixed precision in the Trainer is untested on a GPU.** The code path is exercised on CPU only.
