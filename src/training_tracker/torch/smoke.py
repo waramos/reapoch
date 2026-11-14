@@ -1,0 +1,205 @@
+"""Smoke test for a backend: `python -m training_tracker.torch.smoke`.
+
+Run by `tt doctor --smoke` inside the environment that provides the backend.
+It answers one question before a real run depends on the answer: does this
+torch build compute the same numbers as the CPU on this machine? That matters
+most for nightly builds, which can change between installs.
+
+Prints one JSON object on the last line of stdout. Exit code 0 means every
+check passed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+
+import torch
+
+from .. import backends as _backends
+from . import select_device
+from .capabilities import probe, probe_compile
+
+
+def _cosine(a: torch.Tensor, b: torch.Tensor) -> float:
+    a = a.detach().float().cpu().flatten()
+    b = b.detach().float().cpu().flatten()
+    return float(torch.nn.functional.cosine_similarity(a, b, dim=0))
+
+
+def _train(device: torch.device, steps: int = 40) -> list[float]:
+    """Train a small MLP on fixed synthetic data and return the loss curve."""
+    generator = torch.Generator().manual_seed(0)
+    x = torch.randn(512, 32, generator=generator)
+    y = (x[:, :4].sum(dim=1, keepdim=True) > 0).float()
+    torch.manual_seed(0)
+    model = torch.nn.Sequential(
+        torch.nn.Linear(32, 64), torch.nn.ReLU(), torch.nn.Linear(64, 1)
+    ).to(device)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+    x, y = x.to(device), y.to(device)
+    losses = []
+    for _ in range(steps):
+        loss = torch.nn.functional.binary_cross_entropy_with_logits(model(x), y)
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+        losses.append(float(loss.item()))
+    return losses
+
+
+def amp_benchmark(info, steps: int = 20, warmup: int = 5) -> dict:  # noqa: ANN001
+    """Is mixed precision faster than full precision on this backend?
+
+    A capability probe only shows that autocast computes the right numbers.
+    Whether it helps is a separate question: a GPU without half-precision
+    matrix hardware can run it correctly and slower. This times the same small
+    convolutional model both ways and reports the ratio.
+    """
+    device = info.device
+    device_type = info._backend.autocast_device_type(device)
+    if device_type is None:
+        return {"supported": False, "reason": "backend has no autocast"}
+    if device_type == "cpu":
+        # bfloat16 convolutions on a CPU take seconds per step; nobody trains
+        # that way, and timing it would dominate the smoke test.
+        return {"supported": False, "reason": "not measured on cpu"}
+    dtype = torch.bfloat16 if device_type == "cpu" else torch.float16
+
+    def build():  # noqa: ANN202
+        torch.manual_seed(0)
+        return torch.nn.Sequential(
+            torch.nn.Conv2d(3, 32, 3, padding=1), torch.nn.ReLU(),
+            torch.nn.Conv2d(32, 64, 3, padding=1), torch.nn.ReLU(),
+            torch.nn.AdaptiveAvgPool2d(8), torch.nn.Flatten(),
+            torch.nn.Linear(64 * 64, 1024), torch.nn.ReLU(), torch.nn.Linear(1024, 10),
+        ).to(device)  # fmt: skip
+
+    generator = torch.Generator().manual_seed(0)
+    x = torch.randn(64, 3, 64, 64, generator=generator).to(device)
+    y = torch.randint(0, 10, (64,), generator=generator).to(device)
+
+    def run(enabled: bool) -> float:
+        model = build()
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+        scaler = torch.amp.GradScaler("cuda") if enabled and device_type == "cuda" else None
+        for index in range(warmup + steps):
+            if index == warmup:
+                info.synchronize()
+                started = time.perf_counter()
+            with torch.autocast(device_type, dtype=dtype, enabled=enabled):
+                loss = torch.nn.functional.cross_entropy(model(x), y)
+            optimizer.zero_grad()
+            if scaler is not None:
+                scaler.scale(loss).backward()
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                loss.backward()
+                optimizer.step()
+        info.synchronize()
+        return (time.perf_counter() - started) / steps
+
+    try:
+        full = run(False)
+        mixed = run(True)
+    except Exception as exc:  # noqa: BLE001
+        return {"supported": False, "reason": f"{type(exc).__name__}: {str(exc)[:200]}"}
+    return {
+        "supported": True,
+        "fp32_ms": round(full * 1000, 3),
+        "amp_ms": round(mixed * 1000, 3),
+        "speedup": round(full / mixed, 3) if mixed > 0 else None,
+    }
+
+
+def run_smoke(backend: str | None, compile_probe: bool = False) -> dict:
+    result: dict = {"requested": backend or "auto", "torch": torch.__version__, "checks": {}}
+    result["available"] = _backends.available_backends()
+    try:
+        info = select_device(None, backend=backend, strict=bool(backend), probe=False)
+    except Exception as exc:  # noqa: BLE001
+        result["error"] = f"{type(exc).__name__}: {exc}"
+        result["ok"] = False
+        return result
+    device = info.device
+    result.update(
+        backend=info.name,
+        device_name=info.device_name,
+        driver=info.driver,
+        vram_total_mb=info.vram_total_mb,
+        details=info.details,
+    )
+    checks = result["checks"]
+
+    def check(name: str, fn) -> None:  # noqa: ANN001
+        started = time.perf_counter()
+        try:
+            passed, detail = fn()
+        except Exception as exc:  # noqa: BLE001
+            passed, detail = False, f"{type(exc).__name__}: {str(exc)[:300]}"
+        checks[name] = {
+            "ok": bool(passed),
+            "detail": detail,
+            "seconds": round(time.perf_counter() - started, 3),
+        }
+
+    generator = torch.Generator().manual_seed(1)
+    a = torch.randn(256, 256, generator=generator)
+    image = torch.randn(4, 3, 32, 32, generator=generator)
+    conv = torch.nn.Conv2d(3, 8, 3, padding=1)
+
+    def matmul():
+        with torch.no_grad():
+            out = a.to(device) @ a.to(device)
+        cosine = _cosine(out, a @ a)
+        return cosine > 0.9999, f"cosine {cosine:.6f}"
+
+    def conv2d():
+        with torch.no_grad():
+            reference = conv(image)
+            out = conv.to(device)(image.to(device))
+        conv.to("cpu")
+        cosine = _cosine(out, reference)
+        return cosine > 0.9999, f"cosine {cosine:.6f}"
+
+    def training():
+        reference = _train(torch.device("cpu"))
+        losses = _train(device)
+        decreased = losses[-1] < losses[0] * 0.8
+        gap = abs(losses[-1] - reference[-1])
+        detail = f"loss {losses[0]:.4f} -> {losses[-1]:.4f}, cpu final {reference[-1]:.4f}"
+        return decreased and gap < 0.05, detail
+
+    def synchronize():
+        info.synchronize()
+        return True, "real primitive" if info._backend.has_sync else "device-to-host copy"
+
+    check("matmul_parity", matmul)
+    check("conv2d_parity", conv2d)
+    check("training_parity", training)
+    check("synchronize", synchronize)
+
+    result["capabilities"] = probe(info._backend, device)
+    if compile_probe:
+        result["capabilities"]["compile"] = probe_compile(device)
+    result["amp"] = amp_benchmark(info)
+    result["memory_stats"] = info.memory_stats()
+    result["ok"] = all(c["ok"] for c in checks.values())
+    return result
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Smoke-test a compute backend")
+    parser.add_argument("--backend", default=None, help="rocm, cuda, directml or cpu")
+    parser.add_argument("--probe-compile", action="store_true")
+    args = parser.parse_args(argv)
+    result = run_smoke(args.backend, args.probe_compile)
+    print(json.dumps(result, default=str))
+    return 0 if result.get("ok") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,87 @@
+[workspace]
+authors = ["waramos"]
+channels = ["conda-forge"]
+name = "training-tracker"
+platforms = ["win-64", "linux-64"]
+version = "0.1.0"
+description = "Local-first training tracker for consumer AMD hardware"
+
+# The package itself, editable, in every environment. It has no runtime
+# dependencies, which is what lets it install next to any torch build.
+[pypi-dependencies]
+training-tracker = { path = ".", editable = true }
+
+# ---------------------------------------------------------------------------
+# Python versions. The SDK supports 3.11+, because training environments are
+# pinned to whatever their torch build needs (DirectML: 3.11, ROCm: 3.12).
+# ---------------------------------------------------------------------------
+[feature.py311.dependencies]
+python = "3.11.*"
+
+[feature.py312.dependencies]
+python = "3.12.*"
+
+[feature.py313.dependencies]
+python = "3.13.*"
+
+[feature.py314.dependencies]
+python = "3.14.*"
+
+[feature.dev.dependencies]
+pytest = "*"
+ruff = "*"
+
+[feature.dev.pypi-dependencies]
+detect-secrets = "*"
+
+# ---------------------------------------------------------------------------
+# server: the dashboard backend. Never needed by a training script.
+# ---------------------------------------------------------------------------
+[feature.server.dependencies]
+fastapi = "*"
+uvicorn = "*"
+httpx = "*"
+
+# ---------------------------------------------------------------------------
+# web: toolchain for building the dashboard frontend. Built assets are
+# committed into the package, so users never need this.
+# ---------------------------------------------------------------------------
+[feature.web.dependencies]
+nodejs = "22.*"
+
+# ---------------------------------------------------------------------------
+# torch: a CPU build of PyTorch for testing the torch helpers, the Trainer and
+# ONNX export. Real training uses whatever environment provides the backend.
+# ---------------------------------------------------------------------------
+[feature.torch.dependencies]
+pytorch-cpu = "*"
+onnx = "*"
+onnxruntime = "*"
+
+[feature.torch.tasks]
+test-torch = { cmd = "pytest tests/test_torch.py tests/test_analysis_landscape.py tests/test_analysis_attribution.py tests/test_analysis_representation.py tests/test_analysis_runner.py tests/test_privacy_sharing.py tests/test_shareable.py", description = "Tests that need PyTorch (run with -e torch)" }
+
+[environments]
+default = ["py314", "dev", "server"]
+torch = ["py312", "dev", "torch"]
+py311 = ["py311", "dev"]
+py312 = ["py312", "dev"]
+py313 = ["py313", "dev"]
+web = ["py314", "web"]
+
+[tasks]
+test = "pytest"
+lint = "ruff check ."
+fmt = "ruff format ."
+secrets = { cmd = "python scripts/scan_secrets.py", description = "Scan every file git would commit for secrets" }
+secrets-history = { cmd = "python scripts/scan_secrets.py --history", description = "Scan every commit on local branches and tags for secrets" }
+check = { depends-on = ["lint", "test", "secrets"] }
+hooks = { cmd = "git config core.hooksPath .githooks", description = "Enable version-controlled git hooks (run once per clone)" }
+serve = { cmd = "tt serve", description = "Start the local dashboard on 127.0.0.1" }
+# The SDK must import and pass its tests on every supported Python.
+test-sdk = { cmd = "pytest tests/test_sdk_stdlib_only.py tests/test_store.py tests/test_sdk.py", description = "SDK tests (run with -e py311 / py312 / py313)" }
+
+[feature.web.tasks]
+web-install = { cmd = "npm ci", cwd = "web" }
+web-build = { cmd = "npm run build", cwd = "web", description = "Build the dashboard into src/training_tracker/server/static" }
+web-dev = { cmd = "npm run dev", cwd = "web" }

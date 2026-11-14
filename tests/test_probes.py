@@ -1,0 +1,138 @@
+"""Tests for the telemetry probes."""
+
+from __future__ import annotations
+
+import importlib
+import os
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from training_tracker.probes.cpu import CpuProbe
+from training_tracker.probes.gpu_linux import LinuxAmdGpuProbe
+from training_tracker.probes.gpu_windows import WindowsGpuProbe, parse_instance
+
+MB = 1024**2
+
+
+@pytest.mark.parametrize(
+    "module",
+    [
+        "training_tracker.probes.cpu",
+        "training_tracker.probes.gpu_windows",
+        "training_tracker.probes.gpu_linux",
+    ],
+)
+def test_modules_import(module: str) -> None:
+    importlib.import_module(module)
+
+
+def test_cpu_probe() -> None:
+    probe = CpuProbe()
+    assert probe.available()
+    probe.sample(os.getpid())
+    time.sleep(0.2)
+    s = probe.sample(os.getpid())
+    assert 0.0 <= s["cpu/util"] <= 100.0
+    assert s["ram/total_mb"] > 0
+    assert s["ram/used_mb"] > 0
+    assert s["proc/rss_mb"] > 0
+    assert all(isinstance(v, float) for v in s.values())
+    probe.close()
+
+
+def test_cpu_probe_without_pid_has_no_rss() -> None:
+    assert "proc/rss_mb" not in CpuProbe().sample()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows only")
+def test_windows_gpu_probe_live() -> None:
+    probe = WindowsGpuProbe()
+    try:
+        if probe.available():
+            time.sleep(0.2)
+            s = probe.sample(os.getpid())
+            assert isinstance(s, dict)
+            assert all(isinstance(v, float) for v in s.values())
+            assert s["gpu/vram_used_mb"] >= 0
+    finally:
+        probe.close()
+
+
+def test_parse_instance_names() -> None:
+    eng = parse_instance("pid_1234_luid_0x00000000_0x0000C5A1_phys_0_eng_2_engtype_3D")
+    assert eng == {
+        "pid": "1234",
+        "luid": "0x00000000_0x0000c5a1",
+        "phys": "0",
+        "eng": "2",
+        "engtype": "3D",
+    }
+    eng2 = parse_instance("pid_42_luid_0x00000000_0x0000C5A1_phys_0_eng_0_engtype_VideoDecode")
+    assert eng2 is not None and eng2["engtype"] == "VideoDecode"
+
+    proc = parse_instance("pid_99_luid_0x00000000_0x0000C5A1_phys_0")
+    assert proc is not None
+    assert proc["pid"] == "99" and proc["engtype"] is None
+
+    adapter = parse_instance("luid_0x00000000_0x0000C5A1_phys_0")
+    assert adapter is not None
+    assert adapter["pid"] is None and adapter["luid"] == "0x00000000_0x0000c5a1"
+
+    assert parse_instance("_Total") is None
+
+
+def _write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="ascii")
+
+
+def test_linux_amd_probe_fake_tree(tmp_path: Path) -> None:
+    amd = tmp_path / "card1" / "device"
+    _write(amd / "vendor", "0x1002\n")
+    _write(amd / "gpu_busy_percent", "37\n")
+    _write(amd / "mem_info_vram_used", f"{512 * MB}\n")
+    _write(amd / "mem_info_vram_total", f"{8192 * MB}\n")
+    _write(amd / "hwmon" / "hwmon3" / "temp1_input", "65000\n")
+    _write(amd / "hwmon" / "hwmon3" / "power1_average", "120000000\n")
+
+    other = tmp_path / "card0" / "device"
+    _write(other / "vendor", "0x10de\n")
+    _write(other / "gpu_busy_percent", "99\n")
+    _write(other / "mem_info_vram_total", f"{16384 * MB}\n")
+
+    probe = LinuxAmdGpuProbe(tmp_path)
+    assert probe.available()
+    s = probe.sample(pid=os.getpid())
+    assert s == {
+        "gpu/util": 37.0,
+        "gpu/vram_used_mb": 512.0,
+        "gpu/vram_total_mb": 8192.0,
+        "gpu/temp_c": 65.0,
+        "gpu/power_w": 120.0,
+    }
+
+
+def test_linux_amd_power_fallback(tmp_path: Path) -> None:
+    dev = tmp_path / "card0" / "device"
+    _write(dev / "vendor", "0x1002\n")
+    _write(dev / "mem_info_vram_total", f"{MB}\n")
+    _write(dev / "hwmon" / "hwmon0" / "power1_input", "30500000\n")
+    s = LinuxAmdGpuProbe(tmp_path).sample()
+    assert s["gpu/power_w"] == 30.5
+
+
+def test_linux_amd_picks_largest_card(tmp_path: Path) -> None:
+    for card, total in (("card0", 2048), ("card1", 16384)):
+        dev = tmp_path / card / "device"
+        _write(dev / "vendor", "0x1002\n")
+        _write(dev / "mem_info_vram_total", f"{total * MB}\n")
+    assert LinuxAmdGpuProbe(tmp_path).sample()["gpu/vram_total_mb"] == 16384.0
+
+
+def test_nonexistent_sysfs_root(tmp_path: Path) -> None:
+    probe = LinuxAmdGpuProbe(tmp_path / "does-not-exist")
+    assert probe.available() is False
+    assert probe.sample() == {}

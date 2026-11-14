@@ -1,0 +1,389 @@
+"""The launcher: supervision, final states, stop, resume, environments, backends."""
+
+from __future__ import annotations
+
+import os
+import sys
+import textwrap
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from training_tracker import backends
+from training_tracker.backends.base import Backend
+from training_tracker.launcher import envspec
+from training_tracker.launcher.cli import main as cli_main
+from training_tracker.launcher.supervisor import LaunchRequest, launch
+from training_tracker.store import RunReader, list_runs, validate_run_dir
+
+
+def _script(tmp_path: Path, body: str) -> list[str]:
+    path = tmp_path / "train.py"
+    path.write_text(textwrap.dedent(body), encoding="utf-8")
+    return [sys.executable, str(path)]
+
+
+def _launch(command, **kwargs) -> tuple[RunReader, object]:
+    kwargs.setdefault("echo", False)
+    kwargs.setdefault("telemetry_interval", 0.3)
+    result = launch(LaunchRequest(command=command, **kwargs))
+    return RunReader(result.run_dir), result
+
+
+INSTRUMENTED = """
+    import sys, time
+    import training_tracker as tt
+    run = tt.init(project="from-script", config={"lr": 0.1})
+    print("hello from the script")
+    print("warning text", file=sys.stderr)
+    for step in range(5):
+        run.log({"loss": 1.0 / (step + 1)})
+        time.sleep(0.1)
+    run.finish()
+"""
+
+
+def test_instrumented_script_is_recorded_end_to_end(store, tmp_path):
+    reader, result = _launch(
+        _script(tmp_path, INSTRUMENTED) + ["lr=0.5"],
+        project="from-flag",
+        question="does it launch?",
+        tags=["t"],
+    )
+    assert result.state == "finished" and result.exit_code == 0
+    assert validate_run_dir(reader.paths.root) == []
+    meta = reader.meta()
+    assert meta["project"] == "from-flag", "an explicit --project wins over the script's"
+    assert meta["question"] == "does it launch?" and meta["launcher"] is True
+    assert reader.config()["lr"] == 0.5, "overrides after the script reach the SDK"
+    assert len(reader.series()["loss"]) == 5
+    assert "hello from the script" in reader.log_tail("stdout")
+    assert "warning text" in reader.log_tail("stderr")
+    assert reader.system(), "the supervisor samples telemetry from outside the process"
+    status = reader.status()
+    assert status["supervised"] is True and status["exit_code"] == 0
+    assert status["pid"] != status["supervisor_pid"]
+
+
+def test_script_that_never_calls_init_still_gets_a_complete_record(store, tmp_path):
+    reader, result = _launch(_script(tmp_path, 'print("plain script")'), project="plain")
+    assert result.state == "finished"
+    assert validate_run_dir(reader.paths.root, require_instrumented=False) == []
+    meta = reader.meta()
+    assert meta["instrumented"] is False and meta["project"] == "plain"
+    assert reader.provenance()["environment"]["inspected"] is False
+    assert "plain script" in reader.log_tail("stdout")
+
+
+def test_crash_is_recorded_as_failed_with_the_error(store, tmp_path):
+    reader, result = _launch(
+        _script(
+            tmp_path,
+            """
+            import training_tracker as tt
+            run = tt.init(project="p")
+            run.log({"loss": 1.0})
+            raise ValueError("boom at step 1")
+            """,
+        )
+    )
+    assert result.state == "failed" and result.exit_code == 1
+    failure = reader.status()["failure"]
+    assert failure["type"] == "ValueError" and "boom at step 1" in failure["message"]
+    assert len(reader.series()["loss"]) == 1, "points logged before the crash are kept"
+
+
+def test_hard_exit_without_finish_is_failed_and_oom_is_flagged(store, tmp_path):
+    reader, result = _launch(
+        _script(
+            tmp_path,
+            """
+            import os, sys
+            import training_tracker as tt
+            run = tt.init(project="p")
+            sys.stderr.write("RuntimeError: HIP out of memory. Tried to allocate 2.00 GiB\\n")
+            sys.stderr.flush()
+            os._exit(9)   # no atexit handlers run: the SDK never gets to finish
+            """,
+        )
+    )
+    assert result.state == "failed" and result.exit_code == 9
+    assert reader.status()["failure"]["type"] == "ExitCode"
+    assert "oom" in [e["type"] for e in reader.events()]
+
+
+def test_command_that_cannot_start_is_a_failed_run(store, tmp_path):
+    reader, result = _launch([str(tmp_path / "does-not-exist.exe")])
+    assert result.state == "failed" and result.exit_code is None
+    assert reader.status()["failure"]["type"] == "LaunchError"
+
+
+LOOP_UNTIL_STOPPED = """
+    import time
+    import training_tracker as tt
+    run = tt.init(project="p")
+    step = 0
+    while not run.should_stop():
+        run.log({"loss": 1.0}, step=step)
+        step += 1
+        time.sleep(0.05)
+    print("stopping cleanly")
+    run.finish()
+"""
+
+
+def _stop_when_running(delay: float = 1.5) -> threading.Thread:
+    """Request a stop for the only run in the store once it has started."""
+
+    def stopper() -> None:
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            runs = list_runs()
+            if runs and runs[-1].status().get("state") == "running":
+                time.sleep(delay)
+                runs[-1].paths.stop_file.touch()
+                return
+            time.sleep(0.1)
+
+    thread = threading.Thread(target=stopper, daemon=True)
+    thread.start()
+    return thread
+
+
+def test_stop_file_stops_the_run_gracefully(store, tmp_path):
+    stopper = _stop_when_running()
+    reader, result = _launch(_script(tmp_path, LOOP_UNTIL_STOPPED))
+    stopper.join(timeout=5)
+    assert result.state == "stopped" and result.exit_code == 0
+    assert "stopping cleanly" in reader.log_tail("stdout")
+    assert not reader.status().get("forced_stop")
+
+
+def test_run_that_ignores_the_stop_request_is_killed_after_the_grace_period(store, tmp_path):
+    stopper = _stop_when_running(delay=0.5)
+    started = time.time()
+    reader, result = _launch(
+        _script(
+            tmp_path,
+            """
+            import time
+            import training_tracker as tt
+            run = tt.init(project="p")
+            while True:          # never checks should_stop()
+                time.sleep(0.1)
+            """,
+        ),
+        stop_grace=1.5,
+    )
+    stopper.join(timeout=5)
+    assert result.state == "stopped"
+    assert reader.status()["forced_stop"] is True
+    assert "stop_forced" in [e["type"] for e in reader.events()]
+    assert time.time() - started < 40
+
+
+RESUMABLE = """
+    import pickle, sys
+    import training_tracker as tt
+    run = tt.init(project="p", config={"steps": 6, "crash_at": -1})
+    start = 0
+    if run.resumed and run.checkpoints.latest() is not None:
+        with open(run.checkpoints.latest(), "rb") as handle:
+            start = pickle.load(handle)["step"]
+        print(f"resumed at {start}")
+    for step in range(start, run.config.steps):
+        run.log({"loss": float(step)}, step=step)
+        if step == 2:
+            run.checkpoints.save({"step": 3}, step=3)
+        if step == run.config.crash_at and not run.resumed:
+            sys.exit(7)
+    run.finish()
+"""
+
+
+def test_killed_run_resumes_to_one_continuous_series(store, tmp_path):
+    command = _script(tmp_path, RESUMABLE) + ["crash_at=4"]
+    reader, result = _launch(command)
+    assert result.state == "failed" and result.exit_code == 7
+    assert [p[0] for p in reader.series()["loss"]] == [0, 1, 2, 3, 4]
+
+    time.sleep(0.05)
+    resumed_reader, resumed = _launch(command, resume_dir=reader.paths.root)
+    assert resumed.run_id == result.run_id, "resume reuses the run, it does not create another"
+    assert resumed.state == "finished"
+    assert "resumed at 3" in resumed_reader.log_tail("stdout")
+    assert [p[0] for p in resumed_reader.series()["loss"]] == [0, 1, 2, 3, 4, 5]
+    assert len(list_runs()) == 1
+
+
+# --- environments ----------------------------------------------------------
+
+
+def test_env_flag_forms(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    assert envspec.from_flag("rocm-nightly") == envspec.EnvSpec("pixi", name="rocm-nightly")
+    spec = envspec.from_flag("pixi:dml@other/pixi.toml")
+    assert spec.name == "dml" and Path(spec.manifest) == (tmp_path / "other/pixi.toml").resolve()
+    assert envspec.from_flag("venv:.venv").kind == "venv"
+    assert envspec.from_flag("python:py/python.exe").kind == "python"
+
+
+def test_backend_environment_mapping_is_read_from_the_machine_config(store):
+    store.mkdir(parents=True, exist_ok=True)
+    (store / "config.toml").write_text(
+        "[backends.environments]\n"
+        'rocm = { venv = "D:/venvs/rocm" }\n'
+        'directml = { pixi = "dml", manifest = "ws/pixi.toml" }\n'
+        'cpu = "sci"\n',
+        encoding="utf-8",
+    )
+    configured = envspec.configured_backends()
+    assert configured["rocm"].kind == "venv"
+    assert configured["directml"].name == "dml"
+    assert Path(configured["directml"].manifest) == (store / "ws/pixi.toml").resolve()
+    assert configured["cpu"] == envspec.EnvSpec("pixi", name="sci")
+    assert envspec.for_backend("cuda") is None
+
+
+def test_venv_build_swaps_the_interpreter_and_cleans_the_environment(tmp_path):
+    interpreter = envspec.venv_python(str(tmp_path / "venv"))
+    interpreter.parent.mkdir(parents=True)
+    interpreter.write_bytes(b"")
+    inside = os.path.join(sys.prefix, "Library", "bin")
+    env = {
+        "PATH": os.pathsep.join([inside, r"C:\Windows\System32"]),
+        "PIXI_ENVIRONMENT_NAME": "default",
+        "CONDA_PREFIX": sys.prefix,
+        "SSL_CERT_DIR": os.path.join(sys.prefix, "ssl"),
+        "KEEP_ME": "1",
+    }
+    spec = envspec.EnvSpec("venv", path=str(tmp_path / "venv"))
+    argv, built = envspec.build(spec, ["python", "train.py", "lr=1"], env)
+    assert argv == [str(interpreter), "train.py", "lr=1"]
+    assert built["VIRTUAL_ENV"] == str(tmp_path / "venv")
+    assert built["KEEP_ME"] == "1"
+    for leaked in ("PIXI_ENVIRONMENT_NAME", "CONDA_PREFIX", "SSL_CERT_DIR"):
+        assert leaked not in built, f"{leaked} describes the launcher's environment"
+    entries = built["PATH"].split(os.pathsep)
+    assert entries[0] == str(interpreter.parent)
+    assert inside not in entries, "the launcher's own environment must not shadow the target"
+
+
+def test_pixi_build_prefixes_the_command():
+    spec = envspec.EnvSpec("pixi", name="dml", manifest="X:/ws/pixi.toml")
+    argv, _ = envspec.build(spec, ["python", "train.py"], {"PATH": ""})
+    assert argv == ["pixi", "run", "-e", "dml", "--manifest-path", "X:/ws/pixi.toml",
+                    "python", "train.py"]  # fmt: skip
+
+
+def test_missing_venv_interpreter_is_an_error(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        envspec.build(envspec.EnvSpec("venv", path=str(tmp_path / "nope")), ["python"], {})
+
+
+# --- backend selection -----------------------------------------------------
+
+
+class _Fake(Backend):
+    def __init__(self, name: str, available: bool) -> None:
+        self.name = name
+        self._available = available
+
+    def available(self) -> bool:
+        return self._available
+
+
+@pytest.fixture
+def fake_backends(monkeypatch):
+    registry = {
+        "rocm": _Fake("rocm", False),
+        "cuda": _Fake("cuda", False),
+        "directml": _Fake("directml", True),
+        "cpu": _Fake("cpu", True),
+    }
+    monkeypatch.setattr(backends, "_REGISTRY", registry)
+    return registry
+
+
+def test_default_order_picks_the_first_available_backend(fake_backends):
+    backend, selected_by, fallback_from = backends.resolve()
+    assert (backend.name, selected_by, fallback_from) == ("directml", "default", None)
+    assert backends.available_backends() == ["directml", "cpu"]
+
+
+def test_machine_preference_overrides_the_default_order(fake_backends):
+    backend, selected_by, _ = backends.resolve(preference=["cpu", "directml"])
+    assert (backend.name, selected_by) == ("cpu", "machine_preference")
+
+
+def test_explicit_request_wins(fake_backends):
+    backend, selected_by, fallback_from = backends.resolve("cpu", preference=["directml"])
+    assert (backend.name, selected_by, fallback_from) == ("cpu", "explicit", None)
+
+
+def test_unavailable_request_falls_back_and_says_so(fake_backends):
+    backend, selected_by, fallback_from = backends.resolve("rocm")
+    assert (backend.name, selected_by, fallback_from) == ("directml", "fallback", "rocm")
+
+
+def test_unavailable_request_raises_in_strict_mode(fake_backends):
+    with pytest.raises(backends.BackendUnavailable):
+        backends.resolve("rocm", strict=True)
+
+
+def test_unknown_backend_name_is_an_error(fake_backends):
+    with pytest.raises(KeyError, match="unknown backend"):
+        backends.resolve("quantum")
+
+
+def test_real_registry_has_the_four_builtin_backends_and_cpu_is_available():
+    assert set(backends.names()) >= {"rocm", "cuda", "directml", "cpu"}
+    assert backends.get("cpu").available()
+
+
+# --- command line ----------------------------------------------------------
+
+
+def test_cli_run_ls_show_compare_tag_rm(store, tmp_path, capsys):
+    command = _script(tmp_path, INSTRUMENTED)
+    assert cli_main(["run", "--quiet", "--name", "first", "--", *command, "lr=0.1"]) == 0
+    assert cli_main(["run", "--quiet", "--name", "second", "--", *command, "lr=0.9"]) == 0
+    capsys.readouterr()
+
+    assert cli_main(["ls"]) == 0
+    listing = capsys.readouterr().out
+    assert "first" in listing and "second" in listing and "finished" in listing
+
+    assert cli_main(["show", "first"]) == 0
+    shown = capsys.readouterr().out
+    assert "lr = 0.1" in shown and "loss" in shown
+
+    assert cli_main(["compare", "first", "second"]) == 0
+    compared = capsys.readouterr().out
+    assert "what differs: config" in compared and "0.9" in compared
+
+    assert cli_main(["validate", "first"]) == 0
+    assert cli_main(["tag", "first", "--add", "keeper", "--note", "good one"]) == 0
+    assert find_tags("first") == ["keeper"]
+
+    assert cli_main(["rm", "second"]) == 0
+    assert [r.meta()["name"] for r in list_runs()] == ["first"]
+    assert len(list((store / "trash").iterdir())) == 1
+
+
+def find_tags(ref: str) -> list[str]:
+    from training_tracker.store import find_run
+
+    return find_run(ref).annotations()["tags"]
+
+
+def test_cli_failing_run_returns_the_exit_code(store, tmp_path):
+    command = _script(tmp_path, "import sys; sys.exit(3)")
+    assert cli_main(["run", "--quiet", "--", *command]) == 3
+
+
+def test_cli_unknown_run_is_a_clean_error(store):
+    with pytest.raises(SystemExit, match="no runs|no run matches"):
+        cli_main(["show", "nope"])

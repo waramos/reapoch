@@ -1,0 +1,434 @@
+"""Runs a training command and watches it. See ARCHITECTURE.md §11.
+
+The supervisor sits outside the training process. It prepares the run
+directory, captures output, samples system telemetry, and writes the final
+state, so a run is recorded correctly even when the script crashes or never
+calls `tt.init()`.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .._util import atomic_write_json, new_run_id, now, read_json
+from ..paths import runs_dir, tt_home
+from ..probes import Sampler
+from ..probes import provenance as prov
+from ..sdk.config import REDACTED, redact_argv, redacted_values
+from ..store.layout import SCHEMA_VERSION, TERMINAL_STATES, RunPaths
+from ..store.writer import JsonlWriter
+from .envspec import EnvSpec, build
+
+# Seconds a run gets to exit by itself after a stop request before it is killed.
+STOP_GRACE_S = 60.0
+
+# A credential given on the command line is also taken out of the output the
+# run prints, because scripts commonly print their arguments. Values shorter
+# than this are left in: replacing every `1` or `abc` would wreck the log.
+MIN_HIDDEN_CHARS = 8
+
+_OOM = re.compile(
+    r"out of memory|OutOfMemoryError|E_OUTOFMEMORY|std::bad_alloc|bad allocation|"
+    r"DXGI_ERROR_DEVICE_REMOVED|not enough memory",
+    re.IGNORECASE,
+)
+
+
+@dataclass
+class LaunchRequest:
+    command: list[str]
+    env_spec: EnvSpec = field(default_factory=lambda: EnvSpec("current"))
+    project: str | None = None
+    name: str | None = None
+    group: str | None = None
+    tags: list[str] = field(default_factory=list)
+    question: str | None = None
+    prediction: str | None = None
+    baseline: str | None = None
+    backend: str | None = None
+    strict_device: bool = False
+    resume_dir: Path | None = None
+    echo: bool = True
+    telemetry_interval: float = 2.0
+    stop_grace: float = STOP_GRACE_S
+    # Use this run id instead of generating one. Lets a queue record which run
+    # a job became before the job has finished.
+    run_id: str | None = None
+
+    _SAVED = (
+        "command",
+        "project",
+        "name",
+        "group",
+        "tags",
+        "question",
+        "prediction",
+        "baseline",
+        "backend",
+        "strict_device",
+    )
+
+    def to_dict(self) -> dict[str, Any]:
+        """The fields worth saving in a queue entry. JSON-serialisable."""
+        data = {key: getattr(self, key) for key in self._SAVED}
+        data["environment"] = self.env_spec.to_dict()
+        return data
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> LaunchRequest:
+        fields = {key: data[key] for key in cls._SAVED if key in data}
+        spec = EnvSpec(**(data.get("environment") or {"kind": "current"}))
+        return cls(env_spec=spec, **fields)
+
+
+@dataclass
+class LaunchResult:
+    run_id: str
+    run_dir: Path
+    state: str
+    exit_code: int | None
+
+
+def _sdk_path() -> str:
+    """Directory to put on PYTHONPATH so the child can import the SDK.
+
+    The SDK has no dependencies, so the training environment needs no install:
+    the launcher simply makes its own copy importable.
+    """
+    return str(Path(__file__).resolve().parents[2])
+
+
+def _kill_tree(proc: subprocess.Popen) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        if sys.platform == "win32":
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                capture_output=True,
+                timeout=30,
+            )
+        else:
+            os.killpg(proc.pid, signal.SIGTERM)
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+    except (OSError, subprocess.SubprocessError):
+        proc.kill()
+
+
+def _hidden_in_output(command: list[str]) -> list[bytes]:
+    """Credential values of a command line to replace in captured output, longest first."""
+    hidden = set()
+    for value in redacted_values(command):
+        for form in (value, value.strip("\"'")):  # `key="value"` is printed without the quotes
+            if len(form) >= MIN_HIDDEN_CHARS:
+                hidden.add(form.encode("utf-8", errors="surrogateescape"))
+    return sorted(hidden, key=len, reverse=True)
+
+
+def _pump(stream, log_path: Path, echo_to, tail: list[bytes], hidden=()) -> None:  # noqa: ANN001
+    """Copy a child stream to a log file, optionally to the console, keeping a short tail.
+
+    Each line is searched for the `hidden` values first, so a credential the
+    script prints reaches neither the log, the console nor the failure record.
+    """
+    replacement = REDACTED.encode("ascii")
+    with open(log_path, "ab") as log:
+        for chunk in iter(lambda: stream.readline(), b""):
+            for value in hidden:
+                if value in chunk:
+                    chunk = chunk.replace(value, replacement)
+            log.write(chunk)
+            log.flush()
+            tail.append(chunk)
+            if len(tail) > 60:
+                del tail[:20]
+            if echo_to is not None:
+                try:
+                    echo_to.write(chunk)
+                    echo_to.flush()
+                except (OSError, ValueError):
+                    echo_to = None
+    stream.close()
+
+
+def launch(request: LaunchRequest) -> LaunchResult:
+    """Run the command to completion and return the final state."""
+    resuming = request.resume_dir is not None
+    root = Path(request.resume_dir) if resuming else runs_dir() / (request.run_id or new_run_id())
+    paths = RunPaths(root)
+    paths.ensure()
+    events = JsonlWriter(paths.events)
+    system = JsonlWriter(paths.system)
+    # The command as it may be written down. A token or password given as an
+    # argument reaches the child process and nothing else: every record of the
+    # command line below holds `<redacted>` in its place.
+    recorded_command = redact_argv(request.command)
+
+    if resuming:
+        paths.stop_file.unlink(missing_ok=True)
+        events.write({"t": now(), "type": "relaunch", "command": recorded_command})
+    else:
+        atomic_write_json(
+            paths.launch_json,
+            {
+                "created": now(),
+                "project": request.project,
+                "name": request.name,
+                "group": request.group,
+                "tags": request.tags,
+                "question": request.question,
+                "prediction": request.prediction,
+                "baseline": request.baseline,
+                "command": recorded_command,
+                "cwd": str(Path.cwd()),
+                "backend": request.backend,
+                "strict_device": request.strict_device,
+                "environment": request.env_spec.to_dict(),
+            },
+        )
+    previous = read_json(paths.status_json, {}) or {}
+    atomic_write_json(
+        paths.status_json,
+        {
+            **previous,
+            "state": previous.get("state", "created") if resuming else "created",
+            "supervisor_pid": os.getpid(),
+            "host": socket.gethostname(),
+            "started_at": previous.get("started_at") or now(),
+        },
+    )
+
+    env = dict(os.environ)
+    env.update(
+        TT_RUN_DIR=str(paths.root),
+        TT_SUPERVISED="1",
+        TT_HOME=str(tt_home().resolve()),
+        PYTHONUNBUFFERED="1",
+        PYTHONIOENCODING="utf-8",
+    )
+    env.pop("TT_RESUME_FROM", None)
+    if resuming:
+        env["TT_RESUME"] = "1"
+    else:
+        env.pop("TT_RESUME", None)
+    if request.backend:
+        env["TT_BACKEND"] = request.backend
+    if request.strict_device:
+        env["TT_STRICT_DEVICE"] = "1"
+    argv, env = build(request.env_spec, request.command, env)
+    env["PYTHONPATH"] = os.pathsep.join(p for p in (_sdk_path(), env.get("PYTHONPATH", "")) if p)
+    executable = shutil.which(argv[0], path=env.get("PATH") or env.get("Path"))
+    if executable:
+        argv[0] = executable
+
+    popen_kwargs: dict[str, Any] = {}
+    if sys.platform == "win32":
+        # A new process group keeps Ctrl+C in this console from reaching the
+        # child directly, so a stop is always requested through the stop-file.
+        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    try:
+        proc = subprocess.Popen(
+            argv,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
+            **popen_kwargs,
+        )
+    except OSError as exc:
+        # The system's own message can name the program by its full path, which
+        # for a venv or an explicit interpreter is a local directory. Reports
+        # print this record, so it holds the reason and the program's bare name,
+        # redacted like the rest of the command line.
+        program = prov.bare_name(redact_argv(argv[:1])[0]) or "the command"
+        reason = f"could not start {program}: {exc.strerror or type(exc).__name__}"
+        events.write({"t": now(), "type": "launch_failed", "error": reason})
+        atomic_write_json(
+            paths.status_json,
+            {
+                **(read_json(paths.status_json, {}) or {}),
+                "state": "failed",
+                "ended_at": now(),
+                "exit_code": None,
+                "failure": {"type": "LaunchError", "message": reason},
+            },
+        )
+        _finalize_uninstrumented(paths, request)
+        return LaunchResult(paths.run_id, paths.root, "failed", None)
+
+    out_tail: list[bytes] = []
+    err_tail: list[bytes] = []
+    hidden = _hidden_in_output(request.command)
+    echo_out, echo_err = (sys.stdout.buffer, sys.stderr.buffer) if request.echo else (None, None)
+    pumps = [
+        threading.Thread(
+            target=_pump, args=(proc.stdout, paths.stdout, echo_out, out_tail, hidden), daemon=True
+        ),
+        threading.Thread(
+            target=_pump, args=(proc.stderr, paths.stderr, echo_err, err_tail, hidden), daemon=True
+        ),
+    ]
+    for pump in pumps:
+        pump.start()
+
+    tracked: dict[str, int | None] = {"pid": None}
+
+    def training_pid() -> int | None:
+        # Under `pixi run` the direct child is pixi, not Python. The SDK writes
+        # its own PID to status.json, which is the one to measure.
+        if tracked["pid"] is None:
+            pid = (read_json(paths.status_json, {}) or {}).get("pid")
+            if pid and pid != os.getpid():
+                tracked["pid"] = pid
+        return tracked["pid"] or proc.pid
+
+    sampler = Sampler(system.write, pid=training_pid, interval=request.telemetry_interval)
+    sampler.start()
+
+    stop_requested_at: float | None = None
+    forced = False
+    interrupts = 0
+    while True:
+        try:
+            proc.wait(timeout=0.5)
+            break
+        except subprocess.TimeoutExpired:
+            pass
+        except KeyboardInterrupt:
+            interrupts += 1
+            if interrupts == 1:
+                paths.stop_file.touch()
+                print(
+                    "\n[tt] stop requested; waiting for the run to finish its step "
+                    "(Ctrl+C again to kill it)",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            else:
+                forced = True
+                _kill_tree(proc)
+            continue
+        if stop_requested_at is None and paths.stop_file.exists():
+            stop_requested_at = time.monotonic()
+        if stop_requested_at is not None and not forced:
+            if time.monotonic() - stop_requested_at > request.stop_grace:
+                forced = True
+                events.write({"t": now(), "type": "stop_forced", "after_s": request.stop_grace})
+                _kill_tree(proc)
+
+    for pump in pumps:
+        pump.join(timeout=5.0)
+    sampler.stop()
+    exit_code = proc.returncode
+
+    status = read_json(paths.status_json, {}) or {}
+    sdk_state = status.get("state")
+    stop_seen = paths.stop_file.exists()
+    failure = status.get("failure")
+    if forced:
+        state = "stopped"
+    elif exit_code == 0:
+        if sdk_state in TERMINAL_STATES:
+            state = sdk_state
+        else:
+            state = "stopped" if stop_seen else "finished"
+    else:
+        state = "stopped" if (sdk_state == "stopped") else "failed"
+        if state == "failed" and not failure:
+            tail = b"".join(err_tail[-15:]).decode("utf-8", errors="replace").strip()
+            failure = {"type": "ExitCode", "message": f"exit code {exit_code}", "stderr": tail}
+
+    peaks = dict(status.get("peaks") or {})
+    for key, value in sampler.peaks.items():
+        peaks[key] = max(peaks.get(key, 0.0), value)
+
+    if state == "failed":
+        combined = b"".join(err_tail + out_tail).decode("utf-8", errors="replace")
+        match = _OOM.search(combined)
+        if match:
+            events.write(
+                {
+                    "t": now(),
+                    "type": "oom",
+                    "matched": match.group(0),
+                    "peak_vram_mb": peaks.get("proc/vram_mb") or peaks.get("gpu/vram_used_mb"),
+                }
+            )
+
+    status.update(
+        state=state,
+        exit_code=exit_code,
+        ended_at=status.get("ended_at") or now(),
+        failure=failure if state == "failed" else None,
+        forced_stop=forced or None,
+        peaks=peaks,
+    )
+    atomic_write_json(paths.status_json, status)
+    _finalize_uninstrumented(paths, request)
+    return LaunchResult(paths.run_id, paths.root, state, exit_code)
+
+
+def _finalize_uninstrumented(paths: RunPaths, request: LaunchRequest) -> None:
+    """Give a run that never called `tt.init()` a complete record anyway."""
+    if paths.run_json.is_file():
+        return
+    launch_info = read_json(paths.launch_json, {}) or {}
+    # The run is named after its program, and the program is recorded as it
+    # may be written down: never a credential typed in its place.
+    recorded_command = redact_argv(request.command)
+    atomic_write_json(
+        paths.run_json,
+        {
+            "schema_version": SCHEMA_VERSION,
+            "id": paths.run_id,
+            "name": request.name or f"{Path(recorded_command[0]).stem}-{paths.run_id[-4:]}",
+            "project": request.project or Path.cwd().name,
+            "group": request.group,
+            "tags": request.tags,
+            "created": launch_info.get("created") or now(),
+            "question": request.question,
+            "prediction": request.prediction,
+            "baseline": request.baseline,
+            "instrumented": False,
+            "launcher": True,
+        },
+    )
+    if not paths.config_json.is_file():
+        atomic_write_json(paths.config_json, {})
+    if not paths.provenance_json.is_file():
+        provenance, _ = prov.capture()
+        provenance["command"] = {
+            "argv": recorded_command,
+            "entry": None,
+            "cwd_in_repo": None,
+        }
+        # The package list describes the launcher, not the training
+        # environment, which was never inspected.
+        spec = request.env_spec.to_dict()
+        provenance["environment"] = {
+            "kind": request.env_spec.kind,
+            # The name of a venv directory or interpreter, never the path to it.
+            "name": prov.bare_name(request.env_spec.name) or prov.bare_name(request.env_spec.path),
+            "launched_as": prov.launched_as(spec),
+            "inspected": False,
+        }
+        # The paths themselves are local details, like the rest of that block.
+        provenance["local"]["launched_as"] = spec
+        atomic_write_json(paths.provenance_json, provenance)

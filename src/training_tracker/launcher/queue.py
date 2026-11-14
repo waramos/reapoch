@@ -1,0 +1,349 @@
+"""A job queue for one GPU: jobs wait on disk and a worker runs them one at a time.
+
+Each job is one JSON file in `queue_dir()`. The worker is an ordinary foreground
+process (`tt queue run`); there is no daemon. Standard library only.
+"""
+
+from __future__ import annotations
+
+import itertools
+import json
+import os
+import random
+import socket
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from .._util import atomic_write_json, new_run_id, now, pid_alive, private_mkdir, read_json
+from ..paths import queue_dir
+from ..sdk.config import redact, redact_argv
+from .supervisor import LaunchRequest, launch
+
+TERMINAL_STATES = frozenset({"done", "failed", "stopped", "cancelled"})
+
+# A run's final state maps to the job's final state.
+_JOB_STATE = {"finished": "done", "failed": "failed", "stopped": "stopped"}
+
+_last_created = 0.0
+
+
+# --- job files -------------------------------------------------------------
+
+
+def _job_path(job_id: str) -> Path:
+    return queue_dir() / f"{job_id}.json"
+
+
+def without_credentials(job: dict[str, Any]) -> dict[str, Any]:
+    """Copy of a job whose command line, and sweep values, hold no credential values.
+
+    This is the form to show or send. The job file of a waiting job keeps the
+    real command, because the worker has to run it.
+    """
+    shown = dict(job)
+    request = job.get("request")
+    if isinstance(request, dict) and isinstance(request.get("command"), list):
+        shown["request"] = {**request, "command": redact_argv(request["command"])}
+    sweep = job.get("sweep")
+    if isinstance(sweep, dict) and isinstance(sweep.get("params"), dict):
+        shown["sweep"] = {**sweep, "params": redact(sweep["params"])}
+    return shown
+
+
+def _save(job: dict[str, Any]) -> None:
+    """Write the job file. Only a waiting job is stored with its real command.
+
+    The worker reads the command when it takes the job. From then on, and in
+    every final state (done, failed, stopped, cancelled), nothing reads it
+    from the file again, so the file holds the redacted form only. The job
+    passed in is updated too, so callers see what was stored.
+    """
+    if job.get("state") != "queued":
+        job.update(without_credentials(job))
+    atomic_write_json(_job_path(job["id"]), job)
+
+
+def _sort_key(job: dict[str, Any]) -> tuple[float, str]:
+    return (float(job.get("created") or 0.0), str(job["id"]))
+
+
+def add(
+    request: LaunchRequest, cwd: Path | None = None, sweep: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """Write a new queued job and return it."""
+    global _last_created
+    # Job files hold command lines, so the queue is as private as the runs.
+    private_mkdir(queue_dir())
+    job_id = new_run_id()
+    while _job_path(job_id).exists():
+        job_id = new_run_id()
+    # Strictly increasing within this process, so jobs added in the same
+    # second keep their insertion order whatever their random id suffixes are.
+    created = max(now(), _last_created + 1e-6)
+    _last_created = created
+    job = {
+        "id": job_id,
+        "created": created,
+        "state": "queued",
+        "request": request.to_dict(),
+        "cwd": str(Path(cwd if cwd is not None else Path.cwd()).absolute()),
+        "run_id": None,
+        "run_state": None,
+        "exit_code": None,
+        "started_at": None,
+        "ended_at": None,
+        "sweep": sweep,
+    }
+    _save(job)
+    return job
+
+
+def list_jobs(states: set[str] | None = None) -> list[dict[str, Any]]:
+    """Jobs oldest first. Unreadable or half-written files are skipped."""
+    jobs = []
+    try:
+        files = list(queue_dir().glob("*.json"))
+    except OSError:
+        return []
+    for path in files:
+        job = read_json(path)
+        if not isinstance(job, dict) or "id" not in job or "state" not in job:
+            continue
+        if states is not None and job["state"] not in states:
+            continue
+        jobs.append(job)
+    jobs.sort(key=_sort_key)
+    return jobs
+
+
+def get(job_ref: str) -> dict[str, Any]:
+    """A job by exact id or by a unique id suffix."""
+    jobs = list_jobs()
+    for job in jobs:
+        if job["id"] == job_ref:
+            return job
+    matches = [job for job in jobs if job_ref and job["id"].endswith(job_ref)]
+    if len(matches) == 1:
+        return matches[0]
+    if not matches:
+        raise LookupError(f"no queued job matches {job_ref!r}")
+    ids = ", ".join(job["id"] for job in matches)
+    raise LookupError(f"{job_ref!r} matches several jobs: {ids}")
+
+
+def cancel(job_ref: str) -> dict[str, Any]:
+    """Cancel a queued job."""
+    job = get(job_ref)
+    if job["state"] == "running":
+        raise ValueError(
+            f"job {job['id']} is running and cannot be cancelled; "
+            f"use `tt stop {job.get('run_id') or '<run_id>'}` instead"
+        )
+    if job["state"] != "queued":
+        raise ValueError(f"job {job['id']} is already {job['state']}")
+    job["state"] = "cancelled"
+    job["ended_at"] = now()
+    _save(job)
+    return job
+
+
+def clear() -> int:
+    """Delete the records of finished jobs; returns how many."""
+    removed = 0
+    for job in list_jobs(set(TERMINAL_STATES)):
+        try:
+            _job_path(job["id"]).unlink()
+            removed += 1
+        except OSError:
+            continue
+    return removed
+
+
+def _stop_path() -> Path:
+    return queue_dir() / "stop"
+
+
+def request_stop() -> None:
+    """Ask the worker to exit once its current job ends."""
+    private_mkdir(queue_dir())
+    _stop_path().touch()
+
+
+# --- worker ----------------------------------------------------------------
+
+
+def _lock_path() -> Path:
+    return queue_dir() / "worker.lock"
+
+
+def _acquire_lock() -> Path:
+    path = _lock_path()
+    private_mkdir(path.parent)
+    host = socket.gethostname()
+    payload = json.dumps({"pid": os.getpid(), "host": host, "started": now()}) + "\n"
+    for _ in range(5):
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            info = read_json(path, {}) or {}
+            pid = info.get("pid") if isinstance(info, dict) else None
+            if isinstance(info, dict) and info.get("host") == host and pid_alive(pid):
+                raise RuntimeError(f"a queue worker is already running (pid {pid})") from None
+            try:
+                path.unlink()  # stale: its worker is gone
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                raise RuntimeError(f"cannot take over the stale worker lock {path}: {exc}") from exc
+            continue
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(payload)
+        return path
+    raise RuntimeError(f"could not acquire the worker lock {path}")
+
+
+def _recover_crashed() -> None:
+    """Jobs still `running` belong to a worker that died; this worker holds the lock."""
+    for job in list_jobs({"running"}):
+        job["state"] = "failed"
+        job["note"] = "worker exited while this job was running"
+        job["ended_at"] = job.get("ended_at") or now()
+        _save(job)
+
+
+def _run_job(job: dict[str, Any], echo: bool) -> dict[str, Any]:
+    run_id = new_run_id()
+    # Taken before the file is rewritten: saving a running job replaces the
+    # command in it with the redacted form, and this is the one to execute.
+    recorded_request = job.get("request")
+    job["state"] = "running"
+    job["started_at"] = now()
+    job["run_id"] = run_id
+    _save(job)  # before launching, so the dashboard can link the job to its run
+    previous = os.getcwd()
+    try:
+        request = LaunchRequest.from_dict(recorded_request)
+        request.echo = echo
+        request.run_id = run_id
+        os.chdir(job["cwd"])
+        result = launch(request)
+        job["run_id"] = result.run_id
+        job["run_state"] = result.state
+        job["exit_code"] = result.exit_code
+        job["state"] = _JOB_STATE.get(result.state, "failed")
+    except Exception as exc:  # one bad job must not stop the queue
+        job["state"] = "failed"
+        job["note"] = f"{type(exc).__name__}: {exc}"
+    finally:
+        try:
+            os.chdir(previous)
+        except OSError:
+            pass
+    job["ended_at"] = now()
+    _save(job)
+    return job
+
+
+def run_worker(
+    keep_alive: float = 0.0,
+    max_jobs: int | None = None,
+    echo: bool = True,
+    poll: float = 1.0,
+    on_start: Callable[[dict[str, Any], int], None] | None = None,
+) -> list[dict[str, Any]]:
+    """Run queued jobs one at a time, oldest first; returns the jobs it ran.
+
+    `on_start(job, remaining)` is called just before each job starts, where
+    `remaining` is the number of other jobs still queued.
+    """
+    lock = _acquire_lock()
+    ran: list[dict[str, Any]] = []
+    try:
+        _recover_crashed()
+        idle_since: float | None = None
+        while True:
+            if _stop_path().exists():
+                _stop_path().unlink(missing_ok=True)
+                break
+            if max_jobs is not None and len(ran) >= max_jobs:
+                break
+            queued = list_jobs({"queued"})
+            if not queued:
+                if keep_alive <= 0:
+                    break
+                if idle_since is None:
+                    idle_since = time.monotonic()
+                remaining = keep_alive - (time.monotonic() - idle_since)
+                if remaining <= 0:
+                    break
+                time.sleep(min(poll, remaining))
+                continue
+            idle_since = None
+            job = queued[0]
+            if on_start is not None:
+                on_start(job, len(queued) - 1)
+            ran.append(_run_job(job, echo))
+            if job.get("run_state") == "stopped":
+                break  # a human stopped it; do not start the next one
+    finally:
+        lock.unlink(missing_ok=True)
+    return ran
+
+
+# --- sweeps ----------------------------------------------------------------
+
+
+def expand_grid(
+    grid: dict[str, list[str]], random_count: int | None = None, seed: int = 0
+) -> list[dict[str, str]]:
+    """Every combination of the grid, last key varying fastest.
+
+    With `random_count`, a seeded sample of that many distinct combinations.
+    """
+    keys = list(grid)
+    sizes = [len(grid[key]) for key in keys]
+    total = 1
+    for size in sizes:
+        total *= size
+    if random_count is None or random_count >= total:
+        return [dict(zip(keys, values, strict=True)) for values in _product(grid, keys)]
+    picks = sorted(random.Random(seed).sample(range(total), max(random_count, 0)))
+    combos = []
+    for index in picks:
+        chosen = {}
+        for key, size in zip(reversed(keys), reversed(sizes), strict=True):
+            index, position = divmod(index, size)
+            chosen[key] = grid[key][position]
+        combos.append({key: chosen[key] for key in keys})
+    return combos
+
+
+def _product(grid: dict[str, list[str]], keys: list[str]) -> itertools.product:
+    return itertools.product(*(grid[key] for key in keys))
+
+
+def parse_grid_argument(text: str) -> tuple[str, list[str]]:
+    """`lr=1e-3,3e-4` -> ("lr", ["1e-3", "3e-4"]). Commas inside [] do not split."""
+    key, sep, rest = text.partition("=")
+    key = key.strip()
+    if not sep or not key:
+        raise ValueError(f"expected KEY=V1,V2,..., got {text!r}")
+    values: list[str] = []
+    depth = 0
+    current: list[str] = []
+    for char in rest:
+        if char == "[":
+            depth += 1
+        elif char == "]":
+            depth = max(depth - 1, 0)
+        if char == "," and depth == 0:
+            values.append("".join(current))
+            current = []
+        else:
+            current.append(char)
+    values.append("".join(current))
+    if any(value == "" for value in values):
+        raise ValueError(f"empty value in {text!r}: expected KEY=V1,V2,...")
+    return key, values

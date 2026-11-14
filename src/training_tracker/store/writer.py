@@ -1,0 +1,55 @@
+"""Append-only JSONL writing."""
+
+from __future__ import annotations
+
+import threading
+from pathlib import Path
+from typing import Any
+
+from .._util import json_line, private_mkdir, warn
+
+
+class JsonlWriter:
+    """Buffered, thread-safe appends to one JSONL file.
+
+    The file is opened for each flush and closed again. That keeps no handle
+    open between flushes, which matters on Windows where an open handle blocks
+    renaming or deleting the run directory. Each flush is a single `write`
+    call in append mode, so a supervisor and a training process can both add
+    lines to the same file without interleaving partial lines.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self.path = Path(path)
+        self._buffer: list[str] = []
+        self._lock = threading.Lock()
+        self._failed = False
+
+    def append(self, obj: Any) -> None:
+        try:
+            line = json_line(obj)
+        except (TypeError, ValueError) as exc:
+            warn(f"dropped a record for {self.path.name}: {exc}")
+            return
+        with self._lock:
+            self._buffer.append(line)
+
+    def flush(self) -> None:
+        with self._lock:
+            if not self._buffer:
+                return
+            payload = "\n".join(self._buffer) + "\n"
+            self._buffer.clear()
+        try:
+            private_mkdir(self.path.parent)
+            with open(self.path, "a", encoding="utf-8", newline="\n") as handle:
+                handle.write(payload)
+        except OSError as exc:
+            if not self._failed:
+                self._failed = True
+                warn(f"cannot write {self.path}: {exc}")
+
+    def write(self, obj: Any) -> None:
+        """Append and flush immediately. For rare records such as events."""
+        self.append(obj)
+        self.flush()

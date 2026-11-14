@@ -1,0 +1,266 @@
+"""Traceability: lineage, hash lookup, verification, reproduction checks."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+
+import pytest
+
+import training_tracker as tt
+from training_tracker.launcher import trace_cli
+from training_tracker.store import RunReader, lineage, registry
+from training_tracker.store.analysis import list_results, load_result, save_result
+
+
+def _run(name, steps=(1, 2), **kwargs):
+    run = tt.init(project="p", name=name, config={"lr": 0.1}, argv=[], **kwargs)
+    for step in steps:
+        run.checkpoints.save({"w": [step, name]}, step=step, metrics={"val/loss": 1.0 / step})
+    return run
+
+
+def _chain():
+    """pretrain -> registered model -> finetune -> distil (which also names a teacher)."""
+    pretrain = _run("pretrain")
+    pretrain.finish()
+    registry.promote(RunReader(pretrain.dir), "base")
+
+    finetune = _run("finetune")
+    model_path = finetune.use_model("base")
+    assert model_path.is_file()
+    finetune.finish()
+
+    distil = _run("distil")
+    distil.use_checkpoint(RunReader(finetune.dir).paths.checkpoints_dir / "step-000000002.pkl")
+    distil.use_run("pretrain", role="teacher")
+    distil.finish()
+    return RunReader(pretrain.dir), RunReader(finetune.dir), RunReader(distil.dir)
+
+
+def test_declared_inputs_are_recorded_with_hashes(store):
+    pretrain, finetune, distil = _chain()
+    (model_input,) = lineage.declared_inputs(finetune)
+    assert model_input["type"] == "model" and model_input["name"] == "base"
+    assert model_input["version"] == 1 and model_input["source_run"] == pretrain.id
+    checkpoint_input, run_input = lineage.declared_inputs(distil)
+    assert checkpoint_input["type"] == "checkpoint"
+    assert checkpoint_input["source_run"] == finetune.id, "the path is inside that run"
+    assert len(checkpoint_input["sha256"]) == 64
+    assert run_input == {**run_input, "type": "run", "run_id": pretrain.id, "role": "teacher"}
+
+
+def test_parents_children_and_ancestry(store):
+    pretrain, finetune, distil = _chain()
+    (parent,) = lineage.parents(finetune)
+    assert (parent["type"], parent["name"], parent["version"]) == ("model", "base", 1)
+    assert parent["run_id"] == pretrain.id, "a model leads back to the run that produced it"
+
+    distil_parents = {(p["type"], p.get("id"), p["via"]) for p in lineage.parents(distil)}
+    assert distil_parents == {
+        ("run", finetune.id, "used checkpoint"),
+        ("run", pretrain.id, "teacher"),
+    }
+    assert {c["id"] for c in lineage.children(pretrain)} == {finetune.id, distil.id}
+    assert [c["id"] for c in lineage.children(finetune)] == [distil.id]
+    assert lineage.children(distil) == []
+
+    tree = lineage.ancestry(distil)
+    via_finetune = next(p for p in tree["parents"] if p.get("id") == finetune.id)
+    model = via_finetune["parents"][0]
+    assert model["type"] == "model" and model["from_run"]["id"] == pretrain.id
+    assert json.dumps(tree).count(distil.id) == 1
+
+
+def test_outputs_include_models_and_analyses(store):
+    pretrain, _, _ = _chain()
+    save_result(pretrain.paths.root, "sharpness", "sharpness-step2", {"loss": 1.0})
+    out = lineage.outputs(pretrain)
+    assert [c["step"] for c in out["checkpoints"]] == [1, 2]
+    assert [(m["name"], m["version"]) for m in out["models"]] == [("base", 1)]
+    assert [a["name"] for a in out["analyses"]] == ["sharpness-step2"]
+
+
+def test_a_deleted_parent_is_reported_as_missing_not_an_error(store):
+    pretrain, finetune, distil = _chain()
+    shutil.rmtree(finetune.paths.root)
+    missing = next(p for p in lineage.parents(distil) if p.get("id") == finetune.id)
+    assert missing["missing"] is True
+    lineage.ancestry(distil)  # must not raise
+    # The registered model keeps its own copy, so finetune's parent is still traceable
+    # even after the pretraining run is gone.
+    shutil.rmtree(pretrain.paths.root)
+    assert registry.get_model("base")["run_id"] == pretrain.id
+
+
+def test_find_a_file_by_hash_or_path(store, tmp_path):
+    pretrain, finetune, _ = _chain()
+    checkpoint = pretrain.paths.checkpoints_dir / "step-000000002.pkl"
+    digest = lineage.source_of_file(checkpoint)["sha256"]
+    hits = lineage.find_hash(digest)
+    assert {h["where"] for h in hits} == {"checkpoint", "model"}, "the run and the registry copy"
+
+    copy = tmp_path / "renamed-somewhere-else.bin"
+    shutil.copy(checkpoint, copy)
+    described = lineage.source_of_file(copy)
+    assert described["source_run"] == pretrain.id, "found by content, not by name or location"
+    assert lineage.resolve(str(copy))["hits"] == hits
+    assert lineage.resolve(digest)["kind"] == "file"
+    assert lineage.resolve("0" * 64)["hits"] == []
+    assert lineage.resolve("model:base")["model"]["version"] == 1
+    assert lineage.resolve("model:base:v1")["kind"] == "model"
+    assert lineage.resolve("finetune")["reader"].id == finetune.id
+    with pytest.raises(LookupError):
+        lineage.resolve("model:nope")
+
+
+def test_verify_detects_tampering_and_missing_files(store):
+    pretrain, _, _ = _chain()
+    assert lineage.verify(pretrain) == {
+        "run_id": pretrain.id,
+        "files_checked": 3,
+        "problems": [],
+        "ok": True,
+    }  # fmt: skip  (two checkpoints and the registry copy)
+
+    (pretrain.paths.checkpoints_dir / "step-000000001.pkl").write_bytes(b"tampered")
+    (pretrain.paths.checkpoints_dir / "step-000000002.pkl").unlink()
+    model_file = next((store / "models" / "base" / "v1").glob("*.pkl"))
+    model_file.write_bytes(b"also tampered")
+    result = lineage.verify(pretrain)
+    assert not result["ok"]
+    text = "\n".join(result["problems"])
+    assert "step-000000001.pkl: contents differ" in text
+    assert "model base v1: registry copy differs" in text
+
+
+def test_verify_reports_a_checkpoint_removed_behind_the_manifests_back(store):
+    run = _run("solo")
+    run.finish()
+    reader = RunReader(run.dir)
+    # `checkpoints()` only lists files that exist, so a deleted file simply
+    # disappears from the listing. Artifacts are listed from the manifest.
+    artifact = reader.paths.artifacts_dir / "note.txt"
+    artifact.write_text("x", encoding="utf-8")
+    run2 = tt.init(project="p", name="with-artifact", argv=[])
+    logged = run2.log_artifact(artifact)
+    run2.finish()
+    logged.unlink()
+    result = lineage.verify(RunReader(run2.dir))
+    assert result["problems"] == ["artifact note.txt: recorded but missing"]
+
+
+def test_reproduce_reports_same_differs_and_unknown(store, tmp_path, monkeypatch):
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "a.bin").write_bytes(b"12345")
+    store.mkdir(parents=True, exist_ok=True)
+    (store / "config.toml").write_text(f'[datasets]\ntoy = "{data.as_posix()}"\n', encoding="utf-8")
+
+    base = _run("base-run")
+    base.finish()
+    registry.promote(RunReader(base.dir), "m")
+    run = _run("child")
+    run.dataset("toy")
+    run.use_model("m")
+    tt.seed_everything(3)
+    run.finish()
+    reader = RunReader(run.dir)
+
+    result = lineage.reproduce(reader, cwd=tmp_path)
+    checks = {c["name"]: c for c in result["checks"]}
+    assert checks["dataset toy"]["status"] == "same"
+    assert checks["hardware fingerprint"]["status"] == "same"
+    assert checks["model m v1"]["status"] == "same"
+    assert checks["environment"]["status"] == "unknown", "the environment is not started"
+    assert result["seed"] == 3 and result["command"][:2] == ["tt", "run"]
+
+    (data / "b.bin").write_bytes(b"new file")  # the dataset changed
+    registry.promote(RunReader(base.dir), "m", checkpoint="1")  # and a newer model exists
+    result = lineage.reproduce(reader, cwd=tmp_path)
+    checks = {c["name"]: c for c in result["checks"]}
+    assert checks["dataset toy"]["status"] == "differs"
+    assert checks["model m v1"]["status"] == "same", "the version that was used is unchanged"
+    newer = checks["latest version of m"]
+    assert newer["status"] == "differs" and (newer["recorded"], newer["current"]) == (1, 2)
+    assert "model:m:v1" in newer["note"]
+    assert result["reproducible"] is False
+
+
+# --- analysis result storage (stdlib part) -----------------------------------
+
+
+def test_analysis_results_round_trip_and_never_overwrite(store, tmp_path):
+    run_dir = tmp_path / "run"
+    first = save_result(run_dir, "sharpness", "sharp", {"v": float("nan"), "t": (1, 2)}, step=3)
+    second = save_result(run_dir, "sharpness", "sharp", {"v": 2.0})
+    assert (first["name"], second["name"]) == ("sharp", "sharp-2")
+    assert first["data"] == {"v": None, "t": [1, 2]}, "JSON-safe: NaN becomes null"
+    assert [r["name"] for r in list_results(run_dir)] == ["sharp", "sharp-2"]
+    assert load_result(run_dir, "sharp")["step"] == 3
+    assert load_result(run_dir, "../escape") is None
+    with pytest.raises(ValueError):
+        save_result(run_dir, "x", "bad/name", {})
+
+    (run_dir / "analysis" / "sharp.json").unlink()
+    assert [r["name"] for r in list_results(run_dir)] == ["sharp-2"], "deleted results drop out"
+
+
+def test_analysis_images_are_written_as_png(store, tmp_path):
+    from training_tracker.store.analysis import encode_png
+
+    png = encode_png(2, 2, bytes([0, 64, 128, 255]))
+    assert png.startswith(b"\x89PNG\r\n\x1a\n")
+    with pytest.raises(ValueError):
+        encode_png(2, 2, b"\x00" * 5)
+    record = save_result(tmp_path / "run", "attribution", "attr", {}, images={"overlay-0": png})
+    assert record["images"] == ["analysis/attr/overlay-0.png"]
+    assert (
+        tmp_path / "run" / "artifacts" / "analysis" / "attr" / "overlay-0.png"
+    ).read_bytes() == png
+
+
+# --- command line ------------------------------------------------------------
+
+
+def _cli(*argv):
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    trace_cli.register(sub)
+    args = parser.parse_args(list(argv))
+    return args.func(args)
+
+
+def test_cli_trace_verify_repro(store, capsys):
+    pretrain, finetune, distil = _chain()
+    assert _cli("trace", "distil") == 0
+    out = capsys.readouterr().out
+    assert "built from" in out and "finetune" in out and "model base v1" in out
+    assert "teacher" in out and "produced" in out
+
+    assert _cli("trace", "pretrain") == 0
+    out = capsys.readouterr().out
+    assert "used by" in out and "finetune" in out and "model base v1" in out
+
+    assert _cli("trace", "model:base") == 0
+    assert "pretrain" in capsys.readouterr().out
+
+    digest = lineage.source_of_file(pretrain.paths.checkpoints_dir / "step-000000002.pkl")["sha256"]
+    assert _cli("trace", digest) == 0
+    assert "model base v1" in capsys.readouterr().out
+    assert _cli("trace", "f" * 64) == 1, "an unknown hash is a non-zero exit"
+    capsys.readouterr()
+
+    assert _cli("verify", "pretrain") == 0
+    assert "ok" in capsys.readouterr().out
+    (pretrain.paths.checkpoints_dir / "step-000000001.pkl").write_bytes(b"x")
+    assert _cli("verify", "pretrain") == 1
+    assert "contents differ" in capsys.readouterr().out
+
+    _cli("repro", "finetune", "--json")
+    payload = json.loads(capsys.readouterr().out)
+    assert {c["name"] for c in payload["checks"]} >= {"hardware fingerprint", "model base v1"}
+
+    with pytest.raises(SystemExit, match="tt trace"):
+        _cli("trace", "no-such-run")

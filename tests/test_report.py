@@ -1,0 +1,134 @@
+"""Tests for the static report and the experiment-log draft."""
+
+from __future__ import annotations
+
+import getpass
+
+import training_tracker as tt
+from training_tracker.report import write_log_entry, write_report
+from training_tracker.store import RunReader
+
+
+def make_run(monkeypatch, tmp_path, name, losses, **init_kwargs):
+    monkeypatch.setenv("TT_HOME", str(tmp_path / "home"))
+    for var in ("TT_RUN_DIR", "TT_RESUME", "TT_RESUME_FROM", "TT_SUPERVISED", "TT_BACKEND"):
+        monkeypatch.delenv(var, raising=False)
+    init_kwargs.setdefault("argv", [])
+    run = tt.init(project="demo", name=name, config={"lr": 0.1, "layers": 2}, **init_kwargs)
+    for step, loss in enumerate(losses):
+        run.log({"train/loss": loss, "acc": 1 - loss}, step=step)
+    run.finish()
+    return RunReader(run.dir)
+
+
+def read(path):
+    return path.read_text(encoding="utf-8")
+
+
+def test_single_run_report(monkeypatch, tmp_path):
+    reader = make_run(monkeypatch, tmp_path, "alpha", [1.0, 0.8, 0.6, 0.5])
+    html_path, md_path = write_report([reader], tmp_path / "out")
+    html, md = read(html_path), read(md_path)
+    assert html_path.suffix == ".html" and md_path.suffix == ".md"
+    assert "<svg" in html and "alpha" in html and "train/loss" in html
+    assert "<script" not in html
+    assert any(line.startswith("| train/loss |") for line in md.splitlines())
+
+
+def test_two_run_report_marks_differences(monkeypatch, tmp_path):
+    a = make_run(monkeypatch, tmp_path, "run-a", [1.0, 0.8, 0.6])
+    b = make_run(monkeypatch, tmp_path, "run-b", [1.0, 0.7, 0.4], argv=["lr=0.5"])
+    html_path, md_path = write_report([a, b], tmp_path / "out")
+    html, md = read(html_path), read(md_path)
+    assert "run-a" in html and "run-b" in html
+    assert "train/loss" in html and "<svg" in html and "<script" not in html
+    assert "What differs: config" in html
+    assert 'class="diff"' in html
+    assert str(tmp_path) not in html and str(tmp_path) not in md
+    assert getpass.getuser() not in html
+    assert any(line.startswith("| train/loss |") for line in md.splitlines())
+    assert "What differs" in md
+
+
+def test_nan_in_series(monkeypatch, tmp_path):
+    reader = make_run(monkeypatch, tmp_path, "nan", [1.0, 0.9, float("nan"), 0.7, 0.6])
+    html_path, md_path = write_report([reader], tmp_path / "out")
+    assert "<svg" in read(html_path)
+    assert md_path.exists()
+
+
+def test_name_is_escaped(monkeypatch, tmp_path):
+    reader = make_run(monkeypatch, tmp_path, "<b>&", [1.0, 0.5])
+    html_path, _ = write_report([reader], tmp_path / "out")
+    html = read(html_path)
+    assert "<b>&" not in html
+    assert "&lt;b&gt;&amp;" in html
+
+
+def test_output_forms(monkeypatch, tmp_path):
+    reader = make_run(monkeypatch, tmp_path, "paths", [1.0, 0.5, 0.25])
+    directory = tmp_path / "reports" / "nested"
+    html_path, md_path = write_report([reader], directory)
+    assert html_path.parent == directory and html_path.name.startswith("tt-report_")
+    assert md_path.parent == directory
+
+    target = tmp_path / "deep" / "custom.html"
+    html_path, md_path = write_report([reader], target)
+    assert html_path == target and md_path == target.with_suffix(".md")
+    assert html_path.exists() and md_path.exists()
+
+    work = tmp_path / "cwd"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    html_path, md_path = write_report([reader])
+    assert html_path.parent == work and html_path.exists() and md_path.exists()
+
+
+def test_log_entry(monkeypatch, tmp_path):
+    base = make_run(monkeypatch, tmp_path, "base", [1.0, 0.8, 0.6])
+    reader = make_run(
+        monkeypatch,
+        tmp_path,
+        "My Run 2",
+        [1.0, 0.5, 0.25],
+        question="Does a smaller lr help?",
+        prediction="Loss ends below 0.3",
+        argv=["lr=0.01"],
+    )
+    out = tmp_path / "log"
+    path = write_log_entry(reader, base, out)
+    text = read(path)
+    assert path.parent == out and path.name.endswith("-my-run-2.md")
+    assert "Does a smaller lr help?" in text
+    assert "Loss ends below 0.3" in text
+    assert reader.id in text
+    assert "| Metric | Baseline | This run |" in text
+    assert "lr=0.01" in text
+    assert "| train/loss | 0.6 | 0.25 |" in text
+    assert "| acc | 0.4 | 0.75 |" in text
+    for heading in ("## Question", "## Result", "## Prediction vs. result", "## Next"):
+        assert heading in text
+
+    nobase = write_log_entry(reader, None, out)
+    assert nobase != path
+    assert "| train/loss | — | 0.25 |" in read(nobase)
+    third = write_log_entry(reader, None, out)
+    assert len({path, nobase, third}) == 3 and read(path) == text
+
+
+def test_log_entry_default_location(monkeypatch, tmp_path):
+    reader = make_run(monkeypatch, tmp_path, "plain", [1.0, 0.5])
+    work = tmp_path / "cwd"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    path = write_log_entry(reader)
+    assert path.parent == work / "docs" / "log"
+    assert "No prediction was recorded" in read(path)
+
+
+def test_run_without_metrics(monkeypatch, tmp_path):
+    reader = make_run(monkeypatch, tmp_path, "empty", [])
+    html_path, md_path = write_report([reader], tmp_path / "out")
+    assert html_path.exists() and md_path.exists()
+    entry = write_log_entry(reader, None, tmp_path / "log")
+    assert "| Metric | Baseline | This run |" in read(entry)

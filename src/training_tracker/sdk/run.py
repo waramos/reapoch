@@ -1,0 +1,621 @@
+"""The `Run` object and `init()`. See ARCHITECTURE.md §7.
+
+Nothing here talks to a server. A run is a directory of files, and a tracker
+failure is reported on stderr rather than raised into the training loop.
+"""
+
+from __future__ import annotations
+
+import atexit
+import math
+import multiprocessing
+import os
+import shutil
+import socket
+import sys
+import threading
+import time
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+from .._util import (
+    atomic_write_json,
+    atomic_write_text,
+    encode_number,
+    new_run_id,
+    now,
+    private_mkdir,
+    read_json,
+    sha256_file,
+    warn,
+)
+from ..paths import runs_dir
+from ..probes import Sampler
+from ..probes import provenance as prov
+from ..store.layout import SCHEMA_VERSION, RunPaths
+from ..store.reader import find_run
+from ..store.writer import JsonlWriter
+from .callbacks import Callback, CallbackList
+from .checkpoints import CheckpointManager
+from .config import Config, redact, resolve_config
+from .datasets import dataset_fingerprint, resolve_alias
+from .timing import StepTimer
+
+_ARTIFACT_KINDS = {
+    ".png": "image", ".jpg": "image", ".jpeg": "image", ".gif": "image", ".webp": "image",
+    ".svg": "image", ".wav": "audio", ".flac": "audio", ".mp3": "audio", ".ogg": "audio",
+    ".onnx": "model", ".pt": "model", ".pth": "model", ".safetensors": "model",
+    ".html": "report", ".md": "report", ".json": "data", ".csv": "data", ".patch": "patch",
+}  # fmt: skip
+
+_active: Run | None = None
+_worker_warned = False
+
+
+def active_run() -> Run | None:
+    """The run started by `init()` in this process, if any."""
+    return _active
+
+
+def _scalar(value: Any) -> float | int | None:
+    """Convert a loggable value to a number, or None if it is not one."""
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, (int, float)):
+        return value
+    item = getattr(value, "item", None)
+    if callable(item):
+        try:
+            result = item()
+        except Exception:  # noqa: BLE001 - e.g. a tensor with more than one element
+            return None
+        if isinstance(result, bool):
+            return int(result)
+        if isinstance(result, (int, float)):
+            return result
+    return None
+
+
+class NullRun:
+    """Stands in for a run inside worker processes, where logging is a no-op."""
+
+    config = Config()
+    id = None
+    resumed = False
+    resume_step = None
+
+    def timed(self, iterable: Iterable[Any]) -> Iterable[Any]:
+        return iterable
+
+    @contextmanager
+    def phase(self, name: str) -> Iterator[None]:
+        yield
+
+    def should_stop(self) -> bool:
+        return False
+
+    def __getattr__(self, name: str) -> Callable[..., None]:
+        return lambda *args, **kwargs: None
+
+
+class Run:
+    """One training run. Create it with `training_tracker.init()`."""
+
+    def __init__(
+        self,
+        paths: RunPaths,
+        meta: dict[str, Any],
+        config: dict[str, Any],
+        *,
+        supervised: bool,
+        resumed: bool,
+        timing_every: int,
+        telemetry_interval: float,
+    ) -> None:
+        self.paths = paths
+        self.meta = meta
+        self.config = Config(config)
+        self.supervised = supervised
+        self.resumed = resumed
+        self.resume_step: int | None = None
+
+        self._owner_pid = os.getpid()
+        self._finished = False
+        self._failure: dict[str, str] | None = None
+        self._interrupted = False
+        self._step = 0
+        self._warned: set[str] = set()
+        self._stop_checked_at = 0.0
+        self._stop_requested = False
+        self._telemetry_interval = telemetry_interval
+
+        self._scalars = JsonlWriter(paths.scalars)
+        self._system = JsonlWriter(paths.system)
+        self._timing = JsonlWriter(paths.timing)
+        self._events = JsonlWriter(paths.events)
+        self._artifacts = JsonlWriter(paths.artifact_manifest)
+
+        self.callbacks = CallbackList()
+        self.checkpoints = CheckpointManager(paths.checkpoints_dir, on_event=self._on_checkpoint)
+        self._timer = StepTimer(self._timing.append, every=timing_every)
+        self._memory_stats: Callable[[], dict[str, float]] | None = None
+        self._sampler: Sampler | None = None
+        self._flush_stop = threading.Event()
+        self._flusher: threading.Thread | None = None
+
+    # --- identity ------------------------------------------------------------
+
+    @property
+    def id(self) -> str:
+        return self.paths.run_id
+
+    @property
+    def dir(self) -> Path:
+        return self.paths.root
+
+    @property
+    def step(self) -> int:
+        """Index the next `log()` call will use if no step is given."""
+        return self._step
+
+    def _is_owner(self) -> bool:
+        return os.getpid() == self._owner_pid
+
+    def _warn_once(self, key: str, message: str) -> None:
+        if key not in self._warned:
+            self._warned.add(key)
+            warn(message)
+
+    # --- logging -------------------------------------------------------------
+
+    def log(self, metrics: dict[str, Any], step: int | None = None) -> None:
+        """Append scalar metrics. Never raises into the training loop."""
+        if self._finished or not self._is_owner():
+            return
+        try:
+            if step is None:
+                step = self._step
+            step = int(step)
+            self._step = step + 1
+            values: dict[str, Any] = {}
+            for key, raw in metrics.items():
+                number = _scalar(raw)
+                if number is None:
+                    self._warn_once(f"nonscalar:{key}", f"metric {key!r} is not a scalar; skipped")
+                    continue
+                if isinstance(number, float) and not math.isfinite(number):
+                    if f"nonfinite:{key}" not in self._warned:
+                        self._warned.add(f"nonfinite:{key}")
+                        self.event("nonfinite_metric", key=str(key), step=step, value=str(number))
+                values[str(key)] = encode_number(number)
+            if values:
+                self._scalars.append({"step": step, "t": now(), "m": values})
+        except Exception as exc:  # noqa: BLE001
+            self._warn_once("log", f"log() failed and the record was dropped: {exc!r}")
+
+    def event(self, type: str, **fields: Any) -> None:  # noqa: A002 - mirrors the file format
+        """Append a structured event."""
+        if not self._is_owner():
+            return
+        try:
+            self._events.write({"t": now(), "type": type, **fields})
+        except Exception as exc:  # noqa: BLE001
+            self._warn_once("event", f"event() failed: {exc!r}")
+
+    def log_artifact(
+        self,
+        path: str | Path,
+        kind: str | None = None,
+        step: int | None = None,
+        name: str | None = None,
+    ) -> Path | None:
+        """Copy a file into the run's `artifacts/` directory and record it."""
+        if self._finished or not self._is_owner():
+            return None
+        try:
+            source = Path(path)
+            target = self.paths.artifacts_dir / (name or source.name)
+            private_mkdir(target.parent)
+            if source.resolve() != target.resolve():
+                shutil.copy2(source, target)
+            self._artifacts.write(
+                {
+                    "file": target.relative_to(self.paths.artifacts_dir).as_posix(),
+                    "kind": kind or _ARTIFACT_KINDS.get(target.suffix.lower(), "file"),
+                    "step": step,
+                    "size": target.stat().st_size,
+                    "sha256": sha256_file(target),
+                    "t": now(),
+                }
+            )
+            return target
+        except Exception as exc:  # noqa: BLE001
+            warn(f"log_artifact({path}) failed: {exc!r}")
+            return None
+
+    # --- timing --------------------------------------------------------------
+
+    def timed(self, iterable: Iterable[Any]) -> Iterator[Any]:
+        """Iterate while timing the wait for each item (data loading)."""
+        if not self._is_owner():
+            return iter(iterable)
+        return self._timer.timed(iterable)
+
+    def phase(self, name: str):
+        """Context manager timing a named part of a step, e.g. `transfer` or `compute`."""
+        return self._timer.phase(name)
+
+    # --- control -------------------------------------------------------------
+
+    def should_stop(self) -> bool:
+        """True once a graceful stop has been requested for this run."""
+        if self._stop_requested:
+            return True
+        if time.monotonic() - self._stop_checked_at >= 0.5:
+            self._stop_checked_at = time.monotonic()
+            if self.paths.stop_file.exists():
+                self._stop_requested = True
+                self.event("stop_requested")
+        return self._stop_requested
+
+    def add_callback(self, callback: Callback) -> None:
+        self.callbacks.add(callback)
+
+    def _on_checkpoint(self, type: str, **fields: Any) -> None:  # noqa: A002
+        self.event(type, **fields)
+        self.callbacks.emit("on_checkpoint", {"run": self, **fields})
+
+    # --- provenance amendments -----------------------------------------------
+
+    def _amend_provenance(self, key: str, value: Any) -> None:
+        try:
+            current = read_json(self.paths.provenance_json, {}) or {}
+            current[key] = value
+            atomic_write_json(self.paths.provenance_json, current)
+        except Exception as exc:  # noqa: BLE001
+            warn(f"could not update provenance.{key}: {exc!r}")
+
+    def dataset(self, alias: str) -> Path:
+        """Resolve a dataset alias to a path and record its fingerprint."""
+        path = resolve_alias(alias)
+        try:
+            fingerprint = dataset_fingerprint(alias, path)
+            datasets = (read_json(self.paths.provenance_json, {}) or {}).get("datasets") or {}
+            datasets[alias] = fingerprint
+            self._amend_provenance("datasets", datasets)
+        except Exception as exc:  # noqa: BLE001
+            warn(f"could not fingerprint dataset {alias!r}: {exc!r}")
+        return path
+
+    # --- lineage: what this run was built from ---------------------------------
+
+    def _record_input(self, record: dict[str, Any]) -> None:
+        JsonlWriter(self.paths.lineage).write({"t": now(), **record})
+
+    def use_checkpoint(self, path: str | Path) -> Path:
+        """Declare that this run starts from a checkpoint file, and return its path.
+
+        The file's hash is recorded, along with the run or registered model it
+        came from when that can be worked out, so the lineage survives the
+        file being moved or renamed.
+        """
+        from ..store.lineage import source_of_file
+
+        path = Path(path)
+        try:
+            self._record_input({"type": "checkpoint", **source_of_file(path)})
+        except Exception as exc:  # noqa: BLE001
+            warn(f"could not record checkpoint lineage for {path.name}: {exc!r}")
+        return path
+
+    def use_model(self, name: str, version: int | None = None) -> Path:
+        """Declare that this run starts from a registered model. Returns the checkpoint path."""
+        from ..store import registry
+
+        model = registry.get_model(name, version)
+        self._record_input(
+            {
+                "type": "model",
+                "name": model["name"],
+                "version": model["version"],
+                "sha256": model.get("sha256"),
+                "source_run": model.get("run_id"),
+            }
+        )
+        return Path(model["path"])
+
+    def use_run(self, run_ref: str, role: str = "parent") -> str:
+        """Declare another run as an input, for example a teacher or a pretraining run."""
+        run_id = find_run(run_ref).id
+        self._record_input({"type": "run", "run_id": run_id, "role": role})
+        return run_id
+
+    def record_seed(self, seed: int, generators: list[str]) -> None:
+        self._amend_provenance("seed", {"value": seed, "generators": generators})
+
+    def register_backend(
+        self,
+        descriptor: dict[str, Any],
+        sync: Callable[[], None] | None = None,
+        memory_stats: Callable[[], dict[str, float]] | None = None,
+    ) -> None:
+        """Record the compute backend and hook up its synchronise and memory calls."""
+        provenance = read_json(self.paths.provenance_json, {}) or {}
+        previous = provenance.get("backend")
+        if previous and (
+            previous.get("backend") != descriptor.get("backend")
+            or previous.get("framework") != descriptor.get("framework")
+        ):
+            # A resumed run may continue on a different backend. Keep what it
+            # started on instead of silently overwriting it.
+            history = list(provenance.get("backend_history") or [])
+            history.append({**previous, "until": now()})
+            self._amend_provenance("backend_history", history)
+            self.event(
+                "backend_changed",
+                previous=previous.get("backend"),
+                current=descriptor.get("backend"),
+            )
+        self._amend_provenance("backend", descriptor)
+        self._timer.sync = sync
+        self._memory_stats = memory_stats
+        if memory_stats is not None and self._sampler is None and self.supervised:
+            # The supervisor samples the system from outside; only the
+            # framework's own memory counters have to come from in here.
+            self._start_sampler(probes=[])
+
+    # --- background work -----------------------------------------------------
+
+    def _extra_telemetry(self) -> dict[str, float]:
+        return self._memory_stats() if self._memory_stats is not None else {}
+
+    def _start_sampler(self, probes: list | None = None) -> None:
+        self._sampler = Sampler(
+            self._system.append,
+            pid=self._owner_pid,
+            interval=self._telemetry_interval,
+            extra=self._extra_telemetry,
+        )
+        self._sampler.start(probes)
+
+    def flush(self) -> None:
+        for writer in (self._scalars, self._timing, self._system):
+            writer.flush()
+
+    def _flush_loop(self) -> None:
+        while not self._flush_stop.wait(1.0):
+            self.flush()
+
+    def _start(self) -> None:
+        self._flusher = threading.Thread(target=self._flush_loop, name="tt-flush", daemon=True)
+        self._flusher.start()
+        if not self.supervised:
+            self._start_sampler()
+
+    # --- lifecycle -----------------------------------------------------------
+
+    def _write_status(self, **changes: Any) -> None:
+        status = read_json(self.paths.status_json, {}) or {}
+        status.update(changes)
+        atomic_write_json(self.paths.status_json, status)
+
+    def finish(self, status: str | None = None) -> None:
+        """Close the run. Safe to call more than once; also runs at interpreter exit."""
+        global _active
+        if self._finished or not self._is_owner():
+            return
+        self._finished = True
+        if status is None:
+            if self._failure is not None:
+                status = "failed"
+            elif self._interrupted or self._stop_requested or self.paths.stop_file.exists():
+                status = "stopped"
+            else:
+                status = "finished"
+        try:
+            self.callbacks.emit("on_run_end", {"run": self, "status": status})
+            peaks: dict[str, float] = {}
+            if self._sampler is not None:
+                self._sampler.stop()
+                peaks = dict(self._sampler.peaks)
+            self._flush_stop.set()
+            if self._flusher is not None:
+                self._flusher.join(timeout=3.0)
+            self.flush()
+            self.event("run_end", status=status, failure=self._failure)
+            changes: dict[str, Any] = {
+                "state": status,
+                "ended_at": now(),
+                "failure": self._failure,
+                "last_step": self._step,
+            }
+            if peaks:
+                changes["peaks"] = peaks
+            self._write_status(**changes)
+        except Exception as exc:  # noqa: BLE001
+            warn(f"finish() could not write the final state: {exc!r}")
+        if _active is self:
+            _active = None
+
+
+def _install_excepthook() -> None:
+    previous = sys.excepthook
+
+    def hook(exc_type, exc, tb):  # noqa: ANN001
+        run = _active
+        if run is not None and not run._finished:
+            if issubclass(exc_type, KeyboardInterrupt):
+                run._interrupted = True
+            else:
+                run._failure = {"type": exc_type.__name__, "message": str(exc)[:2000]}
+        previous(exc_type, exc, tb)
+
+    hook._tt_hook = True  # type: ignore[attr-defined]
+    if not getattr(sys.excepthook, "_tt_hook", False):
+        sys.excepthook = hook
+
+
+def _default_name(launch: dict[str, Any], run_id: str) -> str:
+    if launch.get("name"):
+        return launch["name"]
+    entry = Path(sys.argv[0]).stem if sys.argv and sys.argv[0] else "run"
+    return f"{entry or 'run'}-{run_id[-4:]}"
+
+
+def init(
+    project: str | None = None,
+    config: Any = None,
+    *,
+    name: str | None = None,
+    tags: Iterable[str] = (),
+    group: str | None = None,
+    question: str | None = None,
+    prediction: str | None = None,
+    baseline: str | None = None,
+    argv: list[str] | None = None,
+    timing_every: int = 50,
+    telemetry_interval: float = 2.0,
+) -> Run | NullRun:
+    """Create a run, attach to one prepared by `tt run`, or resume one.
+
+    `config` is a dict or dataclass of defaults. A `--config FILE` argument and
+    `key=value` arguments on the command line override it; pass `argv=[]` to
+    ignore the command line.
+    """
+    global _active, _worker_warned
+    if multiprocessing.parent_process() is not None:
+        if not _worker_warned:
+            _worker_warned = True
+            warn("init() called in a worker process; tracking is disabled there")
+        return NullRun()
+    if _active is not None and not _active._finished:
+        warn("init() called twice; returning the run that is already active")
+        return _active
+
+    env = os.environ
+    resumed = False
+    if env.get("TT_RUN_DIR"):
+        root = Path(env["TT_RUN_DIR"])
+        resumed = env.get("TT_RESUME") == "1"
+    elif env.get("TT_RESUME_FROM"):
+        root = find_run(env["TT_RESUME_FROM"]).paths.root
+        resumed = True
+    else:
+        root = runs_dir() / new_run_id()
+    paths = RunPaths(root)
+    paths.ensure()
+    launch = read_json(paths.launch_json, {}) or {}
+    supervised = env.get("TT_SUPERVISED") == "1"
+
+    resolved, sources = resolve_config(config, sys.argv[1:] if argv is None else argv)
+
+    existing = read_json(paths.run_json) if resumed else None
+    if existing:
+        meta = existing
+    else:
+        meta = {
+            "schema_version": SCHEMA_VERSION,
+            "id": paths.run_id,
+            "name": name or _default_name(launch, paths.run_id),
+            # An explicit `tt run --project` wins over the script's own choice.
+            "project": launch.get("project") or project or Path.cwd().name,
+            "group": launch.get("group") or group,
+            "tags": sorted({*tags, *launch.get("tags", [])}),
+            "created": launch.get("created") or now(),
+            "question": launch.get("question") or question,
+            "prediction": launch.get("prediction") or prediction,
+            "baseline": launch.get("baseline") or baseline,
+            "instrumented": True,
+            "launcher": bool(launch),
+        }
+        atomic_write_json(paths.run_json, meta)
+        atomic_write_json(paths.config_json, redact(resolved))
+        # `capture()` records the command line with credential values replaced,
+        # and `redact()` does the same for the overrides taken from it.
+        provenance, patch = prov.capture()
+        provenance["config_sources"] = redact(sources)
+        if launch.get("environment"):
+            # The kind and name are fit to share. The directory, interpreter or
+            # manifest behind them is a local path and stays in the `local` block.
+            provenance["environment"]["launched_as"] = prov.launched_as(launch["environment"])
+            provenance["local"]["launched_as"] = launch["environment"]
+        atomic_write_json(paths.provenance_json, provenance)
+        if patch:
+            atomic_write_text(paths.artifacts_dir / "dirty.patch", patch)
+
+    run = Run(
+        paths,
+        meta,
+        resolved,
+        supervised=supervised,
+        resumed=bool(existing),
+        timing_every=timing_every,
+        telemetry_interval=telemetry_interval,
+    )
+    previous = read_json(paths.status_json, {}) or {}
+    run._write_status(
+        state="running",
+        pid=os.getpid(),
+        host=socket.gethostname(),
+        started_at=previous.get("started_at") or now(),
+        ended_at=None,
+        failure=None,
+        supervised=supervised,
+        resumes=previous.get("resumes", 0) + (1 if existing else 0),
+    )
+    # A stop request left over from the previous session must not stop this one.
+    if existing:
+        paths.stop_file.unlink(missing_ok=True)
+        latest = run.checkpoints.latest_step()
+        run.resume_step = latest
+        from_step = latest if latest is not None else 0
+        run._step = from_step
+        run.event("resume", from_step=from_step, checkpoint=latest is not None)
+        stored = read_json(paths.provenance_json, {}) or {}
+        original = stored.get("environment") or {}
+        current = prov.environment_info()
+        if original.get("fingerprint") and current["fingerprint"] != original["fingerprint"]:
+            history = list(stored.get("environment_history") or [])
+            history.append(
+                {k: current.get(k) for k in ("kind", "name", "python", "fingerprint")}
+                | {"t": now()}
+            )
+            run._amend_provenance("environment_history", history)
+            run.event("environment_changed", previous=original.get("name"), current=current["name"])
+        if redact(resolved) != (read_json(paths.config_json, {}) or {}):
+            run.event("config_changed_on_resume")
+    else:
+        run.event("run_start", name=meta["name"], project=meta["project"])
+    if sources["unknown_keys"]:
+        run.event("config_unknown_keys", keys=sources["unknown_keys"])
+
+    _active = run
+    _install_excepthook()
+    atexit.register(run.finish)
+    run._start()
+    run.callbacks.emit("on_run_start", {"run": run})
+    return run
+
+
+def seed_everything(seed: int) -> list[str]:
+    """Seed Python, and NumPy and PyTorch if they are installed. Records it on the run."""
+    import random
+
+    random.seed(seed)
+    seeded = ["random"]
+    numpy = sys.modules.get("numpy")
+    if numpy is not None:
+        numpy.random.seed(seed)
+        seeded.append("numpy")
+    torch = sys.modules.get("torch")
+    if torch is not None:
+        torch.manual_seed(seed)
+        seeded.append("torch")
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(seed)
+            seeded.append("torch.cuda")
+    if _active is not None:
+        _active.record_seed(seed, seeded)
+    return seeded

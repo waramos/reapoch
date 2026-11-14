@@ -1,0 +1,125 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# Least privilege: every job only reads the repository. A job that ever needs
+# more must ask for it in its own `permissions` block.
+permissions:
+  contents: read
+
+# Actions are pinned to a full commit SHA, because a tag can be moved to other
+# code after review. The comment names the release the SHA belongs to; update
+# both together. pixi itself is pinned for the same reason.
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # Full history: the history scan below reads every commit.
+          fetch-depth: 0
+          # Do not leave the workflow token in .git/config for later steps.
+          persist-credentials: false
+
+      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
+        with:
+          pixi-version: v0.76.2
+          # --frozen: fail if pixi.lock is out of date rather than silently re-resolving.
+          frozen: true
+
+      - name: Lint
+        run: pixi run lint
+
+      - name: Test
+        run: pixi run test
+
+      # Same scanner as the local pre-push hook, so CI and local never disagree.
+      - name: Scan the tree for secrets
+        run: pixi run secrets
+
+      # A secret that was committed and deleted later is still published with
+      # the history, so every commit is read, not only the latest tree.
+      - name: Scan the history for secrets
+        run: pixi run secrets-history
+
+  # The torch helpers, Trainer and ONNX export, against a CPU build of PyTorch.
+  torch:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
+        with:
+          pixi-version: v0.76.2
+          frozen: true
+          environments: torch
+      - name: Torch tests
+        run: pixi run -e torch test-torch
+
+  # The SDK is imported by training scripts in environments we do not control,
+  # so it must work on every supported Python with nothing else installed.
+  sdk-matrix:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        env: [py311, py312, py313]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
+        with:
+          pixi-version: v0.76.2
+          frozen: true
+          environments: ${{ matrix.env }}
+      - name: SDK tests
+        run: pixi run -e ${{ matrix.env }} test-sdk
+
+  # The built dashboard is committed so that users never need Node. That makes
+  # the bundle a file nobody reads, so this job rebuilds it from web/ and fails
+  # unless the committed files are exactly what the sources produce.
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
+        with:
+          pixi-version: v0.76.2
+          frozen: true
+          environments: web
+      - name: Install the frontend toolchain
+        run: pixi run -e web web-install
+      - name: Build the dashboard
+        run: pixi run -e web web-build
+      - name: Fail if the committed bundle is not what web/ builds
+        shell: bash
+        run: |
+          # `git status` rather than `git diff`: a stale bundle shows up as a new,
+          # untracked asset file as well as a changed or deleted one.
+          changes="$(git status --porcelain --untracked-files=all -- src/training_tracker/server/static)"
+          if [ -n "$changes" ]; then
+            echo "The committed dashboard under src/training_tracker/server/static differs from a fresh build:"
+            echo "$changes"
+            git diff --stat -- src/training_tracker/server/static
+            echo "Run 'pixi run -e web web-install' and 'pixi run -e web web-build', then commit the result."
+            exit 1
+          fi
+          echo "The committed dashboard matches a fresh build."

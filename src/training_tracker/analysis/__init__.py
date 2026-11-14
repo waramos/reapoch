@@ -1,0 +1,306 @@
+"""Analysis of trained models: loss landscape, attribution, representations.
+
+Everything here needs PyTorch and runs in a training environment. Results are
+written into the run directory in the format described in
+`training_tracker.store.analysis`, where the CLI and dashboard read them.
+
+Use the functions directly from a script:
+
+    from training_tracker.analysis import Sink
+    from training_tracker.analysis.landscape import plane_2d
+
+    sink = Sink(run, step=step, backend=backend.name)
+    plane_2d(sink, model, loss_fn, loader, device=backend.device)
+
+or after the fact with `tt analyze <run> --spec analysis_spec.py`, which loads
+a checkpoint and calls the same functions (see `runner.py`).
+
+Conventions shared by every analysis:
+
+- `loss_fn(model, batch)` takes a batch that is already on the device and
+  returns a scalar loss tensor (the mean over the batch).
+- `loader` yields batches on the CPU, in the shape the training loop uses.
+- Analyses never leave a model changed: weights, `requires_grad` flags and
+  train/eval mode are restored before returning.
+"""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import torch
+
+from ..store import analysis as _store
+
+__all__ = [
+    "Context",
+    "Sink",
+    "Skip",
+    "batch_size",
+    "colormap",
+    "normalize01",
+    "require",
+    "timer",
+    "evaluate_loss",
+    "overlay",
+    "tensor_to_png",
+    "to_device",
+]
+
+LossFn = Callable[[torch.nn.Module, Any], torch.Tensor]
+
+
+def to_device(batch: Any, device: Any) -> Any:
+    """Move every tensor in a batch (tensor, list, tuple or dict) to `device`."""
+    if isinstance(batch, torch.Tensor):
+        return batch.to(device)
+    if isinstance(batch, dict):
+        return {key: to_device(value, device) for key, value in batch.items()}
+    if isinstance(batch, (list, tuple)):
+        return type(batch)(to_device(value, device) for value in batch)
+    return batch
+
+
+def batch_size(batch: Any) -> int:
+    """Number of examples in a batch, taken from its first tensor."""
+    if isinstance(batch, torch.Tensor):
+        return int(batch.shape[0]) if batch.dim() else 1
+    if isinstance(batch, dict):
+        batch = list(batch.values())
+    if isinstance(batch, (list, tuple)):
+        for value in batch:
+            size = batch_size(value)
+            if size:
+                return size
+    return 0
+
+
+@torch.no_grad()
+def evaluate_loss(
+    model: torch.nn.Module,
+    loss_fn: LossFn,
+    loader: Iterable[Any],
+    device: Any,
+    max_batches: int | None = None,
+) -> float:
+    """Mean loss over a loader, weighted by batch size. Leaves the model's mode as it was."""
+    # Per module, not just the top level: a model may keep some parts (a frozen
+    # batch norm, say) in eval mode while the rest trains.
+    modes = [(module, module.training) for module in model.modules()]
+    model.eval()
+    total, count = 0.0, 0
+    try:
+        for index, batch in enumerate(loader):
+            if max_batches is not None and index >= max_batches:
+                break
+            batch = to_device(batch, device)
+            size = batch_size(batch) or 1
+            total += float(loss_fn(model, batch).item()) * size
+            count += size
+    finally:
+        for module, mode in modes:
+            module.training = mode
+    return total / count if count else float("nan")
+
+
+# --- images ----------------------------------------------------------------
+
+# Anchor colours, low to high. Viridis is perceptually uniform and readable
+# with colour-vision deficiency; the diverging map is for signed values.
+_MAPS = {
+    # Matplotlib's viridis and magma (van der Walt, Smith, Firing; CC0).
+    "viridis": [(68, 1, 84), (59, 82, 139), (33, 145, 140), (94, 201, 98), (253, 231, 37)],
+    "magma": [(0, 0, 4), (81, 18, 124), (183, 55, 121), (252, 137, 97), (252, 253, 191)],
+    # ColorBrewer RdBu, designed by Cynthia Brewer (colorbrewer2.org); see THIRD_PARTY_NOTICES.md.
+    "diverging": [(33, 102, 172), (146, 197, 222), (247, 247, 247), (244, 165, 130), (178, 24, 43)],
+}
+
+
+def colormap(values: torch.Tensor, name: str = "viridis") -> torch.Tensor:
+    """Map a tensor of values in [0, 1] (H x W) to RGB floats in [0, 1] (H x W x 3)."""
+    anchors = torch.tensor(_MAPS[name], dtype=torch.float32) / 255.0
+    scaled = values.detach().float().cpu().clamp(0, 1) * (len(anchors) - 1)
+    low = scaled.floor().long().clamp(max=len(anchors) - 2)
+    weight = (scaled - low.float()).unsqueeze(-1)
+    return anchors[low] * (1 - weight) + anchors[low + 1] * weight
+
+
+def normalize01(values: torch.Tensor, signed: bool = False) -> torch.Tensor:
+    """Scale to [0, 1]. With `signed`, zero maps to 0.5 and the largest magnitude to an end."""
+    values = values.detach().float().cpu()
+    values = torch.nan_to_num(values, nan=0.0, posinf=0.0, neginf=0.0)
+    if signed:
+        peak = values.abs().max().clamp(min=1e-12)
+        return values / (2 * peak) + 0.5
+    low, high = values.min(), values.max()
+    return (values - low) / (high - low).clamp(min=1e-12)
+
+
+def overlay(image: torch.Tensor, heat: torch.Tensor, alpha: float = 0.55) -> torch.Tensor:
+    """Blend a heat map (H x W in [0, 1]) over an image. Returns H x W x 3 in [0, 1].
+
+    `image` is H x W, C x H x W or H x W x C with values in [0, 1]. It is shown
+    in greyscale so the heat map's colour carries the attribution.
+    """
+    image = image.detach().float().cpu()
+    if image.dim() == 3 and image.shape[0] in (1, 3) and image.shape[-1] not in (1, 3):
+        image = image.permute(1, 2, 0)
+    grey = image.mean(dim=-1) if image.dim() == 3 else image
+    grey = normalize01(grey).unsqueeze(-1).expand(-1, -1, 3)
+    return (1 - alpha) * grey + alpha * colormap(heat)
+
+
+def tensor_to_png(image: torch.Tensor, scale: int = 1) -> bytes:
+    """PNG bytes for H x W (grey) or H x W x 3 (RGB) values in [0, 1].
+
+    `scale` enlarges small images by repeating pixels, which keeps them sharp.
+    """
+    image = image.detach().float().cpu().clamp(0, 1)
+    if scale > 1:
+        image = image.repeat_interleave(scale, dim=0).repeat_interleave(scale, dim=1)
+    data = (image * 255).round().to(torch.uint8)
+    height, width = data.shape[0], data.shape[1]
+    return _store.encode_png(width, height, bytes(data.flatten().tolist()))
+
+
+# --- recording -------------------------------------------------------------
+
+
+class Sink:
+    """Where analyses write their results: one run, at one training step.
+
+    `target` is an active `Run`, or a run directory for analysis after the
+    run has finished.
+    """
+
+    def __init__(
+        self,
+        target: Any,
+        step: int | None = None,
+        checkpoint: str | None = None,
+        backend: str | None = None,
+    ) -> None:
+        self.run_dir = Path(getattr(target, "dir", target))
+        self.step = step
+        self.checkpoint = checkpoint
+        self.backend = backend
+        self.recorded: list[str] = []
+
+    def record(
+        self,
+        kind: str,
+        name: str,
+        data: dict[str, Any],
+        *,
+        title: str | None = None,
+        params: dict[str, Any] | None = None,
+        images: dict[str, torch.Tensor | bytes] | None = None,
+        seconds: float | None = None,
+        image_scale: int = 1,
+    ) -> dict[str, Any]:
+        """Store one result. Image tensors (H x W or H x W x 3 in [0, 1]) are encoded as PNG.
+
+        Returns the stored record; its `name` may carry a numeric suffix if
+        the requested name was taken, and `images` lists the stored paths.
+        """
+        encoded = {
+            key: value if isinstance(value, bytes) else tensor_to_png(value, image_scale)
+            for key, value in (images or {}).items()
+        }
+        record = _store.save_result(
+            self.run_dir,
+            kind,
+            name,
+            data,
+            title=title,
+            step=self.step,
+            checkpoint=self.checkpoint,
+            params=params,
+            images=encoded,
+            seconds=seconds,
+            backend=self.backend,
+        )
+        self.recorded.append(record["name"])
+        return record
+
+    def suffix(self) -> str:
+        """`-step938` when the step is known, else empty. For building result names."""
+        return f"-step{self.step}" if self.step is not None else ""
+
+
+class Skip(Exception):  # noqa: N818 - not an error: the analysis does not apply
+    """Raised by an analysis entry point when the context lacks what it needs."""
+
+
+def require(ctx: Any, *fields: str) -> None:
+    """Raise `Skip` naming the context fields that are missing."""
+    missing = [name for name in fields if getattr(ctx, name, None) in (None, [], {})]
+    if missing:
+        raise Skip(f"needs {', '.join(missing)} in the analysis context")
+
+
+class timer:  # noqa: N801 - used as a context manager, like a function
+    """`with timer() as t: ...` then `t.seconds`."""
+
+    def __enter__(self) -> timer:
+        self._start = time.perf_counter()
+        self.seconds = 0.0
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.seconds = time.perf_counter() - self._start
+
+
+@dataclass
+class Context:
+    """What `tt analyze` needs to know about a model. Built by the user's spec function.
+
+    Only `model` and `device` are required. Each analysis uses the fields it
+    needs and is skipped, with a message, when they are missing.
+    """
+
+    model: torch.nn.Module
+    device: Any
+    # Loss landscape and sharpness.
+    loss_fn: LossFn | None = None
+    loader: Iterable[Any] | None = None
+    # Attribution: `forward(inputs)` returns scores (N x classes) or a scalar per example.
+    forward: Callable[[torch.Tensor], torch.Tensor] | None = None
+    inputs: torch.Tensor | None = None
+    targets: torch.Tensor | None = None
+    baseline: torch.Tensor | None = None
+    cam_layer: str | None = None  # name of a conv layer, for Grad-CAM
+    # Token attribution (NLP).
+    embedding_layer: str | None = None
+    token_ids: torch.Tensor | None = None
+    tokens: list[list[str]] | None = None
+    # Representations: layer names to read, and optional labels for probes.
+    layers: list[str] = field(default_factory=list)
+    labelled_loader: Iterable[Any] | None = None  # yields (inputs, labels)
+    encode: Callable[[torch.Tensor], torch.Tensor] | None = None  # inputs -> embedding
+    # Generative models with a latent space.
+    decode: Callable[[torch.Tensor], torch.Tensor] | None = None
+    posterior: Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor]] | None = None
+    # Earlier checkpoints of the same run, oldest first, for trajectory plots.
+    trajectory: list[tuple[int, dict[str, torch.Tensor]]] = field(default_factory=list)
+    # Interventions on internal activations (units, patching, steering).
+    # `metric(model_output)` is the number an intervention is judged by: one
+    # value per example, or a scalar. Without it, analyses fall back to
+    # `forward` and `targets`, or to `loss_fn`.
+    metric: Callable[[Any], torch.Tensor] | None = None
+    # Activation patching: two batches of the same shape, where the model
+    # behaves as wanted on the first and differently on the second.
+    clean_inputs: torch.Tensor | None = None
+    corrupted_inputs: torch.Tensor | None = None
+    # Steering: two batches that differ in one concept. The difference of their
+    # mean activations is the direction that is added to a layer.
+    positive_inputs: torch.Tensor | None = None
+    negative_inputs: torch.Tensor | None = None
+    # Turns a batch of model inputs or outputs into images, N x H x W or
+    # N x H x W x 3 in [0, 1], for galleries. Not needed for image tensors.
+    render: Callable[[torch.Tensor], torch.Tensor] | None = None
+    extra: dict[str, Any] = field(default_factory=dict)

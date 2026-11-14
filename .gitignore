@@ -1,0 +1,123 @@
+# Directory patterns that could also be the name of a package or source folder
+# are anchored with a leading slash, so they match at the repository root only
+# and can never hide code further down the tree.
+
+# --- pixi ---
+.pixi/
+*.pixi_env
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+/build/
+/dist/
+*.egg-info/
+.eggs/
+.venv/
+/venv/
+
+# --- Testing / typing / linting caches ---
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# --- Secrets and credentials (NEVER commit) ---
+# scripts/scan_secrets.py refuses these names too, which catches `git add -f`.
+.env
+.env.*
+.envrc
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.ppk
+id_rsa*
+id_dsa*
+id_ecdsa*
+id_ed25519*
+.npmrc
+.pypirc
+.netrc
+_netrc
+.git-credentials
+credentials.json
+token.json
+# Optional personal deny-list read by scripts/scan_secrets.py.
+.secrets.local
+
+# --- Notebooks ---
+.ipynb_checkpoints/
+
+# --- Data, checkpoints and exported models (large, and may be private) ---
+/data/
+*.h5
+*.hdf5
+*.npy
+*.npz
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.onnx
+
+# --- Local state: databases and logs ---
+*.sqlite
+*.sqlite3
+*.sqlite-journal
+*.sqlite-shm
+*.sqlite-wal
+*.db
+*.db-journal
+*.db-shm
+*.db-wal
+*.log
+
+# --- OS / editor / local tool settings (may hold absolute paths or tokens) ---
+Thumbs.db
+ehthumbs.db
+desktop.ini
+.DS_Store
+$RECYCLE.BIN/
+.vscode/
+*.code-workspace
+.idea/
+*.swp
+*.swo
+*~
+.claude/
+.mcp.json
+# Knowledge-graph output of the graphify tool: derived from the repository,
+# rebuilt on demand, and never part of it.
+graphify-out/
+.graphifyignore
+
+# --- training-tracker ---
+# Frontend toolchain; built assets are committed under src/training_tracker/server/static
+node_modules/
+/web/dist/
+*.tsbuildinfo
+# Local run stores created by tests or examples
+.tt-home/
+.tt/
+
+# Machine-local configuration: where the store lives, which interpreters to
+# run, where datasets are. It describes one person's machine and must never be
+# committed. The portable project settings live in tt.toml, which is committed.
+# The last two lines cover the backup copies editors leave beside the file.
+tt.local.toml
+*.local.toml
+*.local.toml.*
+*.local.toml~
+
+# Exported run bundles and generated reports can carry run details; share them
+# deliberately, not by accident.
+*.ttrun.zip
+tt-report_*.html
+tt-report_*.md

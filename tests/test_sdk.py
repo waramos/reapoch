@@ -1,0 +1,345 @@
+"""The logging SDK: config, logging, timing, checkpoints, resume, stop."""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import math
+import time
+
+import pytest
+
+import training_tracker as tt
+from training_tracker.sdk.checkpoints import CheckpointManager
+from training_tracker.sdk.config import Config, parse_value, redact, resolve_config, split_argv
+from training_tracker.sdk.timing import StepTimer
+from training_tracker.store import RunReader, validate_run_dir
+
+# --- config ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("3e-4", 3e-4),
+        ("16", 16),
+        ("true", True),
+        ("False", False),
+        ("null", None),
+        ("None", None),
+        ("[1, 2]", [1, 2]),
+        ('"quoted"', "quoted"),
+        ("adam", "adam"),
+        ("D:/data/x", "D:/data/x"),
+    ],
+)
+def test_parse_value(text, expected):
+    assert parse_value(text) == expected
+
+
+def test_split_argv_picks_overrides_and_config_file():
+    overrides, config_file = split_argv(
+        ["train.py", "lr=3e-4", "--config", "c.toml", "optim.wd=0.1", "--flag", "name=a=b"]
+    )
+    assert overrides == [("lr", 3e-4), ("optim.wd", 0.1), ("name", "a=b")]
+    assert config_file == "c.toml"
+
+
+def test_resolution_order_defaults_then_file_then_overrides(tmp_path):
+    config_file = tmp_path / "c.toml"
+    config_file.write_text('lr = 0.5\n[optim]\nname = "sgd"\n', encoding="utf-8")
+    resolved, sources = resolve_config(
+        {"lr": 0.1, "epochs": 3, "optim": {"name": "adam", "wd": 0.0}},
+        ["--config", str(config_file), "optim.wd=0.01", "brand_new=1"],
+    )
+    assert resolved == {
+        "lr": 0.5,
+        "epochs": 3,
+        "optim": {"name": "sgd", "wd": 0.01},
+        "brand_new": 1,
+    }
+    assert sources["unknown_keys"] == ["brand_new"]
+
+
+def test_dataclass_defaults():
+    @dataclasses.dataclass
+    class Defaults:
+        lr: float = 0.1
+        layers: int = 2
+
+    resolved, _ = resolve_config(Defaults(), ["layers=4"])
+    assert resolved == {"lr": 0.1, "layers": 4}
+
+
+def test_config_is_frozen_and_supports_attribute_and_dotted_access():
+    config = Config({"lr": 0.1, "optim": {"wd": 0.0}})
+    assert config.lr == 0.1 and config.optim.wd == 0.0
+    assert config["optim.wd"] == 0.0 and config.get("missing", 7) == 7
+    with pytest.raises(AttributeError):
+        config.lr = 1.0
+    with pytest.raises(AttributeError):
+        _ = config.nope
+
+
+def test_redact_hides_credentials_but_not_lookalikes():
+    redacted = redact(
+        {"api_key": "abc", "hf_token": "xyz", "monkey": "banana", "nested": {"password": "p"}}
+    )
+    assert redacted["api_key"] == "<redacted>" and redacted["hf_token"] == "<redacted>"
+    assert redacted["nested"]["password"] == "<redacted>"
+    assert redacted["monkey"] == "banana"
+
+
+# --- run lifecycle ---------------------------------------------------------
+
+
+def test_init_log_finish_writes_a_valid_run(store):
+    run = tt.init(
+        project="p",
+        config={"lr": 0.1, "api_key": "secret"},  # pragma: allowlist secret
+        argv=["lr=0.2"],
+        question="q?",
+        prediction="p",
+        tags=["x"],
+    )
+    assert run.config.lr == 0.2
+    # In memory the real value is kept.
+    assert run.config.api_key == "secret"  # pragma: allowlist secret
+    run.log({"loss": 1.0})
+    run.log({"loss": 0.5})
+    run.log({"loss": 0.25}, step=10)
+    run.log({"loss": 0.1})  # continues from the explicit step
+    run.finish()
+
+    reader = RunReader(run.dir)
+    assert validate_run_dir(run.dir) == []
+    assert reader.state() == "finished"
+    assert [p[0] for p in reader.series()["loss"]] == [0, 1, 10, 11]
+    assert reader.config()["api_key"] == "<redacted>"
+    meta = reader.meta()
+    assert meta["question"] == "q?" and meta["prediction"] == "p" and meta["tags"] == ["x"]
+    provenance = reader.provenance()
+    assert provenance["environment"]["python"]
+    assert provenance["config_sources"]["overrides"] == {"lr": 0.2}
+    assert [e["type"] for e in reader.events()] == ["run_start", "run_end"]
+
+
+def test_log_accepts_tensor_like_values_and_skips_non_scalars(store, capsys):
+    class Scalar:
+        def item(self):
+            return 2.5
+
+    run = tt.init(project="p", argv=[])
+    run.log({"a": Scalar(), "b": True, "c": "text", "d": [1, 2]})
+    run.finish()
+    record = json.loads(run.paths.scalars.read_text(encoding="utf-8").splitlines()[0])
+    assert record["m"] == {"a": 2.5, "b": 1}
+    assert "not a scalar" in capsys.readouterr().err
+
+
+def test_nonfinite_values_are_stored_and_flagged_once(store):
+    run = tt.init(project="p", argv=[])
+    for value in (1.0, math.nan, math.nan, math.inf):
+        run.log({"loss": value})
+    run.finish()
+    reader = RunReader(run.dir)
+    raw = [json.loads(line)["m"]["loss"] for line in run.paths.scalars.read_text().splitlines()]
+    assert raw == [1.0, "NaN", "NaN", "Infinity"]
+    values = [v for _, _, v in reader.series()["loss"]]
+    assert math.isnan(values[1]) and math.isinf(values[3])
+    assert [e["type"] for e in reader.events()].count("nonfinite_metric") == 1
+
+
+def test_logging_never_raises_into_the_training_loop(store):
+    run = tt.init(project="p", argv=[])
+    run.log(None)  # type: ignore[arg-type]
+    run.log({"loss": 1.0})
+    run.finish()
+    run.log({"loss": 2.0})  # after finish: ignored
+    assert len(RunReader(run.dir).series()["loss"]) == 1
+
+
+def test_second_init_returns_the_active_run(store, capsys):
+    first = tt.init(project="p", argv=[])
+    second = tt.init(project="other", argv=[])
+    assert second is first
+    assert "already active" in capsys.readouterr().err
+    first.finish()
+
+
+def test_buffered_points_reach_disk_without_finish(store):
+    run = tt.init(project="p", argv=[])
+    run.log({"loss": 1.0})
+    deadline = time.time() + 5.0
+    while time.time() < deadline and not run.paths.scalars.is_file():
+        time.sleep(0.1)
+    assert run.paths.scalars.is_file(), "the background flusher should write within a second"
+    run.finish()
+
+
+def test_artifact_is_copied_and_recorded(store, tmp_path):
+    source = tmp_path / "grid.png"
+    source.write_bytes(b"\x89PNG fake")
+    run = tt.init(project="p", argv=[])
+    stored = run.log_artifact(source, step=3)
+    run.finish()
+    assert stored.read_bytes() == source.read_bytes()
+    (entry,) = RunReader(run.dir).artifacts()
+    assert entry["file"] == "grid.png" and entry["kind"] == "image" and entry["step"] == 3
+
+
+def test_stop_file_is_seen_and_marks_the_run_stopped(store):
+    run = tt.init(project="p", argv=[])
+    assert not run.should_stop()
+    run.paths.stop_file.touch()
+    time.sleep(0.6)  # the check is rate-limited
+    assert run.should_stop()
+    run.finish()
+    assert RunReader(run.dir).state() == "stopped"
+
+
+def test_dataset_alias_resolves_and_is_fingerprinted(store, tmp_path):
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "a.bin").write_bytes(b"12345")
+    store.mkdir(parents=True, exist_ok=True)
+    (store / "config.toml").write_text(f'[datasets]\ntoy = "{data.as_posix()}"\n', encoding="utf-8")
+    run = tt.init(project="p", argv=[])
+    assert run.dataset("toy") == data
+    with pytest.raises(KeyError, match="unknown dataset alias"):
+        run.dataset("missing")
+    run.finish()
+    fingerprint = RunReader(run.dir).provenance()["datasets"]["toy"]
+    assert fingerprint["files"] == 1 and fingerprint["bytes"] == 5
+
+
+def test_seed_is_recorded(store):
+    run = tt.init(project="p", argv=[])
+    generators = tt.seed_everything(7)
+    run.finish()
+    assert "random" in generators
+    assert RunReader(run.dir).provenance()["seed"]["value"] == 7
+
+
+# --- resume ----------------------------------------------------------------
+
+
+def test_resume_continues_one_series_from_the_checkpoint(store, monkeypatch):
+    run = tt.init(project="p", config={"lr": 0.1}, argv=[])
+    for step in range(6):
+        run.log({"loss": 10.0 - step}, step=step)
+        if step == 3:
+            run.checkpoints.save({"w": step}, step=4)  # four steps complete
+    run.finish(status="failed")  # steps 4 and 5 were logged but never checkpointed
+
+    monkeypatch.setenv("TT_RESUME_FROM", run.id)
+    time.sleep(0.05)
+    resumed = tt.init(project="p", config={"lr": 0.1}, argv=[])
+    assert resumed.id == run.id and resumed.resumed
+    assert resumed.resume_step == 4 and resumed.step == 4
+    for step in range(4, 8):
+        resumed.log({"loss": 100.0 - step}, step=step)
+    resumed.finish()
+
+    reader = RunReader(run.dir)
+    points = reader.series()["loss"]
+    assert [p[0] for p in points] == list(range(8)), "one continuous series, no duplicates"
+    assert [p[2] for p in points[4:]] == [96.0, 95.0, 94.0, 93.0], "resumed values win"
+    assert reader.state() == "finished"
+    assert reader.status()["resumes"] == 1
+    assert "resume" in [e["type"] for e in reader.events()]
+
+
+def test_resume_clears_a_stale_stop_request(store, monkeypatch):
+    run = tt.init(project="p", argv=[])
+    run.paths.stop_file.touch()
+    run.finish()
+    monkeypatch.setenv("TT_RESUME_FROM", run.id)
+    resumed = tt.init(project="p", argv=[])
+    assert not resumed.should_stop()
+    resumed.finish()
+
+
+# --- checkpoints -----------------------------------------------------------
+
+
+def test_checkpoint_retention_keeps_last_k_and_best(tmp_path):
+    manager = CheckpointManager(tmp_path, keep_last=2, best_metric="val", mode="min")
+    losses = {1: 0.9, 2: 0.2, 3: 0.5, 4: 0.6, 5: 0.7}
+    for step, loss in losses.items():
+        manager.save({"step": step}, step=step, metrics={"val": loss})
+    kept = sorted(e["step"] for e in manager.entries())
+    assert kept == [2, 4, 5], "the last two plus the best (step 2)"
+    assert manager.best().name.startswith("step-000000002")
+    assert manager.latest().name.startswith("step-000000005")
+    assert sorted(p.name for p in tmp_path.glob("step-*")) == [
+        f"step-{s:09d}.pkl" for s in (2, 4, 5)
+    ]
+    # A new manager over the same directory sees the same state.
+    assert sorted(e["step"] for e in CheckpointManager(tmp_path).entries()) == [2, 4, 5]
+
+
+def test_failed_save_leaves_no_partial_file(tmp_path):
+    manager = CheckpointManager(tmp_path)
+
+    def broken(state, path):
+        path.write_bytes(b"partial")
+        raise RuntimeError("disk full")
+
+    with pytest.raises(RuntimeError):
+        manager.save({}, step=1, saver=broken)
+    assert [p.name for p in tmp_path.iterdir() if p.name != "manifest.jsonl"] == []
+    assert manager.latest() is None
+
+
+# --- timing ----------------------------------------------------------------
+
+
+def test_step_timer_separates_data_phases_and_other():
+    records = []
+    sync_calls = []
+    timer = StepTimer(records.append, every=2, sync=lambda: sync_calls.append(1))
+
+    def slow_loader():
+        for item in range(4):
+            time.sleep(0.02)  # data loading
+            yield item
+
+    for _ in timer.timed(slow_loader()):
+        with timer.phase("transfer"):
+            time.sleep(0.01)
+        with timer.phase("compute"):
+            time.sleep(0.03)
+        time.sleep(0.01)  # unattributed: "other"
+
+    assert [r["step"] for r in records] == [0, 2], "only every second step is profiled"
+    first = records[0]
+    assert first["warmup"] is True and first["synced"] is True
+    assert first["data"] == pytest.approx(0.02, abs=0.015)
+    assert first["phases"]["transfer"] == pytest.approx(0.01, abs=0.015)
+    assert first["phases"]["compute"] == pytest.approx(0.03, abs=0.015)
+    assert first["other"] == pytest.approx(0.01, abs=0.015)
+    assert first["total"] == pytest.approx(0.07, abs=0.03)
+    assert records[1]["n"] == 1 and records[1]["mean_total"] > 0.05
+    assert sync_calls, "profiled phases must synchronise the device"
+
+
+def test_step_timer_does_not_charge_time_between_epochs_to_a_step():
+    records = []
+    timer = StepTimer(records.append, every=1)
+    for _ in timer.timed(range(2)):
+        pass
+    time.sleep(0.2)  # evaluation and checkpointing between epochs
+    for _ in timer.timed(range(2)):
+        pass
+    assert [r["step"] for r in records] == [0, 1, 2, 3], "steps keep counting across epochs"
+    assert all(r["total"] < 0.1 for r in records)
+
+
+def test_step_timer_closes_the_step_when_the_loop_breaks():
+    records = []
+    timer = StepTimer(records.append, every=1)
+    for item in timer.timed(range(10)):
+        if item == 2:
+            break
+    assert [r["step"] for r in records] == [0, 1, 2]

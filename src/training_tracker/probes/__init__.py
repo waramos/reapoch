@@ -1,0 +1,137 @@
+"""Telemetry probes and the sampler that drives them. See ARCHITECTURE.md §9."""
+
+from __future__ import annotations
+
+import sys
+import threading
+from collections.abc import Callable
+from typing import Any
+
+from .._util import now, warn
+from .base import Probe
+
+__all__ = ["Probe", "Sampler", "default_probes", "sample_once"]
+
+
+def default_probes() -> list[Probe]:
+    """Every probe that works on this machine. Never raises."""
+    candidates: list[Callable[[], Probe]] = []
+    try:
+        from .cpu import CpuProbe
+
+        candidates.append(CpuProbe)
+    except Exception as exc:  # noqa: BLE001
+        warn(f"cpu probe unavailable: {exc!r}")
+    if sys.platform == "win32":
+        try:
+            from .gpu_windows import WindowsGpuProbe
+
+            candidates.append(WindowsGpuProbe)
+        except Exception as exc:  # noqa: BLE001
+            warn(f"windows gpu probe unavailable: {exc!r}")
+    elif sys.platform.startswith("linux"):
+        try:
+            from .gpu_linux import LinuxAmdGpuProbe
+
+            candidates.append(LinuxAmdGpuProbe)
+        except Exception as exc:  # noqa: BLE001
+            warn(f"linux gpu probe unavailable: {exc!r}")
+
+    probes: list[Probe] = []
+    for factory in candidates:
+        try:
+            probe = factory()
+            if probe.available():
+                probes.append(probe)
+        except Exception as exc:  # noqa: BLE001
+            warn(f"probe {getattr(factory, '__name__', factory)} failed to start: {exc!r}")
+    return probes
+
+
+def sample_once(probes: list[Probe], pid: int | None = None) -> dict[str, float]:
+    """Merge one reading from every probe."""
+    merged: dict[str, float] = {}
+    for probe in probes:
+        try:
+            merged.update(probe.sample(pid))
+        except Exception:  # noqa: BLE001 - probes promise not to raise; do not trust it
+            continue
+    return merged
+
+
+class Sampler:
+    """Samples telemetry on a daemon thread and hands each reading to `emit`.
+
+    `pid` may be an int or a callable returning the PID to track. The callable
+    form lets a supervisor follow the training process once it is known, since
+    under `pixi run` the direct child is not the Python process.
+    """
+
+    def __init__(
+        self,
+        emit: Callable[[dict[str, Any]], None],
+        pid: int | Callable[[], int | None] | None = None,
+        interval: float = 2.0,
+        extra: Callable[[], dict[str, float]] | None = None,
+        on_tick: Callable[[], None] | None = None,
+    ) -> None:
+        self._emit = emit
+        self._pid = pid
+        self.interval = max(0.2, float(interval))
+        self._extra = extra
+        self._on_tick = on_tick
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self.probes: list[Probe] = []
+        self.peaks: dict[str, float] = {}
+
+    def _current_pid(self) -> int | None:
+        return self._pid() if callable(self._pid) else self._pid
+
+    def sample(self) -> dict[str, float]:
+        reading = sample_once(self.probes, self._current_pid())
+        if self._extra is not None:
+            try:
+                reading.update(self._extra())
+            except Exception:  # noqa: BLE001
+                self._extra = None
+        for key in ("proc/vram_mb", "gpu/vram_used_mb", "proc/rss_mb", "gpu/torch_peak_mb"):
+            if key in reading:
+                self.peaks[key] = max(self.peaks.get(key, 0.0), reading[key])
+        return reading
+
+    def _loop(self) -> None:
+        while not self._stop.wait(self.interval):
+            self._tick()
+
+    def _tick(self) -> None:
+        try:
+            reading = self.sample()
+            if reading:
+                self._emit({"t": now(), "m": reading})
+            if self._on_tick is not None:
+                self._on_tick()
+        except Exception as exc:  # noqa: BLE001 - telemetry must never stop a run
+            warn(f"telemetry sample failed: {exc!r}")
+
+    def start(self, probes: list[Probe] | None = None) -> None:
+        """Start sampling. Pass `probes=[]` to emit only the `extra` readings."""
+        if self._thread is not None:
+            return
+        self.probes = default_probes() if probes is None else probes
+        self._thread = threading.Thread(target=self._loop, name="tt-sampler", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        """Stop the thread after one final sample, so short runs still record something."""
+        if self._thread is None:
+            return
+        self._stop.set()
+        self._thread.join(timeout=self.interval + 2.0)
+        self._thread = None
+        self._tick()
+        for probe in self.probes:
+            try:
+                probe.close()
+            except Exception:  # noqa: BLE001
+                pass

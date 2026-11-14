@@ -1,0 +1,208 @@
+"""Checkpoint files, their manifest, and the retention policy.
+
+This module handles files and policy only. How a state object is turned into
+bytes is a pluggable `saver`; by default `torch.save` is used when torch is
+already loaded in the process, and `pickle` otherwise. See ARCHITECTURE.md §15.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import pickle
+import sys
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from .._util import now, private_mkdir, read_jsonl, safe_join, sha256_file, warn
+from ..store.writer import JsonlWriter
+
+Saver = Callable[[Any, Path], None]
+
+
+def _default_saver() -> tuple[Saver, str]:
+    torch = sys.modules.get("torch")
+    if torch is not None and hasattr(torch, "save"):
+        return (lambda state, path: torch.save(state, path)), ".pt"
+
+    def save_pickle(state: Any, path: Path) -> None:
+        with open(path, "wb") as handle:
+            pickle.dump(state, handle, protocol=pickle.HIGHEST_PROTOCOL)
+
+    return save_pickle, ".pkl"
+
+
+def _replace(tmp: Path, final: Path, retries: int = 40, delay: float = 0.05) -> None:
+    for attempt in range(retries):
+        try:
+            os.replace(tmp, final)
+            return
+        except PermissionError:
+            if attempt == retries - 1:
+                raise
+            time.sleep(delay)
+
+
+class CheckpointManager:
+    """Writes checkpoints atomically and keeps disk use bounded.
+
+    Retention keeps the last `keep_last` checkpoints plus the best one by
+    `best_metric`, if a metric is named.
+    """
+
+    def __init__(
+        self,
+        directory: Path,
+        on_event: Callable[..., None] | None = None,
+        keep_last: int = 3,
+        best_metric: str | None = None,
+        mode: str = "min",
+    ) -> None:
+        self.directory = Path(directory)
+        self.manifest_path = self.directory / "manifest.jsonl"
+        self._manifest = JsonlWriter(self.manifest_path)
+        self._on_event = on_event
+        self.keep_last = keep_last
+        self.best_metric = best_metric
+        self.mode = mode
+        self._entries: list[dict[str, Any]] = self._load()
+
+    def configure(
+        self,
+        keep_last: int | None = None,
+        best_metric: str | None = None,
+        mode: str | None = None,
+    ) -> CheckpointManager:
+        """Change the retention policy. Returns self so calls can be chained."""
+        if keep_last is not None:
+            self.keep_last = keep_last
+        if best_metric is not None:
+            self.best_metric = best_metric
+        if mode is not None:
+            if mode not in ("min", "max"):
+                raise ValueError("mode must be 'min' or 'max'")
+            self.mode = mode
+        return self
+
+    # --- reading -------------------------------------------------------------
+
+    def _load(self) -> list[dict[str, Any]]:
+        # A resumed run may have been imported, so the manifest is not trusted:
+        # an entry is kept only if its file is inside this directory.
+        entries: dict[str, dict[str, Any]] = {}
+        for record in read_jsonl(self.manifest_path):
+            if not isinstance(record, dict):
+                continue
+            if "deleted" in record:
+                if isinstance(record["deleted"], str):
+                    entries.pop(record["deleted"], None)
+                continue
+            path = safe_join(self.directory, record.get("file"))
+            if path is not None and path.is_file():
+                entries[record["file"]] = record
+        return sorted(entries.values(), key=lambda r: (r.get("step", 0), r.get("t", 0.0)))
+
+    def entries(self) -> list[dict[str, Any]]:
+        """Existing checkpoints, oldest first."""
+        return list(self._entries)
+
+    def latest(self) -> Path | None:
+        """Path of the newest checkpoint, or None."""
+        return self.directory / self._entries[-1]["file"] if self._entries else None
+
+    def latest_step(self) -> int | None:
+        return self._entries[-1]["step"] if self._entries else None
+
+    def _score(self, entry: dict[str, Any]) -> float | None:
+        if not self.best_metric:
+            return None
+        value = (entry.get("metrics") or {}).get(self.best_metric)
+        if not isinstance(value, (int, float)) or not math.isfinite(value):
+            return None
+        return float(value)
+
+    def _best_entry(self) -> dict[str, Any] | None:
+        scored = [(self._score(e), e) for e in self._entries]
+        scored = [(s, e) for s, e in scored if s is not None]
+        if not scored:
+            return None
+        pick = min if self.mode == "min" else max
+        return pick(scored, key=lambda pair: pair[0])[1]
+
+    def best(self) -> Path | None:
+        """Path of the best checkpoint by `best_metric`, or None."""
+        entry = self._best_entry()
+        return self.directory / entry["file"] if entry else None
+
+    # --- writing -------------------------------------------------------------
+
+    def save(
+        self,
+        state: Any,
+        step: int,
+        metrics: dict[str, float] | None = None,
+        saver: Saver | None = None,
+        suffix: str | None = None,
+    ) -> Path:
+        """Write a checkpoint for `step` and apply the retention policy.
+
+        The file is written under a temporary name and renamed into place, so
+        a crash never leaves a truncated file under the final name.
+        """
+        default_saver, default_suffix = _default_saver()
+        saver = saver or default_saver
+        suffix = suffix or default_suffix
+        private_mkdir(self.directory)
+        name = f"step-{int(step):09d}{suffix}"
+        final = self.directory / name
+        tmp = self.directory / f".{name}.{os.getpid()}.tmp"
+        try:
+            saver(state, tmp)
+            _replace(tmp, final)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+
+        clean = {
+            k: float(v)
+            for k, v in (metrics or {}).items()
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+        }
+        entry = {
+            "file": name,
+            "step": int(step),
+            "t": now(),
+            "size": final.stat().st_size,
+            "sha256": sha256_file(final),
+            "metrics": clean,
+        }
+        self._entries = [e for e in self._entries if e["file"] != name] + [entry]
+        self._entries.sort(key=lambda r: (r["step"], r["t"]))
+        self._manifest.write(entry)
+        self._prune()
+        if self._on_event is not None:
+            self._on_event("checkpoint", step=int(step), file=name, size=entry["size"])
+        return final
+
+    def _prune(self) -> None:
+        if self.keep_last is None or self.keep_last <= 0:
+            return
+        keep = {e["file"] for e in self._entries[-self.keep_last :]}
+        best = self._best_entry()
+        if best is not None:
+            keep.add(best["file"])
+        for entry in list(self._entries):
+            if entry["file"] in keep:
+                continue
+            # Only ever delete inside the checkpoint directory, whatever the entry says.
+            path = safe_join(self.directory, entry["file"])
+            try:
+                if path is not None:
+                    path.unlink(missing_ok=True)
+            except OSError as exc:
+                warn(f"could not delete old checkpoint {entry['file']}: {exc}")
+                continue
+            self._entries.remove(entry)
+            self._manifest.write({"deleted": entry["file"], "t": now()})

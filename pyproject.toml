@@ -1,0 +1,42 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "training-tracker"
+version = "0.1.0"
+description = "Local-first training tracker for consumer AMD hardware"
+readme = "README.md"
+requires-python = ">=3.11"
+authors = [{ name = "waramos" }]
+# No licence has been chosen for this project yet (see README.md). These are the
+# notices for the third-party code compiled into the bundled dashboard; they
+# must travel with every wheel and source distribution.
+license-files = ["THIRD_PARTY_NOTICES.md"]
+# Deliberately empty. The SDK, store, probes and launcher are standard library
+# only so they install into any training environment. See ARCHITECTURE.md §4.
+dependencies = []
+
+[project.optional-dependencies]
+# 0.110 is the first FastAPI whose Starlette has what the server relies on:
+# the lifespan argument and FileResponse(content_disposition_type=...).
+server = ["fastapi>=0.110", "uvicorn"]
+
+[project.scripts]
+tt = "training_tracker.launcher.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/training_tracker"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+# pixi materializes full environments under .pixi/; never lint into them.
+extend-exclude = [".pixi", "web", "src/training_tracker/server/static"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

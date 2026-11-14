@@ -1,0 +1,20 @@
+# Keeps the pinned versions moving. The actions in .github/workflows are pinned
+# to commit SHAs, which never update on their own; the dashboard toolchain under
+# web/ is pinned by its lock file.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+
+  - package-ecosystem: npm
+    directory: /web
+    schedule:
+      interval: weekly
+    groups:
+      dashboard:
+        patterns: ["*"]

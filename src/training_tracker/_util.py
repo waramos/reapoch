@@ -1,0 +1,271 @@
+"""Small shared helpers. Standard library only."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import secrets
+import stat
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+
+def now() -> float:
+    """Unix time in seconds."""
+    return time.time()
+
+
+def new_run_id() -> str:
+    """`YYYYMMDD-HHMMSS-xxxx`: sorts chronologically, safe as a directory name."""
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    suffix = "".join(secrets.choice(_ALPHABET) for _ in range(4))
+    return f"{stamp}-{suffix}"
+
+
+# --- JSON ------------------------------------------------------------------
+
+_NONFINITE = {"NaN": math.nan, "Infinity": math.inf, "-Infinity": -math.inf}
+
+
+def encode_number(value: float) -> float | str:
+    """JSON has no NaN or infinity literals, so those are written as strings."""
+    if isinstance(value, float) and not math.isfinite(value):
+        if math.isnan(value):
+            return "NaN"
+        return "Infinity" if value > 0 else "-Infinity"
+    return value
+
+
+def decode_number(value: Any) -> Any:
+    """Inverse of `encode_number`."""
+    if isinstance(value, str):
+        return _NONFINITE.get(value, value)
+    return value
+
+
+def json_line(obj: Any) -> str:
+    """One compact JSON line, without the trailing newline."""
+    return json.dumps(obj, separators=(",", ":"), allow_nan=False, default=str)
+
+
+def read_json(path: Path, default: Any = None) -> Any:
+    """Read a JSON file, returning `default` if it is missing or unreadable."""
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
+
+
+# --- paths -----------------------------------------------------------------
+
+# Directories of the store are created for their owner only where the platform
+# has permission bits. Windows keeps its default behaviour.
+_PRIVATE_DIRS = os.name != "nt"
+
+# Names Windows treats as devices whatever directory they appear in, with or
+# without an extension: opening `nul.txt` opens the null device.
+_WINDOWS_DEVICES = frozenset(
+    {"con", "prn", "aux", "nul", "conin$", "conout$"}
+    | {f"{port}{n}" for port in ("com", "lpt") for n in "0123456789\u00b9\u00b2\u00b3"}
+)
+
+
+# Windows marks symbolic links, junctions and other redirections with this attribute.
+_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+
+
+def private_mkdir(path: Path) -> None:
+    """Create a directory and any missing parents, readable by their owner only.
+
+    The store holds command lines, uncommitted diffs, logs and checkpoints, so
+    on a shared machine other accounts should not be able to read it. Each
+    directory this call creates gets mode 0700 on POSIX; directories that
+    already exist are left as they are. On Windows this is a plain `mkdir`.
+    """
+    path = Path(path)
+    if not _PRIVATE_DIRS:
+        path.mkdir(parents=True, exist_ok=True)
+        return
+    missing = []
+    current = path
+    while not current.is_dir():
+        missing.append(current)
+        if current.parent == current:
+            break
+        current = current.parent
+    for directory in reversed(missing):
+        try:
+            directory.mkdir(mode=0o700)
+        except FileExistsError:
+            if not directory.is_dir():
+                raise
+
+
+def is_windows_device(name: str) -> bool:
+    """True if Windows would open a device instead of a file called `name`."""
+    return name.split(".")[0].rstrip(" ").lower() in _WINDOWS_DEVICES
+
+
+def safe_join(base: Path, name: str) -> Path | None:
+    """`base / name`, or None unless `name` is a relative path that stays inside `base`.
+
+    Use this wherever a name read from a file becomes a path: the `file` value
+    of a manifest, a run id in a lineage record. Such files can come from
+    another person's bundle, so the name is not trusted. Refused: anything that
+    is not a non-empty string, NUL characters, absolute paths, drive letters
+    (any colon), `.` and `..` components, Windows device names, and any name
+    whose resolved location is not below `base`, which covers symbolic links.
+    Both `/` and `\\` count as separators on every platform.
+    """
+    if not isinstance(name, str) or not name or "\x00" in name or ":" in name:
+        return None
+    parts = name.replace("\\", "/").split("/")
+    # A part of only dots and spaces is empty (an absolute path or a doubled
+    # slash), `.`, `..`, or something Windows reads as one of those.
+    if any(not part.strip(". ") or is_windows_device(part) for part in parts):
+        return None
+    base = Path(base)
+    candidate = base.joinpath(*parts)
+    # The name itself stays inside `base`, so it can only lead elsewhere through
+    # a link below `base`. Looking for one costs far less than resolving every
+    # name, and manifests are read often.
+    current = base
+    for part in parts:
+        current = current / part
+        try:
+            info = os.lstat(current)
+        except (FileNotFoundError, NotADirectoryError):
+            break  # nothing exists from here on, so nothing from here on is a link
+        except OSError:
+            return None
+        reparse_point = getattr(info, "st_file_attributes", 0) & _REPARSE_POINT
+        if stat.S_ISLNK(info.st_mode) or reparse_point:
+            return candidate if _resolves_inside(base, candidate) else None
+    return candidate
+
+
+def _resolves_inside(base: Path, candidate: Path) -> bool:
+    try:
+        root = base.resolve()
+        resolved = candidate.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return False
+    return resolved != root and resolved.is_relative_to(root)
+
+
+def atomic_write_text(path: Path, text: str, retries: int = 40, delay: float = 0.05) -> None:
+    """Write to a temporary file, then rename over the target.
+
+    On Windows `os.replace` raises PermissionError while another process holds
+    the target open, so the rename is retried for a short while.
+    """
+    path = Path(path)
+    private_mkdir(path.parent)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text, encoding="utf-8", newline="\n")
+    for attempt in range(retries):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if attempt == retries - 1:
+                tmp.unlink(missing_ok=True)
+                raise
+            time.sleep(delay)
+
+
+def atomic_write_json(path: Path, obj: Any) -> None:
+    atomic_write_text(path, json.dumps(obj, indent=2, default=str) + "\n")
+
+
+def read_jsonl_from(path: Path, offset: int = 0) -> tuple[list[Any], int]:
+    """Read complete JSON lines starting at a byte offset.
+
+    Returns the parsed objects and the offset just past the last complete line.
+    A trailing partial line, which is what a crash or an in-progress write
+    leaves behind, is not consumed. Lines that fail to parse are skipped.
+    """
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(offset)
+            data = handle.read()
+    except OSError:
+        return [], offset
+    end = data.rfind(b"\n")
+    if end < 0:
+        return [], offset
+    records = []
+    for raw in data[:end].split(b"\n"):
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            records.append(json.loads(raw))
+        except ValueError:
+            continue
+    return records, offset + end + 1
+
+
+def read_jsonl(path: Path) -> list[Any]:
+    return read_jsonl_from(path, 0)[0]
+
+
+# --- hashing ---------------------------------------------------------------
+
+
+def sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def sha256_file(path: Path, chunk: int = 1 << 20) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        while block := handle.read(chunk):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+# --- processes -------------------------------------------------------------
+
+
+def pid_alive(pid: int | None) -> bool:
+    """True if a process with this PID exists on this machine."""
+    if not pid or pid <= 0:
+        return False
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        process_query_limited_information = 0x1000
+        handle = kernel32.OpenProcess(process_query_limited_information, False, pid)
+        if not handle:
+            return False
+        try:
+            code = wintypes.DWORD()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return False
+            return code.value == 259  # STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def warn(message: str) -> None:
+    """Tracker problems are reported on stderr and never raised into training."""
+    print(f"[tt] warning: {message}", file=sys.stderr, flush=True)

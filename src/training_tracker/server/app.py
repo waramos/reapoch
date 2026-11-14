@@ -1,0 +1,682 @@
+"""The dashboard server: REST API, live event stream, and the built frontend.
+
+It binds to 127.0.0.1 and has no authentication. Every write goes to a file in
+the run directory, never only to the database, so run directories stay the
+source of truth. See ARCHITECTURE.md §13 and docs/api.md.
+
+Three things stand in for authentication. Requests addressed to another host
+name, and requests sent by a page on another site, are refused. Artifacts are
+served as inert files, because a run can be imported from a bundle that someone
+else made. Responses leave out the details that identify this machine: they
+are what people screenshot and paste.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import re
+import threading
+import webbrowser
+from collections.abc import Callable
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+from fastapi import Body, FastAPI, HTTPException, Query, Request
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    Response,
+    StreamingResponse,
+)
+from fastapi.staticfiles import StaticFiles
+
+from .. import __version__
+from .._util import json_line, now, pid_alive, private_mkdir, read_json, safe_join
+from ..launcher import queue as job_queue
+from ..paths import queue_dir, runs_dir, tt_home
+from ..probes.hardware import system_info
+from ..store import analysis as analysis_store
+from ..store import lineage, registry
+from ..store.compare import compare, timing_breakdown
+from ..store.layout import valid_run_id
+from ..store.reader import RunReader, is_run_dir
+from ..store.shareable import (
+    shareable_argv,
+    shareable_environment,
+    shareable_launch,
+    shareable_name,
+    shareable_provenance,
+    shareable_status,
+)
+from .indexer import Indexer
+
+STATIC_DIR = Path(__file__).parent / "static"
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "[::1]", "::1"}
+_SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+# Sent with every response.
+_SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Cross-Origin-Opener-Policy": "same-origin",
+    "Cross-Origin-Resource-Policy": "same-origin",
+}
+# The dashboard and the API load nothing from, and send nothing to, another origin.
+_PAGE_CSP = (
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: blob:; media-src 'self'; connect-src 'self'; object-src 'none'; "
+    "base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
+)
+# Artifacts are untrusted content. Opened in a tab, one may not run script, load
+# anything, or act as the dashboard's origin.
+_ARTIFACT_CSP = "default-src 'none'; sandbox"
+# The only artifacts a browser may display. Each gets a fixed media type, chosen
+# from the extension and never guessed from the content. Everything else,
+# including SVG and HTML, is a download.
+_INLINE_ARTIFACT_TYPES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".wav": "audio/wav",
+    ".flac": "audio/flac",
+    ".mp3": "audio/mpeg",
+    ".ogg": "audio/ogg",
+}
+
+_FALLBACK_PAGE = """<!doctype html><meta charset="utf-8"><title>training-tracker</title>
+<body style="font-family:system-ui;max-width:40rem;margin:4rem auto;line-height:1.5">
+<h1>training-tracker</h1>
+<p>The API is running, but the dashboard has not been built.</p>
+<p>Build it with <code>pixi run -e web web-install</code> then
+<code>pixi run -e web web-build</code>, or use the API at <a href="/api/runs">/api/runs</a>.</p>
+"""
+
+
+def _clean(value: Any, redact: Callable[[str], str] | None = None) -> Any:
+    """JSON has no NaN or infinity; send null instead. `redact` rewrites every string value."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, str):
+        return value if redact is None else redact(value)
+    if isinstance(value, dict):
+        return {k: _clean(v, redact) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_clean(v, redact) for v in value]
+    return value
+
+
+def _dump(content: Any, redact: Callable[[str], str] | None = None) -> str:
+    def fallback(value: Any) -> str:
+        return str(value) if redact is None else redact(str(value))
+
+    return json.dumps(_clean(content, redact), default=fallback, separators=(",", ":"))
+
+
+class SafeJSONResponse(JSONResponse):
+    def render(self, content: Any) -> bytes:
+        return _dump(content).encode("utf-8")
+
+
+# --- keeping machine details out of responses --------------------------------
+#
+# Two layers. Fields known to hold a local path, a host name or a process id
+# are dropped or cut down by the rules in `store/shareable.py`, which are the
+# rules `tt export` applies; the `_public_*` functions below fit them to the
+# shapes this API returns. Free text (log tails, failure messages, config
+# values, notes) cannot be listed field by field, so every string in every
+# JSON response also goes through a `_Redactor`.
+
+_SEP = r"[\\/]+"
+# Home directories of any user on any system: a run in the store may have been
+# made on another machine. The last segment is the user name.
+_PROFILE_DIR = re.compile(
+    r"(?i)(?:"
+    r"(?<!\w)[a-z]:" + _SEP + r"(?:users|documents and settings)"  # C:\Users
+    # /home and /Users at the start of a path, but not the host of scheme://home/...
+    r"|(?<![\w.~/\\-])(?!(?<=:)//(?!/))" + _SEP + r"(?:home|users)"
+    r")" + _SEP + r"[^\\/:*?\"<>|\[\];=,+\s]+"
+)
+
+
+def _path_pattern(path: str) -> str | None:
+    """A pattern for `path` written with either separator, single or doubled."""
+    parts = [re.escape(part) for part in re.split(_SEP, path) if part]
+    if not parts:
+        return None
+    lead = _SEP if path[0] in "\\/" else ""
+    return r"(?<![\w.~-])" + lead + _SEP.join(parts) + r"(?![\w-])(?!\.\w)"
+
+
+def _directory_pattern(directory: Path | None) -> re.Pattern[str] | None:
+    """Matches an absolute directory as it was given and with links resolved."""
+    if directory is None:
+        return None
+    spellings = {str(directory.absolute())}
+    try:
+        spellings.add(str(directory.resolve()))
+    except OSError:
+        pass
+    patterns = [_path_pattern(text) for text in sorted(spellings, key=len, reverse=True)]
+    patterns = [pattern for pattern in patterns if pattern]
+    return re.compile("|".join(patterns), re.IGNORECASE) if patterns else None
+
+
+class _Redactor:
+    """Rewrites text so that it does not say where things are on this machine.
+
+    The store directory becomes `<store>` and home directories, which end in a
+    user name, become `~`. Other paths are left alone: they do not identify
+    anyone, and a config value such as a dataset directory is worth reading.
+    """
+
+    def __init__(self, store: Path) -> None:
+        try:
+            home = Path.home()
+        except (RuntimeError, OSError):
+            home = None
+        self._store = _directory_pattern(store)
+        self._home = _directory_pattern(home)
+
+    def __call__(self, text: str) -> str:
+        if "/" not in text and "\\" not in text:
+            return text
+        if self._store is not None:
+            text = self._store.sub("<store>", text)
+        if self._home is not None:
+            text = self._home.sub("~", text)
+        return _PROFILE_DIR.sub("~", text)
+
+
+def _public_provenance(provenance: Any) -> dict[str, Any]:
+    """Provenance as an export would share it, with a package count for the package list."""
+    public = shareable_provenance(provenance)
+    environment = public.get("environment")
+    if isinstance(environment, dict):
+        environment["package_count"] = len(environment.pop("packages", None) or [])
+    return public
+
+
+def _public_status(status: Any) -> dict[str, Any]:
+    # The end of stderr stays: the dashboard shows the log itself, and both go
+    # through the redactor like any other free text.
+    return shareable_status(status, keep_log_excerpt=True)
+
+
+def _public_row(row: Any) -> Any:
+    """A run row whose environment is a name, never a directory."""
+    if isinstance(row, dict) and "environment" in row:
+        return {**row, "environment": shareable_name(row["environment"])}
+    return row
+
+
+def _public_events(events: list[Any]) -> list[Any]:
+    return [
+        {**event, "command": shareable_argv(event["command"])}
+        if isinstance(event, dict) and "command" in event
+        else event
+        for event in events
+    ]
+
+
+def _public_job(job: dict[str, Any]) -> dict[str, Any]:
+    """A queue job without its working directory, environment directories or credentials.
+
+    The file of a waiting job keeps the real command and sweep values, because
+    the worker has to run them. They are replaced here, on the way out.
+    """
+    public = {k: v for k, v in job_queue.without_credentials(job).items() if k != "cwd"}
+    if "request" in public:
+        public["request"] = shareable_launch(public["request"])
+    return public
+
+
+def _public_message(message: dict[str, Any]) -> dict[str, Any]:
+    """A live message, treated like the same data in a response."""
+    if message.get("type") == "run" and "row" in message:
+        return {**message, "row": _public_row(message["row"])}
+    if message.get("type") == "events" and isinstance(message.get("records"), list):
+        return {**message, "records": _public_events(message["records"])}
+    return message
+
+
+# --- request checks -----------------------------------------------------------
+
+
+def _refuse(status_code: int, detail: str) -> JSONResponse:
+    return JSONResponse({"detail": detail}, status_code=status_code)
+
+
+def _refusal(request: Request, loopback_only: bool) -> JSONResponse | None:
+    """The response for a request that must not reach a route, or None.
+
+    There are no credentials to steal, so the risk is a page on another site
+    making the user's browser send a request. Clients that are not browsers
+    send none of the headers checked here and are let through.
+    """
+    headers = request.headers
+    host = (headers.get("host") or "").lower()
+    # Refuse requests addressed to another host name. This stops a web page
+    # on another origin from reaching the API through DNS rebinding.
+    if loopback_only and host.rsplit(":", 1)[0] not in _LOOPBACK_HOSTS:
+        return _refuse(403, "host not allowed")
+
+    changes_state = request.method not in _SAFE_METHODS
+    # Browsers say where a request comes from. Only the dashboard itself
+    # (`same-origin`) and the address bar (`none`) may use the API; reading it
+    # is refused as well, because some reads hash files or run git.
+    site = (headers.get("sec-fetch-site") or "").strip().lower()
+    if site not in ("", "same-origin", "none"):
+        if changes_state or request.url.path.startswith("/api/"):
+            return _refuse(403, "cross-site request refused")
+    if not changes_state:
+        return None
+
+    source = headers.get("origin")
+    if source is None:
+        source = headers.get("referer")
+    if source is not None:
+        try:
+            origin = urlsplit(source.strip())
+            origin_host, origin_netloc = (origin.hostname or "").lower(), origin.netloc.lower()
+        except ValueError:
+            origin_host = origin_netloc = ""
+        if loopback_only:
+            allowed = origin_host in _LOOPBACK_HOSTS
+        else:  # reachable under any name, so the best available test is "same origin"
+            allowed = bool(origin_netloc) and origin_netloc == host
+        if not allowed:
+            return _refuse(403, "cross-origin request refused")
+
+    # A page on another site can send a body as a form or as plain text without
+    # asking first. JSON needs a preflight request, which is never answered.
+    length = (headers.get("content-length") or "0").strip()
+    has_body = length != "0" or "transfer-encoding" in headers
+    media_type = (headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+    if has_body and media_type != "application/json":
+        return _refuse(415, "Content-Type must be application/json")
+    return None
+
+
+def _with_security_headers(response: Response) -> Response:
+    for name, value in _SECURITY_HEADERS.items():
+        response.headers[name] = value
+    if "content-security-policy" not in response.headers:  # artifacts bring a stricter one
+        response.headers["Content-Security-Policy"] = _PAGE_CSP
+    return response
+
+
+class Broadcaster:
+    """Fans messages from the indexer thread out to connected event-stream clients."""
+
+    def __init__(self) -> None:
+        self._clients: set[tuple[asyncio.AbstractEventLoop, asyncio.Queue]] = set()
+        self._lock = threading.Lock()
+
+    def subscribe(self) -> tuple[asyncio.AbstractEventLoop, asyncio.Queue]:
+        client = (asyncio.get_running_loop(), asyncio.Queue(maxsize=1000))
+        with self._lock:
+            self._clients.add(client)
+        return client
+
+    def unsubscribe(self, client: tuple[asyncio.AbstractEventLoop, asyncio.Queue]) -> None:
+        with self._lock:
+            self._clients.discard(client)
+
+    def publish(self, message: dict[str, Any]) -> None:
+        with self._lock:
+            clients = list(self._clients)
+        for loop, queue in clients:
+            try:
+                loop.call_soon_threadsafe(self._offer, queue, message)
+            except RuntimeError:
+                self.unsubscribe((loop, queue))
+
+    @staticmethod
+    def _offer(queue: asyncio.Queue, message: dict[str, Any]) -> None:
+        try:
+            queue.put_nowait(message)
+        except asyncio.QueueFull:
+            pass  # a client that cannot keep up will refetch on its next update
+
+
+def create_app(
+    home: Path | None = None, poll_interval: float = 1.0, allow_any_host: bool = False
+) -> FastAPI:
+    indexer = Indexer(home)
+    broadcaster = Broadcaster()
+    stop = threading.Event()
+    store = Path(home) if home is not None else tt_home()
+    redact = _Redactor(store)
+
+    class PublicJSONResponse(SafeJSONResponse):
+        """JSON without non-finite numbers, the store path or home directories."""
+
+        def render(self, content: Any) -> bytes:
+            return _dump(content, redact).encode("utf-8")
+
+    def poll_loop() -> None:
+        while not stop.wait(poll_interval):
+            try:
+                for message in indexer.poll():
+                    broadcaster.publish(_public_message(message))
+            except Exception as exc:  # noqa: BLE001 - keep the server alive
+                broadcaster.publish({"type": "error", "error": repr(exc)})
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):  # noqa: ANN202
+        await asyncio.to_thread(indexer.poll, True)
+        thread = threading.Thread(target=poll_loop, name="tt-indexer", daemon=True)
+        thread.start()
+        yield
+        stop.set()
+        thread.join(timeout=5.0)
+        indexer.close()
+
+    app = FastAPI(
+        title="training-tracker",
+        version=__version__,
+        lifespan=lifespan,
+        default_response_class=PublicJSONResponse,
+        # The interactive API pages load their scripts from a public CDN, which
+        # the content security policy forbids and a local-first tool should not do.
+        docs_url=None,
+        redoc_url=None,
+    )
+    app.state.indexer = indexer
+
+    @app.middleware("http")
+    async def guard(request: Request, call_next):  # noqa: ANN001, ANN202
+        response = _refusal(request, loopback_only=not allow_any_host)
+        if response is None:
+            response = await call_next(request)
+        return _with_security_headers(response)
+
+    @app.exception_handler(Exception)
+    async def internal_error(request: Request, exc: Exception) -> JSONResponse:
+        # An unhandled error is answered outside the middleware above.
+        return _with_security_headers(_refuse(500, "internal error"))
+
+    def reader_for(run_id: str) -> RunReader:
+        # The id becomes a directory name. Only the shape `new_run_id()` makes
+        # is looked up: on Windows `D:name` joined to runs/ is a path on
+        # another drive, and `C:..` is the store itself.
+        root = safe_join(runs_dir(home), run_id) if valid_run_id(run_id) else None
+        if root is None or not is_run_dir(root):
+            raise HTTPException(404, "no such run")
+        return RunReader(root)
+
+    @app.get("/api/meta")
+    def meta() -> dict[str, Any]:
+        return {
+            "version": __version__,
+            # Only the directory's own name: where the store is stays out of the browser.
+            "store_name": store.name,
+            "now": now(),
+            "hardware": system_info(),
+        }
+
+    @app.get("/api/projects")
+    def projects() -> list[dict[str, Any]]:
+        return indexer.projects()
+
+    @app.get("/api/runs")
+    def runs(
+        project: str | None = None,
+        state: str | None = None,
+        q: str | None = None,
+        archived: bool = False,
+        limit: int = Query(200, ge=1, le=2000),
+        offset: int = Query(0, ge=0),
+    ) -> dict[str, Any]:
+        rows, total = indexer.rows(project, state, q, archived, limit, offset)
+        rows = [_public_row(row) for row in rows]
+        metric_keys = sorted({k for row in rows for k in row.get("metrics", {})})
+        param_keys = sorted({k for row in rows for k in row.get("params", {})})
+        return {"runs": rows, "total": total, "metric_keys": metric_keys, "param_keys": param_keys}
+
+    @app.get("/api/runs/{run_id}")
+    def run_detail(run_id: str) -> dict[str, Any]:
+        reader = reader_for(run_id)
+        system_keys = sorted({k for r in reader.system()[-50:] for k in (r.get("m") or {})})
+        return {
+            "run": _public_row(indexer.row(run_id)),
+            "config": reader.config(),
+            # Paths, user, host and process ids stay out of the browser.
+            "provenance": _public_provenance(reader.provenance()),
+            "status": _public_status(reader.status()),
+            "timing": timing_breakdown(reader),
+            "checkpoints": reader.checkpoints(),
+            "artifacts": reader.artifacts(),
+            "events": _public_events(reader.events()[-500:]),
+            "metric_keys": indexer.metric_keys(run_id),
+            "system_keys": system_keys,
+        }
+
+    @app.get("/api/runs/{run_id}/metrics")
+    def run_metrics(
+        run_id: str, keys: str | None = None, max_points: int = Query(2000, ge=10, le=100000)
+    ) -> dict[str, Any]:
+        reader_for(run_id)
+        wanted = [k for k in keys.split(",") if k] if keys else None
+        return {"series": indexer.series(run_id, wanted, max_points)}
+
+    @app.get("/api/runs/{run_id}/system")
+    def run_system(run_id: str, max_points: int = Query(1000, ge=10, le=100000)) -> dict[str, Any]:
+        reader_for(run_id)
+        return {"series": indexer.system_series(run_id, max_points)}
+
+    @app.get("/api/runs/{run_id}/timing")
+    def run_timing(run_id: str) -> dict[str, Any]:
+        reader = reader_for(run_id)
+        return {"records": reader.timing()[-2000:], "breakdown": timing_breakdown(reader)}
+
+    @app.get("/api/runs/{run_id}/logs")
+    def run_logs(
+        run_id: str, stream: str = "stdout", tail: int = Query(65536, ge=1, le=4_000_000)
+    ) -> dict[str, Any]:
+        reader = reader_for(run_id)
+        if stream not in ("stdout", "stderr"):
+            raise HTTPException(400, "stream must be stdout or stderr")
+        path = reader.paths.stderr if stream == "stderr" else reader.paths.stdout
+        size = path.stat().st_size if path.is_file() else 0
+        return {"text": reader.log_tail(stream, tail), "size": size}
+
+    @app.get("/api/runs/{run_id}/artifacts/{artifact_path:path}")
+    def run_artifact(run_id: str, artifact_path: str) -> FileResponse:
+        # Refused: `..`, an absolute path, a drive letter, a device name, and a
+        # link that leads out of the artifact directory.
+        target = safe_join(reader_for(run_id).paths.artifacts_dir, artifact_path)
+        if target is None or not target.is_file():
+            raise HTTPException(404, "no such artifact")
+        media_type = _INLINE_ARTIFACT_TYPES.get(target.suffix.lower())
+        return FileResponse(
+            target,
+            media_type=media_type or "application/octet-stream",
+            filename=target.name,
+            content_disposition_type="inline" if media_type else "attachment",
+            headers={
+                "Content-Security-Policy": _ARTIFACT_CSP,
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    @app.get("/api/runs/{run_id}/analysis")
+    def run_analyses(run_id: str) -> list[dict[str, Any]]:
+        return analysis_store.list_results(reader_for(run_id).paths.root)
+
+    @app.get("/api/runs/{run_id}/analysis/{name}")
+    def run_analysis(run_id: str, name: str) -> dict[str, Any]:
+        record = analysis_store.load_result(reader_for(run_id).paths.root, name)
+        if record is None:
+            raise HTTPException(404, "no such analysis result")
+        return record
+
+    @app.get("/api/runs/{run_id}/lineage")
+    def run_lineage(run_id: str) -> dict[str, Any]:
+        reader = reader_for(run_id)
+        graph = lineage.lineage(reader, home)
+        inputs = graph.get("inputs")
+        if isinstance(inputs, dict) and "environment" in inputs:
+            environment = shareable_environment(inputs["environment"])
+            graph["inputs"] = {**inputs, "environment": environment}
+        return {**graph, "ancestry": lineage.ancestry(reader, home)}
+
+    @app.get("/api/runs/{run_id}/verify")
+    def run_verify(run_id: str) -> dict[str, Any]:
+        return lineage.verify(reader_for(run_id), home)
+
+    @app.get("/api/runs/{run_id}/repro")
+    def run_repro(run_id: str) -> dict[str, Any]:
+        result = lineage.reproduce(reader_for(run_id))
+        return {**result, "command": shareable_argv(result.get("command"))}
+
+    @app.get("/api/compare")
+    def compare_runs(runs: str) -> dict[str, Any]:
+        ids = [r for r in runs.split(",") if r]
+        if len(ids) < 2:
+            raise HTTPException(400, "give at least two run ids")
+        result = compare([reader_for(run_id) for run_id in ids])
+        result["runs"] = [_public_row(row) for row in result["runs"]]
+        for row in result["provenance"].get("environment", []):
+            if row.get("key") == "name":
+                row["values"] = [shareable_name(value) for value in row["values"]]
+        return result
+
+    @app.post("/api/runs/{run_id}/stop")
+    def stop_run(run_id: str) -> dict[str, Any]:
+        reader = reader_for(run_id)
+        private_mkdir(reader.paths.control_dir)
+        reader.paths.stop_file.touch()
+        return {"ok": True}
+
+    @app.post("/api/runs/{run_id}/annotations")
+    def annotate(run_id: str, change: dict[str, Any] = Body(...)) -> dict[str, Any]:  # noqa: B008
+        reader = reader_for(run_id)
+        record: dict[str, Any] = {"t": now()}
+        for key in ("tags", "add_tags", "remove_tags"):
+            if key in change:
+                if not isinstance(change[key], list):
+                    raise HTTPException(400, f"{key} must be a list")
+                record[key] = [str(tag)[:64] for tag in change[key]]
+        if "note" in change:
+            record["note"] = str(change["note"])[:20000]
+        if "archived" in change:
+            record["archived"] = bool(change["archived"])
+        if len(record) == 1:
+            raise HTTPException(400, "nothing to change")
+        with open(reader.paths.annotations, "a", encoding="utf-8", newline="\n") as handle:
+            handle.write(json_line(record) + "\n")
+        for message in indexer.poll(full=True):
+            broadcaster.publish(_public_message(message))
+        return reader.annotations()
+
+    @app.get("/api/queue")
+    def queue_state() -> dict[str, Any]:
+        lock = read_json(queue_dir(home) / "worker.lock") or {}
+        worker = None
+        if lock.get("pid") and pid_alive(lock["pid"]):
+            worker = {"started": lock.get("started")}  # its process id and host stay here
+        # The working directory is a local path; it stays out of the browser.
+        return {"jobs": [_public_job(job) for job in job_queue.list_jobs()], "worker": worker}
+
+    @app.post("/api/queue/{job_id}/cancel")
+    def queue_cancel(job_id: str) -> dict[str, Any]:
+        # The command line accepts a unique id suffix. A browser must name the
+        # job in full, so that a guessed character or two cannot cancel one.
+        # A job id is made like a run id and names the job's file, so an id
+        # of any other shape is not looked for.
+        known = valid_run_id(job_id) and any(j["id"] == job_id for j in job_queue.list_jobs())
+        if not known:
+            raise HTTPException(404, "no such job")
+        try:
+            job = job_queue.cancel(job_id)
+        except LookupError:
+            raise HTTPException(404, "no such job") from None
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from None
+        return _public_job(job)
+
+    @app.get("/api/models")
+    def models() -> list[dict[str, Any]]:
+        listed = []
+        for model in registry.list_models(home):
+            versions = [registry.get_model(model["name"], v, home) for v in model["versions"]]
+            listed.append(
+                {
+                    "name": model["name"],
+                    "versions": [{k: v for k, v in ver.items() if k != "path"} for ver in versions],
+                }
+            )
+        return listed
+
+    @app.get("/api/stream")
+    async def stream(request: Request) -> StreamingResponse:
+        client = broadcaster.subscribe()
+        queue = client[1]
+
+        async def generate():  # noqa: ANN202
+            try:
+                yield ": connected\n\n"
+                while True:
+                    try:
+                        message = await asyncio.wait_for(queue.get(), timeout=15.0)
+                    except TimeoutError:
+                        yield ": ping\n\n"  # keeps idle connections open
+                        if await request.is_disconnected():
+                            return
+                        continue
+                    yield f"data: {_dump(message, redact)}\n\n"
+            finally:
+                broadcaster.unsubscribe(client)
+
+        headers = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+        return StreamingResponse(generate(), media_type="text/event-stream", headers=headers)
+
+    if (STATIC_DIR / "index.html").is_file():
+        if (STATIC_DIR / "assets").is_dir():
+            app.mount("/assets", StaticFiles(directory=STATIC_DIR / "assets"), name="assets")
+
+        @app.get("/", include_in_schema=False)
+        def index() -> FileResponse:
+            return FileResponse(STATIC_DIR / "index.html")
+
+        @app.get("/{name}", include_in_schema=False)
+        def static_file(name: str) -> FileResponse:
+            target = safe_join(STATIC_DIR, name)
+            if target is None or not target.is_file():
+                raise HTTPException(404)
+            return FileResponse(target)
+    else:
+
+        @app.get("/", include_in_schema=False)
+        def index_fallback() -> HTMLResponse:
+            return HTMLResponse(_FALLBACK_PAGE)
+
+    return app
+
+
+def serve(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = True) -> int:
+    import uvicorn
+
+    loopback = host in _LOOPBACK_HOSTS
+    if not loopback:
+        print(
+            f"[tt] WARNING: binding to {host}. The dashboard has no authentication; anyone "
+            "who can reach this address can read your runs and stop them.",
+            flush=True,
+        )
+    app = create_app(allow_any_host=not loopback)
+    url = f"http://{'127.0.0.1' if host in ('0.0.0.0', '::') else host}:{port}"
+    print(f"[tt] dashboard at {url}  (store: {tt_home()})", flush=True)
+    if open_browser:
+        threading.Timer(1.0, lambda: webbrowser.open(url)).start()
+    uvicorn.run(app, host=host, port=port, log_level="warning")
+    return 0

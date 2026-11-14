@@ -1,0 +1,144 @@
+"""Static description of the machine. Best effort; never raises.
+
+The Windows queries go through one PowerShell call, which takes a second or
+two, so the result is cached under `$TT_HOME/cache` for a day.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import platform
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+from .._util import atomic_write_json, now, read_json, sha256_text
+from ..paths import cache_dir
+
+_CACHE_TTL_S = 24 * 3600
+
+_POWERSHELL_QUERY = (
+    "$cpu = Get-CimInstance Win32_Processor | Select-Object -First 1 "
+    "Name,NumberOfCores,NumberOfLogicalProcessors,MaxClockSpeed; "
+    "$mem = Get-CimInstance Win32_PhysicalMemory; "
+    "$os = Get-CimInstance Win32_OperatingSystem | Select-Object Caption,BuildNumber; "
+    "[pscustomobject]@{ cpu = $cpu; "
+    "ram_bytes = ($mem | Measure-Object -Property Capacity -Sum).Sum; "
+    "ram_mts = ($mem | Select-Object -First 1 -ExpandProperty ConfiguredClockSpeed); "
+    "os = $os } | ConvertTo-Json -Compress -Depth 4"
+)
+
+
+def _windows_info() -> dict[str, Any]:
+    info: dict[str, Any] = {}
+    try:
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", _POWERSHELL_QUERY],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        data = json.loads(result.stdout)
+    except (subprocess.SubprocessError, OSError, ValueError):
+        data = {}
+    cpu = data.get("cpu") or {}
+    if cpu.get("Name"):
+        info["cpu"] = str(cpu["Name"]).strip()
+        info["cpu_cores"] = cpu.get("NumberOfCores")
+        info["cpu_threads"] = cpu.get("NumberOfLogicalProcessors")
+        info["cpu_mhz"] = cpu.get("MaxClockSpeed")
+    if data.get("ram_bytes"):
+        info["ram_gb"] = round(int(data["ram_bytes"]) / 1024**3)
+    if data.get("ram_mts"):
+        info["ram_mts"] = int(data["ram_mts"])
+    os_info = data.get("os") or {}
+    if os_info.get("Caption"):
+        info["os_name"] = str(os_info["Caption"]).strip()
+        info["os_build"] = str(os_info.get("BuildNumber", ""))
+    try:
+        from .gpu_windows import gpu_static_info
+
+        gpu = gpu_static_info()
+    except Exception:  # noqa: BLE001
+        gpu = {}
+    if gpu.get("name"):
+        info["gpu"] = gpu["name"]
+        info["gpu_driver"] = gpu.get("driver")
+        info["gpu_vram_mb"] = gpu.get("vram_total_mb")
+    return info
+
+
+def _read_first(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+
+
+def _linux_info() -> dict[str, Any]:
+    info: dict[str, Any] = {}
+    cpuinfo = _read_first(Path("/proc/cpuinfo"))
+    for line in cpuinfo.splitlines():
+        if line.startswith("model name"):
+            info["cpu"] = line.split(":", 1)[1].strip()
+            break
+    info["cpu_threads"] = os.cpu_count()
+    for line in _read_first(Path("/proc/meminfo")).splitlines():
+        if line.startswith("MemTotal"):
+            info["ram_gb"] = round(int(line.split()[1]) / 1024**2)
+            break
+    drm = Path("/sys/class/drm")
+    best_total = -1
+    if drm.is_dir():
+        for device in drm.glob("card*/device"):
+            vendor = _read_first(device / "vendor")
+            total = _read_first(device / "mem_info_vram_total")
+            total_bytes = int(total) if total.isdigit() else 0
+            if total_bytes > best_total:
+                best_total = total_bytes
+                info["gpu"] = f"{vendor}:{_read_first(device / 'device')}"
+                info["gpu_vram_mb"] = round(total_bytes / 1024**2, 1)
+                info["gpu_driver"] = platform.release()  # amdgpu ships with the kernel
+    return info
+
+
+def _collect() -> dict[str, Any]:
+    info: dict[str, Any] = {
+        "os": f"{platform.system()} {platform.release()}",
+        "os_family": platform.system(),
+        "machine": platform.machine(),
+        "cpu": platform.processor(),
+        "cpu_threads": os.cpu_count(),
+    }
+    try:
+        if sys.platform == "win32":
+            info.update(_windows_info())
+        elif sys.platform.startswith("linux"):
+            info.update(_linux_info())
+    except Exception:  # noqa: BLE001 - description is best effort
+        pass
+    info["fingerprint"] = hardware_fingerprint(info)
+    return info
+
+
+def hardware_fingerprint(info: dict[str, Any]) -> str:
+    """Short hash of GPU, driver and OS family: 'the same machine state'."""
+    parts = [str(info.get(k) or "") for k in ("gpu", "gpu_driver", "os_family", "cpu")]
+    return sha256_text("|".join(parts))[:12]
+
+
+def system_info(refresh: bool = False) -> dict[str, Any]:
+    """Hardware description, cached for a day."""
+    path = cache_dir() / "hardware.json"
+    if not refresh:
+        cached = read_json(path)
+        if cached and now() - cached.get("_cached_at", 0) < _CACHE_TTL_S:
+            return {k: v for k, v in cached.items() if k != "_cached_at"}
+    info = _collect()
+    try:
+        atomic_write_json(path, {**info, "_cached_at": now()})
+    except OSError:
+        pass
+    return info

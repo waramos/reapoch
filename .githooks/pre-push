@@ -1,0 +1,71 @@
+#!/bin/sh
+# Pre-push guard: refuse to push if what is about to be published holds secrets.
+#
+# Enable once per clone with:  pixi run hooks
+# (sets core.hooksPath to this directory, so the hook is version-controlled)
+#
+# Two things are scanned:
+#   1. every file git would commit from the working tree, and
+#   2. every file version in the commits this push would publish. A secret that
+#      was committed and then deleted is still inside those commits.
+# git names the remote in $1 and lists the refs being pushed on standard input.
+# The scanner reads that list itself, so nothing here may consume it first.
+#
+# FAILS CLOSED. If the scanner cannot be run for any reason, the push is
+# blocked rather than allowed. A security control that silently skips itself is
+# worse than none, because it produces false confidence.
+#
+# This is still only a local safety net - it can be bypassed with
+# `git push --no-verify`. CI re-runs the same scans server-side for that reason.
+#
+# Keep this file POSIX sh with LF line endings (.gitattributes enforces the
+# endings), and keep its executable bit in git: on Linux and macOS git skips a
+# hook that is not executable and prints nothing more than a hint.
+
+set -u
+
+echo "pre-push: scanning the working tree and the commits being pushed for secrets..."
+
+# The remote's name tells the scanner which commits are already published
+# there. Anything that is not a plain name (a URL, for example) is dropped, and
+# the scanner then reads the whole history of what is being pushed.
+remote="${1:-}"
+case "$remote" in
+    -* | *[!A-Za-z0-9._-]*) remote="" ;;
+esac
+
+# git hooks run with a minimal environment, so PATH may not include pixi even
+# when it is installed. Check PATH first, then the default install location.
+PIXI=""
+if command -v pixi >/dev/null 2>&1; then
+    PIXI="pixi"
+elif [ -x "${HOME:-}/.pixi/bin/pixi.exe" ]; then
+    PIXI="${HOME:-}/.pixi/bin/pixi.exe"
+elif [ -x "${HOME:-}/.pixi/bin/pixi" ]; then
+    PIXI="${HOME:-}/.pixi/bin/pixi"
+elif [ -x "${USERPROFILE:-}/.pixi/bin/pixi.exe" ]; then
+    PIXI="${USERPROFILE:-}/.pixi/bin/pixi.exe"
+fi
+
+if [ -z "$PIXI" ]; then
+    echo ""
+    echo "pre-push: BLOCKED - could not locate pixi, so the secret scan did not run."
+    echo "pre-push: install pixi (https://pixi.sh) or, if you are certain this push"
+    echo "pre-push: is safe, bypass deliberately with 'git push --no-verify'."
+    exit 1
+fi
+
+set -- --pre-push
+if [ -n "$remote" ]; then
+    set -- "$@" "$remote"
+fi
+
+if ! "$PIXI" run --frozen python scripts/scan_secrets.py "$@"; then
+    echo ""
+    echo "pre-push: BLOCKED - potential secrets found, or the scan could not run."
+    echo "pre-push: fix them, or bypass deliberately with 'git push --no-verify'."
+    exit 1
+fi
+
+echo "pre-push: clean."
+exit 0

@@ -1,0 +1,214 @@
+"""Forward-hook helpers shared by the interpretability analyses.
+
+Every analysis that reads or changes a layer's activations goes through these,
+so hooks are always removed and a model is always left as it was found.
+
+A layer's output has a **unit axis**: axis 1 for `(N, C, H, W)` outputs, where
+a unit is a channel, and the last axis for `(N, D)` and `(N, T, D)` outputs,
+where a unit is a hidden dimension.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
+from typing import Any
+
+import torch
+
+__all__ = [
+    "capture",
+    "expand_units",
+    "first_tensor",
+    "intervene",
+    "layer_name",
+    "preserved",
+    "replace_first_tensor",
+    "resolve",
+    "unit_activations",
+    "unit_axis",
+    "unit_count",
+]
+
+Layer = str | torch.nn.Module
+
+
+def resolve(model: torch.nn.Module, layer: Layer) -> torch.nn.Module:
+    """A submodule from its dotted name (as in `model.named_modules()`), or the module itself."""
+    if isinstance(layer, torch.nn.Module):
+        return layer
+    modules = dict(model.named_modules())
+    if layer not in modules:
+        names = [name for name in modules if name][:10]
+        raise KeyError(f"no layer named {layer!r}. Some available names: {', '.join(names)}")
+    return modules[layer]
+
+
+def layer_name(model: torch.nn.Module, layer: Layer) -> str:
+    """The dotted name of a layer, for labelling results."""
+    if isinstance(layer, str):
+        return layer
+    for name, module in model.named_modules():
+        if module is layer:
+            return name or type(layer).__name__
+    return type(layer).__name__
+
+
+def first_tensor(output: Any) -> torch.Tensor:
+    """The tensor a module produced. Modules that return a tuple, list or dict give their first."""
+    if isinstance(output, torch.Tensor):
+        return output
+    if isinstance(output, dict):
+        output = list(output.values())
+    if isinstance(output, (list, tuple)):
+        for value in output:
+            if isinstance(value, torch.Tensor):
+                return value
+    raise TypeError(f"layer output of type {type(output).__name__} contains no tensor")
+
+
+def replace_first_tensor(output: Any, new: torch.Tensor) -> Any:
+    """`output` with its first tensor swapped for `new`, keeping the container type."""
+    if isinstance(output, torch.Tensor):
+        return new
+    if isinstance(output, dict):
+        replaced, done = {}, False
+        for key, value in output.items():
+            if not done and isinstance(value, torch.Tensor):
+                replaced[key], done = new, True
+            else:
+                replaced[key] = value
+        return replaced
+    if isinstance(output, (list, tuple)):
+        items, done = [], False
+        for value in output:
+            if not done and isinstance(value, torch.Tensor):
+                items.append(new)
+                done = True
+            else:
+                items.append(value)
+        return type(output)(items) if not hasattr(output, "_fields") else type(output)(*items)
+    raise TypeError(f"layer output of type {type(output).__name__} contains no tensor")
+
+
+def unit_axis(tensor: torch.Tensor) -> int:
+    """Which axis indexes units: 1 for `(N, C, H, W)`-like outputs, otherwise the last."""
+    if tensor.dim() < 2:
+        raise ValueError(f"a layer output needs a batch axis and a unit axis, got {tensor.dim()}-D")
+    return 1 if tensor.dim() >= 4 else tensor.dim() - 1
+
+
+def unit_count(tensor: torch.Tensor) -> int:
+    return int(tensor.shape[unit_axis(tensor)])
+
+
+def unit_activations(tensor: torch.Tensor, reduce: str = "mean") -> torch.Tensor:
+    """One activation per example and unit: `(N, U)`.
+
+    Spatial positions (for channel outputs) and sequence positions (for token
+    outputs) are reduced with `mean` or `max`.
+    """
+    if reduce not in ("mean", "max"):
+        raise ValueError("reduce must be 'mean' or 'max'")
+    if tensor.dim() == 2:
+        return tensor
+    axis = unit_axis(tensor)
+    moved = tensor.movedim(axis, 1).flatten(2)  # (N, U, positions)
+    return moved.mean(dim=2) if reduce == "mean" else moved.amax(dim=2)
+
+
+def expand_units(values: torch.Tensor, like: torch.Tensor) -> torch.Tensor:
+    """Reshape per-unit values, `(U,)` or `(N, U)`, so they broadcast against a layer output."""
+    axis = unit_axis(like)
+    shape = [1] * like.dim()
+    shape[axis] = like.shape[axis]
+    if values.dim() == 2:
+        shape[0] = values.shape[0]
+    return values.reshape(shape).to(device=like.device, dtype=like.dtype)
+
+
+@contextmanager
+def capture(
+    model: torch.nn.Module,
+    layers: Iterable[Layer],
+    detach: bool = True,
+    to_cpu: bool = False,
+) -> Iterator[dict[str, torch.Tensor]]:
+    """Record the output of each named layer during forward passes inside the block.
+
+        with capture(model, ["encoder.2"]) as seen:
+            model(x)
+        activations = seen["encoder.2"]
+
+    Each forward pass overwrites the previous record. With `detach=False` the
+    tensors stay attached to the graph, so gradients with respect to them can
+    be taken with `torch.autograd.grad`. Hooks are removed on exit.
+    """
+    seen: dict[str, torch.Tensor] = {}
+    handles = []
+    try:
+        for layer in layers:
+            name = layer_name(model, layer)
+
+            def hook(_module, _inputs, output, name=name):  # noqa: ANN001, ANN202
+                tensor = first_tensor(output)
+                if detach:
+                    tensor = tensor.detach()
+                    if to_cpu:
+                        tensor = tensor.cpu()
+                seen[name] = tensor
+
+            handles.append(resolve(model, layer).register_forward_hook(hook))
+        yield seen
+    finally:
+        for handle in handles:
+            handle.remove()
+
+
+@contextmanager
+def intervene(
+    model: torch.nn.Module,
+    edits: dict[Layer, Callable[[torch.Tensor], torch.Tensor]],
+) -> Iterator[None]:
+    """Replace layer outputs during forward passes inside the block.
+
+    `edits` maps a layer to a function from its output tensor to the tensor to
+    use instead. The function must return a new tensor rather than modify its
+    argument in place. Hooks are removed on exit.
+    """
+    handles = []
+    try:
+        for layer, edit in edits.items():
+
+            def hook(_module, _inputs, output, edit=edit):  # noqa: ANN001, ANN202
+                return replace_first_tensor(output, edit(first_tensor(output)))
+
+            handles.append(resolve(model, layer).register_forward_hook(hook))
+        yield
+    finally:
+        for handle in handles:
+            handle.remove()
+
+
+@contextmanager
+def preserved(model: torch.nn.Module, eval_mode: bool = True) -> Iterator[None]:
+    """Run a block, then put the model back exactly as it was.
+
+    Restores every submodule's train/eval flag and every parameter's
+    `requires_grad` flag, and clears gradients on parameters that had none.
+    Weights are not saved here; code that changes weights restores them itself.
+    """
+    modes = [(module, module.training) for module in model.modules()]
+    flags = [(parameter, parameter.requires_grad) for parameter in model.parameters()]
+    had_grad = {id(parameter) for parameter in model.parameters() if parameter.grad is not None}
+    if eval_mode:
+        model.eval()
+    try:
+        yield
+    finally:
+        for module, mode in modes:
+            module.training = mode
+        for parameter, flag in flags:
+            parameter.requires_grad_(flag)
+            if id(parameter) not in had_grad:
+                parameter.grad = None

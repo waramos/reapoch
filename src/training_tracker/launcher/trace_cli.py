@@ -1,0 +1,296 @@
+"""`tt trace`, `tt verify`, `tt repro` and `tt analyze`."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+from ..paths import tt_home
+from ..store import lineage
+from ..store.analysis import list_results
+from ..store.reader import RunReader
+from . import envspec
+
+
+def _short(run_id: str | None) -> str:
+    return run_id[-9:] if run_id else "-"
+
+
+def _run_line(node: dict[str, Any]) -> str:
+    if node.get("missing"):
+        return f"run {node.get('id')} (no longer in the store)"
+    commit = (node.get("commit") or "no commit")[:10] + ("+" if node.get("dirty") else "")
+    return (
+        f"run {_short(node['id'])} {node.get('name')}  [{node.get('state')}]  "
+        f"{node.get('backend') or '-'}  {commit}"
+    )
+
+
+def _print_ancestry(node: dict[str, Any], indent: int = 0) -> None:
+    pad = "  " * indent
+    if node["type"] == "model":
+        missing = "  (no longer in the registry)" if node.get("missing") else ""
+        print(f"{pad}model {node['name']} v{node.get('version')}{missing}")
+        if node.get("from_run"):
+            _print_ancestry(node["from_run"], indent + 1)
+        return
+    via = f"  <- {node['via']}" if node.get("via") else ""
+    print(f"{pad}{_run_line(node)}{via}")
+    for alias in node.get("datasets", []):
+        print(f"{pad}  dataset {alias}")
+    for parent in node.get("parents", []):
+        _print_ancestry(parent, indent + 1)
+
+
+def _print_run_trace(reader: RunReader) -> None:
+    graph = lineage.lineage(reader)
+    print("built from")
+    _print_ancestry(lineage.ancestry(reader), 1)
+    inputs = graph["inputs"]
+    for dataset in inputs["datasets"]:
+        print(f"  dataset {dataset['alias']}: {dataset.get('files')} files, "
+              f"{(dataset.get('sha256') or '')[:12]}")  # fmt: skip
+    for record in inputs["declared"]:
+        if record["type"] == "checkpoint":
+            print(f"  checkpoint {record.get('file')}  sha256 {(record.get('sha256') or '')[:12]}")
+    environment = inputs["environment"]
+    print(f"  environment {environment.get('kind')}:{environment.get('name')} "
+          f"[{environment.get('fingerprint')}]")  # fmt: skip
+
+    outputs = graph["outputs"]
+    print("\nproduced")
+    for entry in outputs["checkpoints"]:
+        print(f"  checkpoint step {entry['step']}  {entry['file']}  {entry['sha256'][:12]}")
+    for entry in outputs["artifacts"]:
+        if not entry["file"].startswith("analysis/"):
+            print(f"  artifact {entry['kind']}  {entry['file']}  {entry['sha256'][:12]}")
+    for entry in outputs["analyses"]:
+        print(f"  analysis {entry['kind']}  {entry['name']}")
+    for model in outputs["models"]:
+        print(f"  model {model['name']} v{model['version']}  (step {model.get('step')})")
+    if not any(outputs.values()):
+        print("  nothing recorded")
+
+    if graph["children"]:
+        print("\nused by")
+        for child in graph["children"]:
+            print(f"  {_run_line(child)}  (as {child['via']})")
+
+
+def cmd_trace(args: argparse.Namespace) -> int:
+    try:
+        target = lineage.resolve(args.ref)
+    except LookupError as exc:
+        raise SystemExit(f"tt trace: {exc}") from None
+    if target["kind"] == "run":
+        reader = target["reader"]
+        if args.json:
+            print(json.dumps({**lineage.lineage(reader), "ancestry": lineage.ancestry(reader)},
+                             default=str))  # fmt: skip
+            return 0
+        _print_run_trace(reader)
+        return 0
+    if target["kind"] == "model":
+        model = target["model"]
+        if args.json:
+            print(json.dumps(model, default=str))
+            return 0
+        print(f"model {model['name']} v{model['version']}  step {model.get('step')}  "
+              f"sha256 {model.get('sha256', '')[:12]}")  # fmt: skip
+        print(f"  chosen by {model.get('selected_by')}")
+        try:
+            reader = lineage.find_run(model["run_id"])
+        except LookupError:
+            print(f"  from run {model.get('run_id')} (no longer in the store)")
+            lin = model.get("lineage") or {}
+            print(f"  recorded lineage: commit {lin.get('commit')}, backend {lin.get('backend')}, "
+                  f"{lin.get('framework')}")  # fmt: skip
+            return 0
+        print("\nbuilt from")
+        _print_ancestry(lineage.ancestry(reader), 1)
+        return 0
+    hits = target["hits"]
+    if args.json:
+        print(json.dumps({"sha256": target["sha256"], "hits": hits}, default=str))
+        return 0
+    print(f"sha256 {target['sha256']}")
+    if not hits:
+        print("  not recorded in any run or model in this store")
+        return 1
+    for hit in hits:
+        if hit["where"] == "model":
+            print(f"  model {hit['name']} v{hit['version']}  from run {_short(hit.get('run_id'))}")
+        else:
+            print(f"  {hit['where']} {hit['file']}  in run {_short(hit['run_id'])}")
+    return 0
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    from .cli import _resolve
+
+    reader = _resolve(args.run)
+    result = lineage.verify(reader)
+    if args.json:
+        print(json.dumps(result))
+    else:
+        state = "ok" if result["ok"] else f"{len(result['problems'])} problem(s)"
+        print(f"{reader.id}: {result['files_checked']} file(s) checked, {state}")
+        for problem in result["problems"]:
+            print(f"  {problem}")
+    return 0 if result["ok"] else 1
+
+
+def cmd_repro(args: argparse.Namespace) -> int:
+    from .cli import _resolve, _table
+
+    reader = _resolve(args.run)
+    result = lineage.reproduce(reader)
+    if args.json:
+        print(json.dumps(result, default=str))
+        return 0 if result["reproducible"] else 1
+
+    def brief(value: Any) -> str:
+        text = "-" if value is None else str(value)
+        return text if len(text) <= 16 else text[:12] + "…"
+
+    rows = [[c["name"], c["status"], brief(c["recorded"]), brief(c["current"])]
+            for c in result["checks"]]  # fmt: skip
+    print(_table(["check", "status", "recorded", "now"], rows))
+    for check in result["checks"]:
+        if check.get("note"):
+            print(f"  {check['name']}: {check['note']}")
+    print(f"\nseed: {result['seed'] if result['seed'] is not None else 'not recorded'}")
+    print("to run it again:")
+    print("  " + " ".join(result["command"]))
+    differing = [c["name"] for c in result["checks"] if c["status"] == "differs"]
+    unknown = [c["name"] for c in result["checks"] if c["status"] == "unknown"]
+    if differing:
+        print(f"\nwould differ from the original: {', '.join(differing)}")
+    if unknown:
+        print(f"could not be checked: {', '.join(unknown)}")
+    if not differing and not unknown:
+        print("\neverything that can be checked matches the original run")
+    return 0 if not differing else 1
+
+
+def cmd_analyze(args: argparse.Namespace) -> int:
+    """Run analyses against a finished run, in the environment that run trained in.
+
+    An imported run never chooses the environment; see below.
+    """
+    from .cli import _resolve
+    from .supervisor import _sdk_path
+
+    reader = _resolve(args.run)
+    # FILE.py or FILE.py:FUNCTION. A Windows path has a colon of its own after
+    # the drive letter, so only a trailing `:identifier` counts as a function.
+    head, colon, tail = args.spec.rpartition(":")
+    function = tail if colon and tail.isidentifier() and len(head) > 1 else None
+    spec_path = Path(head if function else args.spec)
+    if not spec_path.is_file():
+        raise SystemExit(f"tt analyze: no spec file at {spec_path}")
+    # What an imported run recorded was written by someone else. Its environment
+    # names an interpreter to start, so it is never used: the analysis runs in
+    # `--env`, in this machine's own environment for `--backend`, or in the
+    # current one. The same goes for the backend name it recorded.
+    imported = reader.is_imported()
+    recorded = None if imported else reader.launch().get("environment")
+    backend = args.backend
+    if not backend and not imported:
+        backend = (reader.provenance().get("backend") or {}).get("backend")
+    if args.env:
+        spec = envspec.from_flag(args.env)
+    else:
+        spec = (envspec.for_backend(backend) if args.backend else None) or (
+            envspec.EnvSpec(**recorded) if recorded else envspec.EnvSpec("current")
+        )
+    if imported:
+        print(f"[tt] {reader.id} is an imported run: the environment it recorded is not used",
+              file=sys.stderr, flush=True)  # fmt: skip
+    command = [
+        "python", "-m", "training_tracker.analysis.runner",
+        "--run-dir", str(reader.paths.root),
+        "--spec", str(spec_path.resolve()) + (f":{function}" if function else ""),
+        "--checkpoint", args.checkpoint,
+    ]  # fmt: skip
+    if args.what:
+        command += ["--what", args.what]
+    for option in args.option or []:
+        command += ["--option", option]
+    env = dict(os.environ)
+    env["TT_HOME"] = str(tt_home().resolve())
+    if backend:
+        env["TT_BACKEND"] = backend
+    env["PYTHONUNBUFFERED"] = "1"
+    try:
+        argv, env = envspec.build(spec, command, env)
+    except (FileNotFoundError, ValueError) as exc:
+        raise SystemExit(f"tt analyze: {exc}") from None
+    env["PYTHONPATH"] = os.pathsep.join(p for p in (_sdk_path(), env.get("PYTHONPATH", "")) if p)
+    executable = shutil.which(argv[0], path=env.get("PATH") or env.get("Path"))
+    if executable:
+        argv[0] = executable
+    before = {entry["name"] for entry in list_results(reader.paths.root)}
+    print(f"[tt] analysing {reader.id} in {spec.label()}"
+          + (f" backend={backend}" if backend else ""), file=sys.stderr, flush=True)  # fmt: skip
+    code = subprocess.run(argv, env=env, cwd=spec_path.resolve().parent).returncode
+    added = [e for e in list_results(reader.paths.root) if e["name"] not in before]
+    print(f"[tt] {len(added)} result(s) recorded", file=sys.stderr)
+    for entry in added:
+        print(f"  {entry['kind']:<18} {entry['name']}")
+    return code
+
+
+def cmd_analyses(args: argparse.Namespace) -> int:
+    from .cli import _fmt_time, _resolve, _table
+
+    reader = _resolve(args.run)
+    results = list_results(reader.paths.root)
+    if args.json:
+        print(json.dumps(results))
+        return 0
+    if not results:
+        print(f"{reader.id}: no analysis results. Create some with `tt analyze`.")
+        return 0
+    rows = [[r["kind"], r["name"], r.get("step") if r.get("step") is not None else "-",
+             _fmt_time(r.get("created"))] for r in results]  # fmt: skip
+    print(_table(["KIND", "NAME", "STEP", "CREATED"], rows))
+    return 0
+
+
+def register(sub: Any) -> None:
+    p = sub.add_parser("trace", help="show what a run, model or file was built from and led to")
+    p.add_argument("ref", help="run id or name, model:NAME[:vN], a file path, or a SHA-256 hash")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_trace)
+
+    p = sub.add_parser("verify", help="check a run's files against their recorded hashes")
+    p.add_argument("run", nargs="?", default="latest")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_verify)
+
+    p = sub.add_parser("repro", help="show what would differ if a run were repeated now")
+    p.add_argument("run", nargs="?", default="latest")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_repro)
+
+    p = sub.add_parser("analyze", help="run loss-landscape, attribution or representation analyses")
+    p.add_argument("run")
+    p.add_argument("--spec", required=True, help="FILE.py[:FUNCTION] that builds the context")
+    p.add_argument("--what", help="comma-separated analyses; default is every one that applies")
+    p.add_argument("--checkpoint", default="latest", help="latest, best, a step, or a file name")
+    p.add_argument("--backend", help="analyse on a different backend than the run trained on")
+    p.add_argument("-e", "--env", help="environment to run in, overriding the recorded one")
+    p.add_argument("--option", action="append", help="KEY=VALUE passed to the analyses")
+    p.set_defaults(func=cmd_analyze)
+
+    p = sub.add_parser("analyses", help="list a run's analysis results")
+    p.add_argument("run", nargs="?", default="latest")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_analyses)

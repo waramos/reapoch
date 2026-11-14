@@ -1,0 +1,57 @@
+# Text files are stored with LF and checked out with LF on every platform,
+# whatever core.autocrlf says on the machine. Shell scripts with CRLF do not
+# run, and the dashboard build must read the same bytes on Windows and Linux.
+* text=auto eol=lf
+
+# Git hooks are POSIX shell: a CRLF checkout stops them from running.
+.githooks/* text eol=lf
+*.sh text eol=lf
+
+# Written by scripts/scan_secrets.py to be identical on every machine.
+.secrets.baseline text eol=lf
+
+# Windows command scripts need CRLF.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Generated files: never merged line by line, and collapsed in review.
+pixi.lock merge=binary linguist-language=YAML linguist-generated=true
+web/package-lock.json linguist-generated=true
+src/training_tracker/server/static/** linguist-generated=true
+
+# Binary files: no line-ending conversion and no text diff.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.webp binary
+*.bmp binary
+*.pdf binary
+*.zip binary
+*.gz binary
+*.tar binary
+*.tgz binary
+*.bz2 binary
+*.xz binary
+*.7z binary
+*.whl binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.otf binary
+*.eot binary
+*.npy binary
+*.npz binary
+*.h5 binary
+*.hdf5 binary
+*.pt binary
+*.pth binary
+*.ckpt binary
+*.safetensors binary
+*.onnx binary
+*.pkl binary
+*.parquet binary
+*.sqlite binary
+*.sqlite3 binary
+*.db binary
