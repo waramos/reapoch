@@ -262,7 +262,9 @@ def test_include_logs_and_keep_local_bring_them_back(shared, tmp_path):
     assert with_checkpoints[saved[0]] == (root / saved[0][4:]).read_bytes()
 
     verbatim = _members(
-        export_run(reader, tmp_path / "all.zip", keep_local=True, include_logs=True)
+        export_run(
+            reader, tmp_path / "all.zip", keep_local=True, include_logs=True, include_packages=True
+        )
     )
     for name, data in verbatim.items():
         assert data == (root / name[4:]).read_bytes(), f"{name} must be copied byte for byte"

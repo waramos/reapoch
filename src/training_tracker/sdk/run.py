@@ -16,10 +16,11 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
 
+from .. import settings
 from .._util import (
     atomic_write_json,
     atomic_write_text,
@@ -113,6 +114,8 @@ class Run:
         resumed: bool,
         timing_every: int,
         telemetry_interval: float,
+        capture: dict[str, Any] | None = None,
+        checkpoints: dict[str, Any] | None = None,
     ) -> None:
         self.paths = paths
         self.meta = meta
@@ -130,6 +133,7 @@ class Run:
         self._stop_checked_at = 0.0
         self._stop_requested = False
         self._telemetry_interval = telemetry_interval
+        self._capture = capture if capture is not None else settings.load().section("capture")
 
         self._scalars = JsonlWriter(paths.scalars)
         self._system = JsonlWriter(paths.system)
@@ -138,7 +142,9 @@ class Run:
         self._artifacts = JsonlWriter(paths.artifact_manifest)
 
         self.callbacks = CallbackList()
-        self.checkpoints = CheckpointManager(paths.checkpoints_dir, on_event=self._on_checkpoint)
+        self.checkpoints = CheckpointManager(
+            paths.checkpoints_dir, on_event=self._on_checkpoint, **(checkpoints or {})
+        )
         self._timer = StepTimer(self._timing.append, every=timing_every)
         self._memory_stats: Callable[[], dict[str, float]] | None = None
         self._sampler: Sampler | None = None
@@ -239,13 +245,13 @@ class Run:
 
     def timed(self, iterable: Iterable[Any]) -> Iterator[Any]:
         """Iterate while timing the wait for each item (data loading)."""
-        if not self._is_owner():
+        if not self._is_owner() or not self._capture["step_timing"]:
             return iter(iterable)
         return self._timer.timed(iterable)
 
     def phase(self, name: str):
         """Context manager timing a named part of a step, e.g. `transfer` or `compute`."""
-        return self._timer.phase(name)
+        return self._timer.phase(name) if self._capture["step_timing"] else nullcontext()
 
     # --- control -------------------------------------------------------------
 
@@ -372,6 +378,8 @@ class Run:
         return self._memory_stats() if self._memory_stats is not None else {}
 
     def _start_sampler(self, probes: list | None = None) -> None:
+        if not self._capture["telemetry"]:
+            return
         self._sampler = Sampler(
             self._system.append,
             pid=self._owner_pid,
@@ -475,8 +483,8 @@ def init(
     prediction: str | None = None,
     baseline: str | None = None,
     argv: list[str] | None = None,
-    timing_every: int = 50,
-    telemetry_interval: float = 2.0,
+    timing_every: int | None = None,
+    telemetry_interval: float | None = None,
 ) -> Run | NullRun:
     """Create a run, attach to one prepared by `tt run`, or resume one.
 
@@ -494,6 +502,12 @@ def init(
         warn("init() called twice; returning the run that is already active")
         return _active
 
+    effective = settings.load()
+    capture_settings = effective.section("capture")
+    if timing_every is not None:
+        capture_settings["timing_every"] = timing_every
+    if telemetry_interval is not None:
+        capture_settings["telemetry_interval"] = telemetry_interval
     env = os.environ
     resumed = False
     if env.get("TT_RUN_DIR"):
@@ -509,7 +523,18 @@ def init(
     launch = read_json(paths.launch_json, {}) or {}
     supervised = env.get("TT_SUPERVISED") == "1"
 
+    default_config = effective.get("run.config")
+    if default_config:
+        try:
+            config, _ = resolve_config(config, ["--config", default_config])
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            warn(f"run.config could not be loaded ({type(exc).__name__}); ignored")
+            default_config = None
     resolved, sources = resolve_config(config, sys.argv[1:] if argv is None else argv)
+    if default_config:
+        sources["project_config"] = prov.bare_name(default_config)
+    if not capture_settings["host_details"]:
+        sources["config_file"] = prov.bare_name(sources["config_file"])
 
     existing = read_json(paths.run_json) if resumed else None
     if existing:
@@ -520,7 +545,10 @@ def init(
             "id": paths.run_id,
             "name": name or _default_name(launch, paths.run_id),
             # An explicit `tt run --project` wins over the script's own choice.
-            "project": launch.get("project") or project or Path.cwd().name,
+            "project": launch.get("project")
+            or project
+            or effective.get("project")
+            or Path.cwd().name,
             "group": launch.get("group") or group,
             "tags": sorted({*tags, *launch.get("tags", [])}),
             "created": launch.get("created") or now(),
@@ -534,31 +562,36 @@ def init(
         atomic_write_json(paths.config_json, redact(resolved))
         # `capture()` records the command line with credential values replaced,
         # and `redact()` does the same for the overrides taken from it.
-        provenance, patch = prov.capture()
+        provenance, patch = prov.capture(effective=effective)
+        provenance["settings"]["capture"] = capture_settings
         provenance["config_sources"] = redact(sources)
         if launch.get("environment"):
             # The kind and name are fit to share. The directory, interpreter or
             # manifest behind them is a local path and stays in the `local` block.
             provenance["environment"]["launched_as"] = prov.launched_as(launch["environment"])
-            provenance["local"]["launched_as"] = launch["environment"]
+            if "local" in provenance:
+                provenance["local"]["launched_as"] = launch["environment"]
         atomic_write_json(paths.provenance_json, provenance)
         if patch:
             atomic_write_text(paths.artifacts_dir / "dirty.patch", patch)
 
+    settings.register_project(meta["project"], effective)
     run = Run(
         paths,
         meta,
         resolved,
         supervised=supervised,
         resumed=bool(existing),
-        timing_every=timing_every,
-        telemetry_interval=telemetry_interval,
+        timing_every=capture_settings["timing_every"],
+        telemetry_interval=capture_settings["telemetry_interval"],
+        capture=capture_settings,
+        checkpoints=effective.section("checkpoints"),
     )
     previous = read_json(paths.status_json, {}) or {}
     run._write_status(
         state="running",
         pid=os.getpid(),
-        host=socket.gethostname(),
+        **({"host": socket.gethostname()} if capture_settings["host_details"] else {}),
         started_at=previous.get("started_at") or now(),
         ended_at=None,
         failure=None,

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from .._util import private_mkdir
+from ..paths import tt_home
 from ..store.reader import RunReader
 from .page import build_html
 from .text import build_log_entry, build_markdown, log_filename, timestamp
@@ -12,7 +14,10 @@ __all__ = ["write_log_entry", "write_report"]
 
 
 def _write(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.parent.resolve().is_relative_to(tt_home().resolve()):
+        private_mkdir(path.parent)
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", encoding="utf-8", newline="\n") as handle:
         handle.write(text)
 

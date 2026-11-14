@@ -23,7 +23,7 @@ def now() -> float:
 
 
 def new_run_id() -> str:
-    """`YYYYMMDD-HHMMSS-xxxx`: sorts chronologically, safe as a directory name."""
+    """`YYYYMMDD-HHMMSS-xxxx`: ordered to the second, safe as a directory name."""
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     suffix = "".join(secrets.choice(_ALPHABET) for _ in range(4))
     return f"{stamp}-{suffix}"

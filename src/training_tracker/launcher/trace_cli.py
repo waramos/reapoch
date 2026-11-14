@@ -168,6 +168,8 @@ def cmd_repro(args: argparse.Namespace) -> int:
     print(f"\nseed: {result['seed'] if result['seed'] is not None else 'not recorded'}")
     print("to run it again:")
     print("  " + " ".join(result["command"]))
+    if result.get("command_note"):
+        print(result["command_note"])
     differing = [c["name"] for c in result["checks"] if c["status"] == "differs"]
     unknown = [c["name"] for c in result["checks"] if c["status"] == "unknown"]
     if differing:
@@ -184,7 +186,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
 
     An imported run never chooses the environment; see below.
     """
-    from .cli import _resolve
+    from .cli import _resolve, _tilde
     from .supervisor import _sdk_path
 
     reader = _resolve(args.run)
@@ -237,7 +239,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     if executable:
         argv[0] = executable
     before = {entry["name"] for entry in list_results(reader.paths.root)}
-    print(f"[tt] analysing {reader.id} in {spec.label()}"
+    print(f"[tt] analysing {reader.id} in {_tilde(spec.label())}"
           + (f" backend={backend}" if backend else ""), file=sys.stderr, flush=True)  # fmt: skip
     code = subprocess.run(argv, env=env, cwd=spec_path.resolve().parent).returncode
     added = [e for e in list_results(reader.paths.root) if e["name"] not in before]

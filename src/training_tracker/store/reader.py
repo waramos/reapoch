@@ -235,14 +235,21 @@ def is_run_dir(path: Path) -> bool:
 
 
 def list_runs(home: Path | None = None, project: str | None = None) -> list[RunReader]:
-    """Every run in the store, oldest first. Run ids sort chronologically."""
+    """Every run in the store, ordered by recorded creation time, then id."""
     root = runs_dir(home)
     if not root.is_dir():
         return []
     runs = [RunReader(p) for p in sorted(root.iterdir()) if is_run_dir(p)]
     if project is not None:
         runs = [r for r in runs if r.meta().get("project") == project]
-    return runs
+
+    def order(reader: RunReader) -> tuple[float, str]:
+        created = reader.meta().get("created")
+        if not isinstance(created, (int, float)) or not math.isfinite(created):
+            created = 0.0
+        return created, reader.id
+
+    return sorted(runs, key=order)
 
 
 def find_run(ref: str, home: Path | None = None) -> RunReader:

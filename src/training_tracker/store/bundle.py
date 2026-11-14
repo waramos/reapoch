@@ -244,6 +244,7 @@ def export_run(
     include_patch: bool = False,
     keep_local: bool = False,
     include_logs: bool = False,
+    include_packages: bool = False,
 ) -> Path:
     """Write a zip of the run. With the defaults it holds nothing that names this machine.
 
@@ -287,9 +288,9 @@ def export_run(
     artifacts are otherwise exported as they are, so look at them before
     sharing a bundle if they could hold something private.
 
-    `keep_local=True` turns all rewriting off: every included file is copied
-    byte for byte, with paths, user and host. It does not add the logs, the
-    diff or the checkpoints; those keep their own switches.
+    Package lists become counts unless `include_packages=True`, including
+    with `keep_local=True`. The latter turns off all other rewriting and
+    keeps paths, user and host. It does not add logs, diff or checkpoints.
     """
     root = reader.paths.root
     destination = Path(destination) if destination else Path.cwd() / f"{reader.id}.ttrun.zip"
@@ -315,13 +316,34 @@ def export_run(
                 continue
             if rel in _LOGS and not include_logs:
                 continue
-            if scrubber is None:
+            if rel == "provenance.json" and not include_packages:
+                data = read_json(path)
+                if isinstance(data, dict):
+                    if scrubber is not None:
+                        data = scrubber.value(shareable_provenance(data))
+                    else:
+                        # Keeping local details does not opt into private package names.
+                        environment = data.get("environment")
+                        if isinstance(environment, dict) and "packages" in environment:
+                            environment = dict(environment)
+                            packages = environment.pop("packages")
+                            environment["package_count"] = (
+                                len(packages) if isinstance(packages, list) else 0
+                            )
+                            data = {**data, "environment": environment}
+                    archive.writestr(name, _dump(data))
+            elif scrubber is None:
                 archive.write(path, name)
             elif rel in _DOCUMENT_RULES:
                 data = read_json(path)
                 # A file that cannot be read as an object cannot be cleaned, so it stays out.
                 if isinstance(data, dict):
-                    archive.writestr(name, _dump(scrubber.value(_DOCUMENT_RULES[rel](data))))
+                    cleaned = (
+                        shareable_provenance(data, include_packages=True)
+                        if rel == "provenance.json"
+                        else _DOCUMENT_RULES[rel](data)
+                    )
+                    archive.writestr(name, _dump(scrubber.value(cleaned)))
             elif rel == "events.jsonl":
                 lines = []
                 for event in read_jsonl(path):

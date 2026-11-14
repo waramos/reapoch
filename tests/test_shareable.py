@@ -235,7 +235,7 @@ SHARED_PROVENANCE = {
         "name": "example",
         "python": "3.12.0",
         "fingerprint": "0123456789ab",
-        "packages": ["example==1.0", "other==2.0"],
+        "package_count": 2,
         "launched_as": {"kind": "venv", "name": "example"},
     },
     "env_vars": {
@@ -451,9 +451,8 @@ def test_an_export_and_the_dashboard_share_the_same_fields(store, tmp_path):
         if field != "environment":
             assert shown[field] == exported[field] == SHARED_PROVENANCE[field], field
     assert "local" not in shown and "local" not in exported
-    # The one thing the API changes for display: a count in place of the package list.
-    packages = exported["environment"].pop("packages")
-    assert shown["environment"].pop("package_count") == len(packages) == 2
+    # API and exports both hide private package names behind a count.
+    assert shown["environment"]["package_count"] == exported["environment"]["package_count"] == 2
     assert shown["environment"] == exported["environment"]
     assert shown["environment"]["launched_as"] == {"kind": "venv", "name": "example"}
 

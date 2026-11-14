@@ -145,17 +145,21 @@ def _env_vars(env_vars: Any) -> dict[str, Any]:
     }
 
 
-def shareable_environment(environment: Any) -> dict[str, Any]:
+def shareable_environment(environment: Any, *, include_packages: bool = False) -> dict[str, Any]:
     """The `environment` block of provenance, without directories.
 
     `name` is cut to its final component: a run that never called `init()`
     has the path of its environment there. `launched_as` keeps only its
     `kind` and a `name` with no directory part. The other fields (`kind`,
-    `python`, the hashes, the package list) are kept.
+    `python`, the hashes) are kept. The package list becomes a count unless
+    `include_packages` is explicitly set: package names can be private.
     """
     if not isinstance(environment, dict):
         return {}
     shown = dict(environment)
+    if "packages" in shown and not include_packages:
+        packages = shown.pop("packages")
+        shown["package_count"] = len(packages) if isinstance(packages, list) else 0
     if "name" in shown:
         shown["name"] = shareable_name(shown["name"])
     if "launched_as" in shown:
@@ -163,7 +167,7 @@ def shareable_environment(environment: Any) -> dict[str, Any]:
     return shown
 
 
-def shareable_provenance(provenance: Any) -> dict[str, Any]:
+def shareable_provenance(provenance: Any, *, include_packages: bool = False) -> dict[str, Any]:
     """`provenance.json` without what identifies the machine it was recorded on.
 
     - The `local` block (host, user, working directory, interpreter) is dropped.
@@ -179,7 +183,9 @@ def shareable_provenance(provenance: Any) -> dict[str, Any]:
     if "env_vars" in shown:
         shown["env_vars"] = _env_vars(shown["env_vars"])
     if "environment" in shown:
-        shown["environment"] = shareable_environment(shown["environment"])
+        shown["environment"] = shareable_environment(
+            shown["environment"], include_packages=include_packages
+        )
     command = shown.get("command")
     if isinstance(command, dict) and "argv" in command:
         shown["command"] = {**command, "argv": shareable_argv(command["argv"])}

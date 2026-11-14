@@ -8,6 +8,7 @@ from datetime import date, datetime
 from typing import Any
 
 from ..store.reader import RunReader
+from ..store.shareable import shareable_argv
 from .common import (
     DASH,
     capability_rows,
@@ -187,7 +188,9 @@ def build_log_entry(reader: RunReader, baseline: RunReader | None) -> str:
     duration_text = "an unknown time" if duration == DASH else duration
 
     launch = reader.launch()
-    command = launch.get("command") or (provenance.get("command") or {}).get("argv") or []
+    command = shareable_argv(
+        launch.get("command") or (provenance.get("command") or {}).get("argv") or []
+    )
     command_text = " ".join(str(c) for c in command) or "(command not recorded)"
     overrides = (provenance.get("config_sources") or {}).get("overrides") or {}
     override_text = ", ".join(f"{k}={cell(v)}" for k, v in overrides.items()) or "none overridden"

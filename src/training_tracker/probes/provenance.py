@@ -8,12 +8,15 @@ import re
 import socket
 import subprocess
 import sys
-from collections.abc import Mapping
 from importlib import metadata
 from pathlib import Path
 from typing import Any
 
+from .. import settings
 from .._util import sha256_file, sha256_text
+from ..store.shareable import _PATH_ENV_VARS as _ENV_LOCAL
+from ..store.shareable import _env_spec as launched_as  # noqa: F401 - used by run recorders
+from ..store.shareable import shareable_name
 from .hardware import system_info
 
 # Only these environment variables are ever recorded.
@@ -26,7 +29,6 @@ _ENV_ALLOW_EXACT = (
 _ENV_ALLOW_PREFIX = ("PYTORCH_", "TT_")
 # Of those, the ones whose value is a directory on this machine. They are
 # recorded in the `local` block, never in `env_vars`.
-_ENV_LOCAL = ("VIRTUAL_ENV", "TT_HOME", "TT_RUN_DIR")
 # Any other recorded variable joins them when its value holds an absolute
 # path: at its start, or after a separator in a list such as `a=1;D:/cache`.
 _HOLDS_PATH = re.compile(r"""(?:^|[\s;,=:"'])(?:[A-Za-z]:[\\/]|[\\/]|~)""")
@@ -149,25 +151,7 @@ def local_env() -> dict[str, str]:
 
 def bare_name(value: Any) -> str | None:
     """The last component of a name or path, written with either kind of slash."""
-    parts = [part for part in re.split(r"[\\/]+", value) if part] if isinstance(value, str) else []
-    return parts[-1] if parts else None
-
-
-def launched_as(spec: Any) -> dict[str, Any]:
-    """What `environment.launched_as` records of the launcher's environment choice.
-
-    Only the kind (`pixi`, `venv`, `python`) and, for a pixi environment, its
-    name. The venv directory, interpreter or pixi manifest behind it is an
-    absolute path, and belongs in the `local` block.
-    """
-    described: dict[str, Any] = {}
-    if isinstance(spec, Mapping):
-        if spec.get("kind") is not None:
-            described["kind"] = spec["kind"]
-        name = bare_name(spec.get("name"))
-        if name:
-            described["name"] = name
-    return described
+    return shareable_name(value) if isinstance(value, str) and value.strip("/\\") else None
 
 
 def local_info(git_root: str | None = None) -> dict[str, Any]:
@@ -194,8 +178,12 @@ def local_info(git_root: str | None = None) -> dict[str, Any]:
     }
 
 
-def capture(cwd: Path | None = None) -> tuple[dict[str, Any], str | None]:
+def capture(
+    cwd: Path | None = None, *, effective: settings.Settings | None = None
+) -> tuple[dict[str, Any], str | None]:
     """Full provenance snapshot and the dirty patch, if any."""
+    effective = effective or settings.load(cwd)
+    capture_settings = effective.section("capture")
     code, patch = git_info(cwd)
     git_root = code.pop("root", None)
     provenance = {
@@ -203,10 +191,35 @@ def capture(cwd: Path | None = None) -> tuple[dict[str, Any], str | None]:
         "command": command_info(git_root),
         "environment": environment_info(),
         "hardware": system_info(),
-        "env_vars": allowed_env(),
         "datasets": {},
         "seed": None,
         "backend": None,
-        "local": local_info(git_root),
     }
+    if not capture_settings["packages"]:
+        provenance["environment"].pop("packages", None)
+    if capture_settings["env_vars"]:
+        provenance["env_vars"] = allowed_env()
+    if capture_settings["host_details"]:
+        local = local_info(git_root)
+        if not capture_settings["env_vars"]:
+            local.pop("env", None)
+        local["settings_files"] = {
+            layer.name: str(layer.path.absolute()) for layer in effective.layers if layer.exists
+        }
+        provenance["local"] = local
+    else:
+        from ..store.shareable import shareable_argv
+
+        provenance["command"]["argv"] = shareable_argv(provenance["command"]["argv"])
+    run_settings = effective.section("run")
+    # The portable record identifies the file without recording its machine path.
+    run_settings["config"] = bare_name(run_settings["config"]) or ""
+    provenance["settings"] = {
+        "capture": capture_settings,
+        "checkpoints": effective.section("checkpoints"),
+        "run": run_settings,
+        "layers": effective.layer_names(),
+    }
+    if not capture_settings["git_patch"]:
+        patch = None
     return provenance, patch

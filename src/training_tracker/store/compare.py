@@ -6,6 +6,7 @@ from typing import Any
 
 from ..sdk.config import flatten
 from .reader import RunReader
+from .shareable import shareable_name
 
 _MISSING = None
 
@@ -66,7 +67,7 @@ def summarize(reader: RunReader) -> dict[str, Any]:
         "framework": backend.get("framework"),
         "gpu": hardware.get("gpu"),
         "hardware_fingerprint": hardware.get("fingerprint"),
-        "environment": environment.get("name"),
+        "environment": shareable_name(environment.get("name")),
         "environment_kind": environment.get("kind"),
         "environment_fingerprint": environment.get("fingerprint"),
         "commit": code.get("commit"),
@@ -128,7 +129,7 @@ def compare(readers: list[RunReader]) -> dict[str, Any]:
         "code": {"commit": field("code", "commit"), "dirty": field("code", "dirty")},
         "environment": {
             "kind": field("environment", "kind"),
-            "name": field("environment", "name"),
+            "name": [shareable_name(name) for name in field("environment", "name")],
             "python": field("environment", "python"),
             "fingerprint": field("environment", "fingerprint"),
         },

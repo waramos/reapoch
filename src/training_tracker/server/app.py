@@ -203,7 +203,7 @@ def _public_provenance(provenance: Any) -> dict[str, Any]:
     public = shareable_provenance(provenance)
     environment = public.get("environment")
     if isinstance(environment, dict):
-        environment["package_count"] = len(environment.pop("packages", None) or [])
+        environment.setdefault("package_count", len(environment.pop("packages", None) or []))
     return public
 
 

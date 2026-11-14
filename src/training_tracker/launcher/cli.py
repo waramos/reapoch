@@ -127,7 +127,9 @@ def add_run_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--question", help="what this run is trying to find out")
     parser.add_argument("--predict", help="what you expect, written before the result exists")
     parser.add_argument("--baseline", help="run id or name this run should be compared against")
-    parser.add_argument("--strict", action="store_true", help="fail if the backend is unavailable")
+    parser.add_argument(
+        "--strict", action="store_true", default=None, help="fail if the backend is unavailable"
+    )
     parser.add_argument("--quiet", action="store_true", help="do not echo the command's output")
     parser.add_argument("command", nargs=argparse.REMAINDER)
 
@@ -179,6 +181,13 @@ def build_requests(args: argparse.Namespace, command: list[str]) -> list[LaunchR
 
 
 def cmd_run(args: argparse.Namespace) -> int:
+    from .. import settings
+
+    effective = settings.load()
+    if effective.get("run.require_question") and not (args.question or "").strip():
+        raise SystemExit("tt run: this project requires --question")
+    if effective.get("run.require_prediction") and not (args.predict or "").strip():
+        raise SystemExit("tt run: this project requires --predict")
     command = command_from_args(args, "tt run")
     worst = 0
     for request in build_requests(args, command):
@@ -552,8 +561,8 @@ def cmd_export(args: argparse.Namespace) -> int:
         )
     if args.keep_local:
         warn(
-            "--keep-local copies every file as it is: the bundle names this machine's user, "
-            "host and local paths. Keep it for your own backups."
+            "--keep-local preserves this machine's user, host and local paths. "
+            "Package names still need --include-packages. Keep it for your own backups."
         )
     path = export_run(
         reader,
@@ -562,6 +571,7 @@ def cmd_export(args: argparse.Namespace) -> int:
         include_patch=args.include_patch,
         keep_local=args.keep_local,
         include_logs=args.include_logs,
+        include_packages=args.include_packages,
     )
     print(path)
     return 0
@@ -820,12 +830,14 @@ def build_parser() -> argparse.ArgumentParser:
             "records it drops the `local` block of provenance.json, recorded environment "
             "variables that hold a path, the working directory, the host name, process ids, "
             "the stderr tail of a failure and the command line kept with a relaunch event. It "
+            "replaces credential values in recorded command lines with <redacted>, "
             "cuts absolute paths in the recorded command down to their last component, keeps "
             "only the kind and name of the environment, and shares the current note and tags "
             "without their history. Then, in every text file, it replaces this machine's user "
             "name (if it has three or more characters), host name, home directory and store "
-            "path with <redacted>. Binary files are not searched. The list of installed "
-            "packages, config values, metrics, events and artifacts are otherwise exported as "
+            "path with <redacted>. Binary files are not searched. Installed packages become "
+            "a count unless --include-packages is given. Config values, metrics, events "
+            "and artifacts are otherwise exported as "
             "they were recorded, so read through a bundle before you publish it."
         ),
     )
@@ -835,6 +847,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--checkpoints",
         action="store_true",
         help="include checkpoint files; they are large, and are copied without being searched",
+    )
+    p.add_argument(
+        "--include-packages",
+        action="store_true",
+        help="include installed package names and versions, which can name private packages",
     )
     p.add_argument(
         "--include-logs",
@@ -851,8 +868,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--keep-local",
         action="store_true",
-        help="turn all rewriting off: every included file is copied byte for byte, with user "
-        "name, host name and local paths. Does not add the logs, the diff or checkpoints",
+        help="preserve user name, host name and local paths. Package lists still need "
+        "--include-packages. Does not add the logs, the diff or checkpoints",
     )
     p.set_defaults(func=cmd_export)
 

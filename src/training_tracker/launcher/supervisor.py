@@ -17,16 +17,19 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .. import settings
 from .._util import atomic_write_json, new_run_id, now, read_json
 from ..paths import runs_dir, tt_home
 from ..probes import Sampler
 from ..probes import provenance as prov
 from ..sdk.config import REDACTED, redact_argv, redacted_values
 from ..store.layout import SCHEMA_VERSION, TERMINAL_STATES, RunPaths
+from ..store.shareable import shareable_argv, shareable_launch
 from ..store.writer import JsonlWriter
 from .envspec import EnvSpec, build
 
@@ -57,10 +60,10 @@ class LaunchRequest:
     prediction: str | None = None
     baseline: str | None = None
     backend: str | None = None
-    strict_device: bool = False
+    strict_device: bool | None = None
     resume_dir: Path | None = None
     echo: bool = True
-    telemetry_interval: float = 2.0
+    telemetry_interval: float | None = None
     stop_grace: float = STOP_GRACE_S
     # Use this run id instead of generating one. Lets a queue record which run
     # a job became before the job has finished.
@@ -139,23 +142,24 @@ def _hidden_in_output(command: list[str]) -> list[bytes]:
     return sorted(hidden, key=len, reverse=True)
 
 
-def _pump(stream, log_path: Path, echo_to, tail: list[bytes], hidden=()) -> None:  # noqa: ANN001
+def _pump(stream, log_path: Path | None, echo_to, tail: list[bytes], hidden=()) -> None:  # noqa: ANN001
     """Copy a child stream to a log file, optionally to the console, keeping a short tail.
 
     Each line is searched for the `hidden` values first, so a credential the
     script prints reaches neither the log, the console nor the failure record.
     """
     replacement = REDACTED.encode("ascii")
-    with open(log_path, "ab") as log:
+    with open(log_path, "ab") if log_path is not None else nullcontext() as log:
         for chunk in iter(lambda: stream.readline(), b""):
             for value in hidden:
                 if value in chunk:
                     chunk = chunk.replace(value, replacement)
-            log.write(chunk)
-            log.flush()
-            tail.append(chunk)
-            if len(tail) > 60:
-                del tail[:20]
+            if log is not None:
+                log.write(chunk)
+                log.flush()
+                tail.append(chunk)
+                if len(tail) > 60:
+                    del tail[:20]
             if echo_to is not None:
                 try:
                     echo_to.write(chunk)
@@ -167,39 +171,52 @@ def _pump(stream, log_path: Path, echo_to, tail: list[bytes], hidden=()) -> None
 
 def launch(request: LaunchRequest) -> LaunchResult:
     """Run the command to completion and return the final state."""
+    effective = settings.load()
+    capture_settings = effective.section("capture")
+    if request.telemetry_interval is not None:
+        capture_settings["telemetry_interval"] = request.telemetry_interval
+    strict_device = (
+        effective.get("run.strict_device")
+        if request.strict_device is None
+        else request.strict_device
+    )
+    project = request.project or effective.get("project") or Path.cwd().name
     resuming = request.resume_dir is not None
     root = Path(request.resume_dir) if resuming else runs_dir() / (request.run_id or new_run_id())
     paths = RunPaths(root)
     paths.ensure()
+    settings.register_project(project, effective)
     events = JsonlWriter(paths.events)
     system = JsonlWriter(paths.system)
     # The command as it may be written down. A token or password given as an
     # argument reaches the child process and nothing else: every record of the
     # command line below holds `<redacted>` in its place.
     recorded_command = redact_argv(request.command)
+    if not capture_settings["host_details"]:
+        recorded_command = shareable_argv(recorded_command)
 
     if resuming:
         paths.stop_file.unlink(missing_ok=True)
         events.write({"t": now(), "type": "relaunch", "command": recorded_command})
     else:
-        atomic_write_json(
-            paths.launch_json,
-            {
-                "created": now(),
-                "project": request.project,
-                "name": request.name,
-                "group": request.group,
-                "tags": request.tags,
-                "question": request.question,
-                "prediction": request.prediction,
-                "baseline": request.baseline,
-                "command": recorded_command,
-                "cwd": str(Path.cwd()),
-                "backend": request.backend,
-                "strict_device": request.strict_device,
-                "environment": request.env_spec.to_dict(),
-            },
-        )
+        launch_info = {
+            "created": now(),
+            "project": request.project,
+            "name": request.name,
+            "group": request.group,
+            "tags": request.tags,
+            "question": request.question,
+            "prediction": request.prediction,
+            "baseline": request.baseline,
+            "command": recorded_command,
+            "cwd": str(Path.cwd()),
+            "backend": request.backend,
+            "strict_device": strict_device,
+            "environment": request.env_spec.to_dict(),
+        }
+        if not capture_settings["host_details"]:
+            launch_info = shareable_launch(launch_info)
+        atomic_write_json(paths.launch_json, launch_info)
     previous = read_json(paths.status_json, {}) or {}
     atomic_write_json(
         paths.status_json,
@@ -207,7 +224,7 @@ def launch(request: LaunchRequest) -> LaunchResult:
             **previous,
             "state": previous.get("state", "created") if resuming else "created",
             "supervisor_pid": os.getpid(),
-            "host": socket.gethostname(),
+            **({"host": socket.gethostname()} if capture_settings["host_details"] else {}),
             "started_at": previous.get("started_at") or now(),
         },
     )
@@ -227,8 +244,7 @@ def launch(request: LaunchRequest) -> LaunchResult:
         env.pop("TT_RESUME", None)
     if request.backend:
         env["TT_BACKEND"] = request.backend
-    if request.strict_device:
-        env["TT_STRICT_DEVICE"] = "1"
+    env["TT_STRICT_DEVICE"] = "1" if strict_device else "0"
     argv, env = build(request.env_spec, request.command, env)
     env["PYTHONPATH"] = os.pathsep.join(p for p in (_sdk_path(), env.get("PYTHONPATH", "")) if p)
     executable = shutil.which(argv[0], path=env.get("PATH") or env.get("Path"))
@@ -270,7 +286,7 @@ def launch(request: LaunchRequest) -> LaunchResult:
                 "failure": {"type": "LaunchError", "message": reason},
             },
         )
-        _finalize_uninstrumented(paths, request)
+        _finalize_uninstrumented(paths, request, effective, capture_settings, strict_device)
         return LaunchResult(paths.run_id, paths.root, "failed", None)
 
     out_tail: list[bytes] = []
@@ -279,10 +295,26 @@ def launch(request: LaunchRequest) -> LaunchResult:
     echo_out, echo_err = (sys.stdout.buffer, sys.stderr.buffer) if request.echo else (None, None)
     pumps = [
         threading.Thread(
-            target=_pump, args=(proc.stdout, paths.stdout, echo_out, out_tail, hidden), daemon=True
+            target=_pump,
+            args=(
+                proc.stdout,
+                paths.stdout if capture_settings["stdout"] else None,
+                echo_out,
+                out_tail,
+                hidden,
+            ),
+            daemon=True,
         ),
         threading.Thread(
-            target=_pump, args=(proc.stderr, paths.stderr, echo_err, err_tail, hidden), daemon=True
+            target=_pump,
+            args=(
+                proc.stderr,
+                paths.stderr if capture_settings["stdout"] else None,
+                echo_err,
+                err_tail,
+                hidden,
+            ),
+            daemon=True,
         ),
     ]
     for pump in pumps:
@@ -299,8 +331,12 @@ def launch(request: LaunchRequest) -> LaunchResult:
                 tracked["pid"] = pid
         return tracked["pid"] or proc.pid
 
-    sampler = Sampler(system.write, pid=training_pid, interval=request.telemetry_interval)
-    sampler.start()
+    sampler = None
+    if capture_settings["telemetry"]:
+        sampler = Sampler(
+            system.write, pid=training_pid, interval=capture_settings["telemetry_interval"]
+        )
+        sampler.start()
 
     stop_requested_at: float | None = None
     forced = False
@@ -335,7 +371,8 @@ def launch(request: LaunchRequest) -> LaunchResult:
 
     for pump in pumps:
         pump.join(timeout=5.0)
-    sampler.stop()
+    if sampler is not None:
+        sampler.stop()
     exit_code = proc.returncode
 
     status = read_json(paths.status_json, {}) or {}
@@ -356,7 +393,7 @@ def launch(request: LaunchRequest) -> LaunchResult:
             failure = {"type": "ExitCode", "message": f"exit code {exit_code}", "stderr": tail}
 
     peaks = dict(status.get("peaks") or {})
-    for key, value in sampler.peaks.items():
+    for key, value in (sampler.peaks if sampler is not None else {}).items():
         peaks[key] = max(peaks.get(key, 0.0), value)
 
     if state == "failed":
@@ -381,25 +418,35 @@ def launch(request: LaunchRequest) -> LaunchResult:
         peaks=peaks,
     )
     atomic_write_json(paths.status_json, status)
-    _finalize_uninstrumented(paths, request)
+    _finalize_uninstrumented(paths, request, effective, capture_settings, strict_device)
     return LaunchResult(paths.run_id, paths.root, state, exit_code)
 
 
-def _finalize_uninstrumented(paths: RunPaths, request: LaunchRequest) -> None:
+def _finalize_uninstrumented(
+    paths: RunPaths,
+    request: LaunchRequest,
+    effective: settings.Settings | None = None,
+    capture_settings: dict[str, Any] | None = None,
+    strict_device: bool | None = None,
+) -> None:
     """Give a run that never called `tt.init()` a complete record anyway."""
     if paths.run_json.is_file():
         return
+    effective = effective or settings.load()
+    capture_settings = capture_settings or effective.section("capture")
     launch_info = read_json(paths.launch_json, {}) or {}
     # The run is named after its program, and the program is recorded as it
     # may be written down: never a credential typed in its place.
     recorded_command = redact_argv(request.command)
+    if not capture_settings["host_details"]:
+        recorded_command = shareable_argv(recorded_command)
     atomic_write_json(
         paths.run_json,
         {
             "schema_version": SCHEMA_VERSION,
             "id": paths.run_id,
             "name": request.name or f"{Path(recorded_command[0]).stem}-{paths.run_id[-4:]}",
-            "project": request.project or Path.cwd().name,
+            "project": request.project or effective.get("project") or Path.cwd().name,
             "group": request.group,
             "tags": request.tags,
             "created": launch_info.get("created") or now(),
@@ -413,7 +460,10 @@ def _finalize_uninstrumented(paths: RunPaths, request: LaunchRequest) -> None:
     if not paths.config_json.is_file():
         atomic_write_json(paths.config_json, {})
     if not paths.provenance_json.is_file():
-        provenance, _ = prov.capture()
+        provenance, patch = prov.capture(effective=effective)
+        provenance["settings"]["capture"] = capture_settings
+        if strict_device is not None:
+            provenance["settings"]["run"]["strict_device"] = strict_device
         provenance["command"] = {
             "argv": recorded_command,
             "entry": None,
@@ -430,5 +480,10 @@ def _finalize_uninstrumented(paths: RunPaths, request: LaunchRequest) -> None:
             "inspected": False,
         }
         # The paths themselves are local details, like the rest of that block.
-        provenance["local"]["launched_as"] = spec
+        if "local" in provenance:
+            provenance["local"]["launched_as"] = spec
         atomic_write_json(paths.provenance_json, provenance)
+        if patch:
+            from .._util import atomic_write_text
+
+            atomic_write_text(paths.artifacts_dir / "dirty.patch", patch)

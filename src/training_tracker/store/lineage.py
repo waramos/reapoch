@@ -334,6 +334,7 @@ def reproduce(reader: RunReader, cwd: Path | None = None) -> dict[str, Any]:
     """
     from ..probes.hardware import system_info
     from ..probes.provenance import git_info
+    from ..sdk.config import REDACTED, redact_argv
     from ..sdk.datasets import fingerprint_path, resolve_alias
 
     provenance = reader.provenance()
@@ -375,7 +376,16 @@ def reproduce(reader: RunReader, cwd: Path | None = None) -> dict[str, Any]:
     check("hardware fingerprint", hardware.get("fingerprint"), current_hardware.get("fingerprint"))
     check("gpu driver", hardware.get("gpu_driver"), current_hardware.get("gpu_driver"))
 
-    spec = {} if imported else environment.get("launched_as") or launch.get("environment") or {}
+    spec = (
+        {}
+        if imported
+        else (
+            (provenance.get("local") or {}).get("launched_as")
+            or environment.get("launched_as")
+            or launch.get("environment")
+            or {}
+        )
+    )
     if environment.get("kind") == "pixi" and spec.get("manifest"):
         lock = Path(spec["manifest"]).parent / "pixi.lock"
         check("environment lockfile", environment.get("lock_sha256"),
@@ -419,13 +429,18 @@ def reproduce(reader: RunReader, cwd: Path | None = None) -> dict[str, Any]:
         or (provenance.get("command") or {}).get("argv")
         or []
     )
+    command = redact_argv(list(command))
+    command_note = None
+    if any(REDACTED in arg for arg in command if isinstance(arg, str)):
+        command_note = "This command contains <redacted> and cannot be rerun as printed."
     backend = (provenance.get("backend") or {}).get("backend") or launch.get("backend")
     seed = (provenance.get("seed") or {}).get("value")
     rerun = ["tt", "run"] + (["--backend", backend] if backend else []) + ["--"] + list(command)
     return {
         "run_id": reader.id,
         "command": rerun,
+        "command_note": command_note,
         "seed": seed,
         "checks": checks,
-        "reproducible": all(c["status"] == "same" for c in checks),
+        "reproducible": command_note is None and all(c["status"] == "same" for c in checks),
     }

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import shutil
+from pathlib import Path
 
 import pytest
 
@@ -22,6 +23,11 @@ def _run(name, steps=(1, 2), **kwargs):
     return run
 
 
+def _checkpoint(reader, step):
+    """Use the actual saved extension, which depends on whether torch is loaded."""
+    return next(reader.paths.checkpoints_dir.glob(f"step-{step:09d}.*"))
+
+
 def _chain():
     """pretrain -> registered model -> finetune -> distil (which also names a teacher)."""
     pretrain = _run("pretrain")
@@ -34,7 +40,7 @@ def _chain():
     finetune.finish()
 
     distil = _run("distil")
-    distil.use_checkpoint(RunReader(finetune.dir).paths.checkpoints_dir / "step-000000002.pkl")
+    distil.use_checkpoint(_checkpoint(RunReader(finetune.dir), 2))
     distil.use_run("pretrain", role="teacher")
     distil.finish()
     return RunReader(pretrain.dir), RunReader(finetune.dir), RunReader(distil.dir)
@@ -97,7 +103,7 @@ def test_a_deleted_parent_is_reported_as_missing_not_an_error(store):
 
 def test_find_a_file_by_hash_or_path(store, tmp_path):
     pretrain, finetune, _ = _chain()
-    checkpoint = pretrain.paths.checkpoints_dir / "step-000000002.pkl"
+    checkpoint = _checkpoint(pretrain, 2)
     digest = lineage.source_of_file(checkpoint)["sha256"]
     hits = lineage.find_hash(digest)
     assert {h["where"] for h in hits} == {"checkpoint", "model"}, "the run and the registry copy"
@@ -125,14 +131,15 @@ def test_verify_detects_tampering_and_missing_files(store):
         "ok": True,
     }  # fmt: skip  (two checkpoints and the registry copy)
 
-    (pretrain.paths.checkpoints_dir / "step-000000001.pkl").write_bytes(b"tampered")
-    (pretrain.paths.checkpoints_dir / "step-000000002.pkl").unlink()
-    model_file = next((store / "models" / "base" / "v1").glob("*.pkl"))
+    checkpoint = _checkpoint(pretrain, 1)
+    checkpoint.write_bytes(b"tampered")
+    _checkpoint(pretrain, 2).unlink()
+    model_file = Path(registry.get_model("base", 1)["path"])
     model_file.write_bytes(b"also tampered")
     result = lineage.verify(pretrain)
     assert not result["ok"]
     text = "\n".join(result["problems"])
-    assert "step-000000001.pkl: contents differ" in text
+    assert f"{checkpoint.name}: contents differ" in text
     assert "model base v1: registry copy differs" in text
 
 
@@ -247,7 +254,7 @@ def test_cli_trace_verify_repro(store, capsys):
     assert _cli("trace", "model:base") == 0
     assert "pretrain" in capsys.readouterr().out
 
-    digest = lineage.source_of_file(pretrain.paths.checkpoints_dir / "step-000000002.pkl")["sha256"]
+    digest = lineage.source_of_file(_checkpoint(pretrain, 2))["sha256"]
     assert _cli("trace", digest) == 0
     assert "model base v1" in capsys.readouterr().out
     assert _cli("trace", "f" * 64) == 1, "an unknown hash is a non-zero exit"
@@ -255,7 +262,7 @@ def test_cli_trace_verify_repro(store, capsys):
 
     assert _cli("verify", "pretrain") == 0
     assert "ok" in capsys.readouterr().out
-    (pretrain.paths.checkpoints_dir / "step-000000001.pkl").write_bytes(b"x")
+    _checkpoint(pretrain, 1).write_bytes(b"x")
     assert _cli("verify", "pretrain") == 1
     assert "contents differ" in capsys.readouterr().out
 
@@ -265,3 +272,11 @@ def test_cli_trace_verify_repro(store, capsys):
 
     with pytest.raises(SystemExit, match="tt trace"):
         _cli("trace", "no-such-run")
+
+
+def test_lineage_with_torch_already_loaded(store):
+    pytest.importorskip("torch")
+    pretrain, finetune, distil = _chain()
+    assert _checkpoint(pretrain, 2).suffix == ".pt"
+    assert lineage.verify(pretrain)["ok"]
+    assert lineage.declared_inputs(distil)[0]["source_run"] == finetune.id

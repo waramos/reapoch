@@ -820,8 +820,8 @@ def test_export_help_says_what_a_default_bundle_leaves_out(capsys):
     with pytest.raises(SystemExit):
         cli_main(["export", "--help"])
     text = " ".join(capsys.readouterr().out.split())
-    for phrase in ("stdout.log", "uncommitted diff", "--include-logs", "byte for byte",
-                   "Binary files are not searched", "list of installed packages",
+    for phrase in ("stdout.log", "uncommitted diff", "--include-logs", "--include-packages",
+                   "Binary files are not searched", "Installed packages become a count",
                    "before you publish"):  # fmt: skip
         assert phrase in text
 
