@@ -31,6 +31,20 @@ def _target(args: argparse.Namespace, key: str = "") -> tuple[str, Path]:
     )
 
 
+def _origin(effective: settings.Settings, key: str) -> str:
+    """The layer a displayed value came from.
+
+    An environment entry is recorded as one setting, `backends.environments.rocm`,
+    but is displayed part by part, `backends.environments.rocm.venv`, so the
+    layer is looked up under the key and then under each of its parents.
+    """
+    while key:
+        if key in effective.sources:
+            return effective.sources[key]
+        key = key.rpartition(".")[0]
+    return "default"
+
+
 def _display(value: Any) -> str:
     from .cli import _tilde
 
@@ -117,7 +131,7 @@ def cmd_config(args: argparse.Namespace) -> int:
                 print(json.dumps(_without_home(payload), indent=2))
             else:
                 for key, value in flatten(effective.values).items():
-                    origin = f" ({effective.sources.get(key, 'default')})" if args.origin else ""
+                    origin = f" ({_origin(effective, key)})" if args.origin else ""
                     print(f"{key} = {_display(value)}{origin}")
             if not (args.json and args.origin):
                 for problem in effective.warnings:

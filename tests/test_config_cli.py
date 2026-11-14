@@ -80,6 +80,20 @@ def test_init_keeps_existing_content_and_ignores_local(monkeypatch, tmp_path):
     assert path.read_text() == "# preserved\n"
 
 
+def test_show_names_the_layer_of_an_environment_entry(capsys):
+    main(["config", "set", "backends.environments.cpu", "venv:envs/cpu"])
+    main(["config", "set", "datasets.toy", "data"])
+    capsys.readouterr()
+    main(["config", "show", "--origin"])
+    lines = capsys.readouterr().out.splitlines()
+    (environment,) = [line for line in lines if line.startswith("backends.environments.cpu.venv")]
+    (dataset,) = [line for line in lines if line.startswith("datasets.toy")]
+    assert environment.endswith("(global)") and dataset.endswith("(global)")
+    assert [line for line in lines if line.startswith("capture.telemetry ")][0].endswith(
+        "(default)"
+    )
+
+
 MACHINE_SETTINGS = 'store = "elsewhere"\n[backends.environments]\ncpu = { python = "./planted" }\n'
 
 
