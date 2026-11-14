@@ -457,7 +457,12 @@ def _install_excepthook() -> None:
             if issubclass(exc_type, KeyboardInterrupt):
                 run._interrupted = True
             else:
-                run._failure = {"type": exc_type.__name__, "message": str(exc)[:2000]}
+                message = str(exc)[:2000]
+                if not run._capture["host_details"]:
+                    from ..store.shareable import shareable_text
+
+                    message = shareable_text(message)
+                run._failure = {"type": exc_type.__name__, "message": message}
         previous(exc_type, exc, tb)
 
     hook._tt_hook = True  # type: ignore[attr-defined]
@@ -559,7 +564,14 @@ def init(
             "launcher": bool(launch),
         }
         atomic_write_json(paths.run_json, meta)
-        atomic_write_json(paths.config_json, redact(resolved))
+        recorded_config = redact(resolved)
+        if not capture_settings["host_details"]:
+            # A dataset's location says as much about a machine as its user name.
+            from ..store.shareable import without_paths
+
+            recorded_config = without_paths(recorded_config)
+            sources = without_paths(sources)
+        atomic_write_json(paths.config_json, recorded_config)
         # `capture()` records the command line with credential values replaced,
         # and `redact()` does the same for the overrides taken from it.
         provenance, patch = prov.capture(effective=effective)

@@ -16,9 +16,11 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from .. import settings
 from .._util import atomic_write_json, new_run_id, now, pid_alive, private_mkdir, read_json
 from ..paths import ensure_store, queue_dir
 from ..sdk.config import redact, redact_argv
+from ..store.shareable import shareable_argv, shareable_launch
 from .supervisor import LaunchRequest, launch
 
 TERMINAL_STATES = frozenset({"done", "failed", "stopped", "cancelled"})
@@ -62,6 +64,18 @@ def _save(job: dict[str, Any]) -> None:
     """
     if job.get("state") != "queued":
         job.update(without_credentials(job))
+        if not settings.load().get("capture.host_details"):
+            # The worker has read these; from here on they are only a record.
+            job.pop("cwd", None)
+            if isinstance(job.get("request"), dict):
+                request = dict(job["request"])
+                request["command"] = shareable_argv(request.get("command"))
+                for key in ("environment", "env_spec"):
+                    if key in request:
+                        request[key] = shareable_launch({"environment": request[key]})[
+                            "environment"
+                        ]
+                job["request"] = request
     atomic_write_json(_job_path(job["id"]), job)
 
 

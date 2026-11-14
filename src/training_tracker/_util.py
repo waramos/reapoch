@@ -8,6 +8,7 @@ import math
 import os
 import secrets
 import stat
+import subprocess
 import sys
 import time
 from datetime import datetime
@@ -264,6 +265,41 @@ def pid_alive(pid: int | None) -> bool:
     except PermissionError:
         return True
     return True
+
+
+def run_git(
+    args: list[str], cwd: Path, timeout: float = 20.0
+) -> subprocess.CompletedProcess[str] | None:
+    """Ask git a read-only question in a directory whose repository is not trusted.
+
+    A repository's own configuration can name programs for git to run. The
+    tracker asks git about directories that may have arrived as someone else's
+    archive, so git is told to start none of them: no file-system monitor, no
+    fetching of objects the repository says it is missing (which would run the
+    transport its configuration names), no transport of any kind, no prompt.
+    Returns None if git is missing or does not finish.
+    """
+    env = dict(os.environ)
+    env.update(
+        GIT_NO_LAZY_FETCH="1",
+        GIT_ALLOW_PROTOCOL="",
+        GIT_TERMINAL_PROMPT="0",
+        GIT_OPTIONAL_LOCKS="0",
+    )
+    command = ["git", "-c", "core.fsmonitor=false", "-c", "protocol.allow=never", *args]
+    try:
+        return subprocess.run(
+            command,
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=timeout,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
 
 
 def warn(message: str) -> None:

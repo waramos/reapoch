@@ -73,7 +73,8 @@ def test_a_plan_keeps_the_newest_and_the_best_and_deletes_nothing(isolated):
     assert found["totals"]["checkpoints"] == 3 and found["totals"]["runs_examined"] == 1
     assert found["totals"]["projects"] == {"p": {"runs": 1, "checkpoints": 3, "bytes": sizes}}
     assert files(reader) == [name_of(step) for step in LOSSES], "a plan only reads"
-    assert len(read_jsonl(reader.paths.checkpoint_manifest)) == len(LOSSES)
+    saved = [r for r in read_jsonl(reader.paths.checkpoint_manifest) if "file" in r]
+    assert len(saved) == len(LOSSES)
 
 
 def test_a_plan_never_contains_a_full_path(isolated):
@@ -133,6 +134,28 @@ def test_the_best_checkpoint_follows_the_metric_the_run_recorded(isolated):
     assert kept() == {name_of(5): "newest", name_of(2): "best"}
 
 
+def test_the_best_checkpoint_is_the_one_the_script_called_best(isolated):
+    """A script, or the Trainer, can choose its metric after the settings were recorded."""
+    run = tt.init(project="p", name="acc", config={}, argv=[])
+    run.checkpoints.configure(keep_last=0, best_metric="val/acc", mode="max")
+    for step, accuracy in {1: 0.2, 2: 0.9, 3: 0.5, 4: 0.6}.items():
+        run.checkpoints.save(
+            {"step": step}, step=step, metrics={"val/acc": accuracy, "val/loss": step}
+        )
+    run.finish()
+    reader = RunReader(run.dir)
+    policies = [r["policy"] for r in read_jsonl(reader.paths.checkpoint_manifest) if "policy" in r]
+    assert policies == [{"keep_last": 0, "best_metric": "val/acc", "mode": "max"}]
+
+    (planned,) = gc.plan(isolated, at=later(20))["runs"]
+    kept = {item["file"]: item["why"] for item in planned["kept"]}
+    # Without the note in the manifest, the lowest val/loss (step 1) would have been "best".
+    assert kept == {name_of(4): "newest", name_of(2): "best"}
+    assert [item["step"] for item in planned["checkpoints"]] == [1, 3]
+    assert [entry["step"] for entry in reader.checkpoints()] == [1, 2, 3, 4]
+    assert CheckpointManager(reader.paths.checkpoints_dir).latest().name == name_of(4)
+
+
 def test_a_checkpoint_another_run_started_from_is_kept(isolated):
     source = make_run("source")
     child = tt.init(project="other", name="child", config={}, argv=[])
@@ -153,7 +176,7 @@ def test_a_checkpoint_without_a_recorded_hash_is_kept(isolated):
     reader = make_run("a")
     records = read_jsonl(reader.paths.checkpoint_manifest)
     for record in records:
-        if record["step"] == 1:
+        if record.get("step") == 1:
             del record["sha256"]
     reader.paths.checkpoint_manifest.write_text(
         "".join(json.dumps(record) + "\n" for record in records), encoding="utf-8"

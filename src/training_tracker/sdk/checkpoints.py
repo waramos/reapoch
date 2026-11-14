@@ -68,6 +68,7 @@ class CheckpointManager:
         self.best_metric = best_metric
         self.mode = mode
         self._entries: list[dict[str, Any]] = self._load()
+        self._recorded_policy: dict[str, Any] | None = None
 
     def configure(
         self,
@@ -180,11 +181,24 @@ class CheckpointManager:
         }
         self._entries = [e for e in self._entries if e["file"] != name] + [entry]
         self._entries.sort(key=lambda r: (r["step"], r["t"]))
+        self._record_policy()
         self._manifest.write(entry)
         self._prune()
         if self._on_event is not None:
             self._on_event("checkpoint", step=int(step), file=name, size=entry["size"])
         return final
+
+    def _record_policy(self) -> None:
+        """Note in the manifest how this run chooses the checkpoints it keeps.
+
+        A script can change the policy with `configure()` after the run's
+        settings were recorded. `tt gc` reads the last such note, so that the
+        checkpoint it treats as best is the one the script treated as best.
+        """
+        policy = {"keep_last": self.keep_last, "best_metric": self.best_metric, "mode": self.mode}
+        if policy != self._recorded_policy:
+            self._manifest.write({"policy": policy, "t": now()})
+            self._recorded_policy = policy
 
     def _prune(self) -> None:
         if self.keep_last is None or self.keep_last <= 0:

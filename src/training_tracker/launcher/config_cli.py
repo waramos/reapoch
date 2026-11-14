@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import argparse
 import json
-import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
 from .. import settings
-from .._util import private_mkdir
+from .._util import private_mkdir, run_git
 from ..sdk.config import flatten, parse_value
 from . import envspec
 
@@ -26,9 +25,10 @@ def _target(args: argparse.Namespace, key: str = "") -> tuple[str, Path]:
         kind = ("local" if settings.is_machine_key(key) else "project") if root else "global"
     if kind == "global":
         return kind, settings.global_config_path()
-    return kind, (root or Path.cwd()) / (
-        settings.LOCAL_FILE if kind == "local" else settings.PROJECT_FILE
-    )
+    if kind == "local":
+        # The local file in effect, which may sit above this project in the repository.
+        return kind, settings.find_local_file() or (root or Path.cwd()) / settings.LOCAL_FILE
+    return kind, (root or Path.cwd()) / settings.PROJECT_FILE
 
 
 def _origin(effective: settings.Settings, key: str) -> str:
@@ -54,15 +54,9 @@ def _display(value: Any) -> str:
 def _ignore_local(root: Path) -> None:
     if not any((p / ".git").exists() for p in (root, *root.parents)):
         return
-    try:
-        check = subprocess.run(
-            ["git", "-c", "core.fsmonitor=false", "check-ignore", "-q", settings.LOCAL_FILE],
-            cwd=root,
-            capture_output=True,
-            timeout=15,
-        )
-    except (OSError, subprocess.SubprocessError):
-        raise ValueError("could not check whether tt.local.toml is gitignored") from None
+    check = run_git(["check-ignore", "-q", settings.LOCAL_FILE], root, timeout=15)
+    if check is None:
+        raise ValueError("could not check whether tt.local.toml is gitignored")
     if check.returncode == 0:
         return
     path = root / ".gitignore"
@@ -147,7 +141,8 @@ def cmd_config(args: argparse.Namespace) -> int:
             root = effective.project_root
             print(f"project root: {_tilde(root) if root else 'none'}")
         elif action in ("trust", "untrust"):
-            root = _root()
+            local = settings.find_local_file()
+            root = local.parent if local is not None else _root()
             if action == "trust":
                 settings.trust_project(root)
                 print(

@@ -388,6 +388,21 @@ def unit_attribution(
     )
 
 
+def _rolled(values: torch.Tensor, shift: int, axis: int) -> torch.Tensor:
+    """`torch.roll` along one axis, built from slices.
+
+    DirectML has no roll operator and would fall back to the CPU for it on
+    every step; narrowing and concatenating are supported everywhere.
+    """
+    size = values.shape[axis]
+    shift %= size
+    if shift == 0:
+        return values
+    tail = values.narrow(axis, size - shift, shift)
+    head = values.narrow(axis, 0, size - shift)
+    return torch.cat([tail, head], dim=axis)
+
+
 def feature_visualization(
     sink: Sink | None,
     model: torch.nn.Module,
@@ -435,7 +450,7 @@ def feature_visualization(
                         break
                     x = x.detach().requires_grad_(True)
                     offsets = torch.randint(-jitter, jitter + 1, (2,), generator=generator).tolist()
-                    shifted = torch.roll(x, offsets, (-2, -1))
+                    shifted = _rolled(_rolled(x, offsets[0], -2), offsets[1], -1)
                     try:
                         gradient, activation = _gradient(active_model, shifted, layer, unit)
                     except (RuntimeError, NotImplementedError):
@@ -444,7 +459,7 @@ def feature_visualization(
                         active_model, active_device = copy.deepcopy(model).cpu(), "cpu"
                         active_model.eval()
                         x = x.detach().cpu().requires_grad_(True)
-                        shifted = torch.roll(x, offsets, (-2, -1))
+                        shifted = _rolled(_rolled(x, offsets[0], -2), offsets[1], -1)
                         gradient, activation = _gradient(active_model, shifted, layer, unit)
                         note = " Input ascent used a CPU copy after a device operation failed."
                     # Statistics and image regularisers run on CPU, including their gradients.

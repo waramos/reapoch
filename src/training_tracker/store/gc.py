@@ -140,7 +140,17 @@ def _declared_hashes(runs: list[RunReader]) -> set[str]:
 
 def _best_metric(reader: RunReader, entries: list[dict[str, Any]]) -> tuple[str, str] | None:
     """The metric this run's best checkpoint is judged by, and whether lower or higher is better."""
-    recorded = (reader.provenance().get("settings") or {}).get("checkpoints") or {}
+    # What the run itself last said, which a script may have set after it started.
+    for record in reversed(read_jsonl(reader.paths.checkpoint_manifest)):
+        policy = record.get("policy") if isinstance(record, dict) else None
+        if isinstance(policy, dict):
+            name = policy.get("best_metric")
+            if isinstance(name, str) and name:
+                return name, "max" if policy.get("mode") == "max" else "min"
+            break
+    recorded = reader.provenance().get("settings")
+    recorded = recorded.get("checkpoints") if isinstance(recorded, dict) else None
+    recorded = recorded if isinstance(recorded, dict) else {}
     name = recorded.get("best_metric")
     if isinstance(name, str) and name:
         return name, "max" if recorded.get("mode") == "max" else "min"
@@ -261,7 +271,8 @@ def plan(
         "recent_runs": 0,
     }
     for reader in runs:
-        project = reader.meta().get("project") or "unsorted"
+        project = reader.meta().get("project")
+        project = project if isinstance(project, str) and project else "unsorted"
         if policy.project is not None and project != policy.project:
             continue
         state = reader.state()

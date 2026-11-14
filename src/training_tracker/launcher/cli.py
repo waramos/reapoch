@@ -231,6 +231,14 @@ def cmd_resume(args: argparse.Namespace) -> int:
             "continue this run from its last checkpoint, run the script yourself with "
             f"TT_RESUME_FROM={reader.id} set."
         )
+    if launch_info.get("relaunchable") is False:
+        raise SystemExit(
+            f"tt resume: run {reader.id} cannot be relaunched from its record. It was recorded "
+            "with capture.host_details off, so its command, directory and environment were "
+            "written without local paths and are not enough to start it again. To continue it "
+            "from its last checkpoint, run the script yourself in the same directory and "
+            f"environment with TT_RESUME_FROM={reader.id} set."
+        )
     if reader.state() == "running":
         raise SystemExit(f"tt resume: run {reader.id} is still running")
     env_dict = launch_info.get("environment") or {"kind": "current"}

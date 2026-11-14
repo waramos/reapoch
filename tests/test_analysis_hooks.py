@@ -1,0 +1,82 @@
+"""The helpers that read and change activations: a record must be what the layer produced."""
+
+from __future__ import annotations
+
+import pytest
+
+torch = pytest.importorskip("torch")
+
+from training_tracker.analysis import hooks, units  # noqa: E402
+
+
+def _model(inplace: bool):
+    """An identity layer followed by a ReLU, with and without the in-place form."""
+    linear = torch.nn.Linear(2, 2, bias=False)
+    with torch.no_grad():
+        linear.weight.copy_(torch.eye(2))
+    return torch.nn.Sequential(linear, torch.nn.ReLU(inplace=inplace))
+
+
+INPUTS = torch.tensor([[-1.0, 2.0], [-3.0, 1.0], [-2.0, 5.0]])
+
+
+@pytest.mark.parametrize("inplace", [False, True])
+@pytest.mark.parametrize("to_cpu", [False, True])
+def test_a_detached_record_is_what_the_layer_produced(inplace, to_cpu):
+    model = _model(inplace)
+    with hooks.capture(model, ["0"], to_cpu=to_cpu) as seen:
+        output = model(INPUTS)
+    # The record is the layer's own output, not what the next operation made of it.
+    assert torch.equal(seen["0"], INPUTS)
+    assert torch.equal(output, INPUTS.clamp(min=0))
+    assert not seen["0"].requires_grad
+    seen["0"].zero_()  # changing the record must not reach the model's tensors
+    assert torch.equal(model(INPUTS), INPUTS.clamp(min=0))
+
+
+@pytest.mark.parametrize("inplace", [False, True])
+def test_an_attached_record_gives_the_gradient_at_the_layer(inplace):
+    model = _model(inplace)
+    with hooks.capture(model, ["0"], detach=False) as seen:
+        output = model(INPUTS)
+    assert torch.equal(seen["0"].detach(), INPUTS)
+    (gradient,) = torch.autograd.grad(output.sum(), seen["0"])
+    # d relu(a) / d a: one where the activation is positive, zero elsewhere.
+    assert torch.equal(gradient, (INPUTS > 0).float())
+    assert torch.equal(output, INPUTS.clamp(min=0))
+
+
+def test_a_residual_written_in_place_does_not_change_the_record():
+    class Block(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.f = torch.nn.Linear(2, 2, bias=False)
+            with torch.no_grad():
+                self.f.weight.copy_(2 * torch.eye(2))
+
+        def forward(self, x):
+            out = self.f(x)
+            out += x
+            return out
+
+    block = Block()
+    with hooks.capture(block, ["f"]) as seen:
+        output = block(INPUTS)
+    assert torch.equal(seen["f"], 2 * INPUTS)
+    assert torch.equal(output, 3 * INPUTS)
+
+
+def test_dead_units_are_counted_before_an_in_place_relu():
+    """The reviewer's case: unit 0 is negative on every example, so the layer output is not dead."""
+    model = _model(inplace=True)
+    with hooks.capture(model, ["0"]) as seen:
+        model(INPUTS)
+    activations = hooks.unit_activations(seen["0"])
+    assert torch.equal(activations[:, 0], torch.tensor([-1.0, -3.0, -2.0]))
+
+
+@pytest.mark.parametrize("shift", [-7, -1, 0, 1, 3, 5, 12])
+@pytest.mark.parametrize("axis", [-2, -1])
+def test_the_slice_built_roll_matches_torch_roll(shift, axis):
+    values = torch.arange(2 * 3 * 4 * 5, dtype=torch.float32).reshape(2, 3, 4, 5)
+    assert torch.equal(units._rolled(values, shift, axis), torch.roll(values, shift, axis))

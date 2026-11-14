@@ -29,7 +29,7 @@ from ..probes import Sampler
 from ..probes import provenance as prov
 from ..sdk.config import REDACTED, redact_argv, redacted_values
 from ..store.layout import SCHEMA_VERSION, TERMINAL_STATES, RunPaths
-from ..store.shareable import shareable_argv, shareable_launch
+from ..store.shareable import shareable_argv, shareable_launch, shareable_text
 from ..store.writer import JsonlWriter
 from .envspec import EnvSpec, build
 
@@ -142,11 +142,17 @@ def _hidden_in_output(command: list[str]) -> list[bytes]:
     return sorted(hidden, key=len, reverse=True)
 
 
-def _pump(stream, log_path: Path | None, echo_to, tail: list[bytes], hidden=()) -> None:  # noqa: ANN001
+def _pump(  # noqa: ANN001
+    stream, log_path: Path | None, echo_to, tail: list[bytes], hidden=(), cut_paths: bool = False
+) -> None:
     """Copy a child stream to a log file, optionally to the console, keeping a short tail.
 
     Each line is searched for the `hidden` values first, so a credential the
     script prints reaches neither the log, the console nor the failure record.
+    With `cut_paths`, which is set when machine details are not to be
+    recorded, absolute paths in what is kept are cut to their last part: a
+    traceback names every file it passed through. The console still shows
+    the output as the script wrote it.
     """
     replacement = REDACTED.encode("ascii")
     with open(log_path, "ab") if log_path is not None else nullcontext() as log:
@@ -155,9 +161,13 @@ def _pump(stream, log_path: Path | None, echo_to, tail: list[bytes], hidden=()) 
                 if value in chunk:
                     chunk = chunk.replace(value, replacement)
             if log is not None:
-                log.write(chunk)
+                kept = chunk
+                if cut_paths:
+                    text = chunk.decode("utf-8", errors="surrogateescape")
+                    kept = shareable_text(text).encode("utf-8", errors="surrogateescape")
+                log.write(kept)
                 log.flush()
-                tail.append(chunk)
+                tail.append(kept)
                 if len(tail) > 60:
                     del tail[:20]
             if echo_to is not None:
@@ -215,7 +225,10 @@ def launch(request: LaunchRequest) -> LaunchResult:
             "environment": request.env_spec.to_dict(),
         }
         if not capture_settings["host_details"]:
-            launch_info = shareable_launch(launch_info)
+            # Without the directory, the environment's location and the paths
+            # in the command, this record describes the launch but cannot
+            # repeat it. `tt resume` and `tt analyze` read the mark.
+            launch_info = {**shareable_launch(launch_info), "relaunchable": False}
         atomic_write_json(paths.launch_json, launch_info)
     previous = read_json(paths.status_json, {}) or {}
     atomic_write_json(
@@ -250,6 +263,11 @@ def launch(request: LaunchRequest) -> LaunchResult:
     executable = shutil.which(argv[0], path=env.get("PATH") or env.get("Path"))
     if executable:
         argv[0] = executable
+
+    # A script that never calls `tt.init()` has its record written after it
+    # ends. By then the working tree may have moved on, so the commit and the
+    # uncommitted changes are read now, while they are what the run will use.
+    code_at_start = None if resuming else _code_now()
 
     popen_kwargs: dict[str, Any] = {}
     if sys.platform == "win32":
@@ -286,7 +304,9 @@ def launch(request: LaunchRequest) -> LaunchResult:
                 "failure": {"type": "LaunchError", "message": reason},
             },
         )
-        _finalize_uninstrumented(paths, request, effective, capture_settings, strict_device)
+        _finalize_uninstrumented(
+            paths, request, effective, capture_settings, strict_device, code_at_start
+        )
         return LaunchResult(paths.run_id, paths.root, "failed", None)
 
     out_tail: list[bytes] = []
@@ -302,6 +322,7 @@ def launch(request: LaunchRequest) -> LaunchResult:
                 echo_out,
                 out_tail,
                 hidden,
+                not capture_settings["host_details"],
             ),
             daemon=True,
         ),
@@ -313,6 +334,7 @@ def launch(request: LaunchRequest) -> LaunchResult:
                 echo_err,
                 err_tail,
                 hidden,
+                not capture_settings["host_details"],
             ),
             daemon=True,
         ),
@@ -418,8 +440,20 @@ def launch(request: LaunchRequest) -> LaunchResult:
         peaks=peaks,
     )
     atomic_write_json(paths.status_json, status)
-    _finalize_uninstrumented(paths, request, effective, capture_settings, strict_device)
+    _finalize_uninstrumented(
+        paths, request, effective, capture_settings, strict_device, code_at_start
+    )
     return LaunchResult(paths.run_id, paths.root, state, exit_code)
+
+
+def _code_now() -> tuple[dict[str, Any], str | None] | None:
+    """The commit, branch, dirty state and uncommitted diff of the working directory, now."""
+    try:
+        code, patch = prov.git_info()
+    except Exception:  # noqa: BLE001 - provenance is best effort and never stops a launch
+        return None
+    code.pop("root", None)
+    return code, patch
 
 
 def _finalize_uninstrumented(
@@ -428,6 +462,7 @@ def _finalize_uninstrumented(
     effective: settings.Settings | None = None,
     capture_settings: dict[str, Any] | None = None,
     strict_device: bool | None = None,
+    code_at_start: tuple[dict[str, Any], str | None] | None = None,
 ) -> None:
     """Give a run that never called `tt.init()` a complete record anyway."""
     if paths.run_json.is_file():
@@ -461,6 +496,10 @@ def _finalize_uninstrumented(
         atomic_write_json(paths.config_json, {})
     if not paths.provenance_json.is_file():
         provenance, patch = prov.capture(effective=effective)
+        if code_at_start is not None:
+            provenance["code"], patch = code_at_start
+            if not capture_settings["git_patch"]:
+                patch = None
         provenance["settings"]["capture"] = capture_settings
         if strict_device is not None:
             provenance["settings"]["run"]["strict_device"] = strict_device

@@ -299,6 +299,38 @@ def test_a_parent_directory_that_may_not_be_read_is_not_an_error(env, monkeypatc
     assert load(cwd=env.project).project_root is None
 
 
+def test_a_local_file_higher_in_the_repository_applies_to_a_sub_project(env):
+    """One repository, several projects with their own tt.toml, one local file at its root."""
+    repo = env.tmp / "repo"
+    sub = repo / "examples" / "demo"
+    sub.mkdir(parents=True)
+    (repo / ".git").mkdir()
+    write(repo / "tt.local.toml", 'store = "runs"\n[datasets]\nmnist = "data/mnist"\n')
+    write(sub / "tt.toml", 'project = "demo"\n[capture]\ntiming_every = 7\n')
+    write(env.tmp / "tt.local.toml", 'store = "planted-above-the-repository"\n')
+
+    loaded = load(cwd=sub)
+    assert loaded.project_root == sub and loaded.get("project") == "demo"
+    assert [layer.path for layer in loaded.layers[1:]] == [sub / "tt.toml", repo / "tt.local.toml"]
+    assert loaded.get("store") is None, "not approved yet"
+
+    settings.trust_project(sub)  # approval belongs to the directory that holds the local file
+    assert load(cwd=sub).get("store") is None
+    settings.trust_project(repo)
+    loaded = load(cwd=sub)
+    assert loaded.warnings == []
+    assert loaded.store() == repo / "runs"
+    assert loaded.get("datasets.mnist") == str(repo / "data" / "mnist")
+    assert loaded.get("capture.timing_every") == 7
+    assert settings.find_local_file(sub) == repo / "tt.local.toml"
+
+    # A nearer local file wins over the one at the root.
+    write(sub / "tt.local.toml", 'store = "nearer"\n')
+    settings.trust_project(sub)
+    assert load(cwd=sub).store() == sub / "nearer"
+    assert load(cwd=repo).store() == repo / "runs"
+
+
 def test_tt_project_dir_names_the_project_or_turns_it_off(env, monkeypatch):
     elsewhere = env.tmp / "elsewhere"
     write(elsewhere / "tt.toml", 'project = "named"\n')

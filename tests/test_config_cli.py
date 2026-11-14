@@ -70,7 +70,7 @@ def test_init_keeps_existing_content_and_ignores_local(monkeypatch, tmp_path):
     class Result:
         returncode = 1
 
-    monkeypatch.setattr(config_cli.subprocess, "run", lambda *a, **k: Result())
+    monkeypatch.setattr(config_cli, "run_git", lambda *a, **k: Result())
     main(["config", "init", "--local"])
     assert (tmp_path / ".gitignore").read_text() == "tt.local.toml\n"
     assert settings.is_trusted(tmp_path)

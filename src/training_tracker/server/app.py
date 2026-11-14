@@ -49,6 +49,7 @@ from ..store.compare import compare, timing_breakdown
 from ..store.layout import valid_run_id
 from ..store.reader import RunReader, is_run_dir
 from ..store.shareable import (
+    is_absolute_path,
     shareable_argv,
     shareable_environment,
     shareable_launch,
@@ -432,8 +433,15 @@ def create_app(
         checkpoints = effective.section("checkpoints")
         # The metric is the only unrestricted text in these tables. Never send
         # local paths or machine identifiers even if someone used them as its name.
-        metric = shareable_name(checkpoints["best_metric"])
-        for identifier in (getpass.getuser(), socket.gethostname()):
+        # A metric is named like `val/loss`: only an absolute path is cut down.
+        metric = checkpoints["best_metric"]
+        if is_absolute_path(metric):
+            metric = shareable_name(metric)
+        try:
+            user = getpass.getuser()
+        except Exception:  # noqa: BLE001 - no user name in a service or a bare container
+            user = ""
+        for identifier in (user, socket.gethostname()):
             if identifier:
                 metric = re.sub(re.escape(identifier), "<redacted>", metric, flags=re.IGNORECASE)
         checkpoints["best_metric"] = metric
@@ -483,8 +491,10 @@ def create_app(
             raise HTTPException(400, ["scope and values are required"])
         try:
             settings.write_ui_overrides(body["scope"], body.get("project"), body["values"])
+        except settings.SettingsError as exc:
+            raise HTTPException(400, exc.problems) from None
         except ValueError as exc:
-            raise HTTPException(400, str(exc).split("; ")) from None
+            raise HTTPException(400, [str(exc)]) from None
         project = body.get("project") if body["scope"] == "project" else None
         return settings_payload(project)
 

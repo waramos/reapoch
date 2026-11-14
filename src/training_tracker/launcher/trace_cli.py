@@ -202,16 +202,23 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     # `--env`, in this machine's own environment for `--backend`, or in the
     # current one. The same goes for the backend name it recorded.
     imported = reader.is_imported()
-    recorded = None if imported else reader.launch().get("environment")
+    launch_info = reader.launch()
+    # A run recorded without machine details kept only the kind and name of
+    # its environment, which is not enough to start it.
+    usable = not imported and launch_info.get("relaunchable") is not False
+    recorded = launch_info.get("environment") if usable else None
     backend = args.backend
     if not backend and not imported:
         backend = (reader.provenance().get("backend") or {}).get("backend")
     if args.env:
         spec = envspec.from_flag(args.env)
     else:
-        spec = (envspec.for_backend(backend) if args.backend else None) or (
-            envspec.EnvSpec(**recorded) if recorded else envspec.EnvSpec("current")
-        )
+        spec = envspec.for_backend(backend) if args.backend else None
+        if spec is None:
+            try:
+                spec = envspec.EnvSpec(**recorded) if recorded else envspec.EnvSpec("current")
+            except TypeError:  # a record of an unexpected shape
+                spec = envspec.EnvSpec("current")
     if imported:
         print(f"[tt] {reader.id} is an imported run: the environment it recorded is not used",
               file=sys.stderr, flush=True)  # fmt: skip
@@ -282,7 +289,10 @@ def register(sub: Any) -> None:
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_repro)
 
-    p = sub.add_parser("analyze", help="run loss-landscape, attribution or representation analyses")
+    p = sub.add_parser(
+        "analyze",
+        help="run analyses on a run: loss landscape, attribution, representations, units, patching",
+    )
     p.add_argument("run")
     p.add_argument("--spec", required=True, help="FILE.py[:FUNCTION] that builds the context")
     p.add_argument("--what", help="comma-separated analyses; default is every one that applies")

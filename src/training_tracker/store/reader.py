@@ -36,6 +36,17 @@ def drop_superseded(points: list[dict], events: list[dict]) -> list[dict]:
     return kept
 
 
+def _object(path: Path) -> dict[str, Any]:
+    """A JSON file's contents if it holds an object, else an empty one.
+
+    A run can be imported from someone else's bundle, so a record may hold a
+    list or a number where an object belongs. Every caller reads fields from
+    the result, and one such file must not stop a command that walks the store.
+    """
+    data = read_json(path, {})
+    return data if isinstance(data, dict) else {}
+
+
 class RunReader:
     """Read-only view of one run directory."""
 
@@ -49,7 +60,7 @@ class RunReader:
     # --- small JSON documents ------------------------------------------------
 
     def launch(self) -> dict[str, Any]:
-        return read_json(self.paths.launch_json, {}) or {}
+        return _object(self.paths.launch_json)
 
     def is_imported(self) -> bool:
         """True if this run came from a bundle instead of being recorded on this machine.
@@ -66,7 +77,7 @@ class RunReader:
 
         The fallback covers scripts that never called `tt.init()`.
         """
-        meta = read_json(self.paths.run_json)
+        meta = _object(self.paths.run_json)
         if meta:
             return meta
         launch = self.launch()
@@ -83,13 +94,13 @@ class RunReader:
         }
 
     def config(self) -> dict[str, Any]:
-        return read_json(self.paths.config_json, {}) or {}
+        return _object(self.paths.config_json)
 
     def provenance(self) -> dict[str, Any]:
-        return read_json(self.paths.provenance_json, {}) or {}
+        return _object(self.paths.provenance_json)
 
     def status(self) -> dict[str, Any]:
-        return read_json(self.paths.status_json, {}) or {}
+        return _object(self.paths.status_json)
 
     def last_activity(self) -> float:
         """Most recent modification time of any file a live run keeps writing."""
@@ -245,9 +256,13 @@ def list_runs(home: Path | None = None, project: str | None = None) -> list[RunR
 
     def order(reader: RunReader) -> tuple[float, str]:
         created = reader.meta().get("created")
-        if not isinstance(created, (int, float)) or not math.isfinite(created):
-            created = 0.0
-        return created, reader.id
+        if isinstance(created, bool) or not isinstance(created, (int, float)):
+            return 0.0, reader.id
+        try:
+            value = float(created)  # an integer too large for a float raises
+        except OverflowError:
+            return 0.0, reader.id
+        return (value if math.isfinite(value) else 0.0), reader.id
 
     return sorted(runs, key=order)
 

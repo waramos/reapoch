@@ -6,14 +6,13 @@ import getpass
 import os
 import re
 import socket
-import subprocess
 import sys
 from importlib import metadata
 from pathlib import Path
 from typing import Any
 
 from .. import settings
-from .._util import sha256_file, sha256_text
+from .._util import run_git, sha256_file, sha256_text
 from ..store.shareable import _PATH_ENV_VARS as _ENV_LOCAL
 from ..store.shareable import _env_spec as launched_as  # noqa: F401 - used by run recorders
 from ..store.shareable import shareable_name
@@ -37,13 +36,8 @@ _MAX_PATCH_BYTES = 5 * 1024 * 1024
 
 
 def _git(args: list[str], cwd: Path) -> str | None:
-    try:
-        result = subprocess.run(
-            ["git", *args], cwd=cwd, capture_output=True, text=True, timeout=20, errors="replace"
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return result.stdout.strip() if result.returncode == 0 else None
+    result = run_git(args, cwd)
+    return result.stdout.strip() if result is not None and result.returncode == 0 else None
 
 
 def git_info(cwd: Path | None = None) -> tuple[dict[str, Any], str | None]:
@@ -67,7 +61,9 @@ def git_info(cwd: Path | None = None) -> tuple[dict[str, Any], str | None]:
     }
     patch = None
     if status and commit:
-        patch = _git(["diff", "HEAD"], cwd)
+        # No external diff or text-conversion program: the repository's
+        # configuration could name one, and a patch should be plain text.
+        patch = _git(["diff", "--no-ext-diff", "--no-textconv", "HEAD"], cwd)
         if patch and len(patch.encode("utf-8", errors="replace")) > _MAX_PATCH_BYTES:
             info["patch_omitted"] = "larger than 5 MB"
             patch = None
@@ -197,12 +193,18 @@ def capture(
     }
     if not capture_settings["packages"]:
         provenance["environment"].pop("packages", None)
+    # Imported on use: the SDK package imports this module while it loads.
+    from ..sdk.config import redact
+
     if capture_settings["env_vars"]:
-        provenance["env_vars"] = allowed_env()
+        # A recorded variable can itself hold a credential (TT_API_KEY, say).
+        provenance["env_vars"] = redact(allowed_env())
     if capture_settings["host_details"]:
         local = local_info(git_root)
         if not capture_settings["env_vars"]:
             local.pop("env", None)
+        else:
+            local["env"] = redact(local.get("env") or {})
         local["settings_files"] = {
             layer.name: str(layer.path.absolute()) for layer in effective.layers if layer.exists
         }

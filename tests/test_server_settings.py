@@ -72,7 +72,10 @@ def test_ui_updates_replace_and_reset(client):
 def test_invalid_update_writes_nothing(client, body):
     response = client.put("/api/settings/ui", json=body)
     assert response.status_code == 400
-    assert isinstance(response.json()["detail"], list)
+    detail = response.json()["detail"]
+    assert isinstance(detail, list) and detail
+    # Each problem is reported once and whole, not split at its own punctuation.
+    assert "ignored" not in detail and all(len(item) > 12 for item in detail)
     assert not settings.ui_overrides_path().exists()
 
 

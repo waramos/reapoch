@@ -143,6 +143,12 @@ def capture(
     Each forward pass overwrites the previous record. With `detach=False` the
     tensors stay attached to the graph, so gradients with respect to them can
     be taken with `torch.autograd.grad`. Hooks are removed on exit.
+
+    The record holds the layer's output as it left the layer. Many models
+    change that tensor in place straight afterwards (`ReLU(inplace=True)`,
+    `out += identity`), so a detached record is a copy, and with
+    `detach=False` the rest of the model is handed a copy to work on, which
+    leaves the recorded tensor untouched and still part of the graph.
     """
     seen: dict[str, torch.Tensor] = {}
     handles = []
@@ -153,10 +159,12 @@ def capture(
             def hook(_module, _inputs, output, name=name):  # noqa: ANN001, ANN202
                 tensor = first_tensor(output)
                 if detach:
-                    tensor = tensor.detach()
-                    if to_cpu:
-                        tensor = tensor.cpu()
+                    # `.cpu()` on a CPU tensor and `.detach()` both share
+                    # storage with the original, so copy explicitly.
+                    seen[name] = tensor.detach().to("cpu" if to_cpu else tensor.device).clone()
+                    return None
                 seen[name] = tensor
+                return replace_first_tensor(output, tensor.clone())
 
             handles.append(resolve(model, layer).register_forward_hook(hook))
         yield seen

@@ -45,7 +45,10 @@ def _number(raw: Any) -> float | None:
     value = decode_number(raw)
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return float(value)
+    try:
+        return float(value)
+    except OverflowError:  # an integer too large for a float, from a crafted record
+        return None
 
 
 def _json_safe(value: float | None) -> float | None:

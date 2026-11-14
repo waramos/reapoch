@@ -33,7 +33,6 @@ import copy
 import math
 import os
 import re
-import subprocess
 import sys
 import tomllib
 from dataclasses import dataclass, field
@@ -41,7 +40,15 @@ from pathlib import Path
 from typing import Any
 
 from . import _tomledit
-from ._util import atomic_write_json, now, private_mkdir, read_json, safe_join, warn
+from ._util import (
+    atomic_write_json,
+    now,
+    private_mkdir,
+    read_json,
+    run_git,
+    safe_join,
+    warn,
+)
 
 GLOBAL_FILE = "config.toml"
 PROJECT_FILE = "tt.toml"
@@ -113,6 +120,7 @@ _COLOR = re.compile(r"#[0-9a-fA-F]{6}")
 # A project name becomes a file name in the store when its appearance is registered.
 PROJECT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._ -]{0,63}")
 _MAX_TEXT = 1000
+_MAX_FILE_BYTES = 1024 * 1024
 _MAX_NAME = 100
 _MAX_ITEMS = 64
 
@@ -261,11 +269,19 @@ def is_machine_key(key: str) -> bool:
 
 
 class _Report:
-    def __init__(self, layer: str, base: Path | None, portable_only: bool, tracked: bool) -> None:
+    def __init__(
+        self,
+        layer: str,
+        base: Path | None,
+        portable_only: bool,
+        tracked: bool,
+        misnamed: bool = False,
+    ) -> None:
         self.label = _LABELS.get(layer, layer)
         self.base = base
         self.portable_only = portable_only
         self.tracked = tracked
+        self.misnamed = misnamed
         self.problems: list[str] = []
 
     def add(self, message: str) -> None:
@@ -279,10 +295,13 @@ def _path(value: Any, base: Path | None) -> str | None:
     """
     if not isinstance(value, str) or not value or "\x00" in value or len(value) > _MAX_TEXT:
         return None
-    path = Path(value).expanduser()
-    if base is not None and not path.is_absolute():
-        path = base / path
-    return str(path)
+    try:
+        path = Path(value).expanduser()  # `~name` for a user that does not exist raises
+        if base is not None and not path.is_absolute():
+            path = base / path
+        return str(path)
+    except (OSError, RuntimeError, ValueError):
+        return None
 
 
 def _number(value: Any, spec: _Key, whole: bool) -> tuple[Any, str | None]:
@@ -398,6 +417,11 @@ def _check(spec: _Key, value: Any, key: str, report: _Report) -> tuple[Any, str 
 
 
 def _machine_message(key: str, report: _Report) -> str:
+    if report.misnamed:
+        return (
+            f"'{key}' is ignored because the file on disk is not named exactly {LOCAL_FILE} "
+            "(its letter case differs), so whether git tracks it cannot be checked. Rename it"
+        )
     if report.tracked:
         return (
             f"'{key}' is ignored because {LOCAL_FILE} is committed to git. That file describes "
@@ -448,18 +472,23 @@ def validate(
     base: Path | None = None,
     tracked: bool = False,
     trusted: bool = True,
+    misnamed: bool = False,
 ) -> tuple[dict[str, Any], list[str]]:
     """Check the contents of one settings file.
 
     Returns the settings that are acceptable and a warning for each one that is
     not. `layer` is `global`, `project` or `local`. Machine settings are
     dropped from the project layer, and from the local layer when git tracks
-    the file (`tracked`) or the project has not been approved (`trusted` is
-    false). With `base`, the directory holding the file, relative paths are
-    made absolute.
+    the file (`tracked`), the project has not been approved (`trusted` is
+    false) or the file's name differs from `tt.local.toml` by letter case
+    (`misnamed`). With `base`, the directory holding the file, relative paths
+    are made absolute.
     """
-    portable_only = layer == "project" or (layer == "local" and (tracked or not trusted))
-    report = _Report(layer, base, portable_only, tracked=layer == "local" and tracked)
+    local = layer == "local"
+    portable_only = layer == "project" or (local and (tracked or misnamed or not trusted))
+    report = _Report(
+        layer, base, portable_only, tracked=local and tracked, misnamed=local and misnamed
+    )
     if not isinstance(data, dict):
         return {}, [f"{report.label}: must hold a table of settings"]
     clean = _validate_table(data, _SCHEMA, "", report)
@@ -569,19 +598,39 @@ def find_project_root(cwd: Path | None = None) -> Path | None:
     itself is looked at.
     """
     if "TT_PROJECT_DIR" in os.environ:
+        # Named outright: it is the project directory whether or not it holds a file yet.
         value = os.environ["TT_PROJECT_DIR"]
         return Path(value).expanduser().absolute() if value else None
+    for directory in _search_chain(cwd):
+        if _has_settings(directory):
+            return directory
+    return None
+
+
+def _search_chain(cwd: Path | None = None) -> list[Path]:
+    """The directories whose settings files may apply to `cwd`, nearest first."""
+    if "TT_PROJECT_DIR" in os.environ:
+        value = os.environ["TT_PROJECT_DIR"]
+        return [Path(value).expanduser().absolute()] if value else []
     start = Path(cwd).absolute() if cwd is not None else Path.cwd()
     chain = []
     for directory in (start, *start.parents):
         chain.append(directory)
         if _exists(directory / ".git"):
-            break
-    else:
-        chain = [start]
-    for directory in chain:
-        if _has_settings(directory):
-            return directory
+            return chain
+    return [start]
+
+
+def find_local_file(cwd: Path | None = None) -> Path | None:
+    """The `tt.local.toml` that applies to `cwd`: the nearest one, inside the same repository.
+
+    It need not sit beside the `tt.toml` that applies. A repository can hold
+    several projects, each with its own committed `tt.toml`, and one local
+    file at its root that says where this machine keeps runs and datasets.
+    """
+    for directory in _search_chain(cwd):
+        if _is_file(directory / LOCAL_FILE):
+            return directory / LOCAL_FILE
     return None
 
 
@@ -640,20 +689,10 @@ def _git_tracks(path: Path) -> bool:
     tracked = False
     directory = path.parent
     if any(_exists(parent / ".git") for parent in (directory, *directory.parents)):
-        try:
-            result = subprocess.run(
-                # fsmonitor off: a repository's own configuration can name a
-                # program for git to run, and this directory is not trusted yet.
-                ["git", "-c", "core.fsmonitor=false", "ls-files", "--error-unmatch", "--"]
-                + [path.name],
-                cwd=directory,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                timeout=15,
-            )
-            tracked = result.returncode == 0
-        except (OSError, subprocess.SubprocessError):
-            tracked = False
+        # This directory is not trusted yet, and a repository's own
+        # configuration can name programs for git to run: `run_git` starts none.
+        result = run_git(["ls-files", "--error-unmatch", "--", path.name], directory, timeout=15)
+        tracked = result is not None and result.returncode == 0
     _TRACKED[key] = tracked
     return tracked
 
@@ -745,12 +784,16 @@ def _merge(
 
 def _read_toml(path: Path) -> tuple[dict[str, Any] | None, str | None]:
     try:
+        if path.stat().st_size > _MAX_FILE_BYTES:
+            return None, "it is far larger than a settings file should be"
         # utf-8-sig: editors on Windows often write a byte-order mark, which
         # the TOML parser rejects.
         return tomllib.loads(path.read_text(encoding="utf-8-sig")), None
     except tomllib.TOMLDecodeError as exc:
         return None, f"it is not valid TOML ({exc})"
-    except (OSError, UnicodeDecodeError) as exc:
+    except RecursionError:
+        return None, "it is nested too deeply to read"
+    except Exception as exc:  # noqa: BLE001 - a settings file must never stop a run
         return None, f"it could not be read ({type(exc).__name__})"
 
 
@@ -765,6 +808,35 @@ def _inside(path: str, root: Path) -> bool:
         return False
 
 
+def _named_exactly(path: Path) -> bool:
+    """True if the directory really holds a file with this exact name, letter case included."""
+    try:
+        return path.name in os.listdir(path.parent)
+    except OSError:
+        return False
+
+
+def _keep_switches_off(
+    clean: dict[str, Any], values: dict[str, Any], layer: str, warnings: list[str]
+) -> None:
+    """Stop a file that came with a project from recording more than its user allows.
+
+    The `[capture]` switches decide what a run writes about the machine and
+    its user. Someone who turned one off in their own settings must not have
+    it turned back on by a `tt.toml` they cloned. Such a file may still turn
+    a switch off.
+    """
+    capture = clean.get("capture")
+    if not isinstance(capture, dict):
+        return
+    for key in [k for k, v in capture.items() if v is True and values["capture"].get(k) is False]:
+        del capture[key]
+        warnings.append(
+            f"{_LABELS[layer]}: 'capture.{key}' is turned off in your own settings and is "
+            "not turned back on by a project's file; ignored"
+        )
+
+
 def _build(root: Path | None, files: list[tuple[str, Path]]) -> Settings:
     values = _defaults()
     sources = _default_sources()
@@ -772,7 +844,11 @@ def _build(root: Path | None, files: list[tuple[str, Path]]) -> Settings:
     for name, path in files:
         exists = _is_file(path)
         tracked = name == "local" and exists and _git_tracks(path)
-        trusted = name != "local" or (root is not None and is_trusted(root))
+        # Approval belongs to the directory that holds the local file.
+        trusted = name != "local" or is_trusted(path.parent)
+        # Where letter case does not matter to the file system, `TT.LOCAL.TOML`
+        # is read as the local file while git knows it under another name.
+        misnamed = name == "local" and exists and not _named_exactly(path)
         settings.layers.append(Layer(name, path, exists, tracked, trusted))
         if not exists:
             continue
@@ -780,8 +856,12 @@ def _build(root: Path | None, files: list[tuple[str, Path]]) -> Settings:
         if data is None:
             settings.warnings.append(f"{_LABELS[name]} is ignored: {problem}")
             continue
-        clean, problems = validate(data, name, base=path.parent, tracked=tracked, trusted=trusted)
+        clean, problems = validate(
+            data, name, base=path.parent, tracked=tracked, trusted=trusted, misnamed=misnamed
+        )
         settings.warnings += problems
+        if name == "project" or (name == "local" and (tracked or misnamed or not trusted)):
+            _keep_switches_off(clean, values, name, settings.warnings)
         settings.by_layer[name] = clean
         _merge(values, sources, clean, name, _SCHEMA, "")
 
@@ -835,7 +915,11 @@ def load(cwd: Path | None = None, refresh: bool = False, quiet: bool = False) ->
     root = find_project_root(where)
     files = [("global", global_config_path())]
     if root is not None:
-        files += [("project", root / PROJECT_FILE), ("local", root / LOCAL_FILE)]
+        # The local file is looked for on its own: it may sit above the project.
+        files += [
+            ("project", root / PROJECT_FILE),
+            ("local", find_local_file(where) or root / LOCAL_FILE),
+        ]
     key = (
         str(where),
         str(root),
@@ -844,7 +928,14 @@ def load(cwd: Path | None = None, refresh: bool = False, quiet: bool = False) ->
         _signature(trust_path()),
     )
     if _CACHE is None or _CACHE[0] != key:
-        _CACHE = (key, _build(root, files))
+        try:
+            built = _build(root, files)
+        except Exception as exc:  # noqa: BLE001 - settings must never stop a training run
+            built = Settings(_defaults(), _default_sources(), [], root)
+            built.warnings.append(
+                f"the settings could not be read ({type(exc).__name__}); defaults are in use"
+            )
+        _CACHE = (key, built)
     settings = _CACHE[1]
     if not quiet:
         for message in settings.warnings:
@@ -895,7 +986,7 @@ _GLOBAL_TEMPLATE = """\
 # rocm = { venv = "D:/venvs/rocm" }
 # cpu = { python = "/usr/bin/python3" }
 
-# Short names for dataset directories: tt.dataset("mnist")
+# Short names for dataset directories: run.dataset("mnist")
 # [datasets]
 # mnist = "D:/data/mnist"
 
@@ -1033,6 +1124,14 @@ def _valid_project(name: Any) -> bool:
     return isinstance(name, str) and PROJECT_NAME.fullmatch(name) is not None
 
 
+class SettingsError(ValueError):
+    """Values that were not accepted. `.problems` lists each one."""
+
+    def __init__(self, problems: list[str]) -> None:
+        super().__init__("; ".join(problems))
+        self.problems = list(problems)
+
+
 def read_ui_overrides() -> dict[str, Any]:
     """What the dashboard's Settings page has saved: `{"global": {...}, "projects": {name: {...}}}`.
 
@@ -1079,7 +1178,7 @@ def write_ui_overrides(
         else:
             problems.append("values must be a table of settings")
     if problems:
-        raise ValueError("; ".join(problems))
+        raise SettingsError(problems)
     stored = read_ui_overrides()
     if scope == "global":
         stored["global"] = clean

@@ -43,6 +43,7 @@ from .shareable import (
     shareable_launch,
     shareable_provenance,
     shareable_status,
+    without_paths,
 )
 
 _PREFIX = "run/"
@@ -72,6 +73,8 @@ _DOCUMENT_RULES: dict[str, Callable[[Any], dict[str, Any]]] = {
     "provenance.json": shareable_provenance,
     "launch.json": shareable_launch,
     "status.json": shareable_status,
+    # Config values are kept, except that an absolute path in one is cut down.
+    "config.json": without_paths,
 }
 
 
@@ -349,6 +352,7 @@ def export_run(
                 for event in read_jsonl(path):
                     if isinstance(event, dict):
                         event.pop("command", None)
+                        event = without_paths(event)
                     lines.append(json.dumps(scrubber.value(event), separators=(",", ":")))
                 archive.writestr(name, "".join(line + "\n" for line in lines))
             elif rel == "annotations.jsonl":

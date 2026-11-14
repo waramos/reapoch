@@ -226,12 +226,15 @@ def test_default_export_names_nothing_about_this_machine(shared, tmp_path):
     events = _lines(members, "events.jsonl")
     assert {"relaunch", "note", "checkpoint"} <= {e["type"] for e in events}
     assert not any("command" in e for e in events)
-    assert next(e for e in events if e["type"] == "note")["where"].startswith(REDACTED)
+    # A path in an event is cut to its last part, so no directory is left to redact.
+    where = next(e for e in events if e["type"] == "note")["where"]
+    assert where and "/" not in where and "\\" not in where
 
     # The safety net keeps JSON valid and leaves the rest of each value alone.
     config = _json(members, "config.json")
     assert config["lr"] == 0.5
-    assert config["data_dir"].startswith(REDACTED) and config["data_dir"].endswith("data")
+    # A path typed as a config value is cut to its last part, like one on the command line.
+    assert config["data_dir"] == "data"
     assert members["run/artifacts/notes.txt"].decode().splitlines() == [f"written in {REDACTED}"]
     assert members["run/artifacts/weights.bin"] == bytes(range(256)), "binary files are not edited"
     assert _lines(members, "metrics/scalars.jsonl")[0]["m"] == {"loss": 0.5}
@@ -399,7 +402,9 @@ def test_export_hides_the_machine_the_run_itself_recorded(store, tmp_path):
     expected = f"{REDACTED} {REDACTED} {REDACTED}/data.csv {REDACTED}/lib"
     assert members["run/artifacts/report.txt"] == (expected + "\r\n").encode("utf-8")
     assert _json(members, "artifacts/report.json") == {"seen": expected, REDACTED: [expected]}
-    assert _lines(members, "events.jsonl")[-1]["text"] == expected
+    # An event is a record, not a file the run produced: an absolute path in one is
+    # cut to its last part, as in a recorded command line.
+    assert _lines(members, "events.jsonl")[-1]["text"] == f"{REDACTED} {REDACTED} data.csv lib"
 
 
 def test_export_leaves_out_files_an_import_would_refuse(store, tmp_path, capsys):

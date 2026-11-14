@@ -45,6 +45,8 @@ __all__ = [
     "shareable_name",
     "shareable_provenance",
     "shareable_status",
+    "shareable_text",
+    "without_paths",
 ]
 
 # Fields of status.json that describe the machine, not the run.
@@ -85,6 +87,45 @@ def shareable_name(value: Any) -> Any:
     become `example`. A value that is not text is returned unchanged.
     """
     return final_component(value) if isinstance(value, str) else value
+
+
+# An absolute path inside running text: a drive (`D:\\x`), a network share, the
+# home directory (`~/x`) or the root (`/x`). A slash inside a word, a URL, a
+# fraction or a metric name such as `val/loss` is not one.
+_PATH_IN_TEXT = re.compile(
+    r"""(?<![\w/\\.~:-])
+        (?:[A-Za-z]:[\\/]|\\\\|~[\\/]|/(?=[^\s/\\]))
+        (?:[^\s"'<>|:*?\\/]+[\\/])*[^\s"'<>|:*?\\/]*""",
+    re.VERBOSE,
+)
+
+
+def shareable_text(text: Any) -> Any:
+    """Running text, such as an error message, with each absolute path cut to its last part.
+
+    `cannot open D:/data/secret-project/train.csv` becomes `cannot open
+    train.csv`: what went wrong stays readable, where things are on the
+    machine does not. Anything that is not text is returned unchanged.
+    """
+    if not isinstance(text, str):
+        return text
+    return _PATH_IN_TEXT.sub(lambda match: final_component(match.group(0)), text)
+
+
+def without_paths(value: Any) -> Any:
+    """A JSON value with every string in it treated as in `shareable_text`.
+
+    This is the rule for config values and events. A path typed as
+    `data=D:/datasets/x` is part of the config, and a dataset's location says
+    as much about a machine as its user name does.
+    """
+    if isinstance(value, str):
+        return shareable_text(value)
+    if isinstance(value, list):
+        return [without_paths(item) for item in value]
+    if isinstance(value, dict):
+        return {key: without_paths(item) for key, item in value.items()}
+    return value
 
 
 def shareable_argv(argv: Any) -> Any:
@@ -175,7 +216,8 @@ def shareable_provenance(provenance: Any, *, include_packages: bool = False) -> 
       variable whose value is an absolute path.
     - `environment` is treated as in `shareable_environment`.
     - `command.argv` is treated as in `shareable_argv`.
-    - `config_sources.config_file` is cut to its final component.
+    - `config_sources.config_file` is cut to its final component, and absolute
+      paths among `config_sources.overrides` likewise.
     """
     if not isinstance(provenance, dict):
         return {}
@@ -190,8 +232,14 @@ def shareable_provenance(provenance: Any, *, include_packages: bool = False) -> 
     if isinstance(command, dict) and "argv" in command:
         shown["command"] = {**command, "argv": shareable_argv(command["argv"])}
     sources = shown.get("config_sources")
-    if isinstance(sources, dict) and "config_file" in sources:
-        shown["config_sources"] = {**sources, "config_file": shareable_name(sources["config_file"])}
+    if isinstance(sources, dict):
+        sources = dict(sources)
+        if "config_file" in sources:
+            sources["config_file"] = shareable_name(sources["config_file"])
+        # The same `key=value` arguments as in the command line, kept by key.
+        if "overrides" in sources:
+            sources["overrides"] = without_paths(sources["overrides"])
+        shown["config_sources"] = sources
     return shown
 
 
@@ -226,6 +274,9 @@ def shareable_status(status: Any, *, keep_log_excerpt: bool = False) -> dict[str
         return {}
     shown = {key: value for key, value in status.items() if key not in LOCAL_STATUS_KEYS}
     failure = shown.get("failure")
-    if isinstance(failure, dict) and not keep_log_excerpt:
-        shown["failure"] = {key: value for key, value in failure.items() if key != "stderr"}
+    if isinstance(failure, dict):
+        if not keep_log_excerpt:
+            failure = {key: value for key, value in failure.items() if key != "stderr"}
+        # An exception message often quotes the file it could not open.
+        shown["failure"] = {**failure, "message": shareable_text(failure.get("message"))}
     return shown
