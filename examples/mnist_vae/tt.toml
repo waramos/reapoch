@@ -1,0 +1,33 @@
+# training-tracker: settings for the MNIST VAE example. This file is committed.
+#
+# It holds portable settings only. Where runs are stored, which environment
+# provides each backend and where the MNIST files are describe one machine.
+# Those go in your global settings, or in a tt.local.toml, which is never
+# committed. The nearest one applies, here or further up in this repository:
+#
+#   tt config init --local
+#   tt config set datasets.mnist D:/data/mnist
+#
+# docs/configuration.md describes every setting.
+
+# The project that runs started in this directory belong to.
+project = "mnist-vae"
+
+# Which checkpoints a run keeps while it trains: the newest two, and the one
+# with the lowest validation loss. `tt gc` judges the best checkpoint of a
+# finished run by the same metric.
+# train.py sets its own count from its keep_checkpoints value, which wins.
+[checkpoints]
+keep_last = 2
+best_metric = "val/loss"
+mode = "min"
+
+# How this project looks in the dashboard.
+[ui]
+accent = "#0072b2"           # marks this project's runs and pages
+
+[ui.colors]
+sequential = "magma"         # heat maps, such as the loss surface
+
+[ui.charts]
+height = 260                 # pixels

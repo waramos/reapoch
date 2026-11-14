@@ -159,7 +159,7 @@ The two sides share only the filesystem. The training side works with the viewin
 | L3 Index and server | Indexer, SQLite, API, live stream | L0, FastAPI, uvicorn |
 | L3 Dashboard | Single-page app | Server API |
 | L4 Trainer | Optional loop owner | L1, torch |
-| L4 Analysis | Loss-landscape, attribution and representation analyses of a finished run | L1, torch |
+| L4 Analysis | Loss-landscape, attribution, representation and interpretability analyses of a finished run | L1, torch |
 
 ---
 
@@ -168,8 +168,9 @@ The two sides share only the filesystem. The training side works with the viewin
 ### Store layout
 
 ```
-$TT_HOME/                       default: ~/.training-tracker
-  config.toml                   machine-level settings (section 10)
+$TT_HOME/                       or the `store` setting; default: ~/.training-tracker
+  .gitignore                    holds `*`, so a store inside a repository is never committed
+  projects/                     each project's dashboard appearance, copied from its settings at run start
   index.sqlite                  rebuildable index
   capabilities/                 cached backend capability probes
   queue/                        one file per job, and the worker's lock
@@ -181,6 +182,8 @@ $TT_HOME/                       default: ~/.training-tracker
 ```
 
 Runs are stored flat, not nested under a project. The project is a field in `run.json`. This lets the launcher create the run directory, and start capturing output into it, before the script has said which project it belongs to.
+
+The store holds no settings file. Settings are layered files outside it: one per user, and two per project (section 7). A `config.toml` inside the store, which earlier versions read, is no longer read.
 
 `TT_HOME` should sit on a local disk. SQLite in WAL mode is not safe on network shares.
 
@@ -197,7 +200,7 @@ The store holds command lines, uncommitted diffs, logs and checkpoints. On Linux
 | `run.json` | Once at init | `schema_version`, id, name, project, group, tags, created time, question, prediction, baseline reference |
 | `launch.json` | Once, by `tt run` | What the launcher was asked to do: the command with credential values replaced, working directory, backend and environment. `tt resume` reads it |
 | `config.json` | Once at init | Fully resolved configuration, frozen, with credential values replaced (section 19) |
-| `provenance.json` | Once at init | Git, environment, packages, hardware, backend, command, seed, dataset fingerprints, and the `local` block (section 10) |
+| `provenance.json` | Once at init | Git, environment, packages, hardware, backend, command, seed, dataset fingerprints, the settings in effect, and the `local` block (section 10) |
 | `status.json` | On state change only | Current state, PIDs, host, start and end times, exit code, failure summary |
 | `metrics/scalars.jsonl` | Appended | One line per `log` call |
 | `metrics/system.jsonl` | Appended | Telemetry samples; also serves as the heartbeat |
@@ -284,10 +287,15 @@ One process writes to a run. `tt.init()` records the owner PID. Calls from any o
 Resolution order, later wins:
 
 1. Defaults passed to `tt.init(config=...)`: a dict or a dataclass instance.
-2. A config file named with `--config`: TOML or JSON.
-3. `key=value` overrides from the command line, with dotted keys for nesting (`optim.lr=3e-4`).
+2. The project's default file, if the `[run] config` setting names one.
+3. A config file named with `--config`: TOML or JSON.
+4. `key=value` overrides from the command line, with dotted keys for nesting (`optim.lr=3e-4`).
 
 The resolved result is frozen into `config.json`. The style follows Hydra's overrides without the dependency.
+
+### Settings
+
+The config above is a run's hyperparameters. The tracker's own settings are separate, and come from layered TOML files, later wins: built-in defaults, a per-user `config.toml` outside every repository, a committed `tt.toml` in the project, and an uncommitted `tt.local.toml` beside it. Settings that describe one machine (the store, the environment of each backend, dataset paths, the cleanup policy) are read only from the per-user file, and from `tt.local.toml` when git does not track it and the user has approved the project directory. A file that arrived with a project can therefore not choose a program to run or a directory to write to. `tt config` inspects and edits the files, and [docs/configuration.md](docs/configuration.md) is the reference.
 
 ### Example
 
@@ -384,7 +392,7 @@ PyTorch ROCm builds report as CUDA, so `rocm` and `cuda` share one module and di
 Resolution order, first match wins:
 
 1. Explicit request for the run: `tt run --backend rocm`, the `TT_BACKEND` variable, or `backend` in the config.
-2. The machine's preference list in `$TT_HOME/config.toml`.
+2. The preference list in the settings, `[backends] preference` (section 7).
 3. The built-in default order: `rocm`, `cuda`, `directml`, `cpu`.
 
 ```toml
@@ -397,7 +405,7 @@ directml = { pixi = "directml", manifest = "D:/projects/workspace/pixi.toml" }
 cpu      = { venv = "D:/venvs/rocm-nightly" }   # any environment with torch; the backend is forced to cpu
 ```
 
-Backends live in different environments, because each needs its own torch build and two torch builds cannot coexist. Swapping the backend therefore means swapping the environment, and the launcher does this from the mapping above: `tt run --backend directml -- python train.py` runs the script in the pixi environment `directml` with no other change. Passing `-e` explicitly still overrides the mapping.
+Backends live in different environments, because each needs its own torch build and two torch builds cannot coexist. Swapping the backend therefore means swapping the environment, and the launcher does this from the mapping above: `tt run --backend directml -- python train.py` runs the script in the pixi environment `directml` with no other change. Passing `-e` explicitly still overrides the mapping. The mapping names interpreters, so it is a machine setting: it is read from the per-user file or from `tt.local.toml`, never from a committed `tt.toml`.
 
 An environment is one of three kinds, so the launcher does not depend on pixi:
 
@@ -542,6 +550,7 @@ Written once to `provenance.json` at init:
 | Environment variables | Those on the allow-list below whose value is not a local path |
 | Data | Dataset alias and fingerprint for each dataset used |
 | Seed | Seed value and which generators were seeded |
+| Settings | The capture, checkpoint and run settings in effect, and the names of the settings layers they came from. The `[capture]` settings can leave the diff, the package list, the environment variables and the `local` block out of this snapshot (docs/configuration.md). |
 | `local` | What identifies the machine and the user: see below |
 
 A **hardware fingerprint** (hash of GPU, driver, OS family and CPU) and an **environment fingerprint** (hash of the pixi environment name and lockfile, or of the environment kind and installed-package list) let the dashboard group runs by machine state and show exactly which of code, config, environment, or hardware differs between two runs.
@@ -550,13 +559,13 @@ Environment variables are captured from an allow-list only: `PIXI_ENVIRONMENT_NA
 
 ### The `local` block
 
-Everything in the snapshot that names this machine or its user is kept in one block, `local`, so that it can be left out in one step: host name, user name, working directory, git root, interpreter and environment prefix, the launcher's choice of environment with its paths, and the allowed environment variables whose value holds a path (`VIRTUAL_ENV`, `TT_HOME` and `TT_RUN_DIR` always). `tt export`, the dashboard API and `tt show --json` leave the block out; `tt show --json --local` prints it. Reports and log-entry drafts do not read it.
+Everything in the snapshot that names this machine or its user is kept in one block, `local`, so that it can be left out in one step: host name, user name, working directory, git root, interpreter and environment prefix, the launcher's choice of environment with its paths, the paths of the settings files, and the allowed environment variables whose value holds a path (`VIRTUAL_ENV`, `TT_HOME` and `TT_RUN_DIR` always). `tt export`, the dashboard API and `tt show --json` leave the block out; `tt show --json --local` prints it. Reports and log-entry drafts do not read it.
 
 Two other files hold local details: `status.json` (host name, process ids) and `launch.json` (working directory, environment paths). Paths the user typed, on the command line or in the config, stay where they were given. What happens to all of these when a run is shared is in section 19.
 
 ### Datasets
 
-Hard-coded dataset paths are the main obstacle to moving between Windows and Linux. The machine-level `config.toml` holds an alias registry:
+Hard-coded dataset paths are the main obstacle to moving between Windows and Linux. The `[datasets]` table of the machine settings, in the per-user file or in `tt.local.toml` (section 7), holds an alias registry:
 
 ```toml
 [datasets]
@@ -571,7 +580,7 @@ A dataset fingerprint is a hash over the sorted list of relative file paths, siz
 ### Research-log integration
 
 - `question` and `prediction` are recorded at init, before any result exists. `tt run` accepts them as `--question` and `--predict`.
-- A run names its baseline, the id or name of a reference run, with `tt run --baseline` or `baseline=` in `tt.init()`. Requiring these fields per project, and baselines given as fixed metric values, were planned and are not built.
+- A run names its baseline, the id or name of a reference run, with `tt run --baseline` or `baseline=` in `tt.init()`. A project can require the question and the prediction: with `[run] require_question` or `require_prediction` set, `tt run` refuses to start without them. Baselines given as fixed metric values were planned and are not built.
 - `tt log-entry <run>` drafts an experiment-log entry in Markdown, with the commit, environment, seed, command, question, prediction, and a metric table already filled in, set against `--baseline <run>` if one is given. The human writes the interpretation. The draft is written to `docs/log/<date>-<run name>.md` under the current directory, or to the place given with `-o`.
 
 ---
@@ -617,7 +626,7 @@ The file of a waiting job holds the real command, because the worker has to run 
 
 ### Bundles
 
-`tt export <run>` writes a zip of one run, made to be handed to someone else. By default it leaves out checkpoints, the logs and the uncommitted diff, drops or rewrites the fields that name this machine, and then replaces the user name, host name, home directory and store path wherever they still appear in a text file. `--checkpoints`, `--include-logs` and `--include-patch` add files back, and `--keep-local` turns the rewriting off. The field rules live in one module, `store/shareable.py`, which the dashboard API applies too, so a field is treated the same way in a bundle and in a response.
+`tt export <run>` writes a zip of one run, made to be handed to someone else. By default it leaves out checkpoints, the logs and the uncommitted diff, replaces the list of installed packages by a count, drops or rewrites the fields that name this machine, and then replaces the user name, host name, home directory and store path wherever they still appear in a text file. `--checkpoints`, `--include-logs`, `--include-patch` and `--include-packages` add those back, and `--keep-local` turns the rewriting off. The field rules live in one module, `store/shareable.py`, which the dashboard API applies too, so a field is treated the same way in a bundle and in a response.
 
 `tt import <file>` adds a bundle to the local store. A bundle is someone else's zip file: every member name and the run id are checked before anything is written, the size is limited, and the run is marked as imported. Nothing an imported run recorded is executed afterwards (section 19).
 
@@ -625,7 +634,7 @@ Because the SDK has no dependencies, a hosted notebook can install it from the r
 
 ### Other commands
 
-`tt ls`, `tt show <run>`, `tt compare <run> <run>`, `tt resume <run>`, `tt stop <run>`, `tt validate <run>`, `tt tag <run>`, `tt rm <run>` (moves to a trash folder), `tt home`, `tt reindex`, `tt serve`, `tt report`, `tt log-entry`, and `tt doctor` (prints the hardware, the telemetry probes and the configured backends). The registry, lineage and analysis commands are in sections 15 and 20.
+`tt ls`, `tt show <run>`, `tt compare <run> <run>`, `tt resume <run>`, `tt stop <run>`, `tt validate <run>`, `tt tag <run>`, `tt rm <run>` (moves to a trash folder), `tt home`, `tt reindex`, `tt serve`, `tt report`, `tt log-entry`, `tt config` (settings, section 7), `tt gc` (frees disk space, section 20), and `tt doctor` (prints the hardware, the telemetry probes and the configured backends). The registry, lineage and analysis commands are in sections 15 and 20.
 
 ---
 
@@ -654,9 +663,9 @@ The indexer polls. For each active run it compares file sizes with the `offsets`
 
 ### API
 
-The API serves the run list, one run's record, metric and telemetry series, timing, log tails, artifacts, analysis results, lineage, verification and reproduction checks, comparisons, the queue, the model registry, and a live event stream. Three endpoints change state: stopping a run, annotating a run, and cancelling a queued job. [docs/api.md](docs/api.md) is the reference for every endpoint and object.
+The API serves the run list, one run's record, metric and telemetry series, timing, log tails, artifacts, analysis results, lineage, verification and reproduction checks, comparisons, the queue, the model registry, the settings the dashboard needs, and a live event stream. Four endpoints change state: stopping a run, annotating a run, cancelling a queued job, and saving the dashboard's appearance. [docs/api.md](docs/api.md) is the reference for every endpoint and object.
 
-Every write goes to a file in the run directory or the queue directory, never only to the database. The files stay authoritative.
+Every write goes to a file in the run directory or the queue directory, never only to the database. The files stay authoritative. The one exception is the dashboard's appearance, which is saved to `ui.json` in the user's config directory. That endpoint accepts appearance settings only: what a run records, where the store is and which programs are started cannot be changed through the API.
 
 ### Protections
 
@@ -696,6 +705,7 @@ React, TypeScript, Vite, and uPlot for time series. Built assets are bundled int
 | **Hardware** | Runs grouped by machine and backend. Throughput (samples per second) for the same config across backends. Share of step time outside compute. |
 | **Queue** | Pending, running, and finished jobs. Cancel a job that has not started. Reordering was planned and is not built. |
 | **Models** | Registered models and their versions, with the run, commit and backend behind each. |
+| **Settings** | Appearance, for all projects or for one: theme, plot colours, chart defaults, and which tabs and pages are shown. What is recorded and stored is shown read-only (docs/configuration.md). |
 
 ### Static reports
 
@@ -789,26 +799,28 @@ training-tracker/
   pyproject.toml
   src/training_tracker/
     __init__.py             public SDK surface
+    settings.py             layered settings (docs/configuration.md)
     store/                  run directory readers and writers, bundles, shareable-field
-                            rules, registry, lineage, analysis results
+                            rules, registry, lineage, analysis results, cleanup
     sdk/                    run, config, checkpoints, timing, callbacks, datasets
     probes/                 cpu, gpu_windows, gpu_linux, hardware, provenance
     backends/               registry and base class; cuda (also rocm), directml, cpu
     torch/                  select_device, capability probes, smoke test, checkpoint I/O,
                             ONNX export
     launcher/               cli, supervisor, envspec, queue and sweeps, registry and
-                            lineage commands
+                            lineage commands, `tt config`, `tt gc`
     server/                 indexer, app, built dashboard under static/
     report/                 static HTML and Markdown reports, log-entry drafts
     trainer/                the optional Trainer
-    analysis/               loss-landscape, attribution and representation analyses
+    analysis/               loss-landscape, attribution, representation and
+                            interpretability analyses
   web/                      dashboard source
   examples/mnist_vae/
   scripts/scan_secrets.py   the secret scanner
   .githooks/pre-push        runs the scanner before a push
   .github/workflows/ci.yml
   tests/
-  docs/                     api.md, config.example.toml
+  docs/                     api.md, configuration.md
 ```
 
 ### Packaging
@@ -854,7 +866,7 @@ The rule is a pattern match. It cannot see inside one quoted argument, and it hi
 - `tt export` leaves out checkpoints, logs and the uncommitted diff unless asked, drops or rewrites the fields that name the machine, and replaces the user name, host name, home directory and store path wherever they remain in a text file (section 11). `dirty.patch` can contain anything in the working tree, so it needs `--include-patch`.
 - The dashboard API applies the same field rules, from the same module, and rewrites the store and home directories in free text (section 13).
 - `tt show --json` leaves out the `local` block unless `--local` is given, and `tt show` and `tt doctor` write the home directory as `~`.
-- A bundle carries config values, metrics, events, artifacts and the package list as recorded. Reports and log-entry drafts print events and the command line as recorded. All of these are to be read before they are published.
+- A bundle carries config values, metrics, events and artifacts as recorded. The names of installed packages can be private, so a bundle holds their number unless `--include-packages` is given. Reports and log-entry drafts print events and the command line as recorded. All of these are to be read before they are published.
 
 ### Runs from elsewhere
 
@@ -907,6 +919,10 @@ Added after the original plan:
 - **Analysis** (`training_tracker.analysis`, `tt analyze`). Loss landscape and sharpness, input attribution, and representation analysis, plus a gradient monitor for use during training. Analyses run in the training environment and write plain JSON and PNG files into the run directory (`analysis/<name>.json`, `artifacts/analysis/<name>/`), which the dashboard renders without needing PyTorch. A user-written spec function rebuilds the model and data, because a checkpoint holds neither. Each analysis declares the context fields it needs and is skipped when they are absent.
 - **Traceability** (`training_tracker.store.lineage`, `tt trace`, `tt verify`, `tt repro`). Runs declare their inputs in `lineage.jsonl`; outputs are derived from the checkpoint, artifact and registry records that already carry hashes. Files are traced by content hash, so a renamed or moved checkpoint still resolves to the run that produced it.
 - **Mixed-precision speed** is measured by `tt doctor --smoke` alongside correctness. On the RX 5700 XT under ROCm it is slower than full precision.
+- **Layered settings** (`training_tracker.settings`, `tt config`). A per-user file, a committed project file and an uncommitted local one replace the single machine config that the original plan kept in the store (section 7). The `[capture]` settings switch parts of a run's record off, and two settings let a project require a question and a prediction.
+- **Cleanup** (`training_tracker.store.gc`, `tt gc`). Removes checkpoints that runs which ended a while ago no longer need, keeping the newest, the best and any that another run started from, and empties old entries of the trash. It reports only, unless `--apply` is given, and never follows a link or leaves the store.
+- **A Settings page** in the dashboard, which changes appearance only (sections 13 and 14).
+- **Interpretability analyses**, run by `tt analyze` like the others: examples, ablation and attribution for single hidden units, activation and attribution patching, steering, sparse autoencoders, and a timeline of measurements across a run's checkpoints.
 
 Differences from the design above, all deliberate:
 
@@ -926,7 +942,7 @@ Planned in this document and not built:
 
 - A migration command for old run directories (section 6).
 - An NVIDIA telemetry probe, and the optional use of `psutil` (section 9).
-- Content hashing of datasets, baselines given as fixed metric values, and per-project required fields (section 10).
+- Content hashing of datasets, and baselines given as fixed metric values (section 10).
 - CPU-only jobs running beside a GPU job, and a detached queue worker (section 11).
 - Reordering jobs from the dashboard (section 14).
 - A `torch` extra, and import-linter (section 18).

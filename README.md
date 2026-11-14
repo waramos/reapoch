@@ -59,7 +59,9 @@ tt serve                                              # dashboard at http://127.
 
 `key=value` arguments after the script override its config. `tt run` captures output, samples GPU and CPU telemetry from outside the training process, and records the final state even if the script crashes.
 
-Other commands: `tt doctor`, `tt validate`, `tt tag`, `tt rm`, `tt export`, `tt import`, `tt report`, `tt log-entry`, `tt reindex`, `tt home`. Each has `--help`.
+The dashboard has a Settings page for its appearance: the theme, the colours of plots, and which tabs and pages are shown. It can change nothing else.
+
+Other commands: `tt config` (settings, [below](#configuration)), `tt gc` (free disk space, [below](#free-disk-space)), `tt doctor`, `tt validate`, `tt tag`, `tt rm`, `tt export`, `tt import`, `tt report`, `tt log-entry`, `tt reindex`, `tt home`. Each has `--help`.
 
 `tt report <run...>` writes a self-contained HTML page and a Markdown companion, `tt-report_<timestamp>.html` and `.md`, into the current directory or the place given with `-o`.
 
@@ -86,7 +88,18 @@ tt promote <run> --as mnist-vae --metric val/loss    # copy the best checkpoint 
 tt models mnist-vae                                  # versions, with the run, commit and backend behind each
 ```
 
-A registered version is a copy of the checkpoint plus a record of where it came from. It survives the run's own checkpoint retention and the run being deleted.
+A registered version is a copy of the checkpoint plus a record of where it came from. It survives the run's own checkpoint retention, `tt gc`, and the run being deleted.
+
+## Free disk space
+
+Checkpoints are what fills a disk. `tt gc` removes the ones that finished runs no longer need.
+
+```powershell
+tt gc              # report what a cleanup would remove; nothing is deleted
+tt gc --apply      # delete it
+```
+
+For each run that ended more than 14 days ago it keeps the newest checkpoint, the best one, and every checkpoint another run started from. It also removes temporary files a crash left behind, and runs that have been in the trash (`tt rm`) for more than 30 days. A run that has not ended is never touched. The numbers are settings, and each has a flag. The rules are in [docs/configuration.md](docs/configuration.md#tt-gc).
 
 ## Optional: let the Trainer own the loop
 
@@ -129,6 +142,8 @@ A checkpoint holds weights, not the model class or the data, so a small spec fil
 | Loss landscape | `landscape_1d`, `landscape_2d`, `interpolation`, `trajectory`, `sharpness` | Filter-normalised random directions and PCA of the training path (Li et al. 2018); linear interpolation with a barrier measure; largest Hessian eigenvalue, Hessian trace, and SAM sharpness |
 | Attribution | `attribution`, `token_attribution` | Saliency, gradient × input, integrated gradients, SmoothGrad, occlusion, Grad-CAM (CNNs and vision transformers), attention rollout, integrated gradients over an embedding layer for text |
 | Representations | `representation`, `cka`, `probe`, `embedding`, `ssl`, `latent` | Effective rank and collapse detection, linear CKA between layers, linear and k-NN probes, PCA projection, alignment and uniformity for contrastive learning, per-dimension KL and latent traversals for VAEs |
+| Units | `top_examples`, `dead_units`, `ablation`, `unit_attribution`, `feature_visualization`, `sparse_autoencoder` | For the hidden units of a layer: the examples that activate a unit most, units that never activate, the effect of removing a unit (ablation), input gradients for one unit, images optimised to activate it, and a sparse autoencoder (a small dictionary of features) trained on the layer's activations |
+| Interventions and time | `activation_patching`, `attribution_patching`, `steering`, `timeline` | Activation patching (restoring clean activations in a corrupted example to find what matters) and its gradient approximation, steering by the difference between two groups of inputs, and a timeline of metric, loss, dead units and ablation effects across the saved checkpoints |
 
 The same functions can be called from a training script (`from training_tracker.analysis.landscape import plane_2d`). For health monitoring during training, `GradientMonitor` logs per-layer gradient and weight norms and flags non-finite gradients; it works as a Trainer callback or by calling `monitor.observe()` after `loss.backward()`.
 
@@ -146,13 +161,42 @@ tt repro <run>                 # what would differ if this run were repeated now
 
 A run declares what it starts from with `run.use_model("name")`, `run.use_checkpoint(path)` or `run.use_run(other, role="teacher")`. Outputs need no declaration: every checkpoint and artifact is already recorded with its hash. `tt repro` compares the recorded code, hardware, datasets and input models with their present state, and warns when an unpinned model reference would now load a newer version.
 
+## Configuration
+
+Nothing has to be configured to start. Settings come from layered files: your own defaults for every project, a `tt.toml` that a project commits, and a `tt.local.toml` that it never commits. Where runs are stored, which interpreters to use and where datasets are describe one machine. Those are read only from your own files, never from a committed one.
+
+```powershell
+tt config init --local                                          # write tt.local.toml here and add it to .gitignore
+tt config set store D:/ml-runs                                  # machine settings go to tt.local.toml
+tt config set backends.environments.rocm venv:D:/venvs/example
+tt config set datasets.mnist D:/data/mnist
+tt config set checkpoints.keep_last 5                           # everything else goes to tt.toml
+tt config show --origin                                         # every setting, and the file it came from
+tt config validate                                              # list problems
+```
+
+A committed `tt.toml` can be this small:
+
+```toml
+project = "mnist-vae"
+
+[capture]
+git_patch = false          # do not save uncommitted changes with each run
+
+[checkpoints]
+keep_last = 2
+best_metric = "val/loss"
+```
+
+[docs/configuration.md](docs/configuration.md) lists every setting, and explains which files are believed and why. The example has a project file: [examples/mnist_vae/tt.toml](examples/mnist_vae/tt.toml).
+
 ## Backends are swappable
 
-Each backend needs its own torch build, and two builds cannot share an environment. So a backend maps to an environment in a small machine config, and `--backend` picks it. See [docs/config.example.toml](docs/config.example.toml).
+Each backend needs its own torch build, and two builds cannot share an environment. So a backend maps to an environment in your machine settings, and `--backend` picks it. The mapping lives in your global settings file or in the project's `tt.local.toml`, never in a committed file.
 
 ```toml
 [backends.environments]
-rocm     = { venv = "D:/venvs/rocm" }
+rocm     = { venv = "D:/venvs/example" }
 directml = { pixi = "directml", manifest = "D:/projects/workspace/pixi.toml" }
 ```
 
@@ -170,13 +214,15 @@ It also times mixed precision against full precision, because working is not the
 
 ## Security and privacy
 
-The tracker itself makes no network calls. Runs are written to the store, which is `~/.training-tracker` or the directory named by `TT_HOME` (`tt home` prints it), and nothing leaves it unless you export, report or copy it. A store still describes the machine it was made on. This section says what is recorded and what leaves when you share a run.
+The tracker itself makes no network calls. Runs are written to the store, which is `~/.training-tracker` unless the `store` setting or `TT_HOME` names another directory (`tt home` prints it), and nothing leaves it unless you export, report or copy it. A store still describes the machine it was made on. This section says what is recorded and what leaves when you share a run.
 
-**What a run records about you and the machine.** `provenance.json` has a `local` block: host name, user name, working directory, git root, the interpreter and environment paths, and the recorded environment variables that hold a path. `status.json` has the host name and process ids. `launch.json`, and the file of a queued job, have the working directory and the path of the environment `tt run` chose. Outside those, a run keeps its command line, the git commit and the uncommitted diff (`artifacts/dirty.patch`), the list of installed packages, a hardware description, and the script's output. Environment variables are recorded from a short allow-list only: `PIXI_ENVIRONMENT_NAME`, `CUDA_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES`, `VIRTUAL_ENV`, and names starting with `PYTORCH_` or `TT_`.
+**What a run records about you and the machine.** `provenance.json` has a `local` block: host name, user name, working directory, git root, the interpreter and environment paths, the paths of the settings files, and the recorded environment variables that hold a path. `status.json` has the host name and process ids. `launch.json`, and the file of a queued job, have the working directory and the path of the environment `tt run` chose. Outside those, a run keeps its command line, the git commit and the uncommitted diff (`artifacts/dirty.patch`), the list of installed packages, a hardware description, and the script's output. Environment variables are recorded from a short allow-list only: `PIXI_ENVIRONMENT_NAME`, `CUDA_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES`, `VIRTUAL_ENV`, and names starting with `PYTORCH_` or `TT_`.
 
-`tt show` and `tt doctor` write the home directory as `~`, because their output gets pasted into bug reports. `tt show --json` also leaves the `local` block out unless `--local` is given.
+`tt show`, `tt doctor` and `tt config` write the home directory as `~`, because their output gets pasted into bug reports. `tt show --json` also leaves the `local` block out unless `--local` is given.
 
-**What `tt export` leaves out.** A bundle is made to be handed to someone else. By default it holds no checkpoints, no `stdout.log` or `stderr.log` and no uncommitted diff. The `local` block, host name, process ids, working directory and environment variables that hold a path are dropped. Absolute paths in the recorded command are cut to their last component, and a credential value still in it becomes `<redacted>`. Then this machine's user name, host name, home directory and store path are replaced by `<redacted>` in every text file. `--checkpoints`, `--include-logs` and `--include-patch` add those files back, and `--keep-local` turns the rewriting off. Config values, metrics, events, the package list and artifacts are exported as they were recorded, and binary files are not searched, so read a bundle before you publish it. `tt export --help` has the full list.
+**What you can switch off.** The `[capture]` settings leave parts of that record out of every new run: `host_details` (the `local` block, the host name, the working directory, and absolute paths in the recorded command), `env_vars`, `packages` (the names and versions; a hash of the list stays), `git_patch` (the uncommitted diff), `stdout` (the two log files) and `telemetry`. [docs/configuration.md](docs/configuration.md#capture) says exactly what each one leaves out, and what stops working without it. These settings can come from a project's `tt.toml` as well as from your own files, and the later file wins in either direction. `tt config show --origin` shows what is in effect where you are, and which file decided it.
+
+**What `tt export` leaves out.** A bundle is made to be handed to someone else. By default it holds no checkpoints, no `stdout.log` or `stderr.log` and no uncommitted diff. The names and versions of installed packages are left out too, because a package name can be private: the bundle holds their number. The `local` block, host name, process ids, working directory and environment variables that hold a path are dropped. Absolute paths in the recorded command are cut to their last component, and a credential value still in it becomes `<redacted>`. Then this machine's user name, host name, home directory and store path are replaced by `<redacted>` in every text file. `--checkpoints`, `--include-logs`, `--include-patch` and `--include-packages` add those back. `--keep-local` turns the rewriting off; it does not add the package list. Config values, metrics, events and artifacts are exported as they were recorded, and binary files are not searched, so read a bundle before you publish it. `tt export --help` has the full list.
 
 Reports and log-entry drafts do not contain the `local` block, but they print the command line, events and failure messages as recorded. Read those before you publish them too.
 
@@ -184,7 +230,9 @@ Reports and log-entry drafts do not contain the `local` block, but they print th
 
 This is pattern matching, and it errs in both directions. It cannot see inside one quoted argument (`bash -c "..."`) or recognise a secret under an ordinary name. It does hide some ordinary settings: `pad_token` is recorded as `<redacted>`, while `max_tokens` is kept. `tt resume` refuses a run whose command held a credential, because the record no longer contains it.
 
-**The dashboard.** `tt serve` binds to `127.0.0.1` and has no authentication: anything that can reach the port can read runs and stop them. `--host` binds another address and prints a warning; use it only on a network you trust. To keep other web sites out, the server refuses requests addressed to a host name that is not the local machine, requests a browser marks as coming from another site, and request bodies that are not JSON. It sends no header that would let another origin read a response, and its responses leave out the machine details listed above. [docs/api.md](docs/api.md) describes every check.
+**Settings that arrive with a project.** A `tt.toml` comes with a clone, so it is not trusted with anything that names a program or a directory. It cannot choose where runs are written, which interpreter is started, where datasets are read from, or what `tt gc` deletes: those settings are ignored there, with a warning. `tt.local.toml` can set them, but only when git does not track the file and you have approved the project directory on this machine. `tt config trust` approves it, and a `tt.local.toml` that `tt config init --local` creates, or that `tt config set` creates for one of those settings, is approved with it. A `tt.local.toml` inside a downloaded archive therefore does nothing to those settings until you approve the directory, so read the file first. The search for these files never goes above the root of the git repository, and outside a repository it looks at the working directory only, so a file left in a shared parent directory is never read. [docs/configuration.md](docs/configuration.md#machine-settings-and-approval) has the rules.
+
+**The dashboard.** `tt serve` binds to `127.0.0.1` and has no authentication: anything that can reach the port can read runs and stop them. `--host` binds another address and prints a warning; use it only on a network you trust. To keep other web sites out, the server refuses requests addressed to a host name that is not the local machine, requests a browser marks as coming from another site, and request bodies that are not JSON. It sends no header that would let another origin read a response, and its responses leave out the machine details listed above. The Settings page can change the dashboard's appearance and nothing else: what a run records, where runs are stored and which programs are started cannot be changed from a browser. [docs/api.md](docs/api.md) describes every check.
 
 **Imported runs are untrusted.** `tt import` checks every name in a bundle before it writes anything, and refuses a bundle that could put a file outside the run directory. The run is tagged `imported`, and nothing it recorded is executed: `tt resume` refuses it, and `tt analyze` and `tt repro` ignore the environment and directory it names. The dashboard serves every artifact as an inert file. PNG, JPEG, GIF and WebP images and common audio types are shown; everything else, including HTML and SVG, is a download.
 
@@ -219,7 +267,7 @@ The dashboard is prebuilt under `src/training_tracker/server/static`. To change 
 The scanner checks four things:
 
 - **Token shapes.** API keys and tokens of common providers, private key blocks, and assignments such as `password = "..."`.
-- **File names** that must never be committed whatever they hold: `.env` files, private keys, files in which tools keep credentials (`.npmrc`, `.netrc`), and a run store kept inside the repository (`.tt/`, `.tt-home/`).
+- **File names** that must never be committed whatever they hold: `.env` files, machine settings (`tt.local.toml` and any other `*.local.toml`), private keys, files in which tools keep credentials (`.npmrc`, `.netrc`), and a run store kept inside the repository (`.tt/`, `.tt-home/`).
 - **High-entropy strings**, found by detect-secrets and compared with the accepted findings in `.secrets.baseline`. This check reads the working tree only.
 - **Your own deny-list**, if you create one. `.secrets.local` in the repository root holds one string per line that must not appear anywhere, such as your user name, host name or home directory. Entries are at least 3 characters, `#` starts a comment, and matching ignores case. Git ignores the file, and the scanner refuses to let it be committed.
 
@@ -239,10 +287,13 @@ Working, with tests:
 - The launcher with pixi, venv and plain-interpreter environments.
 - ROCm, DirectML, CUDA and CPU backends, with capability probing and the smoke test.
 - Windows telemetry for CPU, RAM, GPU utilisation and per-process VRAM.
-- The index database, the HTTP API with a live event stream, and the dashboard (runs, run detail, compare, queue, models, hardware).
+- Layered settings with `tt config`: a global file, a committed project file and an uncommitted local one, with machine settings kept out of committed files and project approval.
+- Switches for what a run records, and `tt gc` for freeing disk space, with a dry run by default.
+- The index database, the HTTP API with a live event stream, and the dashboard (runs, run detail, compare, queue, models, hardware, settings).
 - Portable run bundles, static HTML reports, and experiment-log drafts.
 - The job queue and sweeps, the model registry, the Trainer, and ONNX export with a fidelity check.
 - Loss-landscape, attribution and representation analyses, and lineage tracing with verification and reproduction checks.
+- Analyses of hidden units, ablation, activation and attribution patching, steering, sparse autoencoders, and a timeline across checkpoints.
 
 Known limits:
 
@@ -252,7 +303,7 @@ Known limits:
 - **ONNX export is tested on CPU only**, with ONNX Runtime's CPU provider. It needs the `onnx` and `onnxruntime` packages in the training environment.
 - **Mixed precision in the Trainer is untested on a GPU.** The code path is exercised on CPU only.
 - **Sweeps are grid or random.** There is no Bayesian search.
-- **Analyses are exercised on one small model.** All of them have unit tests against problems with known answers, and the landscape, sharpness, attribution, representation and latent analyses ran on the MNIST VAE under ROCm and DirectML. Grad-CAM, attention rollout, token attribution and the contrastive-learning metrics have only run in tests on toy models, not on a real CNN, transformer or SSL encoder.
+- **Analyses are exercised on one small model.** All of them have unit tests against problems with known answers, and the landscape, sharpness, attribution, representation and latent analyses ran on the MNIST VAE under ROCm and DirectML. Grad-CAM, attention rollout, token attribution and the contrastive-learning metrics have only run in tests on toy models, not on a real CNN, transformer or SSL encoder. The unit, patching, steering, sparse-autoencoder and timeline analyses have run in tests on toy models and, on the CPU backend only, on the example's small VAE.
 - **Analysis cost scales with model and data size.** A 21 x 21 loss surface is 441 evaluations; the Hessian estimates need double backward passes. Use `--option max_batches=N` and `--option points=N` on larger models.
 - **`tt repro` does not check the training environment.** It would have to start it to list its packages. The environment is reported as not inspected, with a note on how to compare the package list by hand.
 - **One GPU, one machine.** No multi-GPU orchestration, no remote access, no authentication. The dashboard binds to 127.0.0.1.

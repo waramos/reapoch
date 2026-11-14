@@ -178,9 +178,11 @@ Arrays in one series have equal length. A `null` value is a gap; break the line 
 | `GET /api/queue` | | `{jobs: Job[], worker: {started} \| null}`, oldest job first. `worker` is null when no worker is running. |
 | `POST /api/queue/{id}/cancel` | | The cancelled job. The id must be given in full; unlike `tt queue rm`, a suffix is not accepted. 409 if the job is running or finished, 404 if unknown or not shaped like a job id. |
 | `GET /api/models` | | `[{name, versions: ModelVersion[]}]` |
+| `GET /api/settings` | `project` (optional) | Settings, below |
+| `PUT /api/settings/ui` | JSON body: `{scope, project?, values}` | Saves the dashboard's appearance and returns the settings for that scope: see Settings, below. 400 if anything in the body is not acceptable, and nothing is saved then. 415 if the body is not sent as `application/json`. |
 | `GET /api/stream` | | Server-sent events, below |
 
-The state-changing endpoints (`POST`) return 403 to a request from another site: see [Security](#security).
+The state-changing endpoints (`POST` and `PUT`) return 403 to a request from another site: see [Security](#security).
 
 ### Names in URLs
 
@@ -248,6 +250,40 @@ Artifact `kind` is one of `image`, `audio`, `model`, `report`, `data`, `patch`, 
 ```
 
 `values` arrays are in the same order as `runs`.
+
+### Settings
+
+`GET /api/settings` returns what the dashboard's Settings page shows. With `project`, `ui` is the appearance for that project. Without it, `ui` is the appearance for no project in particular.
+
+```
+{
+  "ui": {theme, accent, density, custom_theme, colors, views, charts},   // the [ui] settings in effect
+  "ui_defaults": { ...the same table with the built-in defaults... },
+  "overrides": {"global": {...}, "project": {...}},     // what PUT /api/settings/ui has saved
+  "project_ui": {...},                                  // the [ui] table the project registered at a run start
+  "palettes": {name: string[]},                         // the named series palettes
+  "capture": {...}, "checkpoints": {...}, "gc": {...},  // read-only
+  "layers": [{name, exists, tracked, trusted}],         // the settings files: global, project, local
+  "warnings": string[],
+  "store_free_bytes": number | null
+}
+```
+
+`capture`, `checkpoints`, `gc` and `layers` describe the settings in effect in the directory `tt serve` was started in. No path appears in the response. A layer is given by its name only. `warnings` has one fixed sentence for each value or file that was ignored, never the warning's own text, which can quote a settings file; `tt config validate` prints the text. `checkpoints.best_metric` is cut to what follows its last `/` or `\`, so `val/loss` is sent as `loss`, and the user name and host name are replaced by `<redacted>` in it.
+
+`PUT /api/settings/ui` saves appearance, and only appearance:
+
+```
+{"scope": "global" | "project", "project": string, "values": { ...a whole or partial [ui] table... } | null}
+```
+
+- `project` is required when `scope` is `project`. It starts with a letter or digit and has at most 64 letters, digits, spaces, `.`, `_` or `-`.
+- `values` replaces what was saved for that scope. A setting that is left out goes back to the value it inherits, and `null` clears the scope.
+- Only `[ui]` settings are accepted. A name outside that table, such as `store` or `capture`, is refused.
+- The response is the `GET /api/settings` object for that scope.
+- 400 with `{"detail": string[]}` if the body has a key other than these three, lacks `scope` or `values`, or holds a value that is not acceptable. Nothing is saved in that case.
+
+The values are written to `ui.json` in the user's config directory, checked on the way in and again whenever the file is read. The server writes no other settings file. [configuration.md](configuration.md#the-dashboards-settings-page) lists the `[ui]` settings and the order in which they are combined.
 
 ### Event stream
 
