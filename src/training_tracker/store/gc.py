@@ -1,0 +1,446 @@
+"""Freeing disk space in the store: what `tt gc` does. Standard library only.
+
+Checkpoints are what fills a disk. A finished run rarely needs all of them, so
+a cleanup keeps, for each run that ended a while ago:
+
+- the newest few checkpoints,
+- the best one by the run's own metric, and
+- every checkpoint another run declared as its starting point, so that no
+  lineage is left pointing at a file that is gone.
+
+It also removes temporary files a crash left behind, and empties the trash of
+runs that were removed long enough ago.
+
+Deleting is the one thing in this project that cannot be undone, so the work is
+split in two. `plan` only reads and returns what would be removed. `apply`
+carries a plan out, and checks every file again as it goes: a run that started
+again in the meantime is left alone, and nothing is deleted through a symbolic
+link or junction or outside the store.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import stat
+from collections.abc import Iterator
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+from .._util import now, read_jsonl, safe_join
+from ..paths import runs_dir, trash_dir, tt_home
+from .reader import RunReader, list_runs
+from .writer import JsonlWriter
+
+# A run in one of these states is over. `stale` is a run whose process died.
+ENDED_STATES = ("finished", "failed", "stopped", "stale")
+_DAY = 86400.0
+# Temporary files are written and renamed within seconds; one this old is debris.
+_TEMP_AGE_S = _DAY
+_FALLBACK_METRIC = ("val/loss", "min")
+_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+
+
+@dataclass
+class Policy:
+    """What a cleanup keeps. The defaults are the `[gc]` settings' defaults."""
+
+    older_than_days: float = 14.0
+    keep_last: int = 1
+    keep_best: bool = True
+    trash_days: float = 30.0
+    project: str | None = None
+
+    def __post_init__(self) -> None:
+        for name in ("older_than_days", "trash_days"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError(f"{name} must be a number of days")
+            if not math.isfinite(value) or value < 0:
+                raise ValueError(f"{name} must be zero or more days")
+        if isinstance(self.keep_last, bool) or not isinstance(self.keep_last, int):
+            raise ValueError("keep_last must be a whole number")
+        if self.keep_last < 0:
+            raise ValueError("keep_last must be zero or more")
+
+
+# --- looking at files without following links -----------------------------------------
+
+
+def _lstat(path: Path | str) -> os.stat_result | None:
+    try:
+        return os.lstat(path)
+    except OSError:
+        return None
+
+
+def _is_link(info: os.stat_result) -> bool:
+    """True for a symbolic link, and on Windows for a junction or other redirection."""
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & _REPARSE_POINT
+    )
+
+
+def _plain_file(path: Path) -> os.stat_result | None:
+    info = _lstat(path)
+    return info if info is not None and not _is_link(info) and stat.S_ISREG(info.st_mode) else None
+
+
+def _plain_dir(path: Path) -> os.stat_result | None:
+    info = _lstat(path)
+    return info if info is not None and not _is_link(info) and stat.S_ISDIR(info.st_mode) else None
+
+
+def _walk(root: Path) -> Iterator[tuple[Path, os.stat_result]]:
+    """Every regular file below `root`. Links and junctions are neither entered nor returned."""
+    pending = [root]
+    while pending:
+        directory = pending.pop()
+        try:
+            names = sorted(os.listdir(directory))
+        except OSError:
+            continue
+        for name in names:
+            path = directory / name
+            info = _lstat(path)
+            if info is None or _is_link(info):
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                pending.append(path)
+            elif stat.S_ISREG(info.st_mode):
+                yield path, info
+
+
+def tree_size(root: Path) -> int:
+    """Bytes in the regular files below `root`, not counting anything behind a link."""
+    return sum(info.st_size for _, info in _walk(root))
+
+
+def _resolved(path: Path) -> Path | None:
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError):
+        return None
+
+
+# --- deciding what to keep --------------------------------------------------------------
+
+
+def _declared_hashes(runs: list[RunReader]) -> set[str]:
+    """SHA-256 of every file some run declared as an input."""
+    hashes = set()
+    for reader in runs:
+        for record in read_jsonl(reader.paths.lineage):
+            value = record.get("sha256") if isinstance(record, dict) else None
+            if isinstance(value, str) and value:
+                hashes.add(value.lower())
+    return hashes
+
+
+def _best_metric(reader: RunReader, entries: list[dict[str, Any]]) -> tuple[str, str] | None:
+    """The metric this run's best checkpoint is judged by, and whether lower or higher is better."""
+    recorded = (reader.provenance().get("settings") or {}).get("checkpoints") or {}
+    name = recorded.get("best_metric")
+    if isinstance(name, str) and name:
+        return name, "max" if recorded.get("mode") == "max" else "min"
+    name, mode = _FALLBACK_METRIC
+    if any(name in (entry.get("metrics") or {}) for entry in entries):
+        return name, mode
+    return None
+
+
+def _best(entries: list[dict[str, Any]], metric: tuple[str, str] | None) -> str | None:
+    if metric is None:
+        return None
+    name, mode = metric
+    scored = []
+    for entry in entries:
+        value = (entry.get("metrics") or {}).get(name)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+            scored.append((float(value), entry["file"]))
+    if not scored:
+        return None
+    return (min if mode == "min" else max)(scored, key=lambda pair: pair[0])[1]
+
+
+def _ended_at(reader: RunReader) -> float:
+    """When the run last wrote anything."""
+    latest = reader.last_activity()
+    if latest:
+        return latest
+    info = _lstat(reader.paths.root)
+    return info.st_mtime if info is not None else 0.0
+
+
+def _own_directory(reader: RunReader, runs_root: Path | None) -> str | None:
+    """None if the run directory is a real directory of this store, else why it is not."""
+    if _plain_dir(reader.paths.root) is None:
+        return "the run directory is a link, not a directory"
+    resolved = _resolved(reader.paths.root)
+    if runs_root is None or resolved is None or resolved.parent != runs_root:
+        return "the run directory is not inside the store"
+    return None
+
+
+def _plan_run(
+    reader: RunReader, policy: Policy, protected: set[str], cutoff: float, at: float
+) -> dict[str, Any]:
+    """What to remove from one run that is over. Reads only."""
+    directory = reader.paths.checkpoints_dir
+    present = []
+    odd = []
+    for entry in reader.checkpoints():
+        path = safe_join(directory, entry["file"])
+        info = _lstat(path) if path is not None else None
+        if info is None:
+            continue  # recorded but already gone
+        if _is_link(info) or not stat.S_ISREG(info.st_mode):
+            odd.append({"file": entry["file"], "why": "not a regular file"})
+            continue
+        present.append({**entry, "size": info.st_size})
+
+    remove: list[dict[str, Any]] = []
+    kept: list[dict[str, str]] = []
+    if _ended_at(reader) <= cutoff:
+        keep: dict[str, str] = {}
+        if policy.keep_last > 0:
+            for entry in present[-policy.keep_last :]:
+                keep[entry["file"]] = "newest"
+        if policy.keep_best:
+            best = _best(present, _best_metric(reader, present))
+            if best is not None:
+                keep.setdefault(best, "best")
+        for entry in present:
+            digest = entry.get("sha256")
+            if not isinstance(digest, str) or not digest:
+                # Without a hash there is no telling whether another run started from it.
+                keep.setdefault(entry["file"], "no recorded hash")
+            elif digest.lower() in protected:
+                keep.setdefault(entry["file"], "another run started from it")
+        for entry in present:
+            if entry["file"] in keep:
+                kept.append({"file": entry["file"], "why": keep[entry["file"]]})
+            else:
+                remove.append(
+                    {"file": entry["file"], "size": entry["size"], "step": entry.get("step")}
+                )
+
+    temporary = []
+    for path, info in _walk(reader.paths.root):
+        if path.name.endswith(".tmp") and info.st_mtime <= at - _TEMP_AGE_S:
+            relative = path.relative_to(reader.paths.root).as_posix()
+            temporary.append({"file": relative, "size": info.st_size})
+    return {"checkpoints": remove, "kept": kept, "temporary": temporary, "skipped": odd}
+
+
+def plan(
+    home: Path | None = None, policy: Policy | None = None, at: float | None = None
+) -> dict[str, Any]:
+    """Work out what a cleanup would remove. Nothing is deleted or written.
+
+    The result holds names relative to the store only, never a full path, so it
+    can be printed or shared. `at` is the time the cleanup is judged from,
+    which is now unless given.
+    """
+    home = Path(home) if home is not None else tt_home()
+    policy = policy or Policy()
+    at = now() if at is None else at
+    cutoff = at - policy.older_than_days * _DAY
+    runs = list_runs(home)
+    protected = _declared_hashes(runs)
+    runs_root = _resolved(runs_dir(home))
+
+    result: dict[str, Any] = {
+        "at": at,
+        "policy": asdict(policy),
+        "runs": [],
+        "trash": [],
+        "skipped": [],
+        "active_runs": 0,
+        "recent_runs": 0,
+    }
+    for reader in runs:
+        project = reader.meta().get("project") or "unsorted"
+        if policy.project is not None and project != policy.project:
+            continue
+        state = reader.state()
+        if state not in ENDED_STATES:
+            result["active_runs"] += 1
+            continue
+        problem = _own_directory(reader, runs_root)
+        if problem:
+            result["skipped"].append({"run_id": reader.id, "why": problem})
+            continue
+        found = _plan_run(reader, policy, protected, cutoff, at)
+        for item in found.pop("skipped"):
+            result["skipped"].append({"run_id": reader.id, **item})
+        if _ended_at(reader) > cutoff:
+            result["recent_runs"] += 1
+        result["runs"].append({"run_id": reader.id, "project": project, "state": state, **found})
+
+    # The trash holds whole runs of any project, so a project filter leaves it alone.
+    trash = trash_dir(home)
+    if policy.project is None and _plain_dir(trash) is not None:
+        for name in sorted(os.listdir(trash)):
+            path = trash / name
+            info = _plain_dir(path)
+            if info is None:
+                result["skipped"].append({"trash": name, "why": "not a plain directory"})
+            elif info.st_mtime <= at - policy.trash_days * _DAY:
+                age = (at - info.st_mtime) / _DAY
+                result["trash"].append({"name": name, "size": tree_size(path), "age_days": age})
+    result["totals"] = totals(result)
+    return result
+
+
+def totals(result: dict[str, Any]) -> dict[str, Any]:
+    """Counts and bytes of a plan, overall and per project."""
+    projects: dict[str, dict[str, int]] = {}
+    for run in result["runs"]:
+        entry = projects.setdefault(run["project"], {"runs": 0, "checkpoints": 0, "bytes": 0})
+        entry["runs"] += 1
+        entry["checkpoints"] += len(run["checkpoints"])
+        entry["bytes"] += sum(item["size"] for item in run["checkpoints"])
+    temporary = [item for run in result["runs"] for item in run["temporary"]]
+    freed = (
+        sum(entry["bytes"] for entry in projects.values())
+        + sum(item["size"] for item in temporary)
+        + sum(item["size"] for item in result["trash"])
+    )
+    return {
+        "runs_examined": len(result["runs"]),
+        "checkpoints": sum(entry["checkpoints"] for entry in projects.values()),
+        "temporary_files": len(temporary),
+        "trash": len(result["trash"]),
+        "bytes": freed,
+        "projects": projects,
+    }
+
+
+# --- deleting ---------------------------------------------------------------------------
+
+
+def _remove_tree(root: Path) -> None:
+    """Delete a directory and everything in it, removing links without following them."""
+    for name in os.listdir(root):
+        path = root / name
+        info = _lstat(path)
+        if info is None:
+            continue
+        if _is_link(info):
+            try:
+                os.unlink(path)
+            except OSError:
+                os.rmdir(path)  # a junction, or a link to a directory on Windows
+        elif stat.S_ISDIR(info.st_mode):
+            _remove_tree(path)
+        else:
+            try:
+                os.unlink(path)
+            except PermissionError:
+                os.chmod(path, stat.S_IWRITE | stat.S_IREAD)  # read-only on Windows
+                os.unlink(path)
+    os.rmdir(root)
+
+
+def apply(result: dict[str, Any], home: Path | None = None) -> dict[str, Any]:
+    """Carry out a plan made by `plan`. Returns what was actually removed.
+
+    Every file is checked again first. A run that is active again is skipped,
+    a name that leads outside its directory is skipped, and a link is never
+    followed. Each run records what was removed from it, in its checkpoint
+    manifest and as one `gc` event.
+    """
+    home = Path(home) if home is not None else tt_home()
+    runs_root = runs_dir(home)
+    resolved_runs = _resolved(runs_root)
+    done: dict[str, Any] = {
+        "checkpoints": 0,
+        "temporary_files": 0,
+        "trash": 0,
+        "bytes": 0,
+        "projects": {},
+        "skipped": [],
+    }
+
+    def skip(what: dict[str, Any], why: str) -> None:
+        done["skipped"].append({**what, "why": why})
+
+    for run in result.get("runs", []):
+        root = safe_join(runs_root, run.get("run_id"))
+        if root is None:
+            skip({"run_id": run.get("run_id")}, "not a run id")
+            continue
+        reader = RunReader(root)
+        problem = _own_directory(reader, resolved_runs)
+        if problem is None and reader.state() not in ENDED_STATES:
+            problem = "the run is active again"
+        if problem:
+            skip({"run_id": reader.id}, problem)
+            continue
+        removed = []
+        freed = 0
+        for item in run.get("checkpoints", []):
+            path = safe_join(reader.paths.checkpoints_dir, item.get("file"))
+            info = _plain_file(path) if path is not None else None
+            if info is None:
+                skip({"run_id": reader.id, "file": item.get("file")}, "not a regular file")
+                continue
+            try:
+                os.unlink(path)
+            except OSError as exc:
+                skip({"run_id": reader.id, "file": item["file"]}, type(exc).__name__)
+                continue
+            removed.append(item["file"])
+            freed += info.st_size
+        if removed:
+            manifest = JsonlWriter(reader.paths.checkpoint_manifest)
+            for name in removed:
+                manifest.append({"deleted": name, "t": now()})
+            manifest.flush()
+            JsonlWriter(reader.paths.events).write(
+                {"t": now(), "type": "gc", "files": removed, "bytes": freed}
+            )
+            project = done["projects"].setdefault(
+                run.get("project") or "unsorted", {"runs": 0, "checkpoints": 0, "bytes": 0}
+            )
+            project["runs"] += 1
+            project["checkpoints"] += len(removed)
+            project["bytes"] += freed
+            done["checkpoints"] += len(removed)
+            done["bytes"] += freed
+        for item in run.get("temporary", []):
+            path = safe_join(root, item.get("file"))
+            info = _plain_file(path) if path is not None else None
+            if info is None or not path.name.endswith(".tmp"):
+                continue
+            try:
+                os.unlink(path)
+            except OSError as exc:
+                skip({"run_id": reader.id, "file": item["file"]}, type(exc).__name__)
+                continue
+            done["temporary_files"] += 1
+            done["bytes"] += info.st_size
+
+    trash = trash_dir(home)
+    resolved_trash = _resolved(trash)
+    for item in result.get("trash", []):
+        name = item.get("name")
+        path = safe_join(trash, name)
+        if path is None or path.parent != trash or _plain_dir(path) is None:
+            skip({"trash": name}, "not a plain directory in the trash")
+            continue
+        resolved = _resolved(path)
+        if resolved is None or resolved_trash is None or resolved.parent != resolved_trash:
+            skip({"trash": name}, "not inside the trash")
+            continue
+        size = tree_size(path)
+        try:
+            _remove_tree(path)
+        except OSError as exc:
+            skip({"trash": name}, type(exc).__name__)
+            continue
+        done["trash"] += 1
+        done["bytes"] += size
+    return done
