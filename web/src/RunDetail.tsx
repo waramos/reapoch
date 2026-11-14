@@ -79,8 +79,21 @@ const SYSTEM_CHARTS: { title: string; keys: string[]; unit: string }[] = [
 
 const fmtElapsed = (seconds: number) => fmtDuration(seconds);
 
+function RunElapsed({ run }: { run: RunRow }) {
+  const running = run.state === "running";
+  const [, tick] = useState(0);
+  useEffect(() => {
+    if (!running) return;
+    const timer = window.setInterval(() => tick((n) => n + 1), 1000);
+    return () => window.clearInterval(timer);
+  }, [running]);
+  const duration =
+    run.duration_s ?? (running && run.started_at ? Date.now() / 1000 - run.started_at : null);
+  return <span>ran {fmtDuration(duration)}</span>;
+}
+
 export function RunDetail({ id, theme }: { id: string; theme: string }) {
-  const { scope, setScope, views, charts } = useSettings();
+  const { scope, setScope, scopeLoaded, offlineError, views, charts } = useSettings();
   const [refreshTick, setRefreshTick] = useState(0);
   const detail = useFetch(() => api.detail(id), [id, refreshTick]);
   const [tab, setTab] = useState<Tab>("Metrics");
@@ -94,7 +107,6 @@ export function RunDetail({ id, theme }: { id: string; theme: string }) {
   const [logY, setLogY] = useState(false);
   const [stopAsked, setStopAsked] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [, tick] = useState(0);
 
   const metricsLoadedRef = useRef(false);
   metricsLoadedRef.current = metricsLoaded;
@@ -106,12 +118,15 @@ export function RunDetail({ id, theme }: { id: string; theme: string }) {
   }, [charts.smoothing]);
 
   useEffect(() => {
+    setRow(null);
+    setStopAsked(false);
+  }, [id]);
+
+  useEffect(() => {
     setMetrics({});
     setMetricsLoaded(false);
     setSystem({});
     setSystemLoaded(false);
-    setRow(null);
-    setStopAsked(false);
   }, [id, charts.max_points]);
 
   const { data, setData } = detail;
@@ -120,11 +135,12 @@ export function RunDetail({ id, theme }: { id: string; theme: string }) {
   const targetScope = run?.project && run.project.trim() !== "" ? run.project.trim() : null;
   useEffect(() => {
     if (run) setScope(targetScope);
-  }, [run, targetScope, setScope]);
+    else if (detail.error) setScope(null);
+  }, [run, detail.error, targetScope, setScope]);
 
   const visibleTabs = useMemo(() => TAB_DEFS.filter((t) => views[t.view]), [views]);
   const activeTab: Tab | null = visibleTabs.some((t) => t.name === tab) ? tab : (visibleTabs[0]?.name ?? null);
-  const scopeReady = Boolean(data && run) && scope === targetScope;
+  const scopeReady = Boolean(data && run) && scope === targetScope && (scopeLoaded || offlineError !== null);
 
   // Fetch metrics only when the Metrics tab is first shown (or refreshed).
   useEffect(() => {
@@ -206,14 +222,9 @@ export function RunDetail({ id, theme }: { id: string; theme: string }) {
     },
     [id, data, setData, views.metrics, views.system, views.events],
   );
-  useStream(onMessage, charts.live);
+  useStream(onMessage, scopeReady && charts.live);
 
   const running = run?.state === "running";
-  useEffect(() => {
-    if (!running) return;
-    const timer = window.setInterval(() => tick((n) => n + 1), 1000);
-    return () => window.clearInterval(timer);
-  }, [running]);
 
   if (detail.error) {
     return (
@@ -246,8 +257,6 @@ export function RunDetail({ id, theme }: { id: string; theme: string }) {
     if (systemLoaded || activeTab === "System") setSystemLoaded(false);
   };
 
-  const duration =
-    run.duration_s ?? (running && run.started_at ? Date.now() / 1000 - run.started_at : null);
   const fallbackOps = [
     ...new Set(data.events.filter((e) => e.type === "op_cpu_fallback").map((e) => String(e.op))),
   ];
@@ -296,7 +305,7 @@ export function RunDetail({ id, theme }: { id: string; theme: string }) {
         <span>{run.device_name ?? "device not recorded"}</span>
         <span>{run.framework}</span>
         <span>started {fmtTime(run.started_at)}</span>
-        <span>ran {fmtDuration(duration)}</span>
+        <RunElapsed run={run} />
         <span>{fmtNum(run.last_step)} steps</span>
       </div>
 
@@ -357,45 +366,51 @@ export function RunDetail({ id, theme }: { id: string; theme: string }) {
 
       <Annotations run={run} annotate={annotate} />
 
-      {visibleTabs.length > 0 ? (
-        <nav className="tabs" aria-label="Run sections">
-          {visibleTabs.map(({ name, icon }) => (
-            <button key={name} className={activeTab === name ? "active" : undefined} onClick={() => setTab(name)}>
-              {icon}
-              {name}
-            </button>
-          ))}
-        </nav>
+      {!scopeReady ? (
+        <Status loading error={null} />
       ) : (
-        <div className="notice">
-          <EmptyPage className="icon" aria-hidden="true" /> All run tabs are turned off in{" "}
-          <a href="#/settings">Settings</a>.
-        </div>
-      )}
+        <>
+          {visibleTabs.length > 0 ? (
+            <nav className="tabs" aria-label="Run sections">
+              {visibleTabs.map(({ name, icon }) => (
+                <button key={name} className={activeTab === name ? "active" : undefined} onClick={() => setTab(name)}>
+                  {icon}
+                  {name}
+                </button>
+              ))}
+            </nav>
+          ) : (
+            <div className="notice">
+              <EmptyPage className="icon" aria-hidden="true" /> All run tabs are turned off in{" "}
+              <a href="#/settings">Settings</a>.
+            </div>
+          )}
 
-      {activeTab === "Metrics" && (
-        <MetricsTab
-          metrics={metrics}
-          startedAt={run.started_at}
-          xMode={xMode}
-          setXMode={setXMode}
-          smooth={smooth}
-          setSmooth={setSmooth}
-          logY={logY}
-          setLogY={setLogY}
-          theme={theme}
-          running={running}
-        />
+          {activeTab === "Metrics" && (
+            <MetricsTab
+              metrics={metrics}
+              startedAt={run.started_at}
+              xMode={xMode}
+              setXMode={setXMode}
+              smooth={smooth}
+              setSmooth={setSmooth}
+              logY={logY}
+              setLogY={setLogY}
+              theme={theme}
+              running={running}
+            />
+          )}
+          {activeTab === "System" && <SystemTab system={system} run={run} theme={theme} />}
+          {activeTab === "Step time" && <TimingTab id={id} theme={theme} running={running} live={charts.live} />}
+          {activeTab === "Analysis" && <AnalysisTab id={id} theme={theme} />}
+          {activeTab === "Lineage" && <LineageTab id={id} />}
+          {activeTab === "Logs" && <LogsTab id={id} running={running} live={charts.live} />}
+          {activeTab === "Config" && <ConfigTab detail={data} />}
+          {activeTab === "Provenance" && <ProvenanceTab detail={data} />}
+          {activeTab === "Files" && <FilesTab id={id} detail={data} />}
+          {activeTab === "Events" && <EventsTab detail={data} />}
+        </>
       )}
-      {activeTab === "System" && <SystemTab system={system} run={run} theme={theme} />}
-      {activeTab === "Step time" && <TimingTab id={id} theme={theme} running={running} live={charts.live} />}
-      {activeTab === "Analysis" && <AnalysisTab id={id} theme={theme} />}
-      {activeTab === "Lineage" && <LineageTab id={id} />}
-      {activeTab === "Logs" && <LogsTab id={id} running={running} live={charts.live} />}
-      {activeTab === "Config" && <ConfigTab detail={data} />}
-      {activeTab === "Provenance" && <ProvenanceTab detail={data} />}
-      {activeTab === "Files" && <FilesTab id={id} detail={data} />}
-      {activeTab === "Events" && <EventsTab detail={data} />}
     </main>
   );
 }

@@ -47,7 +47,6 @@ import {
   SEQUENTIAL_MAPS,
   sequentialColor,
   type SequentialMap,
-  type SeriesSetting,
   THEME_PRESETS,
   type ThemeMode,
   type UiCharts,
@@ -97,7 +96,7 @@ const DEFAULT_CAPTURE: CaptureSettings = {
   telemetry: true,
   telemetry_interval: 2,
   step_timing: true,
-  timing_every: 1,
+  timing_every: 50,
   stdout: true,
   git_patch: true,
   packages: true,
@@ -106,16 +105,16 @@ const DEFAULT_CAPTURE: CaptureSettings = {
 };
 
 const DEFAULT_CHECKPOINTS: CheckpointSettings = {
-  keep_last: 0,
+  keep_last: 3,
   best_metric: "",
-  mode: "auto",
+  mode: "min",
 };
 
 const DEFAULT_GC: GcSettings = {
-  older_than_days: 30,
+  older_than_days: 14,
   keep_last: 1,
   keep_best: true,
-  trash_days: 7,
+  trash_days: 30,
 };
 
 const DEFAULT_SETTINGS_RESPONSE: SettingsResponse = {
@@ -145,9 +144,75 @@ export function mergeUiSettings(base: UiSettings, partial?: PartialUiSettings | 
   };
 }
 
+function mergePartialUi(a?: PartialUiSettings | null, b?: PartialUiSettings | null): PartialUiSettings {
+  const out: PartialUiSettings = { ...(a ?? {}) };
+  if (!b) return out;
+  if (b.theme !== undefined) out.theme = b.theme;
+  if (b.accent !== undefined) out.accent = b.accent;
+  if (b.density !== undefined) out.density = b.density;
+  if (a?.custom_theme || b.custom_theme) {
+    out.custom_theme = { ...(a?.custom_theme ?? {}), ...(b.custom_theme ?? {}) };
+  }
+  if (a?.colors || b.colors) {
+    out.colors = { ...(a?.colors ?? {}), ...(b.colors ?? {}) };
+  }
+  if (a?.views || b.views) {
+    out.views = { ...(a?.views ?? {}), ...(b.views ?? {}) };
+  }
+  if (a?.charts || b.charts) {
+    out.charts = { ...(a?.charts ?? {}), ...(b.charts ?? {}) };
+  }
+  return out;
+}
+
+/**
+ * Copy leaf values from `effectiveUi` into `base` wherever `overridden` does not define that leaf.
+ * This recovers the `defaults + config.toml` layer from `effectiveUi` even when `ui_defaults` has only schema defaults.
+ */
+function overlayUnoverriddenFromUi(
+  base: UiSettings,
+  effectiveUi: UiSettings,
+  overridden?: PartialUiSettings | null,
+): UiSettings {
+  const ov = overridden ?? {};
+  const custom_theme: CustomTheme = { ...base.custom_theme };
+  for (const k of ["background", "panel", "text", "muted", "border", "accent"] as const) {
+    if (ov.custom_theme?.[k] === undefined) {
+      custom_theme[k] = effectiveUi.custom_theme[k];
+    }
+  }
+  const colors = { ...base.colors };
+  if (ov.colors?.series === undefined) colors.series = effectiveUi.colors.series;
+  if (ov.colors?.sequential === undefined) colors.sequential = effectiveUi.colors.sequential;
+  if (ov.colors?.diverging === undefined) colors.diverging = effectiveUi.colors.diverging;
+
+  const views: UiViews = { ...base.views };
+  for (const k of Object.keys(views) as ViewKey[]) {
+    if (ov.views?.[k] === undefined) {
+      views[k] = effectiveUi.views[k];
+    }
+  }
+  const charts: UiCharts = { ...base.charts };
+  if (ov.charts?.max_points === undefined) charts.max_points = effectiveUi.charts.max_points;
+  if (ov.charts?.live === undefined) charts.live = effectiveUi.charts.live;
+  if (ov.charts?.smoothing === undefined) charts.smoothing = effectiveUi.charts.smoothing;
+  if (ov.charts?.height === undefined) charts.height = effectiveUi.charts.height;
+
+  return {
+    theme: ov.theme === undefined ? effectiveUi.theme : base.theme,
+    accent: ov.accent === undefined ? effectiveUi.accent : base.accent,
+    density: ov.density === undefined ? effectiveUi.density : base.density,
+    custom_theme,
+    colors,
+    views,
+    charts,
+  };
+}
+
 export interface SettingsContextValue {
   ui: UiSettings;
   ui_defaults: UiSettings;
+  configBaseUi: UiSettings;
   overrides: {
     global: PartialUiSettings;
     project: PartialUiSettings;
@@ -161,9 +226,10 @@ export interface SettingsContextValue {
   warnings: string[];
   store_free_bytes: number | null;
   scope: string | null;
+  scopeLoaded: boolean;
   setScope: (project: string | null) => void;
-  save: (scope: string | null, values: PartialUiSettings) => Promise<void>;
-  reset: (scope: string | null) => Promise<void>;
+  save: (scope: string | null, values: PartialUiSettings) => Promise<SettingsResponse>;
+  reset: (scope: string | null) => Promise<SettingsResponse>;
   reload: () => Promise<void>;
   palette: string[];
   seriesColor: (index: number) => string;
@@ -193,6 +259,10 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
     const saved = loadSetting<string>("project", "");
     return normalizeScope(saved);
   });
+  const [routeScopeKnown, setRouteScopeKnown] = useState<boolean>(
+    () => !window.location.hash.replace(/^#/, "").startsWith("/runs/"),
+  );
+  const [loadedScope, setLoadedScope] = useState<string | null | undefined>(undefined);
   const [response, setResponse] = useState<SettingsResponse>(() => {
     const cachedTheme = loadSetting<ThemeMode | null>("theme", null);
     if (cachedTheme && ["system", "light", "dark", "custom"].includes(cachedTheme)) {
@@ -203,6 +273,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
     }
     return DEFAULT_SETTINGS_RESPONSE;
   });
+  const [configBaseUi, setConfigBaseUi] = useState<UiSettings>(DEFAULT_UI_SETTINGS);
   const [offlineError, setOfflineError] = useState<string | null>(null);
   const [settled, setSettled] = useState(false);
   const [projectAccents, setProjectAccents] = useState<Record<string, string>>({});
@@ -212,6 +283,10 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
 
   const scopeRef = useRef<string | null>(scope);
   scopeRef.current = scope;
+  const loadedScopeRef = useRef<string | null | undefined>(loadedScope);
+  loadedScopeRef.current = loadedScope;
+  const retryTimerRef = useRef<number | null>(null);
+  const fetchedGlobalBaseRef = useRef(false);
 
   useEffect(() => {
     const media = window.matchMedia?.("(prefers-color-scheme: dark)");
@@ -221,24 +296,88 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
     return () => media.removeEventListener("change", listener);
   }, []);
 
+  useEffect(() => {
+    const onHash = () => {
+      if (!window.location.hash.replace(/^#/, "").startsWith("/runs/")) {
+        setRouteScopeKnown(true);
+      }
+    };
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (retryTimerRef.current !== null) {
+        window.clearTimeout(retryTimerRef.current);
+      }
+    };
+  }, []);
+
   const applyResponse = useCallback((data: SettingsResponse, activeProject: string | null) => {
+    if (retryTimerRef.current !== null) {
+      window.clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
+    loadedScopeRef.current = activeProject;
+    setLoadedScope(activeProject);
     setResponse(data);
     setOfflineError(null);
+    setSettled(true);
     saveSetting("theme", data.ui.theme);
+
+    const higherLayers =
+      activeProject === null
+        ? data.overrides.global
+        : mergePartialUi(mergePartialUi(data.overrides.global, data.project_ui), data.overrides.project);
+    setConfigBaseUi((prev) =>
+      overlayUnoverriddenFromUi(
+        mergeUiSettings(data.ui_defaults ?? DEFAULT_UI_SETTINGS, prev === DEFAULT_UI_SETTINGS ? undefined : prev),
+        data.ui,
+        higherLayers,
+      ),
+    );
+    if (activeProject === null) {
+      fetchedGlobalBaseRef.current = true;
+    } else if (
+      !fetchedGlobalBaseRef.current &&
+      (Object.keys(data.project_ui ?? {}).length > 0 || Object.keys(data.overrides.project ?? {}).length > 0)
+    ) {
+      fetchedGlobalBaseRef.current = true;
+      void api
+        .settings(null)
+        .then((globalData) => {
+          setConfigBaseUi((prev) =>
+            overlayUnoverriddenFromUi(globalData.ui_defaults ?? prev, globalData.ui, globalData.overrides.global),
+          );
+        })
+        .catch(() => {
+          fetchedGlobalBaseRef.current = false;
+        });
+    }
+
     if (activeProject) {
       const candidate = data.overrides.project?.accent ?? data.project_ui?.accent ?? data.ui?.accent ?? "";
       if (isHexColor(candidate)) {
-        setProjectAccents((prev) =>
-          prev[activeProject] === candidate.toLowerCase()
-            ? prev
-            : { ...prev, [activeProject]: candidate.toLowerCase() },
-        );
+        const lower = candidate.toLowerCase();
+        setProjectAccents((prev) => (prev[activeProject] === lower ? prev : { ...prev, [activeProject]: lower }));
+      } else {
+        setProjectAccents((prev) => {
+          if (!(activeProject in prev)) return prev;
+          const next = { ...prev };
+          delete next[activeProject];
+          return next;
+        });
       }
     }
   }, []);
 
   const fetchForScope = useCallback(
     async (targetScope: string | null) => {
+      if (retryTimerRef.current !== null) {
+        window.clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
       try {
         const data = await api.settings(targetScope);
         if (scopeRef.current === targetScope) {
@@ -246,42 +385,46 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
         }
       } catch (reason: unknown) {
         if (scopeRef.current === targetScope) {
+          loadedScopeRef.current = undefined;
+          setLoadedScope(undefined);
           setOfflineError(reason instanceof Error ? reason.message : String(reason));
+          retryTimerRef.current = window.setTimeout(() => {
+            if (scopeRef.current === targetScope) {
+              void fetchForScope(targetScope);
+            }
+          }, 250);
         }
       }
-      // Either way the first answer is in: the built-in defaults are no
-      // longer a guess, so the live stream may now follow the setting.
-      setSettled(true);
     },
     [applyResponse],
   );
 
   useEffect(() => {
+    if (!routeScopeKnown) return;
     void fetchForScope(scope);
-  }, [scope, fetchForScope]);
+  }, [scope, routeScopeKnown, fetchForScope]);
 
   const setScope = useCallback((project: string | null) => {
     const next = normalizeScope(project);
+    setRouteScopeKnown(true);
+    if (scopeRef.current !== next) {
+      scopeRef.current = next;
+      loadedScopeRef.current = undefined;
+      setLoadedScope(undefined);
+    }
     setScopeState((prev) => (prev === next ? prev : next));
   }, []);
 
   const save = useCallback(
-    async (targetScope: string | null, values: PartialUiSettings) => {
+    async (targetScope: string | null, values: PartialUiSettings): Promise<SettingsResponse> => {
       const normalized = normalizeScope(targetScope);
-      setResponse((prev) => {
-        const nextOverrides =
-          normalized === null
-            ? { ...prev.overrides, global: values }
-            : { ...prev.overrides, project: values };
-        const base = mergeUiSettings(prev.ui_defaults ?? DEFAULT_UI_SETTINGS, nextOverrides.global);
-        const withProjectFile = normalized ? mergeUiSettings(base, prev.project_ui) : base;
-        const effective = normalized ? mergeUiSettings(withProjectFile, nextOverrides.project) : withProjectFile;
-        return {
-          ...prev,
-          ui: effective,
-          overrides: nextOverrides,
-        };
-      });
+      if (
+        loadedScopeRef.current === undefined ||
+        loadedScopeRef.current !== scopeRef.current ||
+        (normalized !== null && loadedScopeRef.current !== normalized)
+      ) {
+        throw new Error("Settings for this scope have not finished loading.");
+      }
 
       const body =
         normalized === null
@@ -291,15 +434,35 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
       if (scopeRef.current === normalized) {
         applyResponse(updated, normalized);
       } else {
+        setResponse((prev) => ({
+          ...prev,
+          overrides: {
+            ...prev.overrides,
+            global: normalized === null ? updated.overrides.global : prev.overrides.global,
+          },
+          ui:
+            normalized === null && prev.overrides.project.theme === undefined && prev.project_ui.theme === undefined
+              ? { ...prev.ui, theme: updated.ui.theme }
+              : prev.ui,
+        }));
         await fetchForScope(scopeRef.current);
       }
+      return updated;
     },
     [applyResponse, fetchForScope],
   );
 
   const reset = useCallback(
-    async (targetScope: string | null) => {
+    async (targetScope: string | null): Promise<SettingsResponse> => {
       const normalized = normalizeScope(targetScope);
+      if (
+        loadedScopeRef.current === undefined ||
+        loadedScopeRef.current !== scopeRef.current ||
+        (normalized !== null && loadedScopeRef.current !== normalized)
+      ) {
+        throw new Error("Settings for this scope have not finished loading.");
+      }
+
       const body =
         normalized === null
           ? { scope: "global" as const, values: null }
@@ -310,6 +473,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
       } else {
         await fetchForScope(scopeRef.current);
       }
+      return updated;
     },
     [applyResponse, fetchForScope],
   );
@@ -318,17 +482,19 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
     await fetchForScope(scopeRef.current);
   }, [fetchForScope]);
 
+  const scopeLoaded = loadedScope !== undefined && loadedScope === scope && offlineError === null;
+
   const { resolvedTheme, projectAccent } = useMemo(
     () => applyThemeToDocument(response.ui, scope, systemDark),
     [response.ui, scope, systemDark],
   );
 
-  // The event stream stays closed until the saved settings have been read.
-  // Before that, `live` is only the built-in default, and someone who turned
-  // live updates off must never see the stream opened and closed again.
+  // The event stream stays closed until the saved settings for the current scope
+  // have been read. While another scope's settings are loading, leave the stream as it is.
   useEffect(() => {
-    setStreamEnabled(settled && response.ui.charts.live);
-  }, [settled, response.ui.charts.live]);
+    if (!settled || !scopeLoaded) return;
+    setStreamEnabled(response.ui.charts.live);
+  }, [settled, scopeLoaded, response.ui.charts.live]);
 
   const palette = useMemo(
     () => resolvePalette(response.ui.colors.series, response.palettes),
@@ -356,6 +522,9 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
   );
 
   const cycleTheme = useCallback(() => {
+    if (loadedScopeRef.current === undefined || loadedScopeRef.current !== scopeRef.current) {
+      return;
+    }
     const hasCustom =
       response.ui.theme === "custom" ||
       Object.keys(response.overrides.global.custom_theme ?? {}).length > 0 ||
@@ -363,11 +532,10 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
     const order: ThemeMode[] = hasCustom ? ["system", "light", "dark", "custom"] : ["system", "light", "dark"];
     const idx = order.indexOf(response.ui.theme);
     const nextTheme = order[(idx + 1) % order.length] ?? "system";
-    const activeOverrides = scope === null ? response.overrides.global : response.overrides.project;
-    void save(scope, { ...activeOverrides, theme: nextTheme }).catch(() => {
-      setResponse((prev) => ({ ...prev, ui: { ...prev.ui, theme: nextTheme } }));
-      saveSetting("theme", nextTheme);
-    });
+    const projectOverridesTheme = scope !== null && response.overrides.project.theme !== undefined;
+    const targetScope = projectOverridesTheme ? scope : null;
+    const baseOverrides = projectOverridesTheme ? response.overrides.project : response.overrides.global;
+    void save(targetScope, { ...baseOverrides, theme: nextTheme }).catch(() => undefined);
   }, [response.ui.theme, response.overrides, scope, save]);
 
   const themeKey = useMemo(
@@ -398,6 +566,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
     () => ({
       ui: response.ui,
       ui_defaults: response.ui_defaults,
+      configBaseUi,
       overrides: response.overrides,
       project_ui: response.project_ui,
       palettes: response.palettes,
@@ -408,6 +577,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
       warnings: response.warnings,
       store_free_bytes: response.store_free_bytes,
       scope,
+      scopeLoaded,
       setScope,
       save,
       reset,
@@ -428,7 +598,9 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
     }),
     [
       response,
+      configBaseUi,
       scope,
+      scopeLoaded,
       setScope,
       save,
       reset,
@@ -555,7 +727,7 @@ function ContrastBadge({ label, ratio, strict }: { label: string; ratio: number;
 export function Settings() {
   const {
     ui,
-    ui_defaults,
+    configBaseUi,
     overrides,
     project_ui,
     palettes,
@@ -566,6 +738,7 @@ export function Settings() {
     warnings,
     store_free_bytes,
     scope,
+    scopeLoaded,
     setScope,
     save,
     reset,
@@ -574,33 +747,68 @@ export function Settings() {
   const projects = useFetch(() => api.projects(), []);
   const inProjectScope = scope !== null;
 
-  // Inherited values when a project scope is active (everything below overrides.project).
+  // Inherited values below the active scope's overrides (includes config.toml [ui] layer).
   const inheritedUi = useMemo(() => {
-    const base = mergeUiSettings(ui_defaults ?? DEFAULT_UI_SETTINGS, overrides.global);
-    return inProjectScope ? mergeUiSettings(base, project_ui) : ui_defaults ?? DEFAULT_UI_SETTINGS;
-  }, [ui_defaults, overrides.global, project_ui, inProjectScope]);
+    const allOverridden = mergePartialUi(overrides.global, mergePartialUi(project_ui, overrides.project));
+    const globalBase = overlayUnoverriddenFromUi(configBaseUi, ui, allOverridden);
+    if (!inProjectScope) {
+      return overlayUnoverriddenFromUi(globalBase, ui, overrides.global);
+    }
+    const withGlobal = mergeUiSettings(globalBase, overrides.global);
+    const withProjectFile = mergeUiSettings(withGlobal, project_ui);
+    return overlayUnoverriddenFromUi(withProjectFile, ui, overrides.project);
+  }, [configBaseUi, ui, overrides.global, project_ui, overrides.project, inProjectScope]);
 
   const activeScopeOverrides = useMemo(
     () => (inProjectScope ? overrides.project : overrides.global),
     [inProjectScope, overrides.project, overrides.global],
   );
 
-  // Draft overrides for the active scope, synced whenever scope or server overrides change.
-  const [draft, setDraft] = useState<PartialUiSettings>(activeScopeOverrides);
-  useEffect(() => {
-    setDraft(activeScopeOverrides);
-  }, [activeScopeOverrides, scope]);
-
-  // Effective settings computed from inheritedUi + current draft overrides.
-  const effectiveDraft = useMemo(
-    () => mergeUiSettings(inProjectScope ? inheritedUi : mergeUiSettings(ui, draft), draft),
-    [inProjectScope, inheritedUi, ui, draft],
-  );
+  // Draft overrides for the active scope, synced on initial load of each scope.
+  const [draft, setDraft] = useState<PartialUiSettings>(() => (scopeLoaded ? activeScopeOverrides : {}));
+  const syncedScopeRef = useRef<string | null | undefined>(scopeLoaded ? scope : undefined);
+  const prevServerThemeRef = useRef<ThemeMode | undefined>(activeScopeOverrides.theme);
 
   // Per-section status messages and errors.
   const [statusMsg, setStatusMsg] = useState<Record<string, string | null>>({});
   const [errorMsg, setErrorMsg] = useState<Record<string, string | null>>({});
   const [savingSection, setSavingSection] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!scopeLoaded) {
+      syncedScopeRef.current = undefined;
+      return;
+    }
+    if (syncedScopeRef.current !== scope) {
+      syncedScopeRef.current = scope;
+      prevServerThemeRef.current = activeScopeOverrides.theme;
+      setDraft(activeScopeOverrides);
+      setStatusMsg({});
+      setErrorMsg({});
+    }
+  }, [scope, scopeLoaded, activeScopeOverrides]);
+
+  // If the top-bar theme toggle changes activeScopeOverrides.theme externally, sync theme alone if clean.
+  useEffect(() => {
+    if (!scopeLoaded || syncedScopeRef.current !== scope) return;
+    if (activeScopeOverrides.theme !== prevServerThemeRef.current) {
+      const prevTheme = prevServerThemeRef.current;
+      prevServerThemeRef.current = activeScopeOverrides.theme;
+      setDraft((prev) => {
+        if (prev.theme !== prevTheme) return prev;
+        const next = { ...prev };
+        if (activeScopeOverrides.theme === undefined) delete next.theme;
+        else next.theme = activeScopeOverrides.theme;
+        return next;
+      });
+    }
+  }, [activeScopeOverrides.theme, scope, scopeLoaded]);
+
+  // Effective settings computed from inheritedUi + current draft overrides.
+  const effectiveDraft = useMemo(
+    () => mergeUiSettings(inheritedUi, draft),
+    [inheritedUi, draft],
+  );
 
   // Custom series colours editor state.
   const [customSeriesMode, setCustomSeriesMode] = useState<boolean>(() => Array.isArray(ui.colors.series));
@@ -713,16 +921,53 @@ export function Settings() {
 
   // --- Per-section Save and Reset handlers -----------------------------------
 
-  const saveSection = async (section: "appearance" | "plots" | "views", nextOverrides: PartialUiSettings) => {
+  const saveSection = async (
+    section: "appearance" | "plots" | "views",
+    nextOverrides: PartialUiSettings,
+    presetChartKeysOnly = false,
+  ) => {
+    if (!scopeLoaded) return;
     clearFeedback(section);
     setSavingSection(section);
     try {
       const cleaned = cleanPartial(nextOverrides);
-      if (Object.keys(cleaned).length === 0) {
-        await reset(scope);
-      } else {
-        await save(scope, cleaned);
-      }
+      const updated = Object.keys(cleaned).length === 0 ? await reset(scope) : await save(scope, cleaned);
+      const serverOverrides = inProjectScope ? updated.overrides.project : updated.overrides.global;
+      prevServerThemeRef.current = serverOverrides.theme;
+      setDraft((prev) => {
+        const next: PartialUiSettings = { ...prev };
+        if (section === "appearance") {
+          if (serverOverrides.theme !== undefined) next.theme = serverOverrides.theme;
+          else delete next.theme;
+          if (serverOverrides.accent !== undefined) next.accent = serverOverrides.accent;
+          else delete next.accent;
+          if (serverOverrides.density !== undefined) next.density = serverOverrides.density;
+          else delete next.density;
+          if (serverOverrides.custom_theme !== undefined) next.custom_theme = serverOverrides.custom_theme;
+          else delete next.custom_theme;
+        } else if (section === "plots") {
+          if (serverOverrides.colors !== undefined) next.colors = serverOverrides.colors;
+          else delete next.colors;
+          if (serverOverrides.charts !== undefined) next.charts = serverOverrides.charts;
+          else delete next.charts;
+        } else if (section === "views") {
+          if (serverOverrides.views !== undefined) next.views = serverOverrides.views;
+          else delete next.views;
+          if (presetChartKeysOnly) {
+            const nextCharts: Partial<UiCharts> = { ...(prev.charts ?? {}) };
+            if (serverOverrides.charts?.live !== undefined) nextCharts.live = serverOverrides.charts.live;
+            else delete nextCharts.live;
+            if (serverOverrides.charts?.max_points !== undefined) {
+              nextCharts.max_points = serverOverrides.charts.max_points;
+            } else {
+              delete nextCharts.max_points;
+            }
+            if (Object.keys(nextCharts).length > 0) next.charts = nextCharts;
+            else delete next.charts;
+          }
+        }
+        return next;
+      });
       setStatusMsg((prev) => ({ ...prev, [section]: "Saved." }));
     } catch (reason: unknown) {
       setErrorMsg((prev) => ({
@@ -777,6 +1022,7 @@ export function Settings() {
   };
 
   const handleResetAppearance = () => {
+    if (!scopeLoaded) return;
     const next: PartialUiSettings = { ...activeScopeOverrides };
     delete next.theme;
     delete next.accent;
@@ -794,8 +1040,8 @@ export function Settings() {
   };
 
   const handleSavePlots = () => {
-    let seriesToSave: SeriesSetting | undefined = draft.colors?.series;
-    if (customSeriesMode) {
+    const nextColors = { ...(draft.colors ?? {}) };
+    if (draft.colors?.series !== undefined && customSeriesMode) {
       if (customSeriesList.length < 2 || customSeriesList.length > 12 || customSeriesList.some((c) => !isHexColor(c))) {
         setErrorMsg((prev) => ({
           ...prev,
@@ -803,10 +1049,8 @@ export function Settings() {
         }));
         return;
       }
-      seriesToSave = customSeriesList.map((c) => c.toLowerCase());
+      nextColors.series = customSeriesList.map((c) => c.toLowerCase());
     }
-    const nextColors = { ...(draft.colors ?? {}) };
-    if (seriesToSave !== undefined) nextColors.series = seriesToSave;
 
     const merged: PartialUiSettings = {
       ...activeScopeOverrides,
@@ -819,6 +1063,7 @@ export function Settings() {
   };
 
   const handleResetPlots = () => {
+    if (!scopeLoaded) return;
     const next: PartialUiSettings = { ...activeScopeOverrides };
     delete next.colors;
     delete next.charts;
@@ -841,6 +1086,7 @@ export function Settings() {
   };
 
   const handleResetViews = () => {
+    if (!scopeLoaded) return;
     const next: PartialUiSettings = { ...activeScopeOverrides };
     delete next.views;
     setDraft((prev) => {
@@ -854,6 +1100,7 @@ export function Settings() {
   // --- Presets for Views & Lightweight mode ----------------------------------
 
   const applyViewPreset = (kind: "lightweight" | "all") => {
+    if (!scopeLoaded) return;
     clearFeedback("views");
     clearFeedback("plots");
     const nextViews: UiViews =
@@ -888,23 +1135,21 @@ export function Settings() {
             models: true,
             hardware: true,
           };
-    const nextCharts: Partial<UiCharts> =
-      kind === "lightweight"
-        ? { ...(draft.charts ?? {}), live: false, max_points: 500 }
-        : { ...(draft.charts ?? {}), live: true, max_points: 2000 };
+    const presetCharts: Pick<UiCharts, "live" | "max_points"> =
+      kind === "lightweight" ? { live: false, max_points: 500 } : { live: true, max_points: 2000 };
 
     setDraft((prev) => ({
       ...prev,
       views: nextViews,
-      charts: nextCharts,
+      charts: { ...(prev.charts ?? {}), ...presetCharts },
     }));
 
     const merged: PartialUiSettings = {
       ...activeScopeOverrides,
       views: nextViews,
-      charts: { ...(activeScopeOverrides.charts ?? {}), ...nextCharts },
+      charts: { ...(activeScopeOverrides.charts ?? {}), ...presetCharts },
     };
-    void saveSection("views", merged);
+    void saveSection("views", merged, true);
   };
 
   const projectNames = useMemo(() => {
@@ -920,11 +1165,16 @@ export function Settings() {
     disableSave = false,
   ): ReactNode => (
     <div className="settings-actions">
-      <button type="button" className="primary" disabled={savingSection !== null || disableSave} onClick={onSave}>
+      <button
+        type="button"
+        className="primary"
+        disabled={!scopeLoaded || savingSection !== null || disableSave}
+        onClick={onSave}
+      >
         <FloppyDisk className="icon" aria-hidden="true" />
         {savingSection === section ? "Saving…" : "Save"}
       </button>
-      <button type="button" disabled={savingSection !== null} onClick={onResetSection}>
+      <button type="button" disabled={!scopeLoaded || savingSection !== null} onClick={onResetSection}>
         <Undo className="icon" aria-hidden="true" />
         Reset
       </button>
@@ -967,17 +1217,24 @@ export function Settings() {
           </label>
           <button
             type="button"
-            disabled={savingSection !== null}
+            disabled={!scopeLoaded || savingSection !== null}
             onClick={() => {
-              setDraft({});
+              if (!scopeLoaded) return;
+              setSavingSection("scope");
               reset(scope)
-                .then(() => setStatusMsg({ appearance: "Scope reset.", plots: null, views: null }))
+                .then(() => {
+                  prevServerThemeRef.current = undefined;
+                  setDraft({});
+                  setStatusMsg({ appearance: "Scope reset.", plots: null, views: null });
+                  setErrorMsg({});
+                })
                 .catch((err: unknown) =>
                   setErrorMsg((prev) => ({
                     ...prev,
                     appearance: err instanceof Error ? err.message : String(err),
                   })),
-                );
+                )
+                .finally(() => setSavingSection(null));
             }}
           >
             <Undo className="icon" aria-hidden="true" />
@@ -1441,10 +1698,18 @@ export function Settings() {
         title="3. Views"
         aside={
           <div className="controls">
-            <button type="button" onClick={() => applyViewPreset("lightweight")}>
+            <button
+              type="button"
+              disabled={!scopeLoaded || savingSection !== null}
+              onClick={() => applyViewPreset("lightweight")}
+            >
               Lightweight preset
             </button>
-            <button type="button" onClick={() => applyViewPreset("all")}>
+            <button
+              type="button"
+              disabled={!scopeLoaded || savingSection !== null}
+              onClick={() => applyViewPreset("all")}
+            >
               Everything on
             </button>
           </div>

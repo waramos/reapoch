@@ -6,14 +6,14 @@ import {
   WarningCircle,
   WarningTriangle,
 } from "iconoir-react";
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { api, type AnalysisRecord, type Lineage, type LineageNode, type ReproResult, useFetch, type VerifyResult } from "./api";
-import { ReportView } from "./Blocks";
+import { isSafeKey, ReportView } from "./Blocks";
 import { Chart, type Line } from "./Chart";
 import { gradientCss, textOn } from "./colors";
 import { fmtBytes, fmtNum, fmtTime, shortId, show } from "./format";
 import { useSettings } from "./settings";
-import { KeyValues, Section, Status } from "./ui";
+import { ErrorBoundary, KeyValues, Section, Status } from "./ui";
 
 const num = (value: unknown): number | null => (typeof value === "number" && Number.isFinite(value) ? value : null);
 
@@ -33,9 +33,17 @@ function SurfaceMap({ surface }: { surface: Surface }) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const [logScale, setLogScale] = useState(true);
   const [hover, setHover] = useState<string | null>(null);
-  const flat = surface.loss.flat().filter((v): v is number => v !== null);
-  const low = Math.min(...flat);
-  const high = Math.max(...flat);
+  const flat = surface.loss.flat().filter((v): v is number => typeof v === "number" && Number.isFinite(v));
+  let low = Infinity;
+  let high = -Infinity;
+  for (const v of flat) {
+    if (v < low) low = v;
+    if (v > high) high = v;
+  }
+  if (flat.length === 0) {
+    low = 0;
+    high = 1;
+  }
   const width = 440;
   const height = 380;
 
@@ -155,9 +163,16 @@ function Scatter({ points, labels }: { points: number[][]; labels: number[] | nu
     const context = canvas.current?.getContext("2d");
     if (!context || points.length === 0) return;
     context.clearRect(0, 0, width, height);
-    const xs = points.map((p) => p[0]);
-    const ys = points.map((p) => p[1]);
-    const [x0, x1, y0, y1] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
+    let x0 = Infinity;
+    let x1 = -Infinity;
+    let y0 = Infinity;
+    let y1 = -Infinity;
+    for (const p of points) {
+      if (p[0] < x0) x0 = p[0];
+      if (p[0] > x1) x1 = p[0];
+      if (p[1] < y0) y0 = p[1];
+      if (p[1] > y1) y1 = p[1];
+    }
     const pad = 10;
     points.forEach((point, index) => {
       const x = pad + ((point[0] - x0) / (x1 - x0 || 1)) * (width - 2 * pad);
@@ -204,10 +219,19 @@ function Tiles({ items }: { items: [string, string, string?][] }) {
   );
 }
 
-function Result({ id, record, theme }: { id: string; record: AnalysisRecord; theme: string }) {
+const Result = memo(function Result({ id, record, theme }: { id: string; record: AnalysisRecord; theme: string }) {
   const { sequential, diverging, seriesColor } = useSettings();
   const data = record.data;
-  const image = (key: string) => api.artifactUrl(id, `analysis/${record.name}/${key}.png`);
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    return (
+      <div className="notice small muted">
+        <WarningTriangle className="icon" aria-hidden="true" /> Cannot show this block.
+      </div>
+    );
+  }
+  const safeRecordName = isSafeKey(record.name) ? record.name : "";
+  const image = (key: string) =>
+    safeRecordName && isSafeKey(key) ? api.artifactUrl(id, `analysis/${safeRecordName}/${key}.png`) : "";
 
   switch (record.kind) {
     case "landscape_1d": {
@@ -260,21 +284,25 @@ function Result({ id, record, theme }: { id: string; record: AnalysisRecord; the
       return (
         <>
           <div className="attributions">
-            {items.map((item) => (
-              <figure key={item.index} className="attribution">
-                <div>
-                  <img src={image(item.input_key)} alt={`Input ${item.index}`} loading="lazy" />
-                  <img src={image(item.image_key)} alt={`Attribution for input ${item.index}`} loading="lazy" />
-                </div>
-                <figcaption className="small">
-                  {item.label ?? (item.target !== null ? `target ${item.target}` : "output")}{" "}
-                  <span className="muted num">score {fmtNum(item.score, 3)}</span>
-                </figcaption>
-              </figure>
-            ))}
+            {items.map((item) => {
+              const inUrl = image(item.input_key);
+              const outUrl = image(item.image_key);
+              return (
+                <figure key={item.index} className="attribution">
+                  <div>
+                    {inUrl && <img src={inUrl} alt={`Input ${item.index}`} loading="lazy" />}
+                    {outUrl && <img src={outUrl} alt={`Attribution for input ${item.index}`} loading="lazy" />}
+                  </div>
+                  <figcaption className="small">
+                    {typeof item.label === "string" ? item.label : item.target !== null ? `target ${String(item.target)}` : "output"}{" "}
+                    <span className="muted num">score {fmtNum(item.score, 3)}</span>
+                  </figcaption>
+                </figure>
+              );
+            })}
           </div>
           <p className="muted small">
-            Left: the input. Right: where the {String(data.method).replace(/_/g, " ")} attribution is strongest (yellow).
+            Left: the input. Right: where the {typeof data.method === "string" ? data.method.replace(/_/g, " ") : ""} attribution is strongest (yellow).
             {delta !== null && ` Completeness error ${fmtNum(delta, 2)}: the attributions sum to the output change within this margin.`}
           </p>
         </>
@@ -285,17 +313,21 @@ function Result({ id, record, theme }: { id: string; record: AnalysisRecord; the
       return (
         <>
           {items.map((item) => {
-            const peak = Math.max(1, ...item.scores.map((s) => Math.abs(s ?? 0)));
+            let peak = 1;
+            for (const s of item.scores) {
+              const a = Math.abs(s ?? 0);
+              if (a > peak) peak = a;
+            }
             return (
               <p key={item.index} className="tokens">
-                <span className="label">{item.label ?? (item.target !== null ? `target ${item.target}` : "output")}</span>
+                <span className="label">{typeof item.label === "string" ? item.label : item.target !== null ? `target ${String(item.target)}` : "output"}</span>
                 {item.tokens.map((token, index) => {
                   const score = item.scores[index] ?? 0;
                   const t = 0.5 + 0.5 * (score / peak);
                   const colour = diverging(t);
                   return (
                     <span key={index} style={{ background: colour, color: textOn(colour) }} title={`${fmtNum(score, 3)}`}>
-                      {token}
+                      {typeof token === "string" || typeof token === "number" ? String(token) : ""}
                     </span>
                   );
                 })}
@@ -449,7 +481,11 @@ function Result({ id, record, theme }: { id: string; record: AnalysisRecord; the
       );
     case "latent": {
       const kl = data.kl_per_dim as number[];
-      const peak = Math.max(...kl, 1e-9);
+      let peak = 1e-9;
+      for (const v of kl) {
+        if (typeof v === "number" && Number.isFinite(v) && v > peak) peak = v;
+      }
+      const traversalUrl = isSafeKey(data.traversal_key) ? image(data.traversal_key) : "";
       return (
         <>
           <Tiles
@@ -469,10 +505,10 @@ function Result({ id, record, theme }: { id: string; record: AnalysisRecord; the
               </div>
             ))}
           </div>
-          {typeof data.traversal_key === "string" && (
+          {traversalUrl && (
             <>
               <h3>Latent traversal</h3>
-              <img className="traversal" src={image(data.traversal_key)} alt="Latent traversal" loading="lazy" />
+              <img className="traversal" src={traversalUrl} alt="Latent traversal" loading="lazy" />
               <p className="muted small">
                 Each row sweeps one latent dimension ({((data.traversal_dims ?? []) as number[]).map((d) => `z${d}`).join(", ")}) while the rest stay fixed.
               </p>
@@ -486,7 +522,7 @@ function Result({ id, record, theme }: { id: string; record: AnalysisRecord; the
     default:
       return <pre className="log small">{JSON.stringify(data, null, 2)}</pre>;
   }
-}
+});
 
 const KIND_TITLES: Record<string, string> = {
   sharpness: "Sharpness",
@@ -503,13 +539,14 @@ const KIND_TITLES: Record<string, string> = {
   report: "Report",
 };
 
-export function AnalysisTab({ id, theme }: { id: string; theme: string }) {
+export const AnalysisTab = memo(function AnalysisTab({ id, theme }: { id: string; theme: string }) {
   const list = useFetch(() => api.analyses(id), [id]);
   const [records, setRecords] = useState<AnalysisRecord[]>([]);
   useEffect(() => {
     let cancelled = false;
     setRecords([]);
-    Promise.all((list.data ?? []).map((entry) => api.analysis(id, entry.name)))
+    const validEntries = (list.data ?? []).filter((entry) => entry && isSafeKey(entry.name));
+    Promise.all(validEntries.map((entry) => api.analysis(id, entry.name)))
       .then((loaded) => !cancelled && setRecords(loaded))
       .catch(() => undefined);
     return () => {
@@ -529,29 +566,53 @@ export function AnalysisTab({ id, theme }: { id: string; theme: string }) {
   }
   return (
     <>
-      {records.map((record) => {
+      {records.map((record, index) => {
+        if (!record || typeof record !== "object") return null;
+        const kind = typeof record.kind === "string" ? record.kind : "unknown";
+        const title = typeof record.title === "string" ? record.title : "";
+        const name = isSafeKey(record.name) ? record.name : `result-${index}`;
+        const step = typeof record.step === "number" && Number.isFinite(record.step) ? String(record.step) : "–";
+        const backend = typeof record.backend === "string" && record.backend ? record.backend : "–";
+        const seconds = typeof record.seconds === "number" && Number.isFinite(record.seconds) ? record.seconds : null;
+        const created = typeof record.created === "number" && Number.isFinite(record.created) ? record.created : null;
+        const method =
+          kind === "attribution" &&
+          record.data &&
+          typeof record.data === "object" &&
+          !Array.isArray(record.data) &&
+          typeof record.data.method === "string"
+            ? `: ${record.data.method.replace(/_/g, " ")}`
+            : "";
         const heading =
-          record.kind === "report"
-            ? record.title || "Report"
-            : `${KIND_TITLES[record.kind] ?? record.kind}${record.kind === "attribution" ? `: ${String(record.data.method).replace(/_/g, " ")}` : ""}`;
+          kind === "report"
+            ? title || "Report"
+            : `${KIND_TITLES[kind] ?? kind}${method}`;
         return (
           <Section
-            key={record.name}
+            key={name}
             title={heading}
             aside={
               <span className="muted small">
-                {record.name} · step {record.step ?? "–"} · {record.backend ?? "–"}
-                {record.seconds !== null && ` · ${record.seconds.toFixed(1)} s`} · {fmtTime(record.created)}
+                {name} · step {step} · {backend}
+                {seconds !== null && ` · ${seconds.toFixed(1)} s`} · {fmtTime(created)}
               </span>
             }
           >
-            <Result id={id} record={record} theme={theme} />
+            <ErrorBoundary
+              fallback={
+                <div className="notice small muted">
+                  <WarningTriangle className="icon" aria-hidden="true" /> Cannot show this block.
+                </div>
+              }
+            >
+              <Result id={id} record={record} theme={theme} />
+            </ErrorBoundary>
           </Section>
         );
       })}
     </>
   );
-}
+});
 
 // --- lineage -------------------------------------------------------------------
 

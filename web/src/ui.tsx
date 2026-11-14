@@ -8,16 +8,57 @@ import {
   WarningTriangle,
   XmarkCircle,
 } from "iconoir-react";
-import type { ReactNode } from "react";
+import { Component, type ErrorInfo, type ReactNode } from "react";
 import type { Breakdown, RunRow, RunState } from "./api";
 import { isHexColor } from "./colors";
 import { fmtMs } from "./format";
 import { useSettings } from "./settings";
 
+interface ErrorBoundaryProps {
+  fallback?: ReactNode;
+  resetKey?: unknown;
+  children: ReactNode;
+}
+
+interface ErrorBoundaryState {
+  hasError: boolean;
+}
+
+export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
+  state: ErrorBoundaryState = { hasError: false };
+
+  static getDerivedStateFromError(): ErrorBoundaryState {
+    return { hasError: true };
+  }
+
+  componentDidUpdate(prevProps: ErrorBoundaryProps): void {
+    if (this.state.hasError && prevProps.resetKey !== this.props.resetKey) {
+      this.setState({ hasError: false });
+    }
+  }
+
+  componentDidCatch(_error: Error, _info: ErrorInfo): void {
+    // Keep the rest of the dashboard working when one record or view fails to render.
+  }
+
+  render(): ReactNode {
+    if (this.state.hasError) {
+      return (
+        this.props.fallback ?? (
+          <div className="notice small muted">
+            <WarningTriangle className="icon" aria-hidden="true" /> Cannot show this block.
+          </div>
+        )
+      );
+    }
+    return this.props.children;
+  }
+}
+
 export function ProjectMarker({ project }: { project?: string | null }) {
   const { scope, projectAccent, projectAccents } = useSettings();
   if (!project) return null;
-  const color = scope === project && projectAccent ? projectAccent : projectAccents[project];
+  const color = scope === project ? projectAccent : projectAccents[project];
   if (!color || !isHexColor(color)) return null;
   return <i className="project-dot" style={{ background: color }} aria-hidden="true" />;
 }

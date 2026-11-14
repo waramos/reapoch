@@ -23,7 +23,7 @@ import { RunDetail } from "./RunDetail";
 import { Runs } from "./Runs";
 import { Settings, SettingsProvider, useSettings } from "./settings";
 import "./style.css";
-import { DisabledViewNotice } from "./ui";
+import { DisabledViewNotice, ErrorBoundary, Status } from "./ui";
 
 function useHash(): string {
   const [hash, setHash] = useState(window.location.hash);
@@ -43,12 +43,13 @@ const THEME_LABELS: Record<string, string> = {
 };
 
 function App() {
-  const { ui, views, charts, themeKey, cycleTheme, offlineError } = useSettings();
+  const { ui, views, charts, themeKey, cycleTheme, offlineError, scopeLoaded } = useSettings();
   const hash = useHash();
   const live = useStreamStatus(charts.live);
   const [path, query = ""] = hash.replace(/^#/, "").split("?");
   const parts = path.split("/").filter(Boolean);
   const params = new URLSearchParams(query);
+  const viewReady = scopeLoaded || offlineError !== null;
 
   let view = <Runs />;
   let current = "runs";
@@ -59,13 +60,37 @@ function App() {
     view = <Compare ids={ids} theme={themeKey} />;
   } else if (parts[0] === "hardware") {
     current = "hardware";
-    view = views.hardware ? <Hardware /> : <DisabledViewNotice name="Hardware" />;
+    view = !viewReady ? (
+      <main>
+        <Status loading error={null} />
+      </main>
+    ) : views.hardware ? (
+      <Hardware />
+    ) : (
+      <DisabledViewNotice name="Hardware" />
+    );
   } else if (parts[0] === "queue") {
     current = "queue";
-    view = views.queue ? <Queue /> : <DisabledViewNotice name="Queue" />;
+    view = !viewReady ? (
+      <main>
+        <Status loading error={null} />
+      </main>
+    ) : views.queue ? (
+      <Queue />
+    ) : (
+      <DisabledViewNotice name="Queue" />
+    );
   } else if (parts[0] === "models") {
     current = "models";
-    view = views.models ? <Models /> : <DisabledViewNotice name="Models" />;
+    view = !viewReady ? (
+      <main>
+        <Status loading error={null} />
+      </main>
+    ) : views.models ? (
+      <Models />
+    ) : (
+      <DisabledViewNotice name="Models" />
+    );
   } else if (parts[0] === "settings") {
     current = "settings";
     view = <Settings />;
@@ -140,6 +165,7 @@ function App() {
         </span>
         <button
           onClick={cycleTheme}
+          disabled={!scopeLoaded}
           aria-label={`Theme: ${themeLabel}. Click to cycle theme`}
           title={`Current theme: ${themeLabel} (click to cycle)`}
         >
@@ -153,7 +179,7 @@ function App() {
           built-in defaults.
         </div>
       )}
-      {view}
+      <ErrorBoundary resetKey={hash}>{view}</ErrorBoundary>
     </>
   );
 }

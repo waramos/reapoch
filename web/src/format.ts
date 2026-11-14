@@ -1,8 +1,8 @@
 export function fmtNum(value: unknown, digits = 4): string {
   if (value === null || value === undefined) return "–";
   if (typeof value === "boolean") return value ? "yes" : "no";
-  if (typeof value !== "number") return String(value);
-  if (!Number.isFinite(value)) return "–";
+  if (typeof value === "string") return value;
+  if (typeof value !== "number" || !Number.isFinite(value)) return "–";
   if (Number.isInteger(value) && Math.abs(value) < 1e9) return value.toLocaleString("en-US");
   const magnitude = Math.abs(value);
   if (magnitude !== 0 && (magnitude < 1e-3 || magnitude >= 1e6)) return value.toExponential(digits - 1);
@@ -54,8 +54,13 @@ export function flatten(data: Record<string, unknown>, prefix = ""): Record<stri
 export function show(value: unknown): string {
   if (value === null || value === undefined) return "–";
   if (typeof value === "number") return fmtNum(value, 6);
-  if (typeof value === "object") return JSON.stringify(value);
-  return String(value);
+  if (typeof value === "string") return value;
+  if (typeof value === "boolean") return String(value);
+  try {
+    return JSON.stringify(value) ?? "–";
+  } catch {
+    return "–";
+  }
 }
 
 /** Exponential moving average that carries across gaps. `weight` is 0 (off) to 0.99. */

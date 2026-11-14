@@ -126,13 +126,32 @@ export function textOn(bgHex: string): "#000000" | "#ffffff" {
 }
 
 /** Adjust a colour towards white or black if needed so text using it meets `minRatio` against `bgHex`. */
-export function ensureTextContrast(colorHex: string, bgHex: string, minRatio = 4.5): string {
+export function ensureTextContrast(
+  colorHex: string,
+  bgHex: string | readonly string[],
+  minRatio = 4.5,
+): string {
   const clean = safeHex(colorHex, "#0b62a8");
-  if (contrastRatio(clean, bgHex) >= minRatio) return clean;
-  const target = luminance(bgHex) < 0.5 ? "#ffffff" : "#000000";
-  for (let step = 1; step <= 20; step++) {
-    const candidate = mixHex(clean, target, step / 20);
-    if (contrastRatio(candidate, bgHex) >= minRatio) return candidate;
+  const rawBgs = Array.isArray(bgHex) ? bgHex : [bgHex as string];
+  const bgs = rawBgs.length > 0 ? rawBgs.map((b) => safeHex(b, "#1a1e24")) : ["#1a1e24"];
+  const meetsAll = (hex: string, surfaces: readonly string[]) =>
+    surfaces.every((b) => contrastRatio(hex, b) >= minRatio);
+
+  if (meetsAll(clean, bgs)) return clean;
+
+  const primaryTarget = textOn(bgs[0]);
+  const altTarget = primaryTarget === "#000000" ? "#ffffff" : "#000000";
+  const target = meetsAll(primaryTarget, bgs)
+    ? primaryTarget
+    : meetsAll(altTarget, bgs)
+      ? altTarget
+      : primaryTarget;
+  const activeBgs = bgs.filter((b) => contrastRatio(target, b) >= minRatio);
+  const checkBgs = activeBgs.length > 0 ? activeBgs : [bgs[0]];
+
+  for (let step = 1; step <= 40; step++) {
+    const candidate = mixHex(clean, target, step / 40);
+    if (meetsAll(candidate, checkBgs)) return candidate;
   }
   return target;
 }
@@ -399,11 +418,17 @@ export function applyThemeToDocument(
     const border = safeHex(ui.custom_theme?.border, DEFAULT_CUSTOM_THEME.border);
     const baseAccent = safeHex(ui.custom_theme?.accent, DEFAULT_CUSTOM_THEME.accent);
     const chosenAccent = rawProjectAccent ?? baseAccent;
-    const accent = ensureTextContrast(chosenAccent, panel, 4.5);
-    const accentFg = textOn(accent);
-    const hover = mixHex(panel, text, 0.07);
+    const panelDark = luminance(panel) <= 0.179;
+    const darkBg = panelDark && luminance(bg) <= 0.179;
+    let hover = mixHex(panel, text, 0.07);
+    if ((luminance(hover) <= 0.179) !== panelDark) {
+      hover = mixHex(panel, panelDark ? "#000000" : "#ffffff", 0.07);
+    }
     const grid = mixHex(panel, text, 0.11);
-    const darkBg = luminance(bg) < 0.25;
+    const infoBg = darkBg ? "#16304a" : "#e2eefb";
+    const errBg = darkBg ? "#40201d" : "#fbe4e2";
+    const accent = ensureTextContrast(chosenAccent, [panel, bg, hover, infoBg, errBg], 4.5);
+    const accentFg = textOn(accent);
 
     root.dataset.theme = "custom";
     root.style.colorScheme = darkBg ? "dark" : "light";
@@ -421,19 +446,19 @@ export function applyThemeToDocument(
       root.style.setProperty("--ok", "#6fd3a0");
       root.style.setProperty("--ok-bg", "#173526");
       root.style.setProperty("--err", "#ff9a91");
-      root.style.setProperty("--err-bg", "#40201d");
+      root.style.setProperty("--err-bg", errBg);
       root.style.setProperty("--warn", "#f2c06b");
       root.style.setProperty("--warn-bg", "#3d2f12");
-      root.style.setProperty("--info-bg", "#16304a");
+      root.style.setProperty("--info-bg", infoBg);
       root.style.setProperty("--run", "#6cb6ff");
     } else {
       root.style.setProperty("--ok", "#17764a");
       root.style.setProperty("--ok-bg", "#dff3e7");
       root.style.setProperty("--err", "#b3261e");
-      root.style.setProperty("--err-bg", "#fbe4e2");
+      root.style.setProperty("--err-bg", errBg);
       root.style.setProperty("--warn", "#8a5300");
       root.style.setProperty("--warn-bg", "#fdeccc");
-      root.style.setProperty("--info-bg", "#e2eefb");
+      root.style.setProperty("--info-bg", infoBg);
       root.style.setProperty("--run", "#0b62a8");
     }
 
@@ -450,8 +475,11 @@ export function applyThemeToDocument(
   root.dataset.theme = resolvedTheme;
 
   if (rawProjectAccent) {
-    const panelHex = resolvedTheme === "dark" ? "#1a1e24" : "#ffffff";
-    const accent = ensureTextContrast(rawProjectAccent, panelHex, 4.5);
+    const linkSurfaces =
+      resolvedTheme === "dark"
+        ? ["#1a1e24", "#111418", "#222831", "#16304a", "#40201d"]
+        : ["#ffffff", "#f6f7f9", "#eef2f6", "#e2eefb", "#fbe4e2"];
+    const accent = ensureTextContrast(rawProjectAccent, linkSurfaces, 4.5);
     root.style.setProperty("--accent", accent);
     root.style.setProperty("--accent-fg", textOn(accent));
   }

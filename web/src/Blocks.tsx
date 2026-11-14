@@ -3,10 +3,26 @@
 // short note instead of breaking the page.
 
 import { WarningTriangle } from "iconoir-react";
+import { memo, useEffect, useRef, useState } from "react";
 import { Chart, type Line } from "./Chart";
-import { textOn } from "./colors";
-import { fmtNum, show } from "./format";
+import { gradientCss, textOn } from "./colors";
+import { fmtNum } from "./format";
 import { useSettings } from "./settings";
+import { ErrorBoundary } from "./ui";
+
+const MAX_BLOCKS = 40;
+const MAX_SERIES = 24;
+const MAX_POINTS = 5000;
+const MAX_MATRIX = 200;
+const MAX_ITEMS = 400;
+const MAX_TEXT = 2000;
+const CANVAS_MATRIX_THRESHOLD = 32;
+
+export const SAFE_KEY = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+
+export function isSafeKey(value: unknown): value is string {
+  return typeof value === "string" && SAFE_KEY.test(value);
+}
 
 interface BlockProps {
   block: Record<string, unknown>;
@@ -33,24 +49,58 @@ function finiteOrNull(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
+function isTextLike(value: unknown): value is string | number | boolean {
+  return (
+    typeof value === "string" ||
+    (typeof value === "number" && Number.isFinite(value)) ||
+    typeof value === "boolean"
+  );
+}
+
+function asText(value: unknown, fallback = ""): string {
+  if (typeof value === "string") return value;
+  if (typeof value === "number") return Number.isFinite(value) ? String(value) : fallback;
+  if (typeof value === "boolean") return String(value);
+  return fallback;
+}
+
+function optionalString(value: unknown, maxLen = MAX_TEXT): string | null {
+  if (value === undefined || value === null || value === "") return "";
+  if (typeof value === "string" && value.length <= maxLen) return value;
+  return null;
+}
+
 export function TilesBlock({ block }: { block: Record<string, unknown> }) {
   const rawItems = block.items;
-  if (!Array.isArray(rawItems)) return <MalformedBlock kind="tiles" />;
-  const items = rawItems.filter((item): item is Record<string, unknown> => isRecord(item) && "label" in item && "value" in item);
-  if (items.length !== rawItems.length) return <MalformedBlock kind="tiles" />;
+  if (!Array.isArray(rawItems) || rawItems.length > MAX_ITEMS) return <MalformedBlock kind="tiles" />;
+  const items: Record<string, unknown>[] = [];
+  for (const item of rawItems) {
+    if (
+      !isRecord(item) ||
+      !("label" in item) ||
+      !isTextLike(item.label) ||
+      !("value" in item) ||
+      (item.value !== null && !isTextLike(item.value)) ||
+      (item.note !== undefined && item.note !== null && !isTextLike(item.note))
+    ) {
+      return <MalformedBlock kind="tiles" />;
+    }
+    items.push(item);
+  }
   if (items.length === 0) return null;
 
   return (
     <div className="tiles">
       {items.map((item, index) => {
+        const label = asText(item.label);
         const val = item.value;
-        const formatted = typeof val === "number" ? fmtNum(val) : String(val ?? "–");
-        const note = item.note !== undefined && item.note !== null && item.note !== "" ? String(item.note) : null;
+        const formatted = typeof val === "number" ? fmtNum(val) : val === null ? "–" : asText(val, "–");
+        const noteText = item.note !== undefined && item.note !== null ? asText(item.note) : "";
         return (
-          <div key={`${String(item.label)}-${index}`} className="tile">
-            <div className="tile-label">{String(item.label)}</div>
+          <div key={`${label}-${index}`} className="tile">
+            <div className="tile-label">{label}</div>
             <div className="tile-value num">{formatted}</div>
-            {note && <div className="tile-note">{note}</div>}
+            {noteText && <div className="tile-note">{noteText}</div>}
           </div>
         );
       })}
@@ -68,12 +118,30 @@ export function CurvesBlock({
   theme: string;
 }) {
   const rawSeries = block.series;
-  if (!Array.isArray(rawSeries) || rawSeries.length === 0) return <MalformedBlock kind="curves" />;
+  if (!Array.isArray(rawSeries) || rawSeries.length === 0 || rawSeries.length > MAX_SERIES) {
+    return <MalformedBlock kind="curves" />;
+  }
+  const title = optionalString(block.title);
+  const yLabel = optionalString(block.y_label);
+  const xLabelRaw = optionalString(block.x_label);
+  if (title === null || yLabel === null || xLabelRaw === null) {
+    return <MalformedBlock kind="curves" />;
+  }
+  if (block.log_y !== undefined && block.log_y !== null && typeof block.log_y !== "boolean") {
+    return <MalformedBlock kind="curves" />;
+  }
 
   const lines: Line[] = [];
   for (let i = 0; i < rawSeries.length; i++) {
     const entry = rawSeries[i];
-    if (!isRecord(entry) || !Array.isArray(entry.x) || !Array.isArray(entry.y) || entry.x.length !== entry.y.length) {
+    if (
+      !isRecord(entry) ||
+      !Array.isArray(entry.x) ||
+      !Array.isArray(entry.y) ||
+      entry.x.length !== entry.y.length ||
+      entry.x.length > MAX_POINTS ||
+      (entry.label !== undefined && entry.label !== null && !isTextLike(entry.label))
+    ) {
       return <MalformedBlock kind="curves" />;
     }
     const x: number[] = [];
@@ -81,22 +149,40 @@ export function CurvesBlock({
     for (let j = 0; j < entry.x.length; j++) {
       const xv = finiteOrNull(entry.x[j]);
       if (xv === null) return <MalformedBlock kind="curves" />;
+      const rawY = entry.y[j];
+      if (rawY !== null && finiteOrNull(rawY) === null) return <MalformedBlock kind="curves" />;
       x.push(xv);
-      y.push(finiteOrNull(entry.y[j]));
+      y.push(finiteOrNull(rawY));
     }
     lines.push({
-      label: entry.label !== undefined && entry.label !== null ? String(entry.label) : `series ${i + 1}`,
+      label: entry.label !== undefined && entry.label !== null ? asText(entry.label, `series ${i + 1}`) : `series ${i + 1}`,
       color: seriesColor(i),
       x,
       y,
     });
   }
 
-  const title = typeof block.title === "string" && block.title ? block.title : "";
-  const yLabel = typeof block.y_label === "string" && block.y_label ? block.y_label : "";
-  const xLabel = typeof block.x_label === "string" && block.x_label ? block.x_label : "x";
+  const markers: { x: number; label: string }[] = [];
+  if (block.markers !== undefined && block.markers !== null) {
+    if (!Array.isArray(block.markers) || block.markers.length > MAX_ITEMS) {
+      return <MalformedBlock kind="curves" />;
+    }
+    for (const m of block.markers) {
+      if (!isRecord(m)) return <MalformedBlock kind="curves" />;
+      const mx = finiteOrNull(m.x);
+      if (mx === null) return <MalformedBlock kind="curves" />;
+      if (m.label !== undefined && m.label !== null && !isTextLike(m.label)) {
+        return <MalformedBlock kind="curves" />;
+      }
+      markers.push({
+        x: mx,
+        label: m.label !== undefined && m.label !== null ? asText(m.label, "marker") : "marker",
+      });
+    }
+  }
+
+  const xLabel = xLabelRaw || "x";
   const logY = Boolean(block.log_y);
-  const rawMarkers = Array.isArray(block.markers) ? block.markers.filter(isRecord) : [];
 
   return (
     <div className="report-block">
@@ -107,18 +193,125 @@ export function CurvesBlock({
         </h3>
       )}
       <Chart lines={lines} xLabel={xLabel} logY={logY} theme={theme} />
-      {rawMarkers.length > 0 && (
+      {markers.length > 0 && (
         <p className="muted small">
-          {rawMarkers
-            .map((m) => `${String(m.label ?? "marker")} at ${fmtNum(m.x, 3)}`)
-            .join("; ")}
+          {markers.map((m) => `${m.label} at ${fmtNum(m.x, 3)}`).join("; ")}
         </p>
       )}
     </div>
   );
 }
 
-export function HeatmapBlock({
+function CanvasHeatmap({
+  rows,
+  cols,
+  matrix,
+  title,
+  rowLabel,
+  colLabel,
+  signed,
+  minVal,
+  maxVal,
+  maxAbs,
+  sequential,
+  diverging,
+}: {
+  rows: string[];
+  cols: string[];
+  matrix: (number | null)[][];
+  title: string;
+  rowLabel: string;
+  colLabel: string;
+  signed: boolean;
+  minVal: number;
+  maxVal: number;
+  maxAbs: number;
+  sequential: (t: number) => string;
+  diverging: (t: number) => string;
+}) {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const [hover, setHover] = useState<string | null>(null);
+  const width = 440;
+  const height = 380;
+
+  useEffect(() => {
+    const context = canvasRef.current?.getContext("2d");
+    if (!context) return;
+    const nRows = rows.length;
+    const nCols = cols.length;
+    const cellW = width / nCols;
+    const cellH = height / nRows;
+    for (let i = 0; i < nRows; i++) {
+      const rowCells = matrix[i];
+      for (let j = 0; j < nCols; j++) {
+        const value = rowCells[j];
+        if (value === null) {
+          context.fillStyle = "#888888";
+        } else if (signed) {
+          context.fillStyle = diverging(0.5 + 0.5 * (value / maxAbs));
+        } else {
+          const t = maxVal > minVal ? (value - minVal) / (maxVal - minVal) : 0.5;
+          context.fillStyle = sequential(t);
+        }
+        context.fillRect(j * cellW, i * cellH, Math.ceil(cellW), Math.ceil(cellH));
+      }
+    }
+  }, [rows, cols, matrix, signed, minVal, maxVal, maxAbs, sequential, diverging]);
+
+  const onMove = (event: React.MouseEvent<HTMLCanvasElement>) => {
+    const box = event.currentTarget.getBoundingClientRect();
+    if (box.width <= 0 || box.height <= 0) return;
+    const j = Math.max(0, Math.min(cols.length - 1, Math.floor(((event.clientX - box.left) / box.width) * cols.length)));
+    const i = Math.max(0, Math.min(rows.length - 1, Math.floor(((event.clientY - box.top) / box.height) * rows.length)));
+    const value = matrix[i]?.[j] ?? null;
+    setHover(`${rows[i]} × ${cols[j]}: ${fmtNum(value)}`);
+  };
+
+  const highBound = signed ? maxAbs : maxVal;
+  const lowBound = signed ? -maxAbs : minVal;
+
+  return (
+    <div className="report-block">
+      {title && <h3>{title}</h3>}
+      <div className="surface">
+        <div className="surface-plot">
+          <canvas
+            ref={canvasRef}
+            width={width}
+            height={height}
+            onMouseMove={onMove}
+            onMouseLeave={() => setHover(null)}
+            role="img"
+            aria-label={title || `Heat map (${rows.length} by ${cols.length})`}
+          />
+          <div className="surface-axis muted small">
+            <span>{cols[0]}</span>
+            <span>{colLabel || `${cols.length} columns`}</span>
+            <span>{cols[cols.length - 1]}</span>
+          </div>
+        </div>
+        <div className="surface-side small">
+          <div className="colorbar" style={{ background: gradientCss(signed ? diverging : sequential, "to top") }} />
+          <div className="colorbar-labels num">
+            <span>{fmtNum(highBound)}</span>
+            {signed && <span>0</span>}
+            <span>{fmtNum(lowBound)}</span>
+          </div>
+          <div className="surface-notes">
+            <p className="muted">{hover ?? "Hover for values."}</p>
+            <p className="muted">
+              {rowLabel ? `Rows (${rowLabel}): ` : "Rows: "}
+              {rows[0]} … {rows[rows.length - 1]} ({rows.length}).
+            </p>
+            {colLabel && <p className="muted">Columns: {colLabel}.</p>}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export const HeatmapBlock = memo(function HeatmapBlock({
   block,
   sequential,
   diverging,
@@ -127,34 +320,102 @@ export function HeatmapBlock({
   sequential: (t: number) => string;
   diverging: (t: number) => string;
 }) {
-  const rows = block.rows;
-  const cols = block.cols;
-  const matrix = block.matrix;
-  if (!Array.isArray(rows) || !Array.isArray(cols) || !Array.isArray(matrix)) {
+  const rawRows = block.rows;
+  const rawCols = block.cols;
+  const rawMatrix = block.matrix;
+  if (!Array.isArray(rawRows) || !Array.isArray(rawCols) || !Array.isArray(rawMatrix)) {
     return <MalformedBlock kind="heatmap" />;
   }
-  if (matrix.length !== rows.length || matrix.some((r) => !Array.isArray(r) || r.length !== cols.length)) {
+  if (
+    rawRows.length === 0 ||
+    rawCols.length === 0 ||
+    rawRows.length > MAX_MATRIX ||
+    rawCols.length > MAX_MATRIX ||
+    rawMatrix.length !== rawRows.length
+  ) {
     return <MalformedBlock kind="heatmap" />;
+  }
+  const title = optionalString(block.title);
+  const rowLabel = optionalString(block.row_label);
+  const colLabel = optionalString(block.col_label);
+  if (title === null || rowLabel === null || colLabel === null) {
+    return <MalformedBlock kind="heatmap" />;
+  }
+  if (block.signed !== undefined && block.signed !== null && typeof block.signed !== "boolean") {
+    return <MalformedBlock kind="heatmap" />;
+  }
+  if (block.show_values !== undefined && block.show_values !== null && typeof block.show_values !== "boolean") {
+    return <MalformedBlock kind="heatmap" />;
+  }
+
+  const rows: string[] = [];
+  for (const r of rawRows) {
+    if (!isTextLike(r)) return <MalformedBlock kind="heatmap" />;
+    rows.push(asText(r));
+  }
+  const cols: string[] = [];
+  for (const c of rawCols) {
+    if (!isTextLike(c)) return <MalformedBlock kind="heatmap" />;
+    cols.push(asText(c));
+  }
+
+  let minVal = Infinity;
+  let maxVal = -Infinity;
+  let maxAbs = 1e-9;
+  let hasFinite = false;
+  const matrix: (number | null)[][] = [];
+
+  for (let i = 0; i < rawMatrix.length; i++) {
+    const rawRow = rawMatrix[i];
+    if (!Array.isArray(rawRow) || rawRow.length !== cols.length) {
+      return <MalformedBlock kind="heatmap" />;
+    }
+    const parsedRow: (number | null)[] = [];
+    for (let j = 0; j < rawRow.length; j++) {
+      const cell = rawRow[j];
+      if (cell === null) {
+        parsedRow.push(null);
+      } else {
+        const v = finiteOrNull(cell);
+        if (v === null) return <MalformedBlock kind="heatmap" />;
+        parsedRow.push(v);
+        hasFinite = true;
+        if (v < minVal) minVal = v;
+        if (v > maxVal) maxVal = v;
+        const a = Math.abs(v);
+        if (a > maxAbs) maxAbs = a;
+      }
+    }
+    matrix.push(parsedRow);
+  }
+
+  if (!hasFinite) {
+    minVal = 0;
+    maxVal = 1;
   }
 
   const signed = Boolean(block.signed);
-  const showValues =
-    typeof block.show_values === "boolean" ? block.show_values : rows.length <= 16 && cols.length <= 16;
-  const title = typeof block.title === "string" ? block.title : "";
-  const rowLabel = typeof block.row_label === "string" ? block.row_label : "";
-  const colLabel = typeof block.col_label === "string" ? block.col_label : "";
-
-  const finite: number[] = [];
-  for (const row of matrix as unknown[][]) {
-    for (const cell of row) {
-      const v = finiteOrNull(cell);
-      if (v !== null) finite.push(v);
-    }
+  if (rows.length > CANVAS_MATRIX_THRESHOLD || cols.length > CANVAS_MATRIX_THRESHOLD) {
+    return (
+      <CanvasHeatmap
+        rows={rows}
+        cols={cols}
+        matrix={matrix}
+        title={title}
+        rowLabel={rowLabel}
+        colLabel={colLabel}
+        signed={signed}
+        minVal={minVal}
+        maxVal={maxVal}
+        maxAbs={maxAbs}
+        sequential={sequential}
+        diverging={diverging}
+      />
+    );
   }
 
-  const minVal = finite.length > 0 ? Math.min(...finite) : 0;
-  const maxVal = finite.length > 0 ? Math.max(...finite) : 1;
-  const maxAbs = finite.length > 0 ? Math.max(1e-9, ...finite.map((v) => Math.abs(v))) : 1;
+  const showValues =
+    typeof block.show_values === "boolean" ? block.show_values : rows.length <= 16 && cols.length <= 16;
 
   const cellColor = (value: number | null): string => {
     if (value === null) return "#888888";
@@ -180,20 +441,19 @@ export function HeatmapBlock({
             <tr>
               <th />
               {cols.map((col, j) => (
-                <th key={`${String(col)}-${j}`} className="num">
-                  {String(col)}
+                <th key={`${col}-${j}`} className="num">
+                  {col}
                 </th>
               ))}
             </tr>
           </thead>
           <tbody>
             {rows.map((row, i) => {
-              const rowCells = matrix[i] as unknown[];
+              const rowCells = matrix[i];
               return (
-                <tr key={`${String(row)}-${i}`}>
-                  <th scope="row">{String(row)}</th>
-                  {rowCells.map((raw, j) => {
-                    const value = finiteOrNull(raw);
+                <tr key={`${row}-${i}`}>
+                  <th scope="row">{row}</th>
+                  {rowCells.map((value, j) => {
                     const bg = cellColor(value);
                     const fg = textOn(bg);
                     return (
@@ -201,7 +461,7 @@ export function HeatmapBlock({
                         key={j}
                         className="num"
                         style={{ background: bg, color: fg }}
-                        title={`${String(row)} × ${String(cols[j])}: ${fmtNum(value)}`}
+                        title={`${row} × ${cols[j]}: ${fmtNum(value)}`}
                       >
                         {showValues ? (value === null ? "–" : fmtNum(value, 3)) : ""}
                       </td>
@@ -215,7 +475,7 @@ export function HeatmapBlock({
       </div>
     </div>
   );
-}
+});
 
 export function BarsBlock({
   block,
@@ -227,17 +487,41 @@ export function BarsBlock({
   diverging: (t: number) => string;
 }) {
   const rawItems = block.items;
-  if (!Array.isArray(rawItems)) return <MalformedBlock kind="bars" />;
-  const items = rawItems.filter(
-    (item): item is Record<string, unknown> => isRecord(item) && "label" in item && "value" in item,
-  );
-  if (items.length !== rawItems.length) return <MalformedBlock kind="bars" />;
+  if (!Array.isArray(rawItems) || rawItems.length > MAX_ITEMS) return <MalformedBlock kind="bars" />;
+  const title = optionalString(block.title);
+  const valueLabel = optionalString(block.value_label);
+  if (title === null || valueLabel === null) return <MalformedBlock kind="bars" />;
+  if (block.signed !== undefined && block.signed !== null && typeof block.signed !== "boolean") {
+    return <MalformedBlock kind="bars" />;
+  }
+
+  const items: { label: string; value: number | null; note: string | null }[] = [];
+  let peak = 1e-9;
+  for (const item of rawItems) {
+    if (
+      !isRecord(item) ||
+      !("label" in item) ||
+      !isTextLike(item.label) ||
+      !("value" in item) ||
+      (item.value !== null && finiteOrNull(item.value) === null) ||
+      (item.note !== undefined && item.note !== null && !isTextLike(item.note))
+    ) {
+      return <MalformedBlock kind="bars" />;
+    }
+    const v = finiteOrNull(item.value);
+    if (v !== null) {
+      const a = Math.abs(v);
+      if (a > peak) peak = a;
+    }
+    const noteText = item.note !== undefined && item.note !== null ? asText(item.note) : "";
+    items.push({
+      label: asText(item.label),
+      value: v,
+      note: noteText || null,
+    });
+  }
 
   const signed = Boolean(block.signed);
-  const title = typeof block.title === "string" ? block.title : "";
-  const valueLabel = typeof block.value_label === "string" ? block.value_label : "";
-  const values = items.map((item) => finiteOrNull(item.value) ?? 0);
-  const peak = Math.max(1e-9, ...values.map((v) => Math.abs(v)));
 
   return (
     <div className="report-block">
@@ -249,21 +533,19 @@ export function BarsBlock({
       )}
       <div className="bars">
         {items.map((item, index) => {
-          const value = finiteOrNull(item.value);
-          const numVal = value ?? 0;
+          const numVal = item.value ?? 0;
           const widthPct = Math.min(100, (100 * Math.abs(numVal)) / peak);
           const bg = signed ? diverging(0.5 + 0.5 * (numVal / peak)) : seriesColor(0);
-          const note = item.note !== undefined && item.note !== null && item.note !== "" ? String(item.note) : null;
           return (
-            <div key={`${String(item.label)}-${index}`} className="bar-row">
-              <div className="bar-label" title={note ? `${String(item.label)} (${note})` : String(item.label)}>
-                {String(item.label)}
-                {note && <span className="muted small"> · {note}</span>}
+            <div key={`${item.label}-${index}`} className="bar-row">
+              <div className="bar-label" title={item.note ? `${item.label} (${item.note})` : item.label}>
+                {item.label}
+                {item.note && <span className="muted small"> · {item.note}</span>}
               </div>
               <div className="bar-track">
                 <div className="bar" style={{ width: `${widthPct}%`, background: bg }} />
               </div>
-              <div className="bar-value num">{fmtNum(value)}</div>
+              <div className="bar-value num">{fmtNum(item.value)}</div>
             </div>
           );
         })}
@@ -280,41 +562,61 @@ export function GalleryBlock({
   imageUrl: (key: string) => string;
 }) {
   const rawGroups = block.groups;
-  if (!Array.isArray(rawGroups)) return <MalformedBlock kind="gallery" />;
-  const groups = rawGroups.filter(isRecord);
-  if (groups.length !== rawGroups.length) return <MalformedBlock kind="gallery" />;
+  if (!Array.isArray(rawGroups) || rawGroups.length > MAX_ITEMS) return <MalformedBlock kind="gallery" />;
+  const title = optionalString(block.title);
+  if (title === null) return <MalformedBlock kind="gallery" />;
 
-  const title = typeof block.title === "string" ? block.title : "";
+  const parsedGroups: {
+    title: string;
+    note: string;
+    items: { key: string; url: string; caption: string }[];
+  }[] = [];
+  let totalImages = 0;
+
+  for (const group of rawGroups) {
+    if (!isRecord(group)) return <MalformedBlock kind="gallery" />;
+    const groupTitle = optionalString(group.title);
+    const groupNote = optionalString(group.note);
+    if (groupTitle === null || groupNote === null) return <MalformedBlock kind="gallery" />;
+    const rawItems = group.items ?? [];
+    if (!Array.isArray(rawItems)) return <MalformedBlock kind="gallery" />;
+    const items: { key: string; url: string; caption: string }[] = [];
+    for (const it of rawItems) {
+      totalImages += 1;
+      if (totalImages > MAX_ITEMS || !isRecord(it) || !isSafeKey(it.image_key)) {
+        return <MalformedBlock kind="gallery" />;
+      }
+      if (it.caption !== undefined && it.caption !== null && !isTextLike(it.caption)) {
+        return <MalformedBlock kind="gallery" />;
+      }
+      const url = imageUrl(it.image_key);
+      if (!url) return <MalformedBlock kind="gallery" />;
+      items.push({
+        key: it.image_key,
+        url,
+        caption: it.caption !== undefined && it.caption !== null ? asText(it.caption) : "",
+      });
+    }
+    parsedGroups.push({ title: groupTitle, note: groupNote, items });
+  }
 
   return (
     <div className="report-block">
       {title && <h3>{title}</h3>}
-      {groups.map((group, gIndex) => {
-        const rawItems = group.items ?? [];
-        if (!Array.isArray(rawItems)) return <MalformedBlock key={gIndex} kind="gallery" />;
-        const items = rawItems.filter((it): it is Record<string, unknown> => isRecord(it) && typeof it.image_key === "string");
-        if (items.length !== rawItems.length) return <MalformedBlock key={gIndex} kind="gallery" />;
-        const groupTitle = typeof group.title === "string" ? group.title : "";
-        const groupNote = typeof group.note === "string" ? group.note : "";
-        return (
-          <div key={`${groupTitle}-${gIndex}`} className="gallery-group">
-            {groupTitle && <h3>{groupTitle}</h3>}
-            {groupNote && <p className="muted small">{groupNote}</p>}
-            <div className="artifacts">
-              {items.map((item, iIndex) => {
-                const key = String(item.image_key);
-                const caption = item.caption !== undefined && item.caption !== null ? String(item.caption) : "";
-                return (
-                  <figure key={`${key}-${iIndex}`} className="artifact">
-                    <img src={imageUrl(key)} alt={caption || key} loading="lazy" />
-                    {caption && <figcaption className="small">{caption}</figcaption>}
-                  </figure>
-                );
-              })}
-            </div>
+      {parsedGroups.map((group, gIndex) => (
+        <div key={`${group.title}-${gIndex}`} className="gallery-group">
+          {group.title && <h3>{group.title}</h3>}
+          {group.note && <p className="muted small">{group.note}</p>}
+          <div className="artifacts">
+            {group.items.map((item, iIndex) => (
+              <figure key={`${item.key}-${iIndex}`} className="artifact">
+                <img src={item.url} alt={item.caption || item.key} loading="lazy" />
+                {item.caption && <figcaption className="small">{item.caption}</figcaption>}
+              </figure>
+            ))}
           </div>
-        );
-      })}
+        </div>
+      ))}
     </div>
   );
 }
@@ -329,65 +631,102 @@ export function TokensBlock({
   diverging: (t: number) => string;
 }) {
   const rawItems = block.items;
-  if (!Array.isArray(rawItems)) return <MalformedBlock kind="tokens" />;
+  if (!Array.isArray(rawItems) || rawItems.length > MAX_ITEMS) return <MalformedBlock kind="tokens" />;
+  const title = optionalString(block.title);
+  if (title === null) return <MalformedBlock kind="tokens" />;
+  if (block.signed !== undefined && block.signed !== null && typeof block.signed !== "boolean") {
+    return <MalformedBlock kind="tokens" />;
+  }
 
+  const items: { label: string | null; tokens: string[]; scores: number[]; peak: number }[] = [];
   for (const item of rawItems) {
     if (
       !isRecord(item) ||
       !Array.isArray(item.tokens) ||
       !Array.isArray(item.scores) ||
-      item.tokens.length !== item.scores.length
+      item.tokens.length !== item.scores.length ||
+      item.tokens.length > MAX_ITEMS ||
+      (item.label !== undefined && item.label !== null && !isTextLike(item.label))
     ) {
       return <MalformedBlock kind="tokens" />;
     }
+    const tokens: string[] = [];
+    const scores: number[] = [];
+    let peak = 1e-9;
+    for (let i = 0; i < item.tokens.length; i++) {
+      const tok = item.tokens[i];
+      const sc = finiteOrNull(item.scores[i]);
+      if (!isTextLike(tok) || sc === null) {
+        return <MalformedBlock kind="tokens" />;
+      }
+      tokens.push(asText(tok));
+      scores.push(sc);
+      const a = Math.abs(sc);
+      if (a > peak) peak = a;
+    }
+    const labelText = item.label !== undefined && item.label !== null ? asText(item.label) : "";
+    items.push({ label: labelText || null, tokens, scores, peak });
   }
 
-  const items = rawItems as Record<string, unknown>[];
   const signed = block.signed !== false;
-  const title = typeof block.title === "string" ? block.title : "";
 
   return (
     <div className="report-block">
       {title && <h3>{title}</h3>}
-      {items.map((item, index) => {
-        const tokens = item.tokens as unknown[];
-        const scores = (item.scores as unknown[]).map((s) => finiteOrNull(s) ?? 0);
-        const peak = Math.max(1e-9, ...scores.map((s) => Math.abs(s)), 1);
-        const label = item.label !== undefined && item.label !== null && item.label !== "" ? String(item.label) : null;
-        return (
-          <p key={index} className="tokens">
-            {label && <span className="label">{label}</span>}
-            {tokens.map((token, tIndex) => {
-              const score = scores[tIndex] ?? 0;
-              const bg = signed
-                ? diverging(0.5 + 0.5 * (score / peak))
-                : sequential(Math.min(1, Math.max(0, score / peak)));
-              return (
-                <span
-                  key={tIndex}
-                  style={{ background: bg, color: textOn(bg) }}
-                  title={fmtNum(score, 3)}
-                >
-                  {String(token)}
-                </span>
-              );
-            })}
-          </p>
-        );
-      })}
+      {items.map((item, index) => (
+        <p key={index} className="tokens">
+          {item.label && <span className="label">{item.label}</span>}
+          {item.tokens.map((token, tIndex) => {
+            const score = item.scores[tIndex] ?? 0;
+            const bg = signed
+              ? diverging(0.5 + 0.5 * (score / item.peak))
+              : sequential(Math.min(1, Math.max(0, score / item.peak)));
+            return (
+              <span
+                key={tIndex}
+                style={{ background: bg, color: textOn(bg) }}
+                title={fmtNum(score, 3)}
+              >
+                {token}
+              </span>
+            );
+          })}
+        </p>
+      ))}
     </div>
   );
 }
 
 export function TableBlock({ block }: { block: Record<string, unknown> }) {
-  const columns = block.columns;
-  const rows = block.rows;
-  if (!Array.isArray(columns) || !Array.isArray(rows)) return <MalformedBlock kind="table" />;
-  if (rows.some((row) => !Array.isArray(row) || row.length !== columns.length)) {
+  const rawColumns = block.columns;
+  const rawRows = block.rows;
+  if (!Array.isArray(rawColumns) || !Array.isArray(rawRows)) return <MalformedBlock kind="table" />;
+  if (rawColumns.length === 0 || rawColumns.length > MAX_MATRIX || rawRows.length > MAX_ITEMS) {
     return <MalformedBlock kind="table" />;
   }
+  const title = optionalString(block.title);
+  if (title === null) return <MalformedBlock kind="table" />;
 
-  const title = typeof block.title === "string" ? block.title : "";
+  const columns: string[] = [];
+  for (const col of rawColumns) {
+    if (!isTextLike(col)) return <MalformedBlock kind="table" />;
+    columns.push(asText(col));
+  }
+
+  const rows: (string | number | boolean | null)[][] = [];
+  for (const rawRow of rawRows) {
+    if (!Array.isArray(rawRow) || rawRow.length !== columns.length) {
+      return <MalformedBlock kind="table" />;
+    }
+    const parsedRow: (string | number | boolean | null)[] = [];
+    for (const cell of rawRow) {
+      if (cell !== null && !isTextLike(cell)) {
+        return <MalformedBlock kind="table" />;
+      }
+      parsedRow.push(cell);
+    }
+    rows.push(parsedRow);
+  }
 
   return (
     <div className="report-block">
@@ -397,16 +736,16 @@ export function TableBlock({ block }: { block: Record<string, unknown> }) {
           <thead>
             <tr>
               {columns.map((col, index) => (
-                <th key={`${String(col)}-${index}`}>{String(col)}</th>
+                <th key={`${col}-${index}`}>{col}</th>
               ))}
             </tr>
           </thead>
           <tbody>
-            {(rows as unknown[][]).map((row, rIndex) => (
+            {rows.map((row, rIndex) => (
               <tr key={rIndex}>
                 {row.map((cell, cIndex) => (
                   <td key={cIndex} className={typeof cell === "number" ? "num" : undefined}>
-                    {typeof cell === "number" ? fmtNum(cell) : show(cell)}
+                    {cell === null ? "–" : typeof cell === "number" ? fmtNum(cell) : asText(cell, "–")}
                   </td>
                 ))}
               </tr>
@@ -419,7 +758,7 @@ export function TableBlock({ block }: { block: Record<string, unknown> }) {
 }
 
 export function TextBlock({ block }: { block: Record<string, unknown> }) {
-  if (typeof block.text !== "string") return <MalformedBlock kind="text" />;
+  if (typeof block.text !== "string" || block.text.length > MAX_TEXT) return <MalformedBlock kind="text" />;
   return <p className="report-text">{block.text}</p>;
 }
 
@@ -451,7 +790,7 @@ function ReportBlock({ block, imageUrl, sequential, diverging, seriesColor, them
   }
 }
 
-export function ReportView({
+export const ReportView = memo(function ReportView({
   data,
   imageUrl,
   theme,
@@ -462,12 +801,15 @@ export function ReportView({
 }) {
   const { sequential, diverging, seriesColor } = useSettings();
   if (!isRecord(data)) {
-    return <div className="notice small muted">Cannot show this report.</div>;
+    return <div className="notice small muted">Cannot show this block.</div>;
   }
-  const summary = typeof data.summary === "string" ? data.summary : "";
+  const summary = optionalString(data.summary);
+  if (summary === null) {
+    return <div className="notice small muted">Cannot show this block.</div>;
+  }
   const blocks = data.blocks;
-  if (!Array.isArray(blocks)) {
-    return <div className="notice small muted">Cannot show this report (missing blocks).</div>;
+  if (!Array.isArray(blocks) || blocks.length > MAX_BLOCKS) {
+    return <div className="notice small muted">Cannot show this block.</div>;
   }
 
   return (
@@ -478,17 +820,18 @@ export function ReportView({
           return <MalformedBlock key={index} />;
         }
         return (
-          <ReportBlock
-            key={index}
-            block={entry}
-            imageUrl={imageUrl}
-            sequential={sequential}
-            diverging={diverging}
-            seriesColor={seriesColor}
-            theme={theme}
-          />
+          <ErrorBoundary key={index} fallback={<MalformedBlock />}>
+            <ReportBlock
+              block={entry}
+              imageUrl={imageUrl}
+              sequential={sequential}
+              diverging={diverging}
+              seriesColor={seriesColor}
+              theme={theme}
+            />
+          </ErrorBoundary>
         );
       })}
     </div>
   );
-}
+});
