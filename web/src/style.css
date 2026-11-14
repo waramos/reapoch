@@ -365,8 +365,10 @@ svg.icon { width: 1.1em; height: 1.1em; stroke-width: 1.75; flex: none; vertical
   opacity: 0.65;
   cursor: not-allowed;
 }
+/* A tool's site is plain text, not a link, and selects like any other text:
+   selecting it whole on one click would swallow the click that picks the tool. */
 .env-plain-site {
-  user-select: all;
+  overflow-wrap: anywhere;
 }
 .env-field-hint.err {
   color: var(--err);
@@ -381,6 +383,18 @@ svg.icon { width: 1.1em; height: 1.1em; stroke-width: 1.75; flex: none; vertical
   flex-direction: column;
   align-items: flex-start;
   width: 100%;
+}
+/* A root's label is a path and can be long: the control keeps to its column. */
+.env-location-controls > label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
+}
+.env-location-controls select {
+  width: 100%;
+  min-width: 0;
 }
 .env-dir-picker {
   display: flex;

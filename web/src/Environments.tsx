@@ -446,9 +446,12 @@ export function Environments() {
           });
 
           if (!isJobActive(updatedJob)) {
-            // Drain any final log lines written just before completion, then refresh lists.
+            // Drain any final log lines written just before completion. Showing
+            // the ended job stops this polling (`cancelled` turns true while the
+            // request is under way), so only the job id decides whether the lines
+            // still belong on the page.
             const finalLog = await api.envJobLog(activeJobId, logNextRef.current).catch(() => null);
-            if (!cancelled && finalLog && logJobIdRef.current === activeJobId) {
+            if (finalLog && logJobIdRef.current === activeJobId) {
               const tail = Array.isArray(finalLog.lines) ? finalLog.lines.map(String) : [];
               if (typeof finalLog.next === "number") {
                 logNextRef.current = finalLog.next;
@@ -459,10 +462,6 @@ export function Environments() {
                   return combined.length > MAX_LOG_LINES ? combined.slice(combined.length - MAX_LOG_LINES) : combined;
                 });
               }
-            }
-            if (!cancelled) {
-              void loadEnvs();
-              void loadJobs(false);
             }
           }
         }
@@ -479,7 +478,23 @@ export function Environments() {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [activeJobId, activeJobRunning, loadEnvs, loadJobs]);
+  }, [activeJobId, activeJobRunning]);
+
+  // When the job on show ends, the environments and the jobs listed around it
+  // have changed: load both again. This is an effect of its own because the
+  // polling above is torn down at the very moment the job is seen to have ended.
+  const activeJobState = activeJob?.state ?? null;
+  const previousJobStateRef = useRef<string | null>(null);
+  useEffect(() => {
+    const before = previousJobStateRef.current;
+    previousJobStateRef.current = activeJobState;
+    const wasActive = before === "queued" || before === "running";
+    const isActive = activeJobState === "queued" || activeJobState === "running";
+    if (wasActive && activeJobState && !isActive) {
+      void loadEnvs();
+      void loadJobs(false);
+    }
+  }, [activeJobState, loadEnvs, loadJobs]);
 
   // Keep the job log scrolled to the end unless the user scrolled up.
   useEffect(() => {
@@ -985,6 +1000,11 @@ export function Environments() {
                             Target relative path:{" "}
                             <code className="mono">{resolvedPath || "(workspace root directory)"}</code>
                           </div>
+                          {!startProject && tool !== "pixi" && !newFolder.trim() && (
+                            <div className="muted small">
+                              {tool} creates a directory of its own, so it must not exist yet: name a new folder.
+                            </div>
+                          )}
                         </div>
                       </div>
                     )}
