@@ -1,0 +1,302 @@
+"""Repeat small measurements over saved checkpoints without changing the model.
+
+Only scalar measurements are stored. Inputs and intermediate activations stay
+in memory, and bounded batches are reused at each checkpoint for comparison.
+"""
+
+from __future__ import annotations
+
+import copy
+import math
+import time
+from collections.abc import Callable, Mapping, Sequence
+from itertools import islice
+from typing import Any
+
+import torch
+
+from . import Context, Sink, Skip, batch_size, blocks, require, timer, to_device
+from .hooks import capture, intervene, preserved, unit_axis
+from .patching import _context_call, _limit, _score
+
+_CHEAP = ("metric", "loss", "dead_units", "ablation")
+
+
+def _slice(batch: Any, count: int) -> Any:
+    if isinstance(batch, torch.Tensor):
+        return batch[:count] if batch.dim() else batch
+    if isinstance(batch, Mapping):
+        return {key: _slice(value, count) for key, value in batch.items()}
+    if isinstance(batch, (tuple, list)):
+        return type(batch)(_slice(value, count) for value in batch)
+    return batch
+
+
+def _batches(ctx: Context, max_batches: int, max_samples: int) -> list[Any]:
+    loader = ctx.loader
+    if loader is None:
+        if ctx.inputs is None:
+            raise Skip("timeline needs loader or inputs in the analysis context")
+        loader = [ctx.inputs if ctx.targets is None else (ctx.inputs, ctx.targets)]
+    batches, count = [], 0
+    for batch in islice(loader, max_batches):
+        size = batch_size(batch)
+        if not size:
+            continue
+        size = min(size, max_samples - count)
+        batches.append(to_device(_slice(batch, size), ctx.device))
+        count += size
+        if count >= max_samples:
+            break
+    if not batches:
+        raise Skip("timeline received no examples")
+    return batches
+
+
+def _inputs(batch: Any) -> Any:
+    return batch[0] if isinstance(batch, (list, tuple)) else batch
+
+
+def _evaluate(ctx: Context, batches: list[Any], kind: str, notes: list[str]) -> float:
+    total, count = 0.0, 0
+    for batch in batches:
+        size = batch_size(batch)
+        if kind == "loss":
+            value = float(_score(ctx.loss_fn(ctx.model, batch), lambda output: output, notes))
+        else:
+            if ctx.metric is not None:
+                output = ctx.model(_inputs(batch))
+                value = float(_score(output, ctx.metric, notes))
+            elif ctx.forward is not None and ctx.targets is not None:
+                # Use each loader batch's labels when they are available.
+                output = ctx.forward(_inputs(batch))
+                targets = batch[1] if isinstance(batch, (tuple, list)) else ctx.targets[:size]
+                targets = to_device(targets, ctx.device)
+                value = float(
+                    _score(
+                        output,
+                        lambda out, targets=targets: out.gather(1, targets.long().reshape(-1, 1)),
+                        notes,
+                    )
+                )
+            else:
+                call, metric = _context_call(ctx)
+                value = float(_score(call(_inputs(batch)), metric, notes))
+        total += value * size
+        count += size
+    return total / count
+
+
+def _dead(
+    ctx: Context, batches: list[Any], layers: list[str], threshold: float
+) -> dict[str, float]:
+    live: dict[str, torch.Tensor] = {}
+    for batch in batches:
+        with capture(ctx.model, layers, to_cpu=True) as seen:
+            ctx.model(_inputs(batch))
+        if set(seen) != set(layers):
+            raise ValueError("a selected layer did not run")
+        for layer, value in seen.items():
+            axis = unit_axis(value)
+            values = value.float().movedim(axis, 0).flatten(1)
+            active = (values.abs() > threshold).any(dim=1)
+            live[layer] = active if layer not in live else live[layer] | active
+    return {
+        f"dead units in layer {layer}": float((~active).sum()) for layer, active in live.items()
+    }
+
+
+def _ablation(
+    ctx: Context,
+    batches: list[Any],
+    layers: list[str],
+    units: Sequence[int] | None,
+    max_units: int,
+    notes: list[str],
+) -> dict[str, float]:
+    kind = "metric" if ctx.metric is not None or ctx.forward is not None else "loss"
+    if kind == "loss" and ctx.loss_fn is None:
+        raise Skip("timeline ablation needs metric, forward with targets, or loss_fn")
+    baseline = _evaluate(ctx, batches, kind, notes)
+    with capture(ctx.model, layers, to_cpu=True) as seen:
+        ctx.model(_inputs(batches[0]))
+    if set(seen) != set(layers):
+        raise ValueError("a selected layer did not run")
+    values = {}
+    for layer in layers:
+        count = seen[layer].shape[unit_axis(seen[layer])]
+        chosen = (
+            list(units)[:max_units] if units is not None else list(range(min(count, max_units)))
+        )
+        for unit in chosen:
+            if isinstance(unit, bool) or not isinstance(unit, int) or not 0 <= unit < count:
+                raise ValueError("ablation unit is outside the layer's unit axis")
+
+            def edit(value, unit=unit):
+                axis = unit_axis(value)
+                shape = [1] * value.dim()
+                shape[axis] = value.shape[axis]
+                mask = torch.ones(value.shape[axis], dtype=torch.float32)
+                mask[unit] = 0
+                try:
+                    return value * mask.reshape(shape).to(value.device, value.dtype)
+                except (RuntimeError, NotImplementedError):
+                    note = "Ablation ran on the CPU; the device operation was unavailable."
+                    if note not in notes:
+                        notes.append(note)
+                    return (value.cpu() * mask.reshape(shape).to(value.dtype)).to(value.device)
+
+            with intervene(ctx.model, {layer: edit}):
+                measured = _evaluate(ctx, batches, kind, notes)
+            values[f"{kind} change: unit {unit} of layer {layer}"] = measured - baseline
+    return values
+
+
+def timeline(
+    sink: Sink | None,
+    ctx: Context,
+    analyses: Sequence[str] = ("dead_units",),
+    *,
+    max_checkpoints: int = 16,
+    max_batches: int = 4,
+    max_samples: int = 128,
+    max_layers: int = 4,
+    max_units: int = 4,
+    units: Sequence[int] | None = None,
+    threshold: float = 1e-8,
+    max_seconds: float = 30.0,
+) -> dict:
+    """Track metric, loss, dead-unit counts and zero-ablation effects over checkpoints.
+
+    When more checkpoints exist than the limit, select evenly through training,
+    including the first and last (the last only when the limit is one).
+    A time limit is checked between checkpoints, never halfway through one.
+    """
+    require(ctx, "trajectory")
+    chosen = list(dict.fromkeys(analyses))
+    if not chosen or any(name not in _CHEAP for name in chosen):
+        raise ValueError(f"timeline analyses must be chosen from {', '.join(_CHEAP)}")
+    max_checkpoints = _limit(max_checkpoints, "max_checkpoints", 200)
+    max_batches = _limit(max_batches, "max_batches")
+    max_samples = _limit(max_samples, "max_samples")
+    max_layers = _limit(max_layers, "max_layers", 8)
+    max_units = _limit(max_units, "max_units", 16)
+    if not math.isfinite(max_seconds) or max_seconds <= 0:
+        raise ValueError("max_seconds must be finite and positive")
+    if not math.isfinite(threshold) or threshold < 0:
+        raise ValueError("threshold must be finite and nonnegative")
+    layers = list(dict.fromkeys(ctx.layers))[:max_layers]
+    if any(name in chosen for name in ("dead_units", "ablation")) and not layers:
+        raise Skip("timeline unit measurements need layers in the analysis context")
+    if "loss" in chosen:
+        require(ctx, "loss_fn")
+    if "metric" in chosen:
+        _context_call(ctx)
+    checkpoints = sorted(ctx.trajectory, key=lambda entry: entry[0])
+    if len(checkpoints) > max_checkpoints:
+        indexes = (
+            [len(checkpoints) - 1]
+            if max_checkpoints == 1
+            else [
+                round(i * (len(checkpoints) - 1) / (max_checkpoints - 1))
+                for i in range(max_checkpoints)
+            ]
+        )
+        checkpoints = [checkpoints[index] for index in indexes]
+    rows, notes = [], []
+    with timer() as clock:
+        batches = _batches(ctx, max_batches, max_samples)
+        original = copy.deepcopy(ctx.model.state_dict())
+        started = time.perf_counter()
+        stopped = False
+        with preserved(ctx.model), torch.no_grad():
+            try:
+                for step, state in checkpoints:
+                    if rows and time.perf_counter() - started >= max_seconds:
+                        stopped = True
+                        break
+                    ctx.model.load_state_dict(state, strict=True)
+                    values = {}
+                    for analysis in chosen:
+                        if analysis in ("loss", "metric"):
+                            values[analysis] = _evaluate(ctx, batches, analysis, notes)
+                        elif analysis == "dead_units":
+                            values.update(_dead(ctx, batches, layers, threshold))
+                        else:
+                            values.update(_ablation(ctx, batches, layers, units, max_units, notes))
+                    rows.append((int(step), values))
+            finally:
+                ctx.model.load_state_dict(original, strict=True)
+    labels = list(dict.fromkeys(label for _, values in rows for label in values))
+    displayed = labels[:24]
+    series = [
+        {
+            "label": label,
+            "x": [step for step, _ in rows],
+            "y": [value.get(label) for _, value in rows],
+        }
+        for label in displayed
+    ]
+    summary = (
+        f"Measured {len(displayed)} quantities at {len(rows)} saved checkpoints using the same "
+        f"{sum(batch_size(batch) for batch in batches)} examples."
+    )
+    if len(rows) < len(ctx.trajectory) or len(layers) < len(ctx.layers) or len(labels) > 24:
+        summary += (
+            f" Limits applied: {max_checkpoints} checkpoints, {max_layers} layers, "
+            f"{max_units} units per layer and 24 displayed quantities."
+        )
+    if stopped:
+        summary += f" Stopped at the {max_seconds:g}-second budget between checkpoints."
+    notes.append(
+        f"Data is limited to {max_batches} batches and {max_samples} examples; "
+        f"unit ablations use at most {max_units} units per layer. "
+        "A dead unit never exceeds the absolute activation threshold at any position."
+    )
+    return blocks.report(
+        sink,
+        "timeline" + (sink.suffix() if sink else ""),
+        "Changes over training",
+        summary,
+        [
+            blocks.curves(series, "training step", "measurement"),
+            *(blocks.text(note) for note in notes),
+        ],
+        params={
+            "analyses": chosen,
+            "max_checkpoints": max_checkpoints,
+            "max_batches": max_batches,
+            "max_samples": max_samples,
+            "max_layers": max_layers,
+            "max_units": max_units,
+            "units": list(units) if units is not None else None,
+            "threshold": threshold,
+            "max_seconds": max_seconds,
+        },
+        seconds=clock.seconds,
+    )
+
+
+def _run_timeline(ctx: Context, sink: Sink, opts: dict) -> None:
+    require(ctx, "trajectory")
+    chosen = opts.get("timeline_analyses", ("dead_units",))
+    if isinstance(chosen, str):
+        chosen = [part.strip() for part in chosen.split(",")]
+    options = {
+        key: opts[key]
+        for key in (
+            "max_checkpoints",
+            "max_batches",
+            "max_samples",
+            "max_layers",
+            "max_units",
+            "units",
+            "threshold",
+            "max_seconds",
+        )
+        if key in opts
+    }
+    timeline(sink, ctx, chosen, **options)
+
+
+ANALYSES: dict[str, Callable[[Context, Sink, dict], None]] = {"timeline": _run_timeline}
