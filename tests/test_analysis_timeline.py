@@ -157,3 +157,81 @@ def test_dead_detection_uses_any_position_not_mean_cancellation():
     )
     data = timelines.timeline(None, ctx)
     assert _series(data)["dead units in layer 0"]["y"] == [1]
+
+
+@pytest.mark.parametrize(
+    "batch",
+    [
+        torch.eye(3).flip(0),
+        (torch.eye(3).flip(0),),
+        (torch.eye(3).flip(0), "metadata"),
+        (torch.eye(3).flip(0), torch.tensor([0, 1])),
+    ],
+)
+def test_loader_never_borrows_context_targets(batch):
+    model = torch.nn.Sequential(torch.nn.Identity())
+    ctx = Context(
+        model,
+        "cpu",
+        layers=["0"],
+        inputs=torch.eye(3),
+        targets=torch.arange(3),
+        forward=model,
+        loader=[batch],
+        trajectory=[(0, {})],
+    )
+    for analyses in (["metric"], ["ablation"]):
+        with pytest.raises(Skip, match="labelled loader"):
+            timelines.timeline(None, ctx, analyses)
+    assert not model[0]._forward_hooks
+
+
+def test_loader_uses_its_own_labels_and_inputs_fallback_uses_context_labels():
+    model = torch.nn.Sequential(torch.nn.Identity())
+    ctx = Context(
+        model,
+        "cpu",
+        layers=["0"],
+        inputs=torch.eye(3),
+        targets=torch.arange(3),
+        forward=model,
+        loader=[(torch.eye(3).flip(0), torch.tensor([2, 1, 0]))],
+        trajectory=[(0, {})],
+    )
+    data = timelines.timeline(None, ctx, ["metric", "ablation"])
+    assert _series(data)["metric"]["y"] == [1]
+    for unit in range(3):
+        assert _series(data)[f"metric change: unit {unit} of layer 0"]["y"] == pytest.approx(
+            [-1 / 3]
+        )
+    # A labelled loader is sufficient without unrelated context targets.
+    ctx.targets = None
+    assert _series(timelines.timeline(None, ctx, ["metric"]))["metric"]["y"] == [1]
+    ctx.loader, ctx.targets = None, torch.arange(3)
+    assert _series(timelines.timeline(None, ctx, ["metric"]))["metric"]["y"] == [1]
+
+
+def test_forward_without_targets_labels_loss_fallback_as_loss():
+    ctx = _context()
+    ctx.metric = None
+    ctx.forward = ctx.model
+    data = timelines.timeline(None, ctx, ["metric", "ablation"])
+    series = _series(data)
+    assert "metric" not in series
+    assert series["loss"]["y"] == [0, 0.5, 2]
+    assert series["loss change: unit 0 of layer 1"]["y"] == [0, -0.5, -2]
+
+
+def test_dead_units_capture_precedes_inplace_relu():
+    model = torch.nn.Sequential(torch.nn.Linear(2, 2, bias=False), torch.nn.ReLU(inplace=True))
+    with torch.no_grad():
+        model[0].weight.copy_(torch.eye(2))
+    ctx = Context(
+        model,
+        "cpu",
+        layers=["0"],
+        inputs=-torch.ones(2, 2),
+        trajectory=[(0, copy.deepcopy(model.state_dict()))],
+    )
+    data = timelines.timeline(None, ctx)
+    assert _series(data)["dead units in layer 0"]["y"] == [0]

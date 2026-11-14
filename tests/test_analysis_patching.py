@@ -334,3 +334,70 @@ def test_sink_none_writes_no_files(tmp_path):
     patching.attribution_patching(None, model, clean, corrupted, ["signal"], lambda output: output)
     patching.steering(None, model, corrupted, clean, corrupted, "signal", lambda output: output)
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("function", [patching.activation_patching, patching.attribution_patching])
+def test_recovery_is_undefined_for_float32_rounding_gap(function):
+    model = torch.nn.Sequential(torch.nn.Linear(1, 1, bias=False))
+    with torch.no_grad():
+        model[0].weight.fill_(1)
+    corrupted = torch.ones(2, 1)
+    clean = corrupted + torch.finfo(torch.float32).eps
+    data = function(None, model, clean, corrupted, ["0"], lambda out: out)
+    assert _rows(data)[0][-1] is None
+    assert "rounding error" in data["summary"]
+    # A small absolute score with a meaningful relative gap still has a recovery.
+    data = function(None, model, clean * 1e-15, corrupted * 0, ["0"], lambda out: out)
+    assert _rows(data)[0][-1] == pytest.approx(1)
+
+
+def test_whole_layer_replacement_does_not_alias_the_saved_clean_tensor():
+    clean = torch.tensor([[-2.0, 3]])
+    replacement = patching._replacement(torch.zeros_like(clean), clean, None, None, [])
+    torch.relu_(replacement)
+    assert torch.equal(clean, torch.tensor([[-2.0, 3]]))
+
+
+@pytest.mark.parametrize("function", [patching.activation_patching, patching.attribution_patching])
+def test_inplace_residual_patching_restores_half_the_difference(function):
+    class Residual(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layer = torch.nn.Linear(1, 1, bias=False)
+            with torch.no_grad():
+                self.layer.weight.fill_(1)
+
+        def forward(self, inputs):
+            output = self.layer(inputs)
+            output += inputs
+            return output
+
+    model = Residual()
+    before = _snapshot(model)
+    data = function(None, model, torch.full((2, 1), 2.0), torch.ones(2, 1), ["layer"], lambda x: x)
+    assert _rows(data) == [["layer layer", 3, 0.5]]
+    _unchanged(model, before)
+
+
+def test_attribution_uses_corrupted_gradient_before_inplace_nonlinearity():
+    model = torch.nn.Sequential(torch.nn.Linear(1, 1, bias=False), torch.nn.ReLU(inplace=True))
+    with torch.no_grad():
+        model[0].weight.fill_(1)
+    before = _snapshot(model)
+    clean, corrupted = torch.full((2, 1), 3.0), -torch.ones(2, 1)
+    actual = patching.activation_patching(None, model, clean, corrupted, ["0"], lambda x: x)
+    estimated = patching.attribution_patching(None, model, clean, corrupted, ["0"], lambda x: x)
+    assert _rows(actual) == [["layer 0", 3, 1]]
+    assert _rows(estimated) == [["layer 0", 0, 0]]
+    steering = patching.steering(
+        None,
+        model,
+        torch.ones(2, 1),
+        -torch.ones(2, 1),
+        -torch.full((2, 1), 3.0),
+        "0",
+        lambda x: x,
+        strengths=[0, 1],
+    )
+    assert _rows(steering) == [[0, 1, 0], [1, 3, 2]]
+    _unchanged(model, before)

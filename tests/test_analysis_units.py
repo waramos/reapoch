@@ -193,3 +193,99 @@ def test_capped_work_and_unequal_batch_weighting():
     )
     assert block(result, "tiles")["items"][0]["value"] == 7.0
     assert "Limits" in result["summary"]
+
+
+@pytest.mark.parametrize("width,max_units", [(300, None), (4096, 300), (300, 8)])
+def test_dead_units_entry_counts_the_whole_layer_and_only_caps_bars(tmp_path, width, max_units):
+    net = torch.nn.Sequential(torch.nn.Identity())
+    inputs = torch.zeros(3, width)
+    inputs[:, :8] = 1
+    ctx = Context(net, "cpu", loader=[inputs], layers=["0"])
+    sink = Sink(tmp_path / "run", step=5)
+    options = {} if max_units is None else {"max_units": max_units}
+    units.ANALYSES["dead_units"](ctx, sink, options)
+    data = load_result(sink.run_dir, "dead-units-0-step5")["data"]
+    tiles = {item["label"]: item["value"] for item in block(data, "tiles")["items"]}
+    assert tiles["Dead units"] == width - 8
+    assert tiles["Total units"] == width
+    assert f"{width - 8} of {width} units" in data["summary"]
+    bars = block(data, "bars")["items"]
+    assert len(bars) == min(max_units or 200, 200)
+    assert all(item["value"] == 0 for item in bars)
+    assert "Showing" in data["summary"]
+
+
+@pytest.mark.parametrize(
+    "name,inputs,reason",
+    [
+        ("unit_attribution", torch.ones(2, 4, dtype=torch.long), "floating point"),
+        ("feature_visualization", torch.ones(2, 4, dtype=torch.long), "floating point"),
+        ("feature_visualization", torch.ones(2, 4), "image inputs"),
+        ("feature_visualization", torch.ones(2, 5, 4, 4), "image inputs"),
+    ],
+)
+def test_entry_skips_unsupported_input_types(tmp_path, name, inputs, reason):
+    ctx = Context(model(), "cpu", inputs=inputs, layers=["0"])
+    with pytest.raises(Skip, match=reason):
+        units.ANALYSES[name](ctx, Sink(tmp_path / "run", step=5), {})
+
+
+def test_units_measure_layer_before_inplace_relu():
+    net = torch.nn.Sequential(torch.nn.Linear(2, 2, bias=False), torch.nn.ReLU(inplace=True))
+    with torch.no_grad():
+        net[0].weight.copy_(torch.eye(2))
+    before = snapshot(net)
+    inputs = torch.tensor([[-1.0, 2], [-3.0, 1], [-2.0, 5]])
+    top = units.top_examples(None, net, [inputs], "0", units=[0])
+    assert [row[3] for row in block(top, "table")["rows"]] == [-1, -2, -3]
+    dead = units.dead_units(None, net, [inputs], "0")
+    assert block(dead, "tiles")["items"][0]["value"] == 0
+    gradient = units.unit_attribution(None, net, inputs, "0")
+    assert dict(block(gradient, "table")["rows"]) == {0: 1, 1: 0}
+    integral = units.unit_attribution(None, net, inputs, "0", baseline=torch.zeros_like(inputs))
+    assert dict(block(integral, "table")["rows"]) == {0: -2, 1: 0}
+    mean = units.ablation(
+        None,
+        net,
+        [torch.tensor([[-1.0, 0], [3.0, 0]])],
+        "0",
+        units=[0],
+        mode="mean",
+        metric=lambda out: out[:, 0],
+    )
+    assert block(mean, "table")["rows"] == [["unit 0 of layer 0", 1, -0.5]]
+    assert_unchanged(net, before)
+
+
+def test_feature_visualization_optimizes_before_inplace_relu():
+    net = torch.nn.Sequential(torch.nn.Conv2d(1, 1, 1, bias=False), torch.nn.ReLU(inplace=True))
+    with torch.no_grad():
+        net[0].weight.fill_(-1)
+    before = snapshot(net)
+    data = units.feature_visualization(
+        None,
+        net,
+        "0",
+        (1, 2, 2),
+        steps=30,
+        learning_rate=1,
+        jitter=0,
+        total_variation=0,
+        norm_penalty=0,
+    )
+    assert block(data, "table")["rows"][0][1] == pytest.approx(0)
+    assert_unchanged(net, before)
+
+
+def test_channel_reduction_has_known_top_examples_and_gradients():
+    net = torch.nn.Sequential(torch.nn.Identity())
+    inputs = torch.tensor([[[[1.0, 2, 3]], [[9.0, 12, 15]]], [[[4.0, 5, 6]], [[1.0, 2, 3]]]])
+    top = units.top_examples(None, net, [inputs], "0", top_k=1)
+    assert block(top, "table")["rows"] == [
+        ["unit 0 of layer 0", 1, 1, 5],
+        ["unit 1 of layer 0", 1, 0, 12],
+    ]
+    gradient = units.unit_attribution(None, net, inputs, "0", unit=0)
+    assert dict(block(gradient, "table")["rows"]) == pytest.approx(
+        {0: 1 / 3, 1: 1 / 3, 2: 1 / 3, 3: 0, 4: 0, 5: 0}
+    )

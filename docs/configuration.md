@@ -263,11 +263,18 @@ A script can override these with `run.checkpoints.configure(...)`. The Trainer s
 
 Defaults for `tt analyze`. They are read for the directory that holds the spec file. `--option KEY=VALUE` overrides them.
 
+Use `--option ANALYSIS.KEY=VALUE` to override a value for just one analysis, such as
+`--option ablation.mode=mean --option sparse_autoencoder.mode=topk`.
+This also separates limits with different meanings, such as `top_examples.top_k=20`
+and `sparse_autoencoder.top_k=3`. A scoped option takes precedence over a shared one.
+For `--checkpoint best`, use `--option checkpoint_metric=val/acc --option checkpoint_mode=max`.
+The older shared `metric` and `mode=min|max` spellings still select checkpoints.
+
 | Setting | Type | Default | Limits | What it does |
 |---|---|---|---|---|
 | `max_batches` | whole number | `4` | 1 to 10,000 | The most batches of data an analysis reads. |
 | `points` | whole number | `21` | 3 to 201 | Points along each axis of a loss-landscape plot (`landscape_1d`, `landscape_2d`, `interpolation`, `trajectory`). |
-| `colormap` | one of `viridis`, `magma`, `inferno`, `plasma`, `cividis`, `greys` | `viridis` | | Passed to every analysis, but no analysis uses it yet: attribution overlays are always drawn in viridis. The dashboard's own heat maps follow `ui.colors.sequential`. |
+| `colormap` | one of `viridis`, `magma`, `inferno`, `plasma`, `cividis`, `greys` | `viridis` | | Colours baked into attribution overlay images. Unknown names passed through analysis options fall back to viridis with a note. The dashboard's own heat maps follow `ui.colors.sequential`. |
 
 ### `[gc]`
 

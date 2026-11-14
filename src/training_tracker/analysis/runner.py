@@ -138,6 +138,24 @@ def _trajectory(reader: RunReader) -> list[tuple[int, dict[str, torch.Tensor]]]:
     return states
 
 
+def _analysis_options(options: dict[str, Any], name: str) -> dict[str, Any]:
+    """Apply this analysis' overrides without leaking them into other analyses."""
+    shared = {
+        key: value
+        for key, value in options.items()
+        if "." not in key and key not in {"checkpoint_metric", "checkpoint_mode"}
+    }
+    # Keep the old checkpoint spelling usable, without sending min/max to
+    # analyses whose mode means zero/mean or topk/l1.
+    if shared.get("mode") in ("min", "max"):
+        shared.pop("mode")
+    prefix = name + "."
+    shared.update(
+        (key[len(prefix) :], value) for key, value in options.items() if key.startswith(prefix)
+    )
+    return shared
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run analyses against a finished run")
     parser.add_argument("--run-dir", required=True)
@@ -155,7 +173,13 @@ def main(argv: list[str] | None = None) -> int:
     reader = RunReader(Path(args.run_dir))
     backend = select_device(None, probe=False)
     entry = _pick_checkpoint(
-        reader, args.checkpoint, options.get("metric", "val/loss"), options.get("mode", "min")
+        reader,
+        args.checkpoint,
+        options.get("checkpoint_metric", options.get("metric", "val/loss")),
+        options.get(
+            "checkpoint_mode",
+            options.get("mode") if options.get("mode") in ("min", "max") else "min",
+        ),
     )
     state = None
     if entry is not None:
@@ -195,7 +219,7 @@ def main(argv: list[str] | None = None) -> int:
         before = len(sink.recorded)
         try:
             with timer() as clock:
-                ANALYSES[name](context, sink, options)
+                ANALYSES[name](context, sink, _analysis_options(options, name))
         except Skip as reason:
             print(f"  skipped  {name}: {reason}")
             continue

@@ -75,9 +75,10 @@ def test_known_sparse_dictionary_recovery_and_stored_report(tmp_path):
     # Reloading the artifact reproduces the reported replacement loss.
     dictionary = sae._Dictionary(torch.zeros(8, 4), saved["mode"], saved["k"])
     dictionary.load_state_dict(saved["state_dict"])
+    _, held_out = sae._split_batches([values], seed=5)
     with torch.no_grad():
-        reconstructed, _ = dictionary(values)
-    error = float((reconstructed - values).square().mean())
+        reconstructed, _ = dictionary(held_out[0])
+    error = float((reconstructed - held_out[0]).square().mean())
     assert tiles(data)["Original loss"] == 0
     assert tiles(data)["Reconstructed loss"] == pytest.approx(error)
     assert tiles(data)["Change in loss"] == pytest.approx(error)
@@ -109,10 +110,12 @@ def test_seed_determinism_and_distinct_artifacts(tmp_path):
     assert torch.equal(torch.random.get_rng_state(), rng)
 
 
-def test_initialization_keeps_the_last_available_direction():
-    values = torch.eye(3)
-    directions = sae._initial_directions(values, 3, torch.Generator().manual_seed(0))
-    assert torch.equal(directions.abs().max(dim=1).values, torch.ones(3))
+def test_initialization_is_independent_of_training_vectors():
+    directions = sae._initial_directions(torch.eye(3), 3, torch.Generator().manual_seed(0))
+    other = sae._initial_directions(torch.ones(20, 3), 3, torch.Generator().manual_seed(0))
+    assert torch.equal(directions, other)
+    assert torch.allclose(directions.norm(dim=0), torch.ones(3))
+    assert (directions.abs().max(dim=0).values < 0.999).all()
 
 
 def test_l1_penalty_changes_sparsity_objective():
@@ -130,7 +133,8 @@ def test_l1_penalty_changes_sparsity_objective():
     assert "No dictionary was saved" in str(penalized)
 
 
-def test_top_examples_alignment_images_and_metric(tmp_path):
+def test_top_examples_alignment_images_and_metric(tmp_path, monkeypatch):
+    monkeypatch.setattr(sae, "_train", lambda *args: (sae._Dictionary(torch.eye(2), "topk", 1), 1))
     values = torch.tensor([[1.0, 0], [4.0, 0], [0.0, 2], [0.0, 3]])
     sink = Sink(tmp_path / "run", step=5)
     data = sae.sparse_autoencoder(
@@ -150,8 +154,8 @@ def test_top_examples_alignment_images_and_metric(tmp_path):
     for feature, unit, similarity, frequency in tables["Alignment with individual units"]:
         assert best[feature] == (1 if unit == "unit 0 of layer 0" else 3)
         assert similarity > 0.999
-        assert frequency == 0.5
-    assert tiles(data)["Original metric"] == pytest.approx(1.25)
+        assert frequency == (1 if unit == "unit 0 of layer 0" else 0)
+    assert tiles(data)["Original metric"] == pytest.approx(0.5)
     assert tiles(data)["Change in metric"] == pytest.approx(0, abs=1e-6)
     record, _ = artifact(sink)
     assert len(record["images"]) == 2
@@ -159,22 +163,35 @@ def test_top_examples_alignment_images_and_metric(tmp_path):
         assert (sink.run_dir / "artifacts" / path).read_bytes().startswith(b"\x89PNG")
 
 
-@pytest.mark.parametrize("shape", [(4, 2, 2, 3), (4, 3, 2)])
-def test_spatial_and_sequence_positions_are_reconstructed(shape):
-    values = torch.arange(torch.tensor(shape).prod()).reshape(shape).float() / 10
+@pytest.mark.parametrize("spatial", [True, False])
+def test_spatial_and_sequence_positions_are_reconstructed(spatial, monkeypatch):
+    # Keep channels 0 and 1 and remove channel 2 at every position. Different
+    # channel and position weights make a reversed or confused axis fail.
+    sequence = torch.tensor([[[1.0, 2, 3], [4, 5, 6]]]).repeat(5, 1, 1)
+    values = sequence.permute(0, 2, 1).unsqueeze(2) if spatial else sequence
+    monkeypatch.setattr(
+        sae, "_train", lambda *args: (sae._Dictionary(torch.eye(3)[:, :2], "topk", 2), 1)
+    )
+
+    def readout(output):
+        positions = output.squeeze(2).permute(0, 2, 1) if spatial else output
+        weights = torch.tensor([[1.0, 2, 4], [3, 5, 7]])
+        return (positions * weights).sum((1, 2))
+
     data = sae.sparse_autoencoder(
         None,
         torch.nn.Sequential(torch.nn.Identity()),
         [values],
         "0",
-        loss_fn=loss,
+        metric=readout,
         features=2,
         k=2,
         steps=5,
         max_activations=8,
     )
-    assert tiles(data)["Original loss"] == 0
-    assert tiles(data)["Reconstructed loss"] >= 0
+    assert tiles(data)["Original metric"] == 96
+    assert tiles(data)["Reconstructed metric"] == 42
+    assert tiles(data)["Change in metric"] == -54
     assert "8 activation vectors" in data["summary"]
 
 
@@ -348,3 +365,141 @@ def test_invalid_data_and_missing_metric():
             "0",
             loss_fn=loss,
         )
+
+
+def test_statistics_and_replacement_use_only_held_out_examples(tmp_path, monkeypatch):
+    values = torch.arange(1, 61).reshape(20, 3).float()
+    trained = []
+
+    def train(rows, *args):
+        trained.append(rows.clone())
+        return sae._Dictionary(torch.tensor([[1.0, 0], [0, -1], [0, 0]]), "topk", 1), 1
+
+    monkeypatch.setattr(sae, "_train", train)
+    scored = []
+
+    def labelled_loss(model, batch):
+        x, targets = batch
+        assert torch.equal(targets, x * 2)
+        scored.append(x.clone())
+        return (model(x) - targets).square().mean()
+
+    sink = Sink(tmp_path / "run", step=5)
+    data = sae.sparse_autoencoder(
+        sink,
+        identity(3),
+        [(values[:10], values[:10] * 2), (values[10:], values[10:] * 2)],
+        "0",
+        loss_fn=labelled_loss,
+        features=2,
+        k=1,
+        steps=1,
+        seed=8,
+    )
+    training_ids = set(trained[0][:, 0].tolist())
+    held_out = values[torch.tensor([float(row[0]) not in training_ids for row in values])]
+    assert len(trained[0]) == 16 and len(held_out) == 4
+    assert torch.equal(torch.cat(scored[: len(scored) // 2]), held_out)
+    assert torch.equal(torch.cat(scored[len(scored) // 2 :]), held_out)
+    reconstructed = held_out * torch.tensor([1.0, 0, 0])
+    mse = float((reconstructed - held_out).square().mean())
+    stats = tiles(data)
+    assert stats["Mean squared reconstruction error"] == pytest.approx(mse)
+    assert stats["Fraction of variance unexplained"] == pytest.approx(
+        mse / float((held_out - held_out.mean(dim=0)).square().mean())
+    )
+    assert stats["Original loss"] == pytest.approx(float(held_out.square().mean()))
+    assert stats["Reconstructed loss"] == pytest.approx(
+        float((reconstructed - held_out * 2).square().mean())
+    )
+    assert stats["Average active features"] == 1
+    assert stats["Dead features"] == 1 and stats["Dense features"] == 1
+    assert "Fit on 16 vectors from 16 of 16 training examples" in data["summary"]
+    assert "evaluated on 4 vectors from 4 of 4 held-out examples" in data["summary"]
+    assert "Fewer than ten training vectors per feature" in data["summary"]
+
+
+def test_position_sampling_covers_late_examples_and_batches(tmp_path, monkeypatch):
+    values = torch.arange(1, 257).float()[:, None, None, None].expand(-1, 2, 28, 28)
+    trained = []
+
+    def train(rows, *args):
+        trained.append(rows.clone())
+        return sae._Dictionary(torch.eye(2), "topk", 1), 1
+
+    monkeypatch.setattr(sae, "_train", train)
+    sink = Sink(tmp_path / "run", step=5)
+    data = sae.sparse_autoencoder(
+        sink,
+        torch.nn.Sequential(torch.nn.Identity()),
+        list(values.split(64)),
+        "0",
+        loss_fn=loss,
+        features=2,
+        steps=1,
+    )
+    sources = trained[0][:, 0].unique()
+    assert len(sources) > 180
+    assert sources.min() < 20 and sources.max() > 240
+    record, _ = artifact(sink)
+    assert record["params"]["training_contributors"] == len(sources)
+    assert record["params"]["training_vectors"] == 1638
+    assert record["params"]["held_out_vectors"] == 410
+    assert f"from {len(sources)} of 204 training examples" in data["summary"]
+
+
+def test_activity_statistics_do_not_include_training_examples(monkeypatch):
+    # Seed 0 holds out examples 4 and 1. Only those examples lack feature 0.
+    values = torch.ones(10, 2)
+    values[[1, 4]] = torch.tensor([0.0, 2])
+
+    def train(rows, *args):
+        assert torch.equal(rows, torch.ones(8, 2))
+        return sae._Dictionary(torch.eye(2), "topk", 2), 1
+
+    monkeypatch.setattr(sae, "_train", train)
+    data = sae.sparse_autoencoder(
+        None, identity(2), [values], "0", loss_fn=loss, features=2, k=2, steps=1
+    )
+    stats = tiles(data)
+    assert stats["Average active features"] == 1
+    assert stats["Dead features"] == 1
+    assert stats["Dense features"] == 1
+    alignment = next(
+        block["rows"]
+        for block in data["blocks"]
+        if block.get("title") == "Alignment with individual units"
+    )
+    assert {row[0]: row[3] for row in alignment} == {0: 0, 1: 1}
+
+
+def test_capture_before_inplace_relu_preserves_training_vectors(monkeypatch):
+    net = torch.nn.Sequential(identity(2)[0], torch.nn.ReLU(inplace=True))
+    values = torch.tensor([[-1.0, 2], [-3, 1], [-2, 5], [-4, 3], [-5, 4]])
+
+    def train(rows, *args):
+        assert (rows[:, 0] < 0).all()
+        return sae._Dictionary(torch.eye(2), "topk", 2), 1
+
+    monkeypatch.setattr(sae, "_train", train)
+    data = sae.sparse_autoencoder(None, net, [values], "0", loss_fn=loss, features=2, steps=1)
+    assert tiles(data)["Mean squared reconstruction error"] > 0
+    assert tiles(data)["Change in loss"] == 0
+
+
+def test_one_example_cannot_be_used_for_training_and_evaluation():
+    with pytest.raises(Skip, match="at least two examples"):
+        sae.sparse_autoencoder(None, identity(2), [torch.ones(1, 2)], "0", loss_fn=loss)
+
+
+def test_early_stopped_dictionary_does_not_copy_inputs(tmp_path):
+    values = torch.randn(64, 32, generator=torch.Generator().manual_seed(9))
+    sink = Sink(tmp_path / "run", step=5)
+    data = sae.sparse_autoencoder(
+        sink, identity(32), [values], "0", loss_fn=loss, max_seconds=1e-12
+    )
+    _, saved = artifact(sink)
+    decoder = saved["state_dict"]["decoder"]
+    similarities = (values / values.norm(dim=1, keepdim=True)) @ decoder
+    assert similarities.abs().max() < 0.999
+    assert tiles(data)["Training steps"] == 0

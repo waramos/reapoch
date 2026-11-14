@@ -190,6 +190,129 @@ def test_analysis_settings_defaults_and_explicit_options(trained, monkeypatch):
     ]
 
 
+def test_scoped_options_separate_analysis_modes_and_limits(trained):
+    reader, spec = trained
+    assert (
+        _analyze(
+            reader,
+            spec,
+            "--what",
+            "ablation,sparse_autoencoder,top_examples",
+            "--option",
+            "ablation.mode=mean",
+            "--option",
+            "sparse_autoencoder.mode=topk",
+            "--option",
+            "sparse_autoencoder.steps=2",
+            "--option",
+            "top_examples.top_k=20",
+            "--option",
+            "sparse_autoencoder.top_k=1",
+            "--option",
+            "max_layers=1",
+        )
+        == 0
+    )
+    records = [load_result(reader.paths.root, r["name"]) for r in list_results(reader.paths.root)]
+    by_name = {r["name"].split("-", 1)[0]: r for r in records}
+    assert by_name["ablation"]["params"]["mode"] == "mean"
+    assert by_name["sparse"]["params"]["mode"] == "topk"
+    assert by_name["top"]["params"]["top_k"] == 20
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_checkpoint_mode_does_not_become_ablation_mode(trained, legacy):
+    reader, spec = trained
+    prefix = "" if legacy else "checkpoint_"
+    assert (
+        _analyze(
+            reader,
+            spec,
+            "--what",
+            "ablation",
+            "--checkpoint",
+            "best",
+            "--option",
+            prefix + "metric=val/loss",
+            "--option",
+            prefix + "mode=max",
+            "--option",
+            "max_layers=1",
+        )
+        == 0
+    )
+    records = list_results(reader.paths.root)
+    assert len(records) == 1 and records[0]["step"] == 10
+    assert load_result(reader.paths.root, records[0]["name"])["params"]["mode"] == "zero"
+
+
+def test_scoped_limits_override_shared_values_without_leaking():
+    options = {
+        "steps": 3,
+        "max_units": 8,
+        "feature_visualization.max_units": 1,
+        "unit_attribution.steps": 32,
+        "checkpoint_mode": "max",
+    }
+    assert runner._analysis_options(options, "unit_attribution") == {"steps": 32, "max_units": 8}
+    assert runner._analysis_options(options, "feature_visualization") == {
+        "steps": 3,
+        "max_units": 1,
+    }
+
+
+def test_runner_dead_units_counts_beyond_default_display_limit(trained, monkeypatch):
+    from training_tracker.analysis import Context
+
+    reader, spec = trained
+    inputs = torch.zeros(3, 300)
+    inputs[:, :8] = 1
+    ctx = Context(
+        model=torch.nn.Sequential(torch.nn.Identity()), device="cpu", loader=[inputs], layers=["0"]
+    )
+    monkeypatch.setattr(runner, "_load_spec", lambda spec: lambda request: ctx)
+    assert _analyze(reader, spec, "--what", "dead_units") == 0
+    (record,) = list_results(reader.paths.root)
+    data = load_result(reader.paths.root, record["name"])["data"]
+    assert "292 of 300 units" in data["summary"]
+    assert len(next(b for b in data["blocks"] if b["type"] == "bars")["items"]) == 200
+
+
+@pytest.mark.parametrize("token_ids", [False, True])
+def test_runner_skips_unsupported_unit_inputs(trained, monkeypatch, capsys, token_ids):
+    from training_tracker.analysis import Context
+
+    reader, spec = trained
+    inputs = torch.ones(3, 6, dtype=torch.long if token_ids else torch.float32)
+    ctx = Context(
+        model=torch.nn.Sequential(torch.nn.Identity()), device="cpu", inputs=inputs, layers=["0"]
+    )
+    monkeypatch.setattr(runner, "_load_spec", lambda spec: lambda request: ctx)
+    assert _analyze(reader, spec, "--what", "unit_attribution,feature_visualization") == 0
+    output = capsys.readouterr().out
+    assert "skipped  feature_visualization" in output and "0 failed" in output
+    assert ("skipped  unit_attribution" in output) == token_ids
+
+
+def test_colormap_setting_reaches_saved_attribution(trained, monkeypatch):
+    from training_tracker import settings
+    from training_tracker.analysis import Context
+
+    reader, spec = trained
+    inputs = torch.arange(16).reshape(1, 1, 4, 4).float()
+    ctx = Context(
+        model=torch.nn.Identity(),
+        device="cpu",
+        inputs=inputs,
+        forward=lambda x: (x * inputs).sum(dim=(1, 2, 3)),
+    )
+    monkeypatch.setattr(runner, "_load_spec", lambda spec: lambda request: ctx)
+    settings.global_config_path().write_text('[analysis]\ncolormap = "magma"\n', encoding="utf-8")
+    assert _analyze(reader, spec, "--what", "attribution", "--option", 'methods=["saliency"]') == 0
+    record = load_result(reader.paths.root, "attr-saliency-step30")
+    assert record["params"]["colormap"] == "magma"
+
+
 def test_mnist_example_exercises_interventions_and_sae(tmp_path, monkeypatch):
     from pathlib import Path
     from types import SimpleNamespace

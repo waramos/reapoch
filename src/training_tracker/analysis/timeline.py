@@ -17,7 +17,7 @@ import torch
 
 from . import Context, Sink, Skip, batch_size, blocks, require, timer, to_device
 from .hooks import capture, intervene, preserved, unit_axis
-from .patching import _context_call, _limit, _score
+from .patching import _limit, _score
 
 _CHEAP = ("metric", "loss", "dead_units", "ablation")
 
@@ -57,6 +57,30 @@ def _inputs(batch: Any) -> Any:
     return batch[0] if isinstance(batch, (list, tuple)) else batch
 
 
+def _has_targets(batch: Any) -> bool:
+    return (
+        isinstance(batch, (tuple, list))
+        and len(batch) >= 2
+        and isinstance(batch[1], torch.Tensor)
+        and batch[1].dim() > 0
+        and len(batch[1]) == batch_size(batch)
+        and batch[1].numel() == batch_size(batch)
+    )
+
+
+def _measurement_kind(ctx: Context, batches: list[Any]) -> str:
+    if ctx.metric is not None:
+        return "metric"
+    if ctx.forward is not None:
+        if all(_has_targets(batch) for batch in batches):
+            return "metric"
+        if ctx.targets is not None or ctx.loss_fn is None:
+            raise Skip("timeline needs a metric or a labelled loader; targets describe inputs only")
+    if ctx.loss_fn is not None:
+        return "loss"
+    raise Skip("timeline needs metric, forward with targets, or loss_fn")
+
+
 def _evaluate(ctx: Context, batches: list[Any], kind: str, notes: list[str]) -> float:
     total, count = 0.0, 0
     for batch in batches:
@@ -67,10 +91,11 @@ def _evaluate(ctx: Context, batches: list[Any], kind: str, notes: list[str]) -> 
             if ctx.metric is not None:
                 output = ctx.model(_inputs(batch))
                 value = float(_score(output, ctx.metric, notes))
-            elif ctx.forward is not None and ctx.targets is not None:
-                # Use each loader batch's labels when they are available.
+            else:
+                # _batches pairs context targets only with context inputs. Loader
+                # batches must carry their own labels, checked before measurement.
                 output = ctx.forward(_inputs(batch))
-                targets = batch[1] if isinstance(batch, (tuple, list)) else ctx.targets[:size]
+                targets = batch[1]
                 targets = to_device(targets, ctx.device)
                 value = float(
                     _score(
@@ -79,9 +104,6 @@ def _evaluate(ctx: Context, batches: list[Any], kind: str, notes: list[str]) -> 
                         notes,
                     )
                 )
-            else:
-                call, metric = _context_call(ctx)
-                value = float(_score(call(_inputs(batch)), metric, notes))
         total += value * size
         count += size
     return total / count
@@ -114,9 +136,7 @@ def _ablation(
     max_units: int,
     notes: list[str],
 ) -> dict[str, float]:
-    kind = "metric" if ctx.metric is not None or ctx.forward is not None else "loss"
-    if kind == "loss" and ctx.loss_fn is None:
-        raise Skip("timeline ablation needs metric, forward with targets, or loss_fn")
+    kind = _measurement_kind(ctx, batches)
     baseline = _evaluate(ctx, batches, kind, notes)
     with capture(ctx.model, layers, to_cpu=True) as seen:
         ctx.model(_inputs(batches[0]))
@@ -190,8 +210,6 @@ def timeline(
         raise Skip("timeline unit measurements need layers in the analysis context")
     if "loss" in chosen:
         require(ctx, "loss_fn")
-    if "metric" in chosen:
-        _context_call(ctx)
     checkpoints = sorted(ctx.trajectory, key=lambda entry: entry[0])
     if len(checkpoints) > max_checkpoints:
         indexes = (
@@ -206,6 +224,7 @@ def timeline(
     rows, notes = [], []
     with timer() as clock:
         batches = _batches(ctx, max_batches, max_samples)
+        measured_kind = _measurement_kind(ctx, batches) if "metric" in chosen else None
         original = copy.deepcopy(ctx.model.state_dict())
         started = time.perf_counter()
         stopped = False
@@ -219,7 +238,8 @@ def timeline(
                     values = {}
                     for analysis in chosen:
                         if analysis in ("loss", "metric"):
-                            values[analysis] = _evaluate(ctx, batches, analysis, notes)
+                            kind = measured_kind if analysis == "metric" else "loss"
+                            values[kind] = _evaluate(ctx, batches, kind, notes)
                         elif analysis == "dead_units":
                             values.update(_dead(ctx, batches, layers, threshold))
                         else:

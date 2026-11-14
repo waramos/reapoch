@@ -162,12 +162,15 @@ def dead_units(
     max_samples: int = 512,
     max_units: int = 200,
 ) -> dict:
-    """Count units whose absolute activation never exceeds a threshold at any position."""
+    """Count every unit; `max_units` only caps the displayed least-active units."""
     if threshold < 0:
         raise ValueError("threshold must be nonnegative")
+    if max_units < 1:
+        raise ValueError("max_units must be positive")
+    display_limit = min(max_units, 200)
     with timer() as clock:
         batches, capped = _batches(loader, max_batches, max_samples)
-        counts, samples, selected, unit_cap = None, 0, [], False
+        counts, samples = None, 0
         with preserved(model), torch.no_grad(), capture(model, [layer], to_cpu=True) as seen:
             for batch in batches:
                 seen.clear()
@@ -175,26 +178,36 @@ def dead_units(
                 if layer not in seen:
                     raise ValueError("the selected layer did not run")
                 active = unit_activations(seen[layer].abs(), "max") > threshold
-                selected, unit_cap = _chosen(None, active.shape[1], max_units)
-                current = active[:, selected].sum(dim=0)
+                current = active.sum(dim=0)
                 counts = current if counts is None else counts + current
                 samples += active.shape[0]
         frequencies = counts.float() / samples
         dead = int((counts == 0).sum())
+        count = len(counts)
+        selected = (
+            frequencies.argsort(stable=True)[:display_limit].tolist()
+            if count > display_limit
+            else list(range(count))
+        )
     return b.report(
         sink,
         _name("dead-units", layer, sink),
         f"Inactive units: {layer}",
-        f"{dead} of {len(selected)} units never activated across {samples} examples."
-        + _limit_note(capped or unit_cap, max_batches, max_samples, max_units),
+        f"{dead} of {count} units never activated across {samples} examples."
+        + (f" Data limited to {max_batches} batches and {max_samples} examples." if capped else "")
+        + (f" Showing the {len(selected)} least-active units." if count > len(selected) else ""),
         [
             b.tiles(
-                [{"label": "Dead units", "value": dead}, {"label": "Examples", "value": samples}]
+                [
+                    {"label": "Dead units", "value": dead},
+                    {"label": "Total units", "value": count},
+                    {"label": "Examples", "value": samples},
+                ]
             ),
             b.bars(
                 [
-                    {"label": f"unit {unit} of layer {layer}", "value": float(frequency)}
-                    for unit, frequency in zip(selected, frequencies, strict=True)
+                    {"label": f"unit {unit} of layer {layer}", "value": float(frequencies[unit])}
+                    for unit in selected
                 ],
                 value_label="Fraction of examples with nonzero activation",
             ),
@@ -205,6 +218,7 @@ def dead_units(
             "max_batches": max_batches,
             "max_samples": max_samples,
             "max_units": max_units,
+            "displayed_units": selected,
         },
         seconds=clock.seconds,
     )
@@ -525,7 +539,7 @@ def _run(kind: str, ctx: Context, sink: Sink, options: dict) -> None:
     common = {
         "max_batches": int(options.get("max_batches", 4)),
         "max_samples": int(options.get("max_samples", 256)),
-        "max_units": int(options.get("max_units", 8)),
+        "max_units": int(options.get("max_units", 200 if kind == "dead_units" else 8)),
     }
     for layer in layers:
         if kind in ("top_examples", "ablation", "dead_units"):
@@ -572,6 +586,8 @@ def _run(kind: str, ctx: Context, sink: Sink, options: dict) -> None:
         else:
             if ctx.inputs is None:
                 raise Skip("needs inputs in the analysis context")
+            if not isinstance(ctx.inputs, torch.Tensor) or not ctx.inputs.is_floating_point():
+                raise Skip("needs floating point inputs")
             if kind == "unit_attribution":
                 unit_attribution(
                     sink,
@@ -585,6 +601,8 @@ def _run(kind: str, ctx: Context, sink: Sink, options: dict) -> None:
                     max_features=int(options.get("max_features", 200)),
                 )
             else:
+                if ctx.inputs.dim() != 4 or ctx.inputs.shape[1] not in (1, 3):
+                    raise Skip("needs image inputs shaped (N, 1 or 3, H, W)")
                 feature_visualization(
                     sink,
                     ctx.model,

@@ -27,6 +27,7 @@ Conventions shared by every analysis:
 from __future__ import annotations
 
 import time
+import warnings
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -115,13 +116,58 @@ _MAPS = {
     # Matplotlib's viridis and magma (van der Walt, Smith, Firing; CC0).
     "viridis": [(68, 1, 84), (59, 82, 139), (33, 145, 140), (94, 201, 98), (253, 231, 37)],
     "magma": [(0, 0, 4), (81, 18, 124), (183, 55, 121), (252, 137, 97), (252, 253, 191)],
+    # Match the dashboard's anchors for the other configurable sequential maps.
+    "inferno": [
+        (0, 0, 4),
+        (50, 10, 94),
+        (120, 28, 109),
+        (187, 55, 84),
+        (237, 105, 37),
+        (249, 182, 65),
+        (252, 255, 164),
+    ],
+    "plasma": [
+        (13, 8, 135),
+        (84, 2, 163),
+        (139, 10, 165),
+        (185, 50, 137),
+        (219, 92, 104),
+        (244, 136, 73),
+        (240, 249, 33),
+    ],
+    "cividis": [
+        (0, 32, 77),
+        (28, 58, 110),
+        (66, 78, 108),
+        (104, 102, 112),
+        (144, 130, 112),
+        (189, 163, 92),
+        (253, 234, 69),
+    ],
+    "greys": [
+        (18, 20, 24),
+        (64, 68, 74),
+        (112, 116, 122),
+        (160, 164, 170),
+        (206, 210, 215),
+        (245, 247, 250),
+    ],
     # ColorBrewer RdBu, designed by Cynthia Brewer (colorbrewer2.org); see THIRD_PARTY_NOTICES.md.
     "diverging": [(33, 102, 172), (146, 197, 222), (247, 247, 247), (244, 165, 130), (178, 24, 43)],
 }
 
 
+def _resolve_colormap(name: str) -> tuple[str, str | None]:
+    if isinstance(name, str) and name in _MAPS:
+        return name, None
+    note = f"Unknown colour map {name!r}; using viridis."
+    warnings.warn(note, UserWarning, stacklevel=2)
+    return "viridis", note
+
+
 def colormap(values: torch.Tensor, name: str = "viridis") -> torch.Tensor:
     """Map a tensor of values in [0, 1] (H x W) to RGB floats in [0, 1] (H x W x 3)."""
+    name, _ = _resolve_colormap(name)
     anchors = torch.tensor(_MAPS[name], dtype=torch.float32) / 255.0
     scaled = values.detach().float().cpu().clamp(0, 1) * (len(anchors) - 1)
     low = scaled.floor().long().clamp(max=len(anchors) - 2)
@@ -140,7 +186,9 @@ def normalize01(values: torch.Tensor, signed: bool = False) -> torch.Tensor:
     return (values - low) / (high - low).clamp(min=1e-12)
 
 
-def overlay(image: torch.Tensor, heat: torch.Tensor, alpha: float = 0.55) -> torch.Tensor:
+def overlay(
+    image: torch.Tensor, heat: torch.Tensor, alpha: float = 0.55, name: str = "viridis"
+) -> torch.Tensor:
     """Blend a heat map (H x W in [0, 1]) over an image. Returns H x W x 3 in [0, 1].
 
     `image` is H x W, C x H x W or H x W x C with values in [0, 1]. It is shown
@@ -151,7 +199,7 @@ def overlay(image: torch.Tensor, heat: torch.Tensor, alpha: float = 0.55) -> tor
         image = image.permute(1, 2, 0)
     grey = image.mean(dim=-1) if image.dim() == 3 else image
     grey = normalize01(grey).unsqueeze(-1).expand(-1, -1, 3)
-    return (1 - alpha) * grey + alpha * colormap(heat)
+    return (1 - alpha) * grey + alpha * colormap(heat, name)
 
 
 def tensor_to_png(image: torch.Tensor, scale: int = 1) -> bytes:

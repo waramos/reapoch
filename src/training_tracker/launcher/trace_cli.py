@@ -299,7 +299,14 @@ def register(sub: Any) -> None:
     p.add_argument("--checkpoint", default="latest", help="latest, best, a step, or a file name")
     p.add_argument("--backend", help="analyse on a different backend than the run trained on")
     p.add_argument("-e", "--env", help="environment to run in, overriding the recorded one")
-    p.add_argument("--option", action="append", help="KEY=VALUE passed to the analyses")
+    p.add_argument(
+        "--option",
+        action="append",
+        help=(
+            "KEY=VALUE shared by analyses, or ANALYSIS.KEY=VALUE for one analysis; "
+            "checkpoint_metric and checkpoint_mode select the best checkpoint"
+        ),
+    )
     p.set_defaults(func=cmd_analyze)
 
     p = sub.add_parser("analyses", help="list a run's analysis results")

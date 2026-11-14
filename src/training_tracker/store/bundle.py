@@ -253,7 +253,8 @@ def export_run(
 
     Always left out: `control/`, temporary files, and any file `import_run`
     would refuse by name, such as a `.git` directory. Left out unless asked for:
-    checkpoints (`include_checkpoints`, for size), the uncommitted diff
+    checkpoints and analysis dictionaries (`include_checkpoints`, for size and
+    because learned weights can retain training information), the uncommitted diff
     `artifacts/dirty.patch` (`include_patch`), and `stdout.log` and
     `stderr.log` (`include_logs`), because output and tracebacks are full of
     local paths.
@@ -313,7 +314,8 @@ def export_run(
                 # An import would refuse the whole bundle for this one name.
                 warn(f"left {rel} out of the bundle: a bundle may not hold a file of that name")
                 continue
-            if rel.startswith("checkpoints/") and not include_checkpoints:
+            dictionary = rel.startswith("artifacts/analysis/") and path.name == "dictionary.pt"
+            if (rel.startswith("checkpoints/") or dictionary) and not include_checkpoints:
                 continue
             if rel == "artifacts/dirty.patch" and not include_patch:
                 continue

@@ -417,6 +417,56 @@ def test_attribute_images_targets_rgb_and_no_sink(tmp_path) -> None:
     assert [r["name"] for r in list_results(tmp_path / "run2")] == ["attr-saliency"]
 
 
+@pytest.mark.parametrize("name", ["magma", "inferno", "plasma", "cividis", "greys"])
+def test_entrypoint_colormap_changes_baked_image(tmp_path, name):
+    weights = torch.arange(16).reshape(1, 1, 4, 4).float()
+
+    def forward(x):
+        return (x * weights).sum(dim=(1, 2, 3))
+
+    ctx = Context(model=torch.nn.Identity(), device="cpu", forward=forward, inputs=weights / 16)
+    paths = []
+    for selected in ("viridis", name):
+        sink = Sink(tmp_path / selected)
+        attr.ANALYSES["attribution"](ctx, sink, {"methods": ["saliency"], "colormap": selected})
+        record = load_result(sink.run_dir, "attr-saliency")
+        assert record["params"]["colormap"] == selected
+        paths.append((sink.run_dir / "artifacts/analysis/attr-saliency/overlay-0.png").read_bytes())
+    assert paths[0] != paths[1]
+
+
+def test_unknown_colormap_falls_back_with_recorded_note(tmp_path):
+    from training_tracker.analysis import colormap, overlay
+
+    heat = torch.tensor([[0.0, 1.0]])
+    with pytest.warns(UserWarning, match="Unknown colour map.*using viridis"):
+        assert torch.equal(colormap(heat, "missing"), colormap(heat))
+    with pytest.warns(UserWarning, match="Unknown colour map.*using viridis"):
+        assert torch.equal(overlay(heat, heat, name="missing"), overlay(heat, heat))
+    x = torch.arange(16).reshape(1, 1, 4, 4).float()
+    sink = Sink(tmp_path / "run")
+    with pytest.warns(UserWarning, match="Unknown colour map.*using viridis"):
+        (data,) = attr.attribute_images(
+            sink,
+            lambda inputs: inputs.sum(dim=(1, 2, 3)),
+            x,
+            methods=["saliency"],
+            colormap="missing",
+        )
+    record = load_result(sink.run_dir, "attr-saliency")
+    assert record["params"]["colormap"] == "viridis"
+    assert data["notes"] == ["Unknown colour map 'missing'; using viridis."]
+    assert record["data"]["notes"] == data["notes"]
+
+
+def test_greys_overlay_uses_requested_endpoints():
+    from training_tracker.analysis import overlay
+
+    heat = torch.tensor([[0.0, 1.0]])
+    result = overlay(heat, heat, alpha=1, name="greys")
+    assert torch.allclose(result, torch.tensor([[[18, 20, 24], [245, 247, 250]]]) / 255)
+
+
 def test_attribute_images_errors(tmp_path) -> None:
     sink = Sink(tmp_path / "run")
     model = ConvNet()

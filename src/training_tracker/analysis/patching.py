@@ -110,7 +110,8 @@ def _replacement(
     if value.shape != clean.shape:
         raise ValueError("clean and corrupted layer outputs must have matching shapes")
     if unit is None and position is None:
-        return clean.to(value.device, value.dtype)
+        # Downstream in-place operations must not rewrite the stored clean activation.
+        return clean.to(value.device, value.dtype).clone()
     mask = torch.zeros(value.shape, dtype=torch.bool, device="cpu")
     mask[_index(value, unit, position)] = True
     try:
@@ -129,7 +130,8 @@ def _label(layer: str, unit: int | None, position: Any) -> str:
 
 def _recovery(value: float, clean: float, corrupted: float) -> float | None:
     gap = clean - corrupted
-    return (value - corrupted) / gap if abs(gap) > 1e-12 else None
+    tolerance = 1e-5 * max(abs(clean), abs(corrupted), 1e-30)
+    return (value - corrupted) / gap if abs(gap) > tolerance else None
 
 
 def _result(
@@ -148,7 +150,8 @@ def _result(
     headline = (
         f"The largest recovery was {max(recoveries):.1%} of the clean-to-corrupted difference."
         if recoveries
-        else "Recovery is undefined because the clean and corrupted metrics are equal."
+        else "Recovery is undefined because the clean and corrupted metrics differ by less "
+        "than rounding error."
     )
     summary = f"Measured {len(rows)} changes to internal activations. {headline}"
     if params.get("capped"):

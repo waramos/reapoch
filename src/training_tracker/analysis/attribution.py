@@ -35,7 +35,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F  # noqa: N812
 
-from . import Context, Sink, normalize01, overlay, require, timer, to_device
+from . import Context, Sink, _resolve_colormap, normalize01, overlay, require, timer, to_device
 
 __all__ = [
     "ANALYSES",
@@ -602,6 +602,7 @@ def attribute_images(
     labels: list[str] | None = None,
     max_items: int = 8,
     image_scale: int | None = None,
+    colormap: str = "viridis",
     **method_options: Any,
 ) -> list[dict[str, Any]]:
     """Attribute the first `max_items` images with each method and record one result per method.
@@ -620,6 +621,7 @@ def attribute_images(
         raise ValueError("grad_cam needs both `model` and `cam_layer`")
     if "occlusion" in chosen and inputs.dim() != 4:
         raise ValueError("occlusion needs (N, C, H, W) inputs")
+    colormap, color_note = _resolve_colormap(colormap)
 
     count = min(int(max_items), len(inputs))
     x = _prep(inputs[:count])
@@ -654,7 +656,7 @@ def attribute_images(
             images: dict[str, torch.Tensor] = {}
             items = []
             for i in range(count):
-                images[f"overlay-{i}"] = overlay(greys[i], normalize01(heat[i]))
+                images[f"overlay-{i}"] = overlay(greys[i], normalize01(heat[i]), name=colormap)
                 images[f"input-{i}"] = displays[i]
                 items.append(
                     {
@@ -667,6 +669,8 @@ def attribute_images(
                     }
                 )
             data = {"method": method, "items": items, "completeness_delta": delta}
+            if color_note:
+                data["notes"] = [color_note]
             results.append(data)
             if sink is not None:
                 sink.record(
@@ -674,7 +678,7 @@ def attribute_images(
                     f"attr-{method.replace('_', '-')}{sink.suffix()}",
                     data,
                     title=f"{_TITLES[method]} attribution",
-                    params={"method": method, "max_items": count, **options},
+                    params={"method": method, "max_items": count, "colormap": colormap, **options},
                     images=images,
                     seconds=clock.seconds,
                     image_scale=scale,
@@ -777,6 +781,7 @@ def _run_attribution(ctx: Context, sink: Sink, options: dict[str, Any]) -> None:
         cam_layer=ctx.cam_layer,
         labels=ctx.extra.get("class_names"),
         max_items=int(options.get("max_items", 8)),
+        colormap=options.get("colormap", "viridis"),
         **passed,
     )
 

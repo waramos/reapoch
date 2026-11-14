@@ -13,6 +13,7 @@ import torch
 from .._util import private_mkdir, safe_join
 from ..store.analysis import unique_name
 from . import Context, Sink, Skip, require, timer, to_device
+from . import batch_size as example_count
 from . import blocks as b
 from .hooks import capture, intervene, preserved, unit_axis
 from .units import _batches, _images, _inputs, _name, _score
@@ -60,23 +61,73 @@ class _Dictionary(torch.nn.Module):
 
 
 def _initial_directions(values: torch.Tensor, features: int, generator) -> torch.Tensor:
-    """Choose diverse data directions without allocating a samples-by-samples matrix."""
-    norms = values.norm(dim=1)
-    candidates = values[norms > 1e-8]
-    if not len(candidates):
-        candidates = torch.eye(values.shape[1])
-    candidates = candidates / candidates.norm(dim=1, keepdim=True).clamp(min=1e-8)
-    index = int(torch.randint(len(candidates), (1,), generator=generator))
-    directions, similarity = [], torch.zeros(len(candidates))
-    for feature in range(features):
-        direction = candidates[index]
-        if feature and float((1 - similarity).max()) < 1e-6:
-            direction = torch.randn(values.shape[1], generator=generator)
-            direction = direction / direction.norm().clamp(min=1e-8)
-        directions.append(direction)
-        similarity = torch.maximum(similarity, candidates @ direction)
-        index = int((1 - similarity).argmax())
-    return torch.stack(directions, dim=1)
+    """Seeded random unit vectors, independent of individual training examples."""
+    directions = torch.randn(values.shape[1], features, generator=generator)
+    return directions / directions.norm(dim=0, keepdim=True).clamp(min=1e-8)
+
+
+def _select_batch(batch, indices, size):
+    if isinstance(batch, torch.Tensor):
+        return batch[indices] if batch.dim() and len(batch) == size else batch
+    if isinstance(batch, dict):
+        return {key: _select_batch(value, indices, size) for key, value in batch.items()}
+    if isinstance(batch, (tuple, list)):
+        return type(batch)(_select_batch(value, indices, size) for value in batch)
+    return batch
+
+
+def _split_batches(batches, seed):
+    """Hold out 20% of whole examples, keeping all their positions out of fitting."""
+    count = sum(example_count(batch) for batch in batches)
+    if count < 2:
+        raise Skip("needs at least two examples for separate training and held-out evaluation")
+    held_out = torch.zeros(count, dtype=torch.bool)
+    order = torch.randperm(count, generator=torch.Generator().manual_seed(seed))
+    held_out[order[: max(1, math.ceil(count * 0.2))]] = True
+    train, test, offset = [], [], 0
+    for batch in batches:
+        size = example_count(batch)
+        mask = held_out[offset : offset + size]
+        for destination, selection in ((train, ~mask), (test, mask)):
+            indices = selection.nonzero().flatten()
+            if len(indices):
+                destination.append(_select_batch(batch, indices, size))
+        offset += size
+    return train, test
+
+
+def _sample_activations(model, batches, layer, device, limit, generator):
+    """Uniform reservoir over positions in every batch, bounded by one batch plus the cap."""
+    values = sources = priorities = None
+    offset, total, axis = 0, 0, None
+    with preserved(model), torch.no_grad(), capture(model, [layer], to_cpu=True) as seen:
+        for batch in batches:
+            seen.clear()
+            model(to_device(_inputs(batch), device))
+            if layer not in seen:
+                raise ValueError("the selected layer did not run")
+            output = seen[layer]
+            axis = unit_axis(output)
+            if not output.numel():
+                raise ValueError("layer activations must have nonempty positions and units")
+            rows = _rows(output).float()
+            if not torch.isfinite(rows).all():
+                raise ValueError("layer activations must be finite")
+            ids = torch.arange(offset, offset + len(output)).repeat_interleave(
+                len(rows) // len(output)
+            )
+            ranks = torch.rand(len(rows), generator=generator)
+            indices = ranks.argsort()[:limit]
+            rows, ids, ranks = rows[indices], ids[indices], ranks[indices]
+            if values is not None:
+                rows = torch.cat((values, rows))
+                ids = torch.cat((sources, ids))
+                ranks = torch.cat((priorities, ranks))
+            indices = ranks.argsort()[:limit]
+            values, sources, priorities = rows[indices], ids[indices], ranks[indices]
+            offset += len(output)
+            total += output.numel() // output.shape[axis]
+    return values, len(sources.unique()), total, axis
 
 
 def _train(values, features, k, mode, steps, batch_size, learning_rate, l1, seed, device, deadline):
@@ -131,8 +182,9 @@ def sparse_autoencoder(
 
     One training example is a position's vector of units, without spatial or
     token averaging. Top examples use each feature's mean activation over an
-    input's positions. Only dictionary weights, never training activations,
-    are saved as a reusable artifact.
+    input's positions. A seeded 20% of whole examples is held out for evaluation.
+    Dictionary weights are saved as a reusable artifact; learned weights can
+    retain training information and are excluded from default run exports.
     """
     if mode not in ("topk", "l1"):
         raise ValueError("mode must be topk or l1")
@@ -145,7 +197,7 @@ def sparse_autoencoder(
         or top_features * top_k > 400
         or not 1 <= steps <= 10000
         or max_seconds <= 0
-        or max_activations < 1
+        or max_activations < 2
         or batch_size < 1
         or learning_rate <= 0
         or l1 < 0
@@ -158,26 +210,17 @@ def sparse_autoencoder(
     notes = []
     with timer() as clock:
         batches, capped = _batches(loader, max_batches, max_samples)
-        activations, images_per_batch, axis, count = [], [], None, 0
-        with preserved(model), torch.no_grad(), capture(model, [layer], to_cpu=True) as seen:
-            for batch in batches:
-                seen.clear()
-                model(to_device(_inputs(batch), device))
-                if layer not in seen:
-                    raise ValueError("the selected layer did not run")
-                output = seen[layer]
-                axis = unit_axis(output)
-                if not output.numel():
-                    raise ValueError("layer activations must have nonempty positions and units")
-                values = _rows(output).float()
-                if count < max_activations:
-                    selected = values[: max_activations - count]
-                    activations.append(selected)
-                    count += len(selected)
-                images_per_batch.append(_images(_inputs(batch), render))
-        values = torch.cat(activations)
-        if not torch.isfinite(values).all():
-            raise ValueError("layer activations must be finite")
+        train_batches, test_batches = _split_batches(batches, seed)
+        train_examples = sum(example_count(batch) for batch in train_batches)
+        test_examples = sum(example_count(batch) for batch in test_batches)
+        test_limit = max(1, math.ceil(max_activations * 0.2))
+        generator = torch.Generator().manual_seed(seed)
+        values, train_contributors, train_total, axis = _sample_activations(
+            model, train_batches, layer, device, max_activations - test_limit, generator
+        )
+        held_out, test_contributors, test_total, _ = _sample_activations(
+            model, test_batches, layer, device, test_limit, generator
+        )
         width = values.shape[1]
         requested = features if features is not None else width * 2
         feature_count = min(requested, max_features)
@@ -194,9 +237,9 @@ def sparse_autoencoder(
         # Statistics and reconstruction of captured activations are CPU-only.
         dictionary = dictionary.cpu().eval()
         with torch.no_grad():
-            reconstructed, codes = dictionary(values)
-            variance = float((values - values.mean(dim=0)).square().mean())
-            mse = float((values - reconstructed).square().mean())
+            reconstructed, codes = dictionary(held_out)
+            variance = float((held_out - held_out.mean(dim=0)).square().mean())
+            mse = float((held_out - reconstructed).square().mean())
             fvu = mse / variance if variance > 1e-12 else None
             frequency = (codes > 1e-8).float().mean(dim=0)
             active = float((codes > 1e-8).float().sum(dim=1).mean())
@@ -215,7 +258,7 @@ def sparse_autoencoder(
                         codes_for_batch.reshape(output.shape[0], -1, feature_count).mean(dim=1)
                     )
             examples = torch.cat(per_example)
-            baseline = _score_preserved(model, batches, device, loss_fn, metric)
+            baseline = _score_preserved(model, test_batches, device, loss_fn, metric)
 
             def edit(output):
                 moved = output.detach().cpu().movedim(unit_axis(output), -1)
@@ -224,13 +267,14 @@ def sparse_autoencoder(
                 return result.to(device=output.device, dtype=output.dtype)
 
             with preserved(model), intervene(model, {layer: edit}):
-                replaced = _score(model, batches, device, loss_fn, metric)
+                replaced = _score(model, test_batches, device, loss_fn, metric)
         if fvu is None:
             notes.append("Variance is zero; the fraction of variance unexplained is undefined.")
         selected = (
             examples.mean(dim=0).argsort(descending=True, stable=True)[:top_features].tolist()
         )
         images = {}
+        images_per_batch = [_images(_inputs(batch), render) for batch in batches]
         view = (
             torch.cat(images_per_batch)
             if all(image is not None for image in images_per_batch)
@@ -295,12 +339,23 @@ def sparse_autoencoder(
         quantity = "metric" if metric is not None else "loss"
         fraction = f"{fvu:.4g}" if fvu is not None else "undefined"
         summary = (
-            f"The {feature_count}-feature dictionary leaves {fraction} of sampled "
+            f"The {feature_count}-feature dictionary leaves {fraction} of held-out "
             "activation variance "
             f"unexplained, using {active:.3g} active features on average. Replacing the layer "
-            f"changes {quantity} by {replaced - baseline:.4g}."
+            f"changes held-out {quantity} by {replaced - baseline:.4g}. "
+            f"Fit on {len(values)} vectors from {train_contributors} of {train_examples} "
+            f"training examples; evaluated on {len(held_out)} vectors from {test_contributors} "
+            f"of {test_examples} held-out examples. The replacement comparison uses all "
+            f"{test_examples} held-out examples."
         )
-        if capped or count >= max_activations or requested > max_features or completed < steps:
+        if len(values) < 10 * feature_count:
+            summary += " Fewer than ten training vectors per feature; the dictionary may overfit."
+        if (
+            capped
+            or train_total + test_total > len(values) + len(held_out)
+            or requested > max_features
+            or completed < steps
+        ):
             summary += (
                 f" Limits: {max_batches} batches, {max_samples} examples, "
                 f"{max_activations} activation vectors, {max_features} features, "
@@ -355,6 +410,12 @@ def sparse_autoencoder(
             "dense_threshold": dense_threshold,
             "seed": seed,
             "artifact": artifact,
+            "training_examples": train_examples,
+            "held_out_examples": test_examples,
+            "training_vectors": len(values),
+            "held_out_vectors": len(held_out),
+            "training_contributors": train_contributors,
+            "held_out_contributors": test_contributors,
         },
         images=images,
         seconds=clock.seconds,
