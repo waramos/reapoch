@@ -142,3 +142,99 @@ def test_one_failing_analysis_does_not_stop_the_others(trained, capsys, monkeypa
     output = capsys.readouterr().out
     assert "FAILED   landscape_1d: RuntimeError: deliberate" in output
     assert [r["kind"] for r in list_results(reader.paths.root)] == ["sharpness"]
+
+
+def test_new_analyses_are_registered_and_timeline_loads_checkpoints(trained, capsys):
+    reader, spec = trained
+    wanted = ["top_examples", "ablation", "dead_units", "timeline", "sparse_autoencoder"]
+    assert (
+        _analyze(
+            reader,
+            spec,
+            "--what",
+            ",".join(wanted),
+            "--option",
+            "steps=3",
+            "--option",
+            "max_layers=1",
+            "--option",
+            "max_units=1",
+        )
+        == 0
+    )
+    records = list_results(reader.paths.root)
+    assert all(record["kind"] == "report" for record in records)
+    assert len(records) == len(wanted)
+    timeline = load_result(reader.paths.root, "timeline-step30")
+    curves = next(block for block in timeline["data"]["blocks"] if block["type"] == "curves")
+    assert curves["series"][0]["x"] == [10, 20, 30]
+    assert "0 failed" in capsys.readouterr().out
+
+
+def test_analysis_settings_defaults_and_explicit_options(trained, monkeypatch):
+    from training_tracker import settings
+
+    reader, spec = trained
+    settings.global_config_path().write_text(
+        '[analysis]\nmax_batches = 2\npoints = 7\ncolormap = "magma"\n', encoding="utf-8"
+    )
+    observed = []
+    monkeypatch.setitem(
+        runner.ANALYSES, "top_examples", lambda ctx, sink, options: observed.append(dict(options))
+    )
+    assert _analyze(reader, spec, "--what", "top_examples") == 0
+    assert _analyze(reader, spec, "--what", "top_examples", "--option", "max_batches=1") == 0
+    assert observed == [
+        {"max_batches": 2, "points": 7, "colormap": "magma"},
+        {"max_batches": 1, "points": 7, "colormap": "magma"},
+    ]
+
+
+def test_mnist_example_exercises_interventions_and_sae(tmp_path, monkeypatch):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from training_tracker.analysis import Sink
+    from training_tracker.sdk.config import Config
+
+    path = Path(__file__).parents[1] / "examples" / "mnist_vae" / "analysis_spec.py"
+    build = runner._load_spec(str(path))
+    generator = torch.Generator().manual_seed(9)
+    images = torch.rand(16, 1, 28, 28, generator=generator)
+    labels = torch.arange(16) % 2
+    monkeypatch.setitem(build.__globals__, "resolve_alias", lambda alias: tmp_path)
+    monkeypatch.setitem(build.__globals__, "read_idx_images", lambda path: images)
+    monkeypatch.setitem(build.__globals__, "read_idx_labels", lambda path: labels)
+    ctx = build(
+        SimpleNamespace(
+            config=Config({"latent_dim": 2, "hidden": 4, "data": "toy", "beta": 0.1}),
+            device="cpu",
+            state=None,
+        )
+    )
+    first = ctx.model(ctx.inputs)
+    second = ctx.model(ctx.inputs)
+    assert all(torch.equal(a, b) for a, b in zip(first, second, strict=True))
+    assert ctx.render(first).shape == (8, 28, 28)
+    sink = Sink(tmp_path / "run", step=5)
+    for name in (
+        "top_examples",
+        "ablation",
+        "activation_patching",
+        "steering",
+        "sparse_autoencoder",
+    ):
+        runner.ANALYSES[name](
+            ctx,
+            sink,
+            {
+                "max_layers": 1,
+                "max_units": 1,
+                "max_samples": 4,
+                "top_features": 1,
+                "top_k": 1,
+                "steps": 3,
+            },
+        )
+    assert len(list_results(sink.run_dir)) == 5
+    assert all(load_result(sink.run_dir, name)["kind"] == "report" for name in sink.recorded)

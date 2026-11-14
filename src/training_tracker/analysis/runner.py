@@ -30,12 +30,26 @@ from typing import Any
 
 import torch
 
+from .. import settings
 from .._util import safe_join
 from ..sdk.config import Config, parse_value
 from ..store import registry
 from ..store.reader import RunReader
 from ..torch import load_checkpoint, select_device
-from . import Context, Sink, Skip, attribution, landscape, representation, sharpness, timer
+from . import (
+    Context,
+    Sink,
+    Skip,
+    attribution,
+    landscape,
+    patching,
+    representation,
+    sae,
+    sharpness,
+    timeline,
+    timer,
+    units,
+)
 
 # The order analyses run in when none are named: cheap and most informative first.
 ORDER = [
@@ -52,12 +66,20 @@ ORDER = [
     "embedding",
     "ssl",
     "latent",
+    *units.ANALYSES,
+    *patching.ANALYSES,
+    *timeline.ANALYSES,
+    *sae.ANALYSES,
 ]
 ANALYSES = {
     **landscape.ANALYSES,
     **sharpness.ANALYSES,
     **attribution.ANALYSES,
     **representation.ANALYSES,
+    **units.ANALYSES,
+    **patching.ANALYSES,
+    **timeline.ANALYSES,
+    **sae.ANALYSES,
 }
 
 
@@ -125,7 +147,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--option", action="append", default=[])
     args = parser.parse_args(argv)
 
-    options: dict[str, Any] = {}
+    options: dict[str, Any] = settings.load().section("analysis")
     for item in args.option:
         key, _, value = item.partition("=")
         options[key] = parse_value(value)
@@ -164,7 +186,7 @@ def main(argv: list[str] | None = None) -> int:
     unknown = [w for w in wanted if w not in ANALYSES]
     if unknown:
         raise SystemExit(f"unknown analysis: {', '.join(unknown)}. Known: {', '.join(ORDER)}")
-    if not context.trajectory and {"trajectory", "interpolation"} & set(wanted):
+    if not context.trajectory and {"trajectory", "interpolation", "timeline"} & set(wanted):
         context.trajectory = _trajectory(reader)
 
     sink = Sink(reader.paths.root, request.step, request.checkpoint, backend.name)
