@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import zipfile
+from pathlib import Path
 
 import pytest
 
@@ -18,6 +19,7 @@ from training_tracker._util import (
     read_jsonl_from,
 )
 from training_tracker.paths import load_machine_config
+from training_tracker.settings import global_config_path
 from training_tracker.store import JsonlWriter, RunReader, find_run, list_runs, validate_run_dir
 from training_tracker.store.bundle import export_run, import_run
 from training_tracker.store.compare import compare, summarize
@@ -88,15 +90,18 @@ def test_pid_alive():
 
 def test_machine_config_tolerates_a_byte_order_mark(store):
     store.mkdir(parents=True, exist_ok=True)
-    (store / "config.toml").write_bytes(b'\xef\xbb\xbf[datasets]\nmnist = "D:/data"\n')
-    assert load_machine_config()["datasets"]["mnist"] == "D:/data"
+    global_config_path().write_bytes(b'\xef\xbb\xbf[datasets]\nmnist = "D:/data"\n')
+    assert load_machine_config()["datasets"]["mnist"] == str(Path("D:/data"))
 
 
 def test_machine_config_with_a_syntax_error_is_ignored(store, capsys):
     store.mkdir(parents=True, exist_ok=True)
-    (store / "config.toml").write_text("this is [not toml", encoding="utf-8")
-    assert load_machine_config() == {}
-    assert "ignoring" in capsys.readouterr().err
+    global_config_path().write_text("this is [not toml", encoding="utf-8")
+    assert load_machine_config() == {
+        "backends": {"preference": [], "environments": {}},
+        "datasets": {},
+    }
+    assert "ignored" in capsys.readouterr().err
 
 
 def test_drop_superseded_removes_points_replaced_by_a_resume():

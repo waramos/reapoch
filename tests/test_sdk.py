@@ -13,6 +13,7 @@ import training_tracker as tt
 from training_tracker.sdk.checkpoints import CheckpointManager
 from training_tracker.sdk.config import Config, parse_value, redact, resolve_config, split_argv
 from training_tracker.sdk.timing import StepTimer
+from training_tracker.settings import global_config_path
 from training_tracker.store import RunReader, validate_run_dir
 
 # --- config ----------------------------------------------------------------
@@ -203,7 +204,7 @@ def test_dataset_alias_resolves_and_is_fingerprinted(store, tmp_path):
     data.mkdir()
     (data / "a.bin").write_bytes(b"12345")
     store.mkdir(parents=True, exist_ok=True)
-    (store / "config.toml").write_text(f'[datasets]\ntoy = "{data.as_posix()}"\n', encoding="utf-8")
+    global_config_path().write_text(f'[datasets]\ntoy = "{data.as_posix()}"\n', encoding="utf-8")
     run = tt.init(project="p", argv=[])
     assert run.dataset("toy") == data
     with pytest.raises(KeyError, match="unknown dataset alias"):

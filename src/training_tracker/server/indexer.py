@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from .._util import decode_number, private_mkdir, read_jsonl_from
-from ..paths import index_path, runs_dir
+from ..paths import ensure_store, index_path, runs_dir
 from ..sdk.config import flatten
 from ..store.compare import summarize
 from ..store.layout import TERMINAL_STATES
@@ -92,6 +92,7 @@ class Indexer:
     def __init__(self, home: Path | None = None, db_path: Path | None = None) -> None:
         self.home = home
         self.db_path = Path(db_path) if db_path else index_path(home)
+        ensure_store(home)
         private_mkdir(self.db_path.parent)
         self._lock = threading.RLock()
         self._db = sqlite3.connect(self.db_path, check_same_thread=False)

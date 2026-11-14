@@ -16,9 +16,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from .. import __version__
+from .. import __version__, settings
 from .._util import atomic_write_json, json_line, now, private_mkdir, warn
-from ..paths import cache_dir, machine_config_path, trash_dir, tt_home
+from ..paths import cache_dir, trash_dir, tt_home
 from ..sdk.config import REDACTED
 from ..store import RunReader, find_run, list_runs, validate_run_dir
 from ..store.compare import compare, summarize, timing_breakdown
@@ -156,7 +156,7 @@ def build_requests(args: argparse.Namespace, command: list[str]) -> list[LaunchR
         if backend and spec.kind == "current" and not args.env:
             print(
                 f"[tt] no environment is configured for backend {backend!r} in "
-                f"{_tilde(machine_config_path())}; using the current environment",
+                "the settings (see tt config path); using the current environment",
                 file=sys.stderr,
             )
         requests.append(
@@ -513,6 +513,7 @@ def cmd_rm(args: argparse.Namespace) -> int:
         trash = trash_dir()
         private_mkdir(trash)  # a removed run still holds everything it recorded
         shutil.move(str(reader.paths.root), str(trash / reader.id))
+        os.utime(trash / reader.id)
         print(f"moved {reader.id} to {trash}")
     return 0
 
@@ -619,9 +620,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
     print(f"training-tracker {__version__}")
     print(f"  store        {_tilde(tt_home())}")
-    config_path = machine_config_path()
-    missing = "" if config_path.is_file() else "  (not present)"
-    print(f"  config       {_tilde(config_path)}{missing}")
+    print(f"  store source {settings.load().store_source()}")
+    print("  config       tt config path")
     hardware = system_info(refresh=True)
     print("\nhardware")
     for key in ("gpu", "gpu_driver", "gpu_vram_mb", "cpu", "cpu_threads", "ram_gb", "os_name",
@@ -695,7 +695,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
 
 def cmd_home(args: argparse.Namespace) -> int:
-    print(tt_home())
+    print(f"{_tilde(tt_home())} (source: {settings.load().store_source()})")
     return 0
 
 
@@ -892,8 +892,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_log_entry)
 
     # `tt queue`, `tt sweep`, `tt promote` and `tt models` live in their own modules.
-    from . import queue_cli, registry_cli, trace_cli
+    from . import config_cli, gc_cli, queue_cli, registry_cli, trace_cli
 
+    config_cli.register(sub)
+    gc_cli.register(sub)
     queue_cli.register(sub)
     registry_cli.register(sub)
     trace_cli.register(sub)

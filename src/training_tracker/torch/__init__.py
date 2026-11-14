@@ -21,6 +21,7 @@ from typing import Any
 import torch
 
 from .. import backends as _backends
+from .. import settings
 from .._util import warn
 from ..backends import Backend, BackendUnavailable
 from ..paths import load_machine_config
@@ -126,7 +127,7 @@ def select_device(
     config = getattr(run, "config", None) or {}
     requested = backend or os.environ.get("TT_BACKEND") or config.get("backend") or "auto"
     if strict is None:
-        strict = _truthy(os.environ.get("TT_STRICT_DEVICE", "")) or bool(
+        strict = settings.load().get("run.strict_device") or bool(
             config.get("strict_device", False)
         )
     preference = (load_machine_config().get("backends") or {}).get("preference")

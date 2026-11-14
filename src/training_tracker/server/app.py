@@ -14,9 +14,12 @@ are what people screenshot and paste.
 from __future__ import annotations
 
 import asyncio
+import getpass
 import json
 import math
 import re
+import shutil
+import socket
 import threading
 import webbrowser
 from collections.abc import Callable
@@ -35,7 +38,7 @@ from fastapi.responses import (
 )
 from fastapi.staticfiles import StaticFiles
 
-from .. import __version__
+from .. import __version__, settings
 from .._util import json_line, now, pid_alive, private_mkdir, read_json, safe_join
 from ..launcher import queue as job_queue
 from ..paths import queue_dir, runs_dir, tt_home
@@ -422,6 +425,68 @@ def create_app(
             "now": now(),
             "hardware": system_info(),
         }
+
+    def settings_payload(project: str | None = None) -> dict[str, Any]:
+        effective = settings.load(quiet=True)
+        overrides = settings.read_ui_overrides()
+        checkpoints = effective.section("checkpoints")
+        # The metric is the only unrestricted text in these tables. Never send
+        # local paths or machine identifiers even if someone used them as its name.
+        metric = shareable_name(checkpoints["best_metric"])
+        for identifier in (getpass.getuser(), socket.gethostname()):
+            if identifier:
+                metric = re.sub(re.escape(identifier), "<redacted>", metric, flags=re.IGNORECASE)
+        checkpoints["best_metric"] = metric
+        try:
+            free = shutil.disk_usage(store).free
+        except OSError:
+            free = None
+        return {
+            "ui": settings.effective_ui(project, store),
+            "ui_defaults": settings.ui_defaults(),
+            "overrides": {
+                "global": overrides["global"],
+                "project": overrides["projects"].get(project, {}),
+            },
+            "project_ui": settings.registered_project_ui(project, store) if project else {},
+            "palettes": settings.PALETTES,
+            "capture": effective.section("capture"),
+            "checkpoints": checkpoints,
+            "gc": effective.section("gc"),
+            "layers": [
+                {
+                    "name": layer.name,
+                    "exists": layer.exists,
+                    "tracked": layer.tracked,
+                    "trusted": layer.trusted,
+                }
+                for layer in effective.layers
+            ],
+            # Parser diagnostics and unknown keys can themselves contain private
+            # text. The CLI can show those locally; the dashboard gets a notice.
+            "warnings": [
+                "A settings value or file was ignored; run tt config validate for details."
+                for _ in effective.warnings
+            ],
+            "store_free_bytes": free,
+        }
+
+    @app.get("/api/settings")
+    def get_settings(project: str | None = None) -> dict[str, Any]:
+        return settings_payload(project)
+
+    @app.put("/api/settings/ui")
+    def put_settings_ui(body: Any = Body(...)) -> dict[str, Any]:  # noqa: B008
+        if not isinstance(body, dict) or set(body) - {"scope", "project", "values"}:
+            raise HTTPException(400, ["body accepts only scope, project and values"])
+        if "scope" not in body or "values" not in body:
+            raise HTTPException(400, ["scope and values are required"])
+        try:
+            settings.write_ui_overrides(body["scope"], body.get("project"), body["values"])
+        except ValueError as exc:
+            raise HTTPException(400, str(exc).split("; ")) from None
+        project = body.get("project") if body["scope"] == "project" else None
+        return settings_payload(project)
 
     @app.get("/api/projects")
     def projects() -> list[dict[str, Any]]:

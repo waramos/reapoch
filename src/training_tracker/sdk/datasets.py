@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from .._util import atomic_write_json, now, read_json, sha256_text
-from ..paths import cache_dir, load_machine_config, machine_config_path
+from ..paths import cache_dir, load_machine_config
 
 _CACHE_TTL_S = 24 * 3600
 
@@ -24,7 +24,7 @@ def resolve_alias(alias: str) -> Path:
         known = ", ".join(sorted(datasets)) or "none defined"
         raise KeyError(
             f"unknown dataset alias {alias!r} (known: {known}). "
-            f"Add it under [datasets] in {machine_config_path()}"
+            "Add it with `tt config set datasets.NAME PATH`"
         )
     return Path(str(datasets[alias])).expanduser()
 

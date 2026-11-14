@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from .._util import atomic_write_json, new_run_id, now, pid_alive, private_mkdir, read_json
-from ..paths import queue_dir
+from ..paths import ensure_store, queue_dir
 from ..sdk.config import redact, redact_argv
 from .supervisor import LaunchRequest, launch
 
@@ -75,6 +75,7 @@ def add(
     """Write a new queued job and return it."""
     global _last_created
     # Job files hold command lines, so the queue is as private as the runs.
+    ensure_store()
     private_mkdir(queue_dir())
     job_id = new_run_id()
     while _job_path(job_id).exists():
@@ -167,6 +168,7 @@ def _stop_path() -> Path:
 
 def request_stop() -> None:
     """Ask the worker to exit once its current job ends."""
+    ensure_store()
     private_mkdir(queue_dir())
     _stop_path().touch()
 

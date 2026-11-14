@@ -21,6 +21,7 @@ from pathlib import Path
 import pytest
 
 import training_tracker as tt
+from training_tracker import settings
 from training_tracker.launcher import queue
 from training_tracker.launcher.envspec import EnvSpec
 from training_tracker.launcher.supervisor import LaunchRequest
@@ -227,6 +228,7 @@ STATE_CHANGING = (
     "/api/runs/{run_id}/stop",
     "/api/runs/{run_id}/annotations",
     "/api/queue/{job_id}/cancel",
+    "/api/settings/ui",
 )
 CROSS_SITE = {
     "origin": {"Origin": "https://evil.example"},
@@ -248,6 +250,9 @@ def _send(client, route, run, job, headers):
     path = route.format(run_id=run.id, job_id=job["id"])
     if route.endswith("/annotations"):
         return client.post(path, json={"add_tags": ["keeper"]}, headers=headers)
+    if route.endswith("/settings/ui"):
+        body = {"scope": "global", "values": {"theme": "dark"}}
+        return client.put(path, json=body, headers=headers)
     return client.post(path, headers=headers)
 
 
@@ -256,6 +261,8 @@ def _changed(route, run, job):
         return run.paths.stop_file.exists()
     if route.endswith("/annotations"):
         return run.annotations()["tags"] == ["keeper"]
+    if route.endswith("/settings/ui"):
+        return settings.read_ui_overrides()["global"] == {"theme": "dark"}
     return queue.get(job["id"])["state"] == "cancelled"
 
 

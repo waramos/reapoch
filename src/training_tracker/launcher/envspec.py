@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ..paths import load_machine_config, machine_config_path
+from .. import settings
 
 _PYTHON_NAMES = {"python", "python3", "python.exe", "py"}
 # Variables that describe the launcher's own environment and would mislead a
@@ -88,15 +88,15 @@ def from_flag(text: str) -> EnvSpec:
 
 def for_backend(backend: str) -> EnvSpec | None:
     """The environment the machine config maps this backend to, if any."""
-    entries = (load_machine_config().get("backends") or {}).get("environments") or {}
+    entries = settings.load().get("backends.environments")
     if backend not in entries:
         return None
-    return from_config(entries[backend], machine_config_path().parent)
+    return from_config(entries[backend], Path.cwd())
 
 
 def configured_backends() -> dict[str, EnvSpec]:
-    entries = (load_machine_config().get("backends") or {}).get("environments") or {}
-    base = machine_config_path().parent
+    entries = settings.load().get("backends.environments")
+    base = Path.cwd()
     return {name: from_config(value, base) for name, value in entries.items()}
 
 

@@ -16,6 +16,7 @@ from training_tracker.backends.base import Backend
 from training_tracker.launcher import envspec
 from training_tracker.launcher.cli import main as cli_main
 from training_tracker.launcher.supervisor import LaunchRequest, launch
+from training_tracker.settings import global_config_path
 from training_tracker.store import RunReader, list_runs, validate_run_dir
 
 
@@ -232,7 +233,7 @@ def test_env_flag_forms(tmp_path, monkeypatch):
 
 def test_backend_environment_mapping_is_read_from_the_machine_config(store):
     store.mkdir(parents=True, exist_ok=True)
-    (store / "config.toml").write_text(
+    global_config_path().write_text(
         "[backends.environments]\n"
         'rocm = { venv = "D:/venvs/rocm" }\n'
         'directml = { pixi = "dml", manifest = "ws/pixi.toml" }\n'
@@ -242,7 +243,10 @@ def test_backend_environment_mapping_is_read_from_the_machine_config(store):
     configured = envspec.configured_backends()
     assert configured["rocm"].kind == "venv"
     assert configured["directml"].name == "dml"
-    assert Path(configured["directml"].manifest) == (store / "ws/pixi.toml").resolve()
+    assert (
+        Path(configured["directml"].manifest)
+        == (global_config_path().parent / "ws/pixi.toml").resolve()
+    )
     assert configured["cpu"] == envspec.EnvSpec("pixi", name="sci")
     assert envspec.for_backend("cuda") is None
 

@@ -10,6 +10,7 @@ import pytest
 
 import training_tracker as tt
 from training_tracker.launcher import trace_cli
+from training_tracker.settings import global_config_path
 from training_tracker.store import RunReader, lineage, registry
 from training_tracker.store.analysis import list_results, load_result, save_result
 
@@ -156,7 +157,7 @@ def test_reproduce_reports_same_differs_and_unknown(store, tmp_path, monkeypatch
     data.mkdir()
     (data / "a.bin").write_bytes(b"12345")
     store.mkdir(parents=True, exist_ok=True)
-    (store / "config.toml").write_text(f'[datasets]\ntoy = "{data.as_posix()}"\n', encoding="utf-8")
+    global_config_path().write_text(f'[datasets]\ntoy = "{data.as_posix()}"\n', encoding="utf-8")
 
     base = _run("base-run")
     base.finish()

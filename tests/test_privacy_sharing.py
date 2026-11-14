@@ -34,6 +34,7 @@ from training_tracker._util import atomic_write_json, new_run_id, private_mkdir,
 from training_tracker.launcher import envspec, trace_cli
 from training_tracker.launcher.supervisor import LaunchRequest, launch
 from training_tracker.sdk.checkpoints import CheckpointManager
+from training_tracker.settings import global_config_path
 from training_tracker.store import JsonlWriter, RunReader, lineage, registry, validate_run_dir
 from training_tracker.store import bundle as bundle_module
 from training_tracker.store.bundle import REDACTED, export_run, import_run
@@ -681,7 +682,7 @@ def test_analyze_never_uses_the_environment_an_imported_run_recorded(
 
     # --backend still works, through this machine's own mapping.
     store.mkdir(parents=True, exist_ok=True)
-    (store / "config.toml").write_text(
+    global_config_path().write_text(
         '[backends.environments]\ncpu = { python = "' + Path(sys.executable).as_posix() + '" }\n',
         encoding="utf-8",
     )

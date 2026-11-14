@@ -11,6 +11,8 @@ import warnings
 
 import pytest
 
+from training_tracker.settings import global_config_path
+
 torch = pytest.importorskip("torch")
 
 import training_tracker as tt  # noqa: E402
@@ -103,7 +105,7 @@ def test_backend_comes_from_the_environment_then_the_config(store, monkeypatch):
 
 def test_machine_preference_is_used_when_nothing_is_requested(store):
     store.mkdir(parents=True, exist_ok=True)
-    (store / "config.toml").write_text('[backends]\npreference = ["cpu"]\n', encoding="utf-8")
+    global_config_path().write_text('[backends]\npreference = ["cpu"]\n', encoding="utf-8")
     info = select_device(None, probe=False)
     assert (info.name, info.selected_by) == ("cpu", "machine_preference")
 

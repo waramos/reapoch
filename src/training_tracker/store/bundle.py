@@ -34,7 +34,7 @@ from .._util import (
     safe_join,
     warn,
 )
-from ..paths import runs_dir, tt_home
+from ..paths import ensure_store, runs_dir, tt_home
 from .layout import RunPaths, valid_run_id
 from .reader import RunReader
 from .shareable import (
@@ -476,6 +476,7 @@ def import_run(bundle: Path, home: Path | None = None, force: bool = False) -> R
                 raise FileExistsError(f"run {run_id} is already in the store (use --force)")
             members = _checked_members(infos)
 
+            ensure_store(home)
             paths = RunPaths(target)
             created = not target.exists()
             try:

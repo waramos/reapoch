@@ -3,17 +3,27 @@
 from __future__ import annotations
 
 import os
-import tomllib
 from pathlib import Path
 from typing import Any
 
-from ._util import warn
+from . import settings
+from ._util import private_mkdir
 
 
 def tt_home() -> Path:
-    """Root of the local store: `$TT_HOME`, or `~/.training-tracker`."""
+    """Root of the local store, with an environment fast path for launched runs."""
     value = os.environ.get("TT_HOME")
-    return Path(value).expanduser() if value else Path.home() / ".training-tracker"
+    return Path(value).expanduser() if value else settings.load().store()
+
+
+def ensure_store(home: Path | None = None) -> Path:
+    """Create a private store and keep its contents out of version control."""
+    root = Path(home) if home is not None else tt_home()
+    private_mkdir(root)
+    ignore = root / ".gitignore"
+    if not ignore.exists() or ignore.read_text(encoding="utf-8") != "*\n":
+        ignore.write_text("*\n", encoding="utf-8")
+    return root
 
 
 def runs_dir(home: Path | None = None) -> Path:
@@ -44,23 +54,7 @@ def trash_dir(home: Path | None = None) -> Path:
     return (home or tt_home()) / "trash"
 
 
-def machine_config_path(home: Path | None = None) -> Path:
-    return (home or tt_home()) / "config.toml"
-
-
 def load_machine_config(home: Path | None = None) -> dict[str, Any]:
-    """Machine-level settings: backend preference and environments, dataset aliases.
-
-    A missing file is normal. A file that fails to parse is reported and ignored,
-    because a typo in a settings file must not stop a training run.
-    """
-    path = machine_config_path(home)
-    if not path.is_file():
-        return {}
-    try:
-        # utf-8-sig: Windows editors and PowerShell often write a byte-order
-        # mark, which the TOML parser rejects.
-        return tomllib.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
-        warn(f"ignoring {path}: {exc}")
-        return {}
+    """Effective backend and dataset settings. The legacy store file is never read."""
+    effective = settings.load()
+    return {"backends": effective.section("backends"), "datasets": effective.section("datasets")}

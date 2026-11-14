@@ -8,6 +8,7 @@ import shutil
 import pytest
 
 import training_tracker.sdk.run as run_module
+from training_tracker import settings
 from training_tracker.probes.hardware import system_info
 
 _TT_VARS = (
@@ -18,6 +19,17 @@ _TT_VARS = (
     "TT_BACKEND",
     "TT_STRICT_DEVICE",
 )
+
+
+@pytest.fixture(autouse=True)
+def isolated_settings(monkeypatch, tmp_path_factory):
+    """Keep every test and its child processes away from real user settings."""
+    directory = tmp_path_factory.mktemp("settings")
+    monkeypatch.setenv("TT_CONFIG_DIR", str(directory))
+    monkeypatch.setenv("TT_PROJECT_DIR", "")
+    settings._forget()
+    yield
+    settings._forget()
 
 
 @pytest.fixture(scope="session")

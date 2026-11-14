@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from .._util import private_mkdir
+from ..paths import ensure_store
 
 SCHEMA_VERSION = 1
 
@@ -130,6 +131,8 @@ class RunPaths:
 
         On POSIX every directory created here is readable by its owner only.
         """
+        if self.root.parent.name == "runs":
+            ensure_store(self.root.parent.parent)
         for directory in (
             self.root,
             self.metrics_dir,

@@ -1,0 +1,108 @@
+"""Dashboard settings shape, write validation and cross-site protection."""
+
+import json
+
+import pytest
+from fastapi.testclient import TestClient
+
+from training_tracker import settings
+from training_tracker.server import app as server
+
+
+@pytest.fixture
+def client(store):
+    with TestClient(server.create_app(store), base_url="http://127.0.0.1:8765") as client:
+        yield client
+
+
+def test_settings_contract_has_no_machine_details(client, monkeypatch):
+    monkeypatch.setattr(server.getpass, "getuser", lambda: "example-user")
+    monkeypatch.setattr(server.socket, "gethostname", lambda: "example-host")
+    settings.global_config_path().write_text(
+        'store = "D:/private/runs"\n"D:/private/example-user" = 1\n'
+        '[checkpoints]\nbest_metric = "D:/private/example-host"\n',
+        encoding="utf-8",
+    )
+    payload = client.get("/api/settings").json()
+    assert set(payload) == {
+        "ui",
+        "ui_defaults",
+        "overrides",
+        "project_ui",
+        "palettes",
+        "capture",
+        "checkpoints",
+        "gc",
+        "layers",
+        "warnings",
+        "store_free_bytes",
+    }
+    assert set(payload["layers"][0]) == {"name", "exists", "tracked", "trusted"}
+    text = json.dumps(payload)
+    for private in ("D:/", "example-user", "example-host", str(settings.config_dir())):
+        assert private not in text
+    assert payload["warnings"]
+
+
+def test_ui_updates_replace_and_reset(client):
+    response = client.put("/api/settings/ui", json={"scope": "global", "values": {"theme": "dark"}})
+    assert response.status_code == 200
+    assert response.json()["ui"]["theme"] == "dark"
+    response = client.put("/api/settings/ui", json={"scope": "global", "values": None})
+    assert response.json()["ui"]["theme"] == "system"
+    response = client.put(
+        "/api/settings/ui",
+        json={"scope": "project", "project": "toy", "values": {"density": "compact"}},
+    )
+    assert response.json()["ui"]["density"] == "compact"
+    assert client.get("/api/settings").json()["ui"]["density"] == "comfortable"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"scope": "global", "values": {}, "store": "elsewhere"},
+        {"scope": "project", "values": {}},
+        {"scope": "global", "values": {"accent": "url(bad)", "charts": {"height": 1}}},
+        {"scope": "global", "values": {"capture": {"telemetry": False}}},
+        {"scope": "global"},
+        [],
+    ],
+)
+def test_invalid_update_writes_nothing(client, body):
+    response = client.put("/api/settings/ui", json=body)
+    assert response.status_code == 400
+    assert isinstance(response.json()["detail"], list)
+    assert not settings.ui_overrides_path().exists()
+
+
+@pytest.mark.parametrize("header", ["Origin", "Referer"])
+def test_cross_site_updates_are_refused(client, header):
+    response = client.put(
+        "/api/settings/ui",
+        headers={header: "https://untrusted.invalid/page"},
+        json={"scope": "global", "values": {"theme": "dark"}},
+    )
+    assert response.status_code == 403
+    assert not settings.ui_overrides_path().exists()
+    response = client.put(
+        "/api/settings/ui",
+        headers={header: "http://localhost:8765"},
+        json={"scope": "global", "values": {"theme": "dark"}},
+    )
+    assert response.status_code == 200
+
+
+def test_project_appearance_and_disk_failure(client, store, monkeypatch, tmp_path):
+    monkeypatch.setenv("TT_PROJECT_DIR", str(tmp_path))
+    (tmp_path / "tt.toml").write_text('[ui]\naccent = "#112233"\n', encoding="utf-8")
+    settings.register_project("toy", settings.load(), store)
+
+    def unavailable(path):
+        raise OSError()
+
+    monkeypatch.setattr(server.shutil, "disk_usage", unavailable)
+    payload = client.get("/api/settings?project=toy").json()
+    assert payload["project_ui"] == {"accent": "#112233"}
+    assert payload["ui"]["accent"] == "#112233"
+    assert payload["store_free_bytes"] is None

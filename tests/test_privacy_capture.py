@@ -37,6 +37,7 @@ from training_tracker.paths import queue_dir, runs_dir, trash_dir
 from training_tracker.probes import provenance as prov
 from training_tracker.report import write_log_entry, write_report
 from training_tracker.sdk.config import REDACTED, redact, redact_argv, resolve_config
+from training_tracker.settings import global_config_path
 from training_tracker.store import RunReader
 from training_tracker.store.layout import RunPaths
 
@@ -753,13 +754,13 @@ def test_doctor_writes_the_home_directory_as_a_tilde(store, monkeypatch, capsys)
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: store.parent))
     store.mkdir(parents=True, exist_ok=True)
     venv = (store.parent / "venvs" / "example").as_posix()
-    (store / "config.toml").write_text(
+    global_config_path().write_text(
         f'[backends.environments]\nrocm = {{ venv = "{venv}" }}\n', encoding="utf-8"
     )
     assert cli_main(["doctor"]) == 0
     printed = capsys.readouterr().out
     assert f"store        {Path('~') / 'home'}" in printed
-    assert f"config       {Path('~') / 'home' / 'config.toml'}" in printed
+    assert "config       tt config path" in printed
     assert f"rocm       venv:{Path('~') / 'venvs' / 'example'}" in printed
     assert str(store.parent) not in printed
 
