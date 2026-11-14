@@ -272,6 +272,33 @@ def test_outside_a_repository_only_the_working_directory_counts(env):
     assert settings.find_project_root() == env.project
 
 
+def test_a_parent_directory_that_may_not_be_read_is_not_an_error(env, monkeypatch):
+    nested = env.project / "a" / "b"
+    nested.mkdir(parents=True)
+    write(nested / "tt.toml", 'project = "here"\n')
+    closed = {str(env.project), str(env.tmp)}
+    real_stat = settings.os.stat
+    real_is_file = Path.is_file
+
+    def stat(path, *args, **kwargs):
+        if str(Path(path).parent) in closed:
+            raise PermissionError(5, "Access is denied", str(path))
+        return real_stat(path, *args, **kwargs)
+
+    def is_file(self):
+        if str(self.parent) in closed:
+            raise PermissionError(5, "Access is denied", str(self))
+        return real_is_file(self)
+
+    monkeypatch.setattr(settings.os, "stat", stat)
+    monkeypatch.setattr(Path, "is_file", is_file)
+    assert settings.find_project_root(nested) == nested
+    assert settings.find_project_root(env.project) is None
+    loaded = load(cwd=nested)
+    assert loaded.get("project") == "here" and loaded.warnings == []
+    assert load(cwd=env.project).project_root is None
+
+
 def test_tt_project_dir_names_the_project_or_turns_it_off(env, monkeypatch):
     elsewhere = env.tmp / "elsewhere"
     write(elsewhere / "tt.toml", 'project = "named"\n')

@@ -534,8 +534,29 @@ def trust_path() -> Path:
     return config_dir() / TRUST_FILE
 
 
+def _exists(path: Path) -> bool:
+    """True if something is at `path`. A directory that may not be read counts as empty.
+
+    Looking for settings climbs through parent directories, and on a shared
+    machine or inside a sandbox some of them are closed to this user. That
+    must not stop a training run.
+    """
+    try:
+        os.stat(path)
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def _is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except (OSError, ValueError):
+        return False
+
+
 def _has_settings(directory: Path) -> bool:
-    return (directory / PROJECT_FILE).is_file() or (directory / LOCAL_FILE).is_file()
+    return _is_file(directory / PROJECT_FILE) or _is_file(directory / LOCAL_FILE)
 
 
 def find_project_root(cwd: Path | None = None) -> Path | None:
@@ -554,7 +575,7 @@ def find_project_root(cwd: Path | None = None) -> Path | None:
     chain = []
     for directory in (start, *start.parents):
         chain.append(directory)
-        if (directory / ".git").exists():
+        if _exists(directory / ".git"):
             break
     else:
         chain = [start]
@@ -618,7 +639,7 @@ def _git_tracks(path: Path) -> bool:
         return _TRACKED[key]
     tracked = False
     directory = path.parent
-    if any((parent / ".git").exists() for parent in (directory, *directory.parents)):
+    if any(_exists(parent / ".git") for parent in (directory, *directory.parents)):
         try:
             result = subprocess.run(
                 # fsmonitor off: a repository's own configuration can name a
@@ -749,7 +770,7 @@ def _build(root: Path | None, files: list[tuple[str, Path]]) -> Settings:
     sources = _default_sources()
     settings = Settings(values, sources, [], root)
     for name, path in files:
-        exists = path.is_file()
+        exists = _is_file(path)
         tracked = name == "local" and exists and _git_tracks(path)
         trusted = name != "local" or (root is not None and is_trusted(root))
         settings.layers.append(Layer(name, path, exists, tracked, trusted))
@@ -766,7 +787,7 @@ def _build(root: Path | None, files: list[tuple[str, Path]]) -> Settings:
 
     default_config = values["run"]["config"]
     if default_config and not (
-        root is not None and _inside(default_config, root) and Path(default_config).is_file()
+        root is not None and _inside(default_config, root) and _is_file(Path(default_config))
     ):
         settings.warnings.append(
             "'run.config' must name a file inside the project directory; ignored"
