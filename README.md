@@ -303,10 +303,10 @@ Known limits:
 - **ONNX export is tested on CPU only**, with ONNX Runtime's CPU provider. It needs the `onnx` and `onnxruntime` packages in the training environment.
 - **Mixed precision in the Trainer is untested on a GPU.** The code path is exercised on CPU only.
 - **Sweeps are grid or random.** There is no Bayesian search.
-- **Analyses are exercised on one small model.** All of them have unit tests against problems with known answers, and the landscape, sharpness, attribution, representation and latent analyses ran on the MNIST VAE under ROCm and DirectML. Grad-CAM, attention rollout, token attribution and the contrastive-learning metrics have only run in tests on toy models, not on a real CNN, transformer or SSL encoder. The unit, patching, steering, sparse-autoencoder and timeline analyses have run in tests on toy models and, on the CPU backend only, on the example's small VAE.
+- **Analyses are exercised on one small model.** All of them have unit tests against problems with known answers, and the landscape, sharpness, attribution, representation and latent analyses ran on the MNIST VAE under ROCm and DirectML. Grad-CAM, attention rollout, token attribution and the contrastive-learning metrics have only run in tests on toy models, not on a real CNN, transformer or SSL encoder. The unit, patching, steering, sparse-autoencoder and timeline analyses have run in tests on toy models, and on the MNIST VAE under ROCm and DirectML.
 - **Analysis cost scales with model and data size.** A 21 x 21 loss surface is 441 evaluations; the Hessian estimates need double backward passes. Use `--option max_batches=N` and `--option points=N` on larger models.
 - **`tt repro` does not check the training environment.** It would have to start it to list its packages. The environment is reported as not inspected, with a note on how to compare the package list by hand.
-- **One GPU, one machine.** No multi-GPU orchestration, no remote access, no authentication. The dashboard binds to 127.0.0.1.
+- **One GPU, one machine.** No multi-GPU orchestration, no remote access, no authentication. The dashboard binds to 127.0.0.1. Training on another machine over SSH, and pulling its runs home, is planned: see [docs/remote.md](docs/remote.md).
 
 ## Licence
 
