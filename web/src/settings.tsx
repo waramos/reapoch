@@ -83,6 +83,7 @@ export const DEFAULT_UI_SETTINGS: UiSettings = {
     queue: true,
     models: true,
     hardware: true,
+    environments: true,
   },
   charts: {
     max_points: 2000,
@@ -188,7 +189,7 @@ function overlayUnoverriddenFromUi(
 
   const views: UiViews = { ...base.views };
   for (const k of Object.keys(views) as ViewKey[]) {
-    if (ov.views?.[k] === undefined) {
+    if (ov.views?.[k] === undefined && effectiveUi.views?.[k] !== undefined) {
       views[k] = effectiveUi.views[k];
     }
   }
@@ -587,7 +588,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
       phaseColor,
       sequential,
       diverging,
-      views: response.ui.views,
+      views: { ...DEFAULT_UI_SETTINGS.views, ...(response.ui?.views ?? {}) },
       charts: response.ui.charts,
       resolvedTheme,
       themeKey,
@@ -651,6 +652,7 @@ const PAGE_VIEWS: { key: ViewKey; label: string }[] = [
   { key: "queue", label: "Queue page" },
   { key: "models", label: "Models page" },
   { key: "hardware", label: "Hardware page" },
+  { key: "environments", label: "Environments" },
 ];
 
 const CUSTOM_THEME_FIELDS: { key: keyof CustomTheme; label: string }[] = [
@@ -1119,6 +1121,7 @@ export function Settings() {
             queue: true,
             models: true,
             hardware: false,
+            environments: true,
           }
         : {
             metrics: true,
@@ -1134,6 +1137,7 @@ export function Settings() {
             queue: true,
             models: true,
             hardware: true,
+            environments: true,
           };
     const presetCharts: Pick<UiCharts, "live" | "max_points"> =
       kind === "lightweight" ? { live: false, max_points: 500 } : { live: true, max_points: 2000 };

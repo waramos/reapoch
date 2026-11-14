@@ -78,8 +78,9 @@ export function StateBadge({ state }: { state: RunState | string }) {
   let icon = <Clock className="icon" aria-hidden="true" />;
   if (state === "running") icon = <Play className="icon" aria-hidden="true" />;
   else if (state === "finished" || state === "done") icon = <CheckCircle className="icon" aria-hidden="true" />;
-  else if (state === "failed") icon = <XmarkCircle className="icon" aria-hidden="true" />;
-  else if (state === "stopped" || state === "cancelled") icon = <Pause className="icon" aria-hidden="true" />;
+  else if (state === "failed" || state === "timeout") icon = <XmarkCircle className="icon" aria-hidden="true" />;
+  else if (state === "stopped" || state === "cancelled" || state === "skipped")
+    icon = <Pause className="icon" aria-hidden="true" />;
   return (
     <span className={`badge state-${state}`}>
       {icon}

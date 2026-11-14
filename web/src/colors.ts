@@ -28,6 +28,7 @@ export const VIEWS = [
   "queue",
   "models",
   "hardware",
+  "environments",
 ] as const;
 export type ViewKey = (typeof VIEWS)[number];
 
