@@ -6,7 +6,7 @@ import json
 import math
 from typing import Any
 
-from ..store.compare import compare, summarize, timing_breakdown
+from ..store.compare import backend_label, compare, summarize, timing_breakdown
 from ..store.reader import RunReader
 
 # Events that the notable-events section leaves out.
@@ -21,6 +21,29 @@ def short_id(run_id: str) -> str:
 
 def run_label(summary: dict[str, Any]) -> str:
     return f"{short_id(summary['id'])} {summary.get('name') or ''}".strip()
+
+
+def timing_rows(readers: list[RunReader]) -> list[tuple[str, dict[str, Any]]]:
+    """One labelled row per backend/framework stretch, never a mixed mean."""
+    rows = []
+    for reader in readers:
+        summary = summarize(reader)
+        timing = timing_breakdown(reader)
+        for index, segment in enumerate(timing.get("segments", [])):
+            backend = segment.get("backend") or "backend not verified"
+            framework = segment.get("framework") or "framework not recorded"
+            label = f"{run_label(summary)} / {backend} / {framework}"
+            label += f" ({summary['backend_status']}, segment {index + 1})"
+            rows.append((label, segment))
+    return rows
+
+
+def timing_ms(value: float | None) -> str:
+    return DASH if value is None else fmt_num(value * 1000)
+
+
+def event_label(kind: str) -> str:
+    return "reported fallbacks" if kind == "op_cpu_fallback" else kind
 
 
 def fmt_num(value: float) -> str:
@@ -111,7 +134,12 @@ def event_fields(event: dict) -> str:
 
 
 def capability_rows(readers: list[RunReader]) -> list[dict[str, Any]]:
-    caps = [((r.provenance().get("backend") or {}).get("capabilities") or {}) for r in readers]
+    caps = []
+    for reader in readers:
+        provenance = reader.provenance()
+        sessions = provenance.get("backend_sessions") or []
+        backend = (sessions[-1].get("backend") if sessions else provenance.get("backend")) or {}
+        caps.append(backend.get("capabilities") or {})
     names = sorted({k for c in caps for k in c if k != "errors"})
     rows = []
     for name in names:
@@ -141,10 +169,12 @@ __all__ = [
     "DASH",
     "MAX_EVENTS",
     "QUIET_EVENTS",
+    "backend_label",
     "capability_rows",
     "cell",
     "compare",
     "event_fields",
+    "event_label",
     "fmt_duration",
     "fmt_num",
     "fmt_value",
@@ -157,5 +187,7 @@ __all__ = [
     "short_id",
     "summarize",
     "timing_breakdown",
+    "timing_ms",
+    "timing_rows",
     "what_changed_line",
 ]

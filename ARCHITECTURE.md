@@ -452,8 +452,10 @@ The default order is a CUDA-reporting device first, then DirectML, then CPU.
 ### Fallback detection
 
 - If `requested` names a backend and a different one is selected because the requested one is unavailable, the run records a `backend_fallback` event and the dashboard marks the run. With `strict_device=true` it raises instead.
-- Partial fallbacks, where individual operators run on the CPU, are caught from the framework's own warnings. DirectML announces each unsupported operator through a Python warning and then runs it on the CPU. `select_device` hooks the warning machinery and records one `op_cpu_fallback` event per operator, naming it.
+- **Reported fallbacks** are operators the framework announced as falling back to CPU, read from warning text. One process-wide warning hook records one `op_cpu_fallback` event per operator on the active, unfinished run and calls the previous warning handler once. Each new run starts with no operators seen. Missing warnings do not prove that no other operators fell back.
 - A resumed run that continues on a different backend records a `backend_changed` event, and the earlier backend is kept under `backend_history`.
+
+Summaries expose `backend_status`: `mixed` when there is backend history; otherwise `unverified` when the current session registered no device, `fallback` when an unavailable request was replaced, `confirmed` when a successful FP32 capability probe identifies the selected device, and `reported` otherwise. The probe performs a 64-by-64 linear forward pass and requires CPU-reference cosine similarity above 0.999; confirmation may use cached evidence for that device, driver and torch build. It does not check the training workload or rule out framework fallbacks. Old capability flags without device evidence remain `reported`. The launch request stays available as `backend_requested` even for uninstrumented scripts.
 
 ### Capability probing
 
@@ -524,6 +526,8 @@ Each step is divided into phases:
 | `other` | Remainder of the step: logging, Python overhead |
 
 Honest timing on a GPU requires synchronising before reading the clock, and synchronising every step slows training. So the breakdown is **sampled**: every Nth step (default 50) is a profiled step, where each phase ends with a synchronise. Other steps record wall time only. Profiled steps go to `metrics/timing.jsonl`.
+
+Each new timing record carries `session`: zero at first init, incremented at each resume. The counter is atomically persisted in `status.json.resumes` before timing starts; `provenance.backend_sessions` maps sessions to registered backend descriptors (or null when unverified). Reports show one row per consecutive stretch of the same backend and framework, excluding warm-up from profiled means. Legacy records without sessions use their timestamps and `backend_history.until`. Top-level means include only the current backend and framework. `step_time_unprofiled` weights each recorded `mean_total` by `n`, with `unprofiled_steps` their sum. This wall time has no added synchronisation and is labelled separately from profiled phase timings; trailing unprofiled steps without a later sampled record are not included.
 
 Two caveats the documentation must state plainly:
 

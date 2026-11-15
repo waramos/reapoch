@@ -122,6 +122,8 @@ class Run:
         self.config = Config(config)
         self.supervised = supervised
         self.resumed = resumed
+        previous_status = read_json(paths.status_json, {}) or {}
+        self.session = previous_status.get("resumes", 0) + int(resumed)
         self.resume_step: int | None = None
 
         self._owner_pid = os.getpid()
@@ -145,7 +147,7 @@ class Run:
         self.checkpoints = CheckpointManager(
             paths.checkpoints_dir, on_event=self._on_checkpoint, **(checkpoints or {})
         )
-        self._timer = StepTimer(self._timing.append, every=timing_every)
+        self._timer = StepTimer(self._record_timing, every=timing_every)
         self._memory_stats: Callable[[], dict[str, float]] | None = None
         self._sampler: Sampler | None = None
         self._flush_stop = threading.Event()
@@ -175,6 +177,9 @@ class Run:
             warn(message)
 
     # --- logging -------------------------------------------------------------
+
+    def _record_timing(self, record: dict[str, Any]) -> None:
+        self._timing.append({**record, "session": self.session})
 
     def log(self, metrics: dict[str, Any], step: int | None = None) -> None:
         """Append scalar metrics. Never raises into the training loop."""
@@ -358,13 +363,17 @@ class Run:
             # started on instead of silently overwriting it.
             history = list(provenance.get("backend_history") or [])
             history.append({**previous, "until": now()})
-            self._amend_provenance("backend_history", history)
+            provenance["backend_history"] = history
             self.event(
                 "backend_changed",
                 previous=previous.get("backend"),
                 current=descriptor.get("backend"),
             )
-        self._amend_provenance("backend", descriptor)
+        provenance["backend"] = descriptor
+        for session in provenance.get("backend_sessions") or []:
+            if session["session"] == self.session:
+                session["backend"] = descriptor
+        atomic_write_json(self.paths.provenance_json, provenance)
         self._timer.sync = sync
         self._memory_stats = memory_stats
         if memory_stats is not None and self._sampler is None and self.supervised:
@@ -608,8 +617,14 @@ def init(
         ended_at=None,
         failure=None,
         supervised=supervised,
-        resumes=previous.get("resumes", 0) + (1 if existing else 0),
+        resumes=run.session,
     )
+    # Persist the counter before emitting any timing, including after a crash.
+    stored = read_json(paths.provenance_json, {}) or {}
+    sessions = list(stored.get("backend_sessions") or [])
+    sessions.append({"session": run.session, "backend": None,
+                     "requested": env.get("TT_BACKEND") or launch.get("backend")})
+    run._amend_provenance("backend_sessions", sessions)
     # A stop request left over from the previous session must not stop this one.
     if existing:
         paths.stop_file.unlink(missing_ok=True)

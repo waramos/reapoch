@@ -17,6 +17,7 @@ import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from weakref import WeakKeyDictionary
 
 import torch
 
@@ -26,6 +27,7 @@ from .._util import warn
 from ..backends import Backend, BackendUnavailable
 from ..paths import load_machine_config
 from ..probes.hardware import system_info
+from ..sdk.run import active_run
 from .capabilities import get_capabilities
 
 __all__ = [
@@ -78,29 +80,37 @@ class BackendInfo:
 
 
 _FALLBACK_OP = re.compile(r"operator '([^']+)'")
+_fallback_seen: WeakKeyDictionary = WeakKeyDictionary()
+_fallback_previous = warnings.showwarning
 
 
-def _watch_cpu_fallback(run: Any) -> None:
-    """Record an event when the framework reports an operator falling back to the CPU.
-
-    DirectML announces unsupported operators through a Python warning and then
-    quietly runs them on the CPU. That makes a "GPU" run partly a CPU run, so
-    each such operator is recorded once on the run.
-    """
-    previous = warnings.showwarning
-    seen: set[str] = set()
-
-    def showwarning(message, category, filename, lineno, file=None, line=None):  # noqa: ANN001
-        text = str(message)
+def _show_fallback_warning(message, category, filename, lineno, file=None, line=None):  # noqa: ANN001
+    text = str(message)
+    current = active_run()
+    if current is not None and not current._finished:
         if "fall back to run on the CPU" in text or "fallback to CPU" in text:
+            seen = _fallback_seen.setdefault(current, set())
             match = _FALLBACK_OP.search(text)
             op = match.group(1) if match else "unknown"
             if op not in seen:
                 seen.add(op)
-                run.event("op_cpu_fallback", op=op)
-        previous(message, category, filename, lineno, file, line)
+                current.event("op_cpu_fallback", op=op)
+    _fallback_previous(message, category, filename, lineno, file, line)
 
-    warnings.showwarning = showwarning
+
+def _watch_cpu_fallback(run: Any) -> None:
+    """Watch warning text for reported fallbacks, once per operator per run.
+
+    These are operators the framework announced as falling back to CPU, not
+    evidence that no other fallbacks occurred. One process hook routes each
+    warning to the active, unfinished run and still calls the prior handler.
+    """
+    global _fallback_previous
+    _fallback_seen.setdefault(run, set())
+    if warnings.showwarning is _show_fallback_warning:
+        return
+    _fallback_previous = warnings.showwarning
+    warnings.showwarning = _show_fallback_warning
 
 
 def _truthy(value: Any) -> bool:

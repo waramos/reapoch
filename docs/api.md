@@ -141,7 +141,8 @@ Returned by the run list and embedded in run detail and live `run` messages.
 | `question`, `prediction`, `baseline` | string or null | |
 | `instrumented` | boolean | false if the script never called `tt.init()` |
 | `backend` | string or null | `rocm`, `directml`, `cuda`, `cpu` |
-| `backend_requested` | string or null | |
+| `backend_requested` | string or null | Registered request, current session request, or launch request, even if uninstrumented |
+| `backend_status` | string | `confirmed`, `reported`, `fallback`, `mixed`, or `unverified`; see below |
 | `fallback_from` | string or null | Set when the requested backend was unavailable |
 | `device_name`, `framework`, `gpu` | string or null | |
 | `hardware_fingerprint`, `environment_fingerprint` | string or null | |
@@ -151,6 +152,8 @@ Returned by the run list and embedded in run detail and live `run` messages.
 | `flags` | string[] | Any of `backend_fallback`, `op_cpu_fallback`, `oom`, `nonfinite_metric`, `stop_forced` |
 | `params` | object | Flattened config: `{"optim.lr": 0.001}` |
 | `metrics` | object | `{key: {last, last_step, count, min, max, mean}}` |
+
+`confirmed` requires recorded evidence that the FP32 capability probe ran on the selected device: a 64-by-64 linear forward pass with CPU-reference cosine above 0.999, possibly cached for that device, driver and torch build. It does not verify the training workload. `reported` means registered without that evidence (including older records, skipped probes and failed probes); `fallback` means an unavailable request was replaced; `mixed` takes precedence when backend history exists; `unverified` means the current session never registered a device. Display the last state as plain words, for example "backend not verified: the script never reported which device it used (requested: rocm)". `op_cpu_fallback` names **reported fallbacks** read from framework warning text, not proof that no other operators fell back.
 
 ### Series
 
@@ -256,10 +259,24 @@ Artifact `kind` is one of `image`, `audio`, `model`, `report`, `data`, `patch`, 
 
 ### Timing
 
-`TimingRecord`: `{step, t, total, data, phases: {name: seconds}, other, synced, warmup?, mean_total?, n?}`. One record per profiled step. `mean_total` is the mean wall time of the `n` unprofiled steps since the previous record.
+`TimingRecord`: `{step, t, session?, total, data, phases: {name: seconds}, other, synced, warmup?, mean_total?, n?}`. One record per profiled step. New records always have integer `session` (zero at first init, incremented per resume); it is absent in old runs. `mean_total` is the mean wall time of the `n` unprofiled steps since the previous record. Trailing unprofiled steps without a later sampled record are not included.
 
 `Breakdown` (mean over profiled steps, warm-up excluded; `{}` if there is no timing):
-`{profiled_steps, total, data, phases: {name: seconds}, other, outside_compute, synced}`. `outside_compute` is the fraction of step time not spent in the `compute` phase, or null.
+```
+{
+  profiled_steps: integer, total: number|null, data: number|null,
+  phases: {name: seconds}, other: number|null, outside_compute: number|null, synced: boolean,
+  step_time_unprofiled: number|null, unprofiled_steps: integer,
+  segments: [{backend: string|null, framework: string|null, device_name: string|null,
+             sessions: integer[], profiled_steps, total, data, phases, other,
+             outside_compute, synced, step_time_unprofiled, unprofiled_steps}],
+  mixed_backends: boolean
+}
+```
+
+All times are seconds. Top-level figures include only the current backend and framework named by the run summary. Segments are chronological consecutive stretches of the same backend and framework; mixed runs must render one row per segment, never the top-level aggregate as a whole-run timing. `sessions` is empty for old records, whose timestamps are split by `backend_history.until`. `mixed_backends` means more than one segment, including framework changes. A return to an earlier backend creates another segment; its measurements also contribute to the top-level figures if it is current.
+
+`outside_compute` is the fraction outside the `compute` phase, or null. With no non-warm-up samples, `profiled_steps` is zero, `total`, `data`, `other`, and `outside_compute` are null, `phases` is empty, and `synced` is false. `step_time_unprofiled` is the mean of `mean_total` weighted by `n`; `unprofiled_steps` is the sum of `n`. With no such records it is null with a zero count. Label these as unprofiled wall time (no added synchronisation), separately from profiled phase means (added synchronisation when available). The timing route keeps `{records, breakdown}`; the run detail keeps its `timing` field, and comparison keeps its ordered `timing` array.
 
 ### Comparison
 
@@ -270,11 +287,14 @@ Artifact `kind` is one of `image`, `audio`, `model`, `report`, `data`, `patch`, 
   "config": [{key, values: any[], differs: boolean}],
   "provenance": {section: [{key, values: any[], differs: boolean}]},   // sections: code, environment, hardware, backend
   "metrics": [{key, values: ({last, last_step, count, min?, max?, mean?} | null)[]}],
-  "timing": Breakdown[]
+  "timing": Breakdown[],
+  "cautions": [{run: string, section: "backend"|"timing", kind: string, text: string}]
 }
 ```
 
 `values` arrays are in the same order as `runs`.
+
+Backend cautions have `section: "backend"` and `kind` equal to `unverified`, `mixed`, or `fallback`, one per qualifying run. `text` is one plain sentence explaining the limitation. Backend status is present in each comparison run and each run-list/detail row. Capability descriptors may include `capabilities.device_checked` (device string or null); older descriptors can omit it. Provenance may include `backend_sessions: [{session: integer, backend: descriptor|null, requested: string|null}]` so an unregistered resume cannot inherit an earlier session's confirmation.
 
 ### Settings
 

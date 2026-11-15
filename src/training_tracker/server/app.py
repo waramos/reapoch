@@ -51,7 +51,7 @@ from ..paths import queue_dir, runs_dir, tt_home
 from ..probes.hardware import system_info
 from ..store import analysis as analysis_store
 from ..store import lineage, registry
-from ..store.compare import compare, timing_breakdown
+from ..store.compare import compare, summarize, timing_breakdown
 from ..store.layout import valid_run_id
 from ..store.reader import RunReader, is_run_dir
 from ..store.shareable import (
@@ -554,7 +554,8 @@ def create_app(
         offset: int = Query(0, ge=0),
     ) -> dict[str, Any]:
         rows, total = indexer.rows(project, state, q, archived, limit, offset)
-        rows = [_public_row(row) for row in rows]
+        # Existing indexes may predate backend_status; the directory is authoritative.
+        rows = [_public_row({**row, **summarize(reader_for(row["id"]))}) for row in rows]
         metric_keys = sorted({k for row in rows for k in row.get("metrics", {})})
         param_keys = sorted({k for row in rows for k in row.get("params", {})})
         return {"runs": rows, "total": total, "metric_keys": metric_keys, "param_keys": param_keys}
@@ -564,7 +565,7 @@ def create_app(
         reader = reader_for(run_id)
         system_keys = sorted({k for r in reader.system()[-50:] for k in (r.get("m") or {})})
         return {
-            "run": _public_row(indexer.row(run_id)),
+            "run": _public_row({**(indexer.row(run_id) or {}), **summarize(reader)}),
             "config": reader.config(),
             # Paths, user, host and process ids stay out of the browser.
             "provenance": _public_provenance(reader.provenance()),
@@ -592,6 +593,7 @@ def create_app(
 
     @app.get("/api/runs/{run_id}/timing")
     def run_timing(run_id: str) -> dict[str, Any]:
+        """Raw samples and backend segments; breakdown's means use the current backend."""
         reader = reader_for(run_id)
         return {"records": reader.timing()[-2000:], "breakdown": timing_breakdown(reader)}
 

@@ -53,6 +53,8 @@ if __name__ == "__main__":
 
 The SDK uses only the Python standard library (3.11 or newer), so it works in any training environment whatever torch build that environment pins. A complete example with checkpoints and resume is in [examples/mnist_vae/train.py](examples/mnist_vae/train.py).
 
+Backend status distinguishes a device with a successful capability probe (`confirmed`), a device only registered by the script (`reported`), an unavailable request replaced by another backend (`fallback`), a run that changed backend or framework (`mixed`), and a script that never registered its device (`unverified`). Confirmation concerns the small probe, not the whole training workload. Operator **reported fallbacks** come from framework warning text; missing warnings do not prove that nothing fell back. Timing reports separate backend sessions and distinguish sampled, synchronised phase timings from unprofiled wall time with no added synchronisation.
+
 ## Run it
 
 ```powershell

@@ -11,12 +11,50 @@ from .shareable import shareable_name
 _MISSING = None
 
 
+def _current_backend(provenance: dict[str, Any]) -> dict[str, Any]:
+    sessions = provenance.get("backend_sessions") or []
+    return (sessions[-1].get("backend") if sessions else provenance.get("backend")) or {}
+
+
+def _backend_status(provenance: dict[str, Any], backend: dict[str, Any]) -> str:
+    if provenance.get("backend_history"):
+        return "mixed"
+    if not backend.get("backend"):
+        return "unverified"
+    if backend.get("fallback_from"):
+        return "fallback"
+    caps = backend.get("capabilities") or {}
+    if (caps.get("fp32") is True and caps.get("device_checked") is not None
+            and caps["device_checked"] == backend.get("device")):
+        return "confirmed"
+    return "reported"
+
+
+def backend_label(summary: dict[str, Any]) -> str:
+    """Plain-language backend identity and the limits of its evidence."""
+    status = summary.get("backend_status", "unverified")
+    if status == "unverified" or not summary.get("backend"):
+        requested = summary.get("backend_requested") or "not recorded"
+        return ("backend not verified: the script never reported which device it used "
+                f"(requested: {requested})" + (" [mixed]" if status == "mixed" else ""))
+    return f"{summary['backend']} ({status})"
+
+
 def summarize(reader: RunReader) -> dict[str, Any]:
-    """The fields of a run that every listing and comparison needs."""
+    """The fields of a run that every listing and comparison needs.
+
+    Confirmed means the capability probe executed a 64-by-64 FP32 linear
+    forward pass on the selected device and its CPU-reference cosine exceeded
+    0.999 (possibly cached for that device, driver and torch build). It does
+    not verify the training workload or exclude framework CPU fallbacks.
+    Older capability flags without device execution evidence are reported.
+    """
     meta = reader.meta()
     status = reader.status()
     provenance = reader.provenance()
-    backend = provenance.get("backend") or {}
+    backend = _current_backend(provenance)
+    sessions = provenance.get("backend_sessions") or []
+    requested = (sessions[-1].get("requested") if sessions else None)
     hardware = provenance.get("hardware") or {}
     environment = provenance.get("environment") or {}
     code = provenance.get("code") or {}
@@ -61,7 +99,8 @@ def summarize(reader: RunReader) -> dict[str, Any]:
         "baseline": meta.get("baseline"),
         "instrumented": meta.get("instrumented", True),
         "backend": backend.get("backend"),
-        "backend_requested": backend.get("requested"),
+        "backend_requested": backend.get("requested") or requested or reader.launch().get("backend"),
+        "backend_status": _backend_status(provenance, backend),
         "fallback_from": backend.get("fallback_from"),
         "device_name": backend.get("device_name"),
         "framework": backend.get("framework"),
@@ -77,18 +116,69 @@ def summarize(reader: RunReader) -> dict[str, Any]:
 
 
 def timing_breakdown(reader: RunReader) -> dict[str, Any]:
-    """Mean seconds per phase over profiled steps, excluding the warm-up step."""
-    records = [r for r in reader.timing() if not r.get("warmup")]
+    """Seconds per step, separated by consecutive backend/framework sessions.
+
+    Profiled means exclude warm-up. Unprofiled means weight mean_total by n
+    and include no added synchronisation. Legacy records use history cutoffs.
+    The top level includes only the current backend and framework.
+    """
+    records = reader.timing()
     if not records:
         return {}
+    provenance = reader.provenance()
+    current = _current_backend(provenance)
+    history = provenance.get("backend_history") or []
+    sessions = provenance.get("backend_sessions") or []
+    legacy = [dict(backend=b, sessions=[], records=[]) for b in [*history, current]]
+    modern = [dict(backend=s.get("backend") or {}, sessions=[s["session"]], records=[])
+              for s in sessions]
+    by_session = {s["sessions"][0]: s for s in modern}
+    for record in records:
+        if record.get("session") in by_session:
+            by_session[record["session"]]["records"].append(record)
+        else:
+            index = next((i for i, b in enumerate(history)
+                          if record.get("t", 0) < b.get("until", 0)), len(history))
+            legacy[index]["records"].append(record)
+            if "session" in record and record["session"] not in legacy[index]["sessions"]:
+                legacy[index]["sessions"].append(record["session"])
+
+    def identity(backend: dict[str, Any]) -> tuple[Any, Any]:
+        return backend.get("backend"), backend.get("framework")
+
+    stretches: list[dict[str, Any]] = []
+    for part in [*[s for s in legacy if s["records"]], *modern]:
+        if stretches and identity(stretches[-1]["backend"]) == identity(part["backend"]):
+            stretches[-1]["records"].extend(part["records"])
+            stretches[-1]["sessions"].extend(part["sessions"])
+        else:
+            stretches.append(part)
+    if not stretches or identity(stretches[-1]["backend"]) != identity(current):
+        stretches.append(dict(backend=current, sessions=[], records=[]))
+    segments = [
+        {**{key: s["backend"].get(key) for key in ("backend", "framework", "device_name")},
+         "sessions": sorted(set(s["sessions"])), **_timing_figures(s["records"])}
+        for s in stretches
+    ]
+    selected = [r for s in stretches if identity(s["backend"]) == identity(current)
+                for r in s["records"]]
+    return {**_timing_figures(selected), "segments": segments, "mixed_backends": len(segments) > 1}
+
+
+def _timing_figures(records: list[dict[str, Any]]) -> dict[str, Any]:
+    plain = [r for r in records if r.get("n", 0) > 0 and r.get("mean_total") is not None]
+    unprofiled_steps = sum(r["n"] for r in plain)
+    unprofiled = (sum(r["mean_total"] * r["n"] for r in plain) / unprofiled_steps
+                  if unprofiled_steps else None)
+    records = [r for r in records if not r.get("warmup")]
     count = len(records)
     phases: dict[str, float] = {}
     for record in records:
         for name, seconds in (record.get("phases") or {}).items():
             phases[name] = phases.get(name, 0.0) + seconds
-    total = sum(r.get("total", 0.0) for r in records) / count
-    data = sum(r.get("data", 0.0) for r in records) / count
-    other = sum(r.get("other", 0.0) for r in records) / count
+    total = sum(r.get("total", 0.0) for r in records) / count if count else None
+    data = sum(r.get("data", 0.0) for r in records) / count if count else None
+    other = sum(r.get("other", 0.0) for r in records) / count if count else None
     means = {name: value / count for name, value in phases.items()}
     compute = means.get("compute")
     return {
@@ -97,9 +187,28 @@ def timing_breakdown(reader: RunReader) -> dict[str, Any]:
         "data": data,
         "phases": means,
         "other": other,
-        "outside_compute": (1.0 - compute / total) if compute is not None and total > 0 else None,
-        "synced": all(r.get("synced") for r in records),
+        "outside_compute": (1.0 - compute / total) if compute is not None and total and total > 0 else None,
+        "synced": bool(records) and all(bool(r.get("synced")) for r in records),
+        "step_time_unprofiled": unprofiled,
+        "unprofiled_steps": unprofiled_steps,
     }
+
+
+def _backend_cautions(summaries: list[dict[str, Any]]) -> list[dict[str, str]]:
+    cautions = []
+    for summary in summaries:
+        status = summary["backend_status"]
+        if status == "unverified":
+            text = backend_label(summary) + "."
+        elif status == "mixed":
+            text = "This run changed backend or framework; read its timing segments separately."
+        elif status == "fallback":
+            text = (f"Requested backend {summary['fallback_from']} was unavailable; "
+                    f"{summary['backend']} was used.")
+        else:
+            continue
+        cautions.append({"run": summary["id"], "section": "backend", "kind": status, "text": text})
+    return cautions
 
 
 def _differing(values: list[Any]) -> bool:
@@ -170,4 +279,5 @@ def compare(readers: list[RunReader]) -> dict[str, Any]:
         "what_changed": what_changed,
         "metrics": metrics,
         "timing": [timing_breakdown(r) for r in readers],
+        "cautions": _backend_cautions(summaries),
     }

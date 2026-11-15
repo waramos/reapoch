@@ -19,9 +19,10 @@ from typing import Any
 from .. import __version__, settings
 from .._util import atomic_write_json, json_line, now, private_mkdir, warn
 from ..paths import cache_dir, trash_dir, tt_home
+from ..report.common import timing_ms, timing_rows
 from ..sdk.config import REDACTED
 from ..store import RunReader, find_run, list_runs, validate_run_dir
-from ..store.compare import compare, summarize, timing_breakdown
+from ..store.compare import backend_label, compare, summarize, timing_breakdown
 from . import envspec
 from .supervisor import LaunchRequest, _sdk_path, launch
 
@@ -303,7 +304,7 @@ def cmd_ls(args: argparse.Namespace) -> int:
                 info["name"] or "-",
                 info["project"] or "-",
                 info["state"],
-                info["backend"] or "-",
+                backend_label(info),
                 info["last_step"] if info["last_step"] is not None else "-",
                 _headline_metric(reader),
                 _fmt_duration(info["duration_s"]),
@@ -360,7 +361,8 @@ def cmd_show(args: argparse.Namespace) -> int:
 
 def _show_text(reader: RunReader, info: dict[str, Any]) -> None:
     provenance = reader.provenance()
-    backend = provenance.get("backend") or {}
+    sessions = provenance.get("backend_sessions") or []
+    backend = (sessions[-1].get("backend") if sessions else provenance.get("backend")) or {}
     environment = provenance.get("environment") or {}
     hardware = provenance.get("hardware") or {}
     code = provenance.get("code") or {}
@@ -381,6 +383,7 @@ def _show_text(reader: RunReader, info: dict[str, Any]) -> None:
         print(f"  failure      {failure.get('type')}: {failure.get('message')}")
 
     print("\nbackend")
+    print(f"  status       {backend_label(info)}")
     if backend:
         requested = backend.get("requested")
         print(f"  backend      {backend.get('backend')} (requested {requested}, "
@@ -394,7 +397,7 @@ def _show_text(reader: RunReader, info: dict[str, Any]) -> None:
         if shown:
             print(f"  capabilities {' '.join(shown)}")
     else:
-        print("  not recorded (the script did not call select_device)")
+        print("  no device registration in this session")
 
     print("\nprovenance")
     commit = (code.get("commit") or "no commits")[:12]
@@ -425,15 +428,7 @@ def _show_text(reader: RunReader, info: dict[str, Any]) -> None:
         ]  # fmt: skip
         print("  " + _table(["key", "last", "min", "max", "points"], rows).replace("\n", "\n  "))
 
-    timing = timing_breakdown(reader)
-    if timing:
-        print("\nstep time (mean of profiled steps)")
-        total = timing["total"] or 1e-12
-        parts = [("data", timing["data"]), *timing["phases"].items(), ("other", timing["other"])]
-        for name, seconds in parts:
-            print(f"  {name:<10} {seconds * 1000:9.2f} ms  {100 * seconds / total:5.1f}%")
-        note = "" if timing["synced"] else "   (not synchronised: no backend registered)"
-        print(f"  {'total':<10} {total * 1000:9.2f} ms{note}")
+    _print_timings([reader])
 
     if info["peaks"]:
         print("\npeaks")
@@ -471,9 +466,11 @@ def cmd_compare(args: argparse.Namespace) -> int:
     changed = ", ".join(result["what_changed"]) or "nothing recorded"
     print(f"what differs: {changed}\n")
     rows = [["state", *[r["state"] for r in result["runs"]]]]
-    rows += [["backend", *[r["backend"] or "-" for r in result["runs"]]]]
+    rows += [["backend", *[backend_label(r) for r in result["runs"]]]]
     rows += [["time", *[_fmt_duration(r["duration_s"]) for r in result["runs"]]]]
     print(_table(["", *ids], rows))
+    for caution in result["cautions"]:
+        print(f"{caution['run']}: {caution['text']}")
     differing = [row for row in result["config"] if row["differs"]]
     if differing:
         print("\nconfig differences")
@@ -492,24 +489,23 @@ def cmd_compare(args: argparse.Namespace) -> int:
             for m in result["metrics"]
         ]
         print(_table(["key", *ids], rows))
-    timings = result["timing"]
-    if any(timings):
-        print("\nmean step time, profiled steps (ms)")
-        names = ["total", "data"]
-        names += sorted({p for t in timings for p in (t.get("phases") or {})})
-        rows = []
-        for name in names:
-            row = [name]
-            for timing in timings:
-                value = (
-                    timing.get(name)
-                    if name in ("total", "data")
-                    else (timing.get("phases") or {}).get(name)
-                )
-                row.append(f"{value * 1000:.2f}" if value is not None else "-")
-            rows.append(row)
-        print(_table(["phase", *ids], rows))
+    _print_timings(readers)
     return 0
+
+
+def _print_timings(readers: list[RunReader]) -> None:
+    timings = timing_rows(readers)
+    if not timings:
+        return
+    names = sorted({p for _, t in timings for p in t["phases"]})
+    print("\nstep time (ms): profiled phases use added synchronisation when available;")
+    print("unprofiled wall time has no added synchronisation")
+    rows = [[label, timing_ms(t["total"]), timing_ms(t["data"]),
+             *[timing_ms(t["phases"].get(n)) for n in names], timing_ms(t["other"]),
+             t["profiled_steps"], t["synced"], timing_ms(t["step_time_unprofiled"]),
+             t["unprofiled_steps"]] for label, t in timings]
+    print(_table(["run / backend / framework", "profiled total", "data", *names, "other",
+                  "profiled steps", "synced", "unprofiled wall time", "unprofiled steps"], rows))
 
 
 def cmd_validate(args: argparse.Namespace) -> int:

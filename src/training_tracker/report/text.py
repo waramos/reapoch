@@ -11,10 +11,12 @@ from ..store.reader import RunReader
 from ..store.shareable import shareable_argv
 from .common import (
     DASH,
+    backend_label,
     capability_rows,
     cell,
     compare,
     event_fields,
+    event_label,
     fmt_duration,
     fmt_num,
     last_values,
@@ -22,7 +24,8 @@ from .common import (
     notable_events,
     run_label,
     summarize,
-    timing_breakdown,
+    timing_ms,
+    timing_rows,
     what_changed_line,
 )
 
@@ -64,12 +67,12 @@ def build_markdown(readers: list[RunReader], generated: str) -> str:
                 s["id"],
                 s.get("name") or DASH,
                 s["state"],
-                s.get("backend") or DASH,
+                backend_label(s),
                 s.get("device_name") or DASH,
                 s.get("framework") or DASH,
                 fmt_duration(s.get("duration_s")),
                 DASH if s.get("last_step") is None else s["last_step"],
-                ", ".join(s["flags"]) or DASH,
+                ", ".join(event_label(f) for f in s["flags"]) or DASH,
             ]
             for s in summaries
         ],
@@ -97,29 +100,41 @@ def build_markdown(readers: list[RunReader], generated: str) -> str:
         out.append("No metrics were logged.")
     out.append("")
 
-    timings = [timing_breakdown(r) for r in readers]
-    if any(timings):
+    timings = timing_rows(readers)
+    if timings:
         names: list[str] = []
-        for t in timings:
+        for _, t in timings:
             for name in t.get("phases", {}):
                 if name not in names:
                     names.append(name)
-        out += ["## Step time (ms, mean over profiled steps)", ""]
+        out += ["## Step time (ms)", "",
+                "Profiled phases include added synchronisation when available; unprofiled "
+                "wall time has no added synchronisation. Warm-up is excluded from profiled means.", ""]
         out += _table(
-            ["Run", "total", "data", *names, "other"],
+            ["Run / backend / framework", "profiled total", "data", *names, "other",
+             "profiled steps", "synced", "unprofiled wall time", "unprofiled steps"],
             [
                 [
                     label,
-                    fmt_num(t["total"] * 1000),
-                    fmt_num(t["data"] * 1000),
-                    *[fmt_num(t["phases"][n] * 1000) if n in t["phases"] else DASH for n in names],
-                    fmt_num(t["other"] * 1000),
+                    timing_ms(t["total"]),
+                    timing_ms(t["data"]),
+                    *[timing_ms(t["phases"].get(n)) for n in names],
+                    timing_ms(t["other"]),
+                    t["profiled_steps"], t["synced"],
+                    timing_ms(t["step_time_unprofiled"]), t["unprofiled_steps"],
                 ]
-                for label, t in zip(labels, timings, strict=True)
-                if t
+                for label, t in timings
             ],
         )
         out.append("")
+
+    if comparison["cautions"]:
+        out += ["## Cautions", ""]
+        out += [f"- {_md(c['run'])}: {_md(c['text'])}" for c in comparison["cautions"]]
+        out.append("")
+    if any("op_cpu_fallback" in s["flags"] for s in summaries):
+        out += ["Reported fallbacks are read from framework warning text; "
+                "absence of a warning does not prove that no other operators fell back.", ""]
 
     config = comparison["config"]
     out += ["## Config" if not several else "## Config (≠ marks differences)", ""]
@@ -179,7 +194,7 @@ def build_log_entry(reader: RunReader, baseline: RunReader | None) -> str:
     seed_text = "not recorded" if seed is None else str(seed)
     env_kind = summary.get("environment_kind") or "unknown"
     env_name = summary.get("environment") or "unknown"
-    backend = summary.get("backend") or "unknown backend"
+    backend = backend_label(summary)
     device = summary.get("device_name") or "unknown device"
 
     steps = summary.get("last_step")
@@ -214,7 +229,7 @@ def build_log_entry(reader: RunReader, baseline: RunReader | None) -> str:
         if found:
             detail = "; ".join(sorted({event_fields(e) for e in found if event_fields(e)})[:3])
             flag_bullets.append(
-                f"- `{name}` x{len(found)}" + (f": {_md(detail)}" if detail else "")
+                f"- `{event_label(name)}` x{len(found)}" + (f": {_md(detail)}" if detail else "")
             )
     flags_block = ("\n".join(flag_bullets) + "\n\n") if flag_bullets else ""
 
@@ -222,7 +237,7 @@ def build_log_entry(reader: RunReader, baseline: RunReader | None) -> str:
     for event in events:
         kind = event.get("type")
         if kind == "op_cpu_fallback":
-            snags.append(f"- Operator fell back to CPU: `{event.get('op', 'unknown')}`")
+            snags.append(f"- Reported fallbacks (framework warning): `{event.get('op', 'unknown')}`")
         elif kind == "backend_fallback":
             snags.append(
                 f"- Backend fallback: requested `{event.get('requested')}`, "
@@ -231,6 +246,8 @@ def build_log_entry(reader: RunReader, baseline: RunReader | None) -> str:
         elif kind == "oom":
             snags.append(f"- Out of memory: {_md(event_fields(event))}")
     snags = list(dict.fromkeys(snags))
+    if any(e.get("type") == "op_cpu_fallback" for e in events):
+        snags.append("- Warning text does not prove that no other operators fell back.")
     snag_text = "\n".join(snags) if snags else "- <none recorded; add anything that cost you time>"
 
     question_text = question or "<state the question this run answers>"

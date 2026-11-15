@@ -117,12 +117,15 @@ def probe_in_process(
     return capabilities
 
 
-def _run_child(backend_name: str, only: list[str] | None) -> tuple[dict[str, Any] | None, int]:
+def _run_child(
+    backend_name: str, only: list[str] | None, index: int = 0
+) -> tuple[dict[str, Any] | None, int]:
     """Run checks in a child interpreter. Returns (result or None, exit code)."""
     package_parent = str(Path(__file__).resolve().parents[2])
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join(p for p in (package_parent, env.get("PYTHONPATH", "")) if p)
     command = [sys.executable, "-m", "training_tracker.torch.capabilities", backend_name]
+    command += ["--index", str(index)]
     if only:
         command += ["--only", ",".join(only)]
     try:
@@ -145,11 +148,13 @@ def probe(backend: Backend, device: Any = None) -> dict[str, Any]:
     All checks first run together in one child. If that child dies, each check
     is rerun in its own child so the one that crashes can be identified.
     """
-    result, _ = _run_child(backend.name, None)
+    device = backend.device(0) if device is None else device
+    index = getattr(device, "index", None) or 0
+    result, _ = _run_child(backend.name, None, index)
     if result is None:
         result, errors = {}, {}
         for name in CHECKS:
-            single, code = _run_child(backend.name, [name])
+            single, code = _run_child(backend.name, [name], index)
             if single is None:
                 result[name] = False
                 errors[name] = f"probe process crashed (exit code {code})"
@@ -159,6 +164,8 @@ def probe(backend: Backend, device: Any = None) -> dict[str, Any]:
         if errors:
             result["errors"] = errors
     result["sync"] = backend.has_sync
+    # Legacy flags alone do not establish which device executed the probe.
+    result["device_checked"] = str(device) if result.get("fp32") is True else None
     # torch.compile can take minutes or need a compiler toolchain, so it is
     # only probed on request (`tt doctor --smoke --probe-compile`).
     result.setdefault("compile", None)
@@ -199,7 +206,7 @@ def get_capabilities(
     path = capabilities_dir() / f"{cache_key(backend.name, description, framework)}.json"
     if not refresh:
         cached = read_json(path)
-        if cached and "capabilities" in cached:
+        if cached and cached.get("device") == str(device) and "capabilities" in cached:
             return cached["capabilities"]
     capabilities = probe(backend, device)
     try:
@@ -207,6 +214,7 @@ def get_capabilities(
             path,
             {
                 "backend": backend.name,
+                "device": str(device),
                 "device_name": description.get("device_name"),
                 "driver": description.get("driver"),
                 "framework": framework,
@@ -226,10 +234,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("backend")
     parser.add_argument("--only", default=None)
+    parser.add_argument("--index", type=int, default=0)
     args = parser.parse_args(argv)
     backend = backends.get(args.backend)
     only = args.only.split(",") if args.only else None
-    print(json.dumps(probe_in_process(backend, backend.device(0), only)), flush=True)
+    print(json.dumps(probe_in_process(backend, backend.device(args.index), only)), flush=True)
     return 0
 
 
