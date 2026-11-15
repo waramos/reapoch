@@ -436,9 +436,11 @@ def _show_text(reader: RunReader, info: dict[str, Any]) -> None:
     _show_timings(reader)
 
     if info["peaks"]:
+        from ..probes.metrics import metric_unit
+
         print("\npeaks")
         for key, value in info["peaks"].items():
-            print(f"  {key:<22} {value:9.1f}")
+            print(f"  {key:<22} {value:9.1f} {metric_unit(key)}".rstrip())
 
     notable = [e for e in reader.events() if e.get("type") not in ("run_start", "run_end")]
     if notable:
@@ -698,8 +700,9 @@ def _smoke(backend: str, spec: envspec.EnvSpec, probe_compile: bool) -> dict[str
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
-    from ..probes import default_probes, sample_once
+    from ..probes import probe_candidates, sample_once
     from ..probes.hardware import system_info
+    from ..probes.metrics import metric_unit
 
     print(f"reapoch {__version__}")
     print(f"  store        {_tilde(tt_home())}")
@@ -711,14 +714,28 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 "fingerprint"):  # fmt: skip
         if hardware.get(key) is not None:
             print(f"  {key:<12} {hardware[key]}")
-    probes = default_probes()
+    probes = probe_candidates()
     print("\ntelemetry probes")
-    print(f"  active       {', '.join(p.name for p in probes) or 'none'}")
-    time.sleep(0.3)
-    for key, value in sorted(sample_once(probes, os.getpid()).items()):
-        print(f"  {key:<20} {value:10.1f}")
-    for probe in probes:
-        probe.close()
+    try:
+        time.sleep(0.3)
+        for probe in probes:
+            active = probe.available()
+            keys = sorted(probe.sample(os.getpid())) if active else []
+            print(f"  {probe.name:<16} {'active' if active else 'unavailable'}")
+            print(f"    keys         {', '.join(keys) or 'none read'}")
+            selection = getattr(probe, "selection_rule", None)
+            index = getattr(probe, "adapter_index", getattr(probe, "device_index", None))
+            if selection:
+                print(
+                    f"    selection    {selection}"
+                    + (f" (index {index})" if index is not None else "")
+                )
+        print("  merged reading (vendor sensors: NVML when active; Windows counters win)")
+        for key, value in sorted(sample_once(probes, os.getpid()).items()):
+            print(f"  {key:<24} {value:10.1f} {metric_unit(key)}".rstrip())
+    finally:
+        for probe in probes:
+            probe.close()
 
     configured = envspec.configured_backends()
     print("\nbackends")

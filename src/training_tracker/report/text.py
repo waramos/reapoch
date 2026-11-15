@@ -7,6 +7,7 @@ import time
 from datetime import date, datetime
 from typing import Any
 
+from ..probes.metrics import metric_unit
 from ..store.reader import RunReader
 from ..store.shareable import shareable_argv
 from .common import (
@@ -112,6 +113,22 @@ def build_markdown(readers: list[RunReader], generated: str) -> str:
     else:
         out.append("No metrics were logged.")
     out.append("")
+
+    peak_keys = sorted({key for summary in summaries for key in summary["peaks"]})
+    if peak_keys:
+        out += ["## Telemetry peaks", ""]
+        out += _table(
+            ["Metric", "Unit", *labels],
+            [
+                [
+                    key,
+                    metric_unit(key),
+                    *[fmt_num(s["peaks"][key]) if key in s["peaks"] else DASH for s in summaries],
+                ]
+                for key in peak_keys
+            ],
+        )
+        out.append("")
 
     timings = timing_rows(readers)
     if timings:

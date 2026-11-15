@@ -22,7 +22,7 @@ Known limits:
 - **Linux is untested.** The code avoids Windows-only mechanisms, the Linux GPU probe is tested against a fake sysfs tree, and CI is set up to run the tests on Ubuntu, but no training run has been made on Linux.
 - **CUDA is untested.** It shares its implementation with ROCm, which is tested.
 - **`tt env create` has installed no PyTorch build in a test.** Tests never download packages. The install commands are the ones the PyTorch and Microsoft pages give, and were not run. conda and mamba were not installed on the development machine, so their commands follow their documentation only.
-- **No GPU temperature or power on Windows.**
+- **GPU sensors are tested on one card.** On Windows, an AMD card's temperature, power, fan speed and clocks are read through the driver's library; that ran on a Radeon RX 5700 XT at idle, not under load. The NVIDIA probe (Windows and Linux) and the Linux AMD readings are tested against fake libraries and a fake sysfs tree only. With two cards in one machine the sensors may come from a different card than the one training; the probe records which adapter it chose.
 - **ONNX export is tested on CPU only**, with ONNX Runtime's CPU provider. It needs the `onnx` and `onnxruntime` packages in the training environment.
 - **Mixed precision in the Trainer is untested on a GPU.** The code path is exercised on CPU only.
 - **Sweeps are grid or random.** There is no Bayesian search.

@@ -5,6 +5,7 @@ from __future__ import annotations
 from html import escape
 from typing import Any
 
+from ..probes.metrics import METRICS, metric_unit
 from ..store.reader import RunReader
 from .common import (
     DASH,
@@ -247,13 +248,25 @@ def _telemetry(readers: list[RunReader], summaries: list[dict[str, Any]]) -> str
         keys = ["gpu/util"]
         keys.append("proc/vram_mb" if "proc/vram_mb" in series else "gpu/vram_used_mb")
         keys.append("gpu/torch_allocated_mb")
+        keys.extend(
+            key
+            for key in METRICS
+            if key.startswith("gpu/")
+            and key not in keys
+            and not key.endswith("_mb")
+            and key != "gpu/util"
+        )
         charts = []
         for key in keys:
             points = series.get(key, [])
             if plottable(points) < 2:
                 continue
             title = f"{key} ({run_label(summary)})"
-            charts.append(line_chart(title, [Series(key, 0, points)], "seconds", key, height=220))
+            charts.append(
+                line_chart(
+                    title, [Series(key, 0, points)], "seconds", metric_unit(key) or key, height=220
+                )
+            )
         if charts:
             blocks.append(f'<div class="charts">{"".join(charts)}</div>')
     if not blocks:
@@ -344,6 +357,22 @@ def _comparison_cautions(comparison: dict) -> str:
     return f"<h2>Cautions</h2><ul>{items}</ul>"
 
 
+def _peaks(summaries: list[dict[str, Any]]) -> str:
+    keys = sorted({key for summary in summaries for key in summary["peaks"]})
+    if not keys:
+        return ""
+    headers = ["Metric", "Unit", *[run_label(s) for s in summaries]]
+    rows = [
+        [
+            key,
+            metric_unit(key),
+            *[fmt_num(s["peaks"][key]) if key in s["peaks"] else DASH for s in summaries],
+        ]
+        for key in keys
+    ]
+    return "<h2>Telemetry peaks</h2>" + _table(headers, [[_td(v) for v in row] for row in rows])
+
+
 def build_html(readers: list[RunReader], generated: str) -> str:
     comparison = compare(readers)
     summaries = comparison["runs"]
@@ -361,6 +390,7 @@ def build_html(readers: list[RunReader], generated: str) -> str:
         _metric_charts(readers, summaries),
         _timing(readers, summaries),
         _telemetry(readers, summaries),
+        _peaks(summaries),
         _config(readers, summaries, comparison),
         _provenance(readers, summaries, comparison),
         _events(readers, summaries),
