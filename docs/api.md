@@ -149,7 +149,7 @@ Returned by the run list and embedded in run detail and live `run` messages.
 | `environment`, `environment_kind` | string or null | `environment` is a name, never a directory |
 | `commit` | string or null | |
 | `dirty` | boolean or null | |
-| `flags` | string[] | Any of `backend_fallback`, `op_cpu_fallback`, `oom`, `nonfinite_metric`, `stop_forced` |
+| `flags` | string[] | Any of `backend_fallback`, `op_cpu_fallback`, `oom`, `nonfinite_metric`, `stop_forced`, `backend_changed`, `onnx_fidelity_failed` |
 | `params` | object | Flattened config: `{"optim.lr": 0.001}` |
 | `metrics` | object | `{key: {last, last_step, count, min, max, mean}}` |
 
