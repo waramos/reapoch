@@ -3,7 +3,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "training-tracker"
+name = "reapoch"
 version = "0.1.0"
 description = "Local-first training tracker for consumer AMD hardware"
 readme = "README.md"
@@ -27,6 +27,29 @@ tt = "training_tracker.launcher.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/training_tracker"]
+
+# A source archive holds exactly what is listed here. Without the list it would
+# take every file in the working folder that .gitignore does not name, and notes
+# or scratch folders kept out of git by other means would be published with it.
+[tool.hatch.build.targets.sdist]
+include = [
+  "/src",
+  "/tests",
+  "/docs",
+  "/examples",
+  "/scripts",
+  "/assets",
+  "/web/src",
+  "/web/index.html",
+  "/web/package.json",
+  "/web/package-lock.json",
+  "/web/tsconfig.json",
+  "/web/vite.config.ts",
+  "/README.md",
+  "/ARCHITECTURE.md",
+  "/pixi.toml",
+  "/pixi.lock",
+]
 
 [tool.ruff]
 line-length = 100

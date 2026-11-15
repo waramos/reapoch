@@ -1,8 +1,17 @@
-# training-tracker
+# Reapoch
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/brand/lockup_for_dark.svg">
+  <img src="assets/brand/lockup_for_light.svg" alt="Reapoch" width="420">
+</picture>
+
+Reap what you train.
 
 A local-first tracker for training deep learning models on consumer AMD hardware.
 
 Every run is a directory of plain files on your disk. There is no server to keep running, no account, and nothing leaves the machine. A dashboard reads the same files when you want to look.
+
+The project is called Reapoch. It is installed as `reapoch`, imported as `training_tracker`, and run as `tt`.
 
 It records the things that go wrong on hardware outside the vendor's support list:
 
@@ -264,7 +273,7 @@ This is pattern matching, and it errs in both directions. It cannot see inside o
 
 ## Install for development
 
-training-tracker is not published on a package index. Install it from a clone of this repository.
+The `reapoch` package is not on PyPI yet. Install it from a checkout of this repository for now.
 
 Requires [pixi](https://pixi.sh).
 

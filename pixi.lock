@@ -4532,7 +4532,7 @@ packages:
   size: 387535
   timestamp: 1786599623274
 - pypi: ./
-  name: training-tracker
+  name: reapoch
   requires_dist:
   - fastapi>=0.110 ; extra == 'server'
   - uvicorn ; extra == 'server'
