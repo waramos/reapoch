@@ -211,6 +211,8 @@ Names are at most 100 characters. With `tt config set`, write the value as `venv
 
 Machine setting. Each entry is a short name for a dataset directory. A script asks for it with `run.dataset("mnist")`, and the run records the name and a fingerprint of the files, never the path.
 
+The fingerprint is one of two kinds. `stat`, the default, hashes file names, sizes and modification times: it is quick and it misses a change that keeps a file's size and time. `content` hashes the bytes of every file: it catches any change and reads the whole dataset. Ask for it in the script with `run.dataset("mnist", method="content")`, or make it the default with `dataset_fingerprint` under `[capture]`. Either kind is cached for a day; `run.dataset("mnist", refresh=True)` computes it again. A comparison lists the fingerprints under `data`, and adds a caution for a run whose fingerprint is `stat`.
+
 ```toml
 [datasets]
 mnist = "D:/data/mnist"
@@ -253,7 +255,8 @@ What a run records. All of these are portable, so they can be set per user or pe
 | `step_timing` | true or false | `true` | | Step time is split into data loading, transfer and compute. | No `metrics/timing.jsonl`. `run.timed()` only iterates, and `run.phase()` does nothing. |
 | `timing_every` | whole number | `50` | 1 to 1,000,000 | Every Nth step is timed in full. `tt.init(timing_every=...)` overrides it. | |
 | `stdout` | true or false | `true` | | `tt run` keeps the script's output. | No `stdout.log` and no `stderr.log`. The output is still shown in the terminal. A run that fails has no tail of its error output in the failure record, and an out-of-memory message in the output is not recognised. |
-| `git_patch` | true or false | `true` | | Uncommitted changes are saved as a patch. | No `artifacts/dirty.patch`. The commit, the branch, whether the tree was dirty and the number of changed files are still recorded. |
+| `git_patch` | true or false | `true` | | Uncommitted changes are saved as a patch. | No `artifacts/dirty.patch`. The commit, the branch, whether the tree was dirty, the number of changed files and the hash of the changes are still recorded. |
+| `dataset_fingerprint` | `stat` or `content` | `stat` | | `stat` hashes names, sizes and modification times. `content` hashes every file's bytes. `run.dataset(..., method=...)` overrides it. | |
 | `packages` | true or false | `true` | | The installed packages are listed with their versions. | No package names or versions in `provenance.json`. A hash of the list and the environment fingerprint are still recorded, so two runs can still be told apart by environment. |
 | `env_vars` | true or false | `true` | | The environment variables on the [allow-list](../README.md#security-and-privacy) are recorded. | No environment variable is recorded anywhere in the run. |
 | `host_details` | true or false | `true` | | What identifies the machine and the user is recorded, in places that `tt export` leaves out. | No `local` block in `provenance.json`: no host name, user name, working directory, git root, interpreter or environment path, and no paths of the settings files. No host name in `status.json`. `launch.json` has no working directory, and only the kind and name of the environment. Absolute paths in the recorded command line and in the name of the config file are cut to their last component. Process ids are still recorded. |

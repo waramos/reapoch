@@ -547,7 +547,7 @@ Written once to `provenance.json` at init:
 
 | Group | Fields |
 |---|---|
-| Code | Git commit, branch, dirty flag, and the uncommitted diff saved as `artifacts/dirty.patch` |
+| Code | Git commit, branch, dirty flag, the SHA-256 of the uncommitted diff, the number of untracked files with a hash over their names and sizes (never the names or the contents), and the diff itself saved as `artifacts/dirty.patch` |
 | Command | Argument vector with credential values replaced (section 19), working directory relative to the repo root, entry script |
 | Environment | Environment kind (`pixi`, `venv`, `python`), its name without a directory, SHA-256 of `pixi.lock` or of the installed-package list, Python version, installed package list with versions |
 | Hardware | CPU model and core counts, RAM size and speed, GPU name, driver version, VRAM, OS build |

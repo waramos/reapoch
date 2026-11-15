@@ -36,14 +36,18 @@ import { flatten, fmtBytes, fmtDuration, fmtMs, fmtNum, fmtTime, show } from "./
 import { useSettings } from "./settings";
 import {
   BackendChip,
+  backendUnverifiedNote,
   breakdownParts,
   ChartControls,
   Flags,
+  fmtStepWithCount,
   groupKeys,
+  hasTiming,
   KeyValues,
   PhaseLegend,
   ProjectMarker,
   Section,
+  segmentLabel,
   StateBadge,
   Status,
   StepBar,
@@ -272,6 +276,7 @@ export function RunDetail({ id, theme }: { id: string; theme: string }) {
           <h1>{run.name ?? run.id}</h1>
           <StateBadge state={run.state} />
           <BackendChip run={run} />
+          {run.backend_status === "unverified" && <span className="muted small">{backendUnverifiedNote(run)}</span>}
           <Flags flags={run.flags.filter((f) => f !== "backend_fallback")} />
         </div>
         <div className="run-actions">
@@ -603,8 +608,7 @@ function TimingTab({ id, theme, running, live }: { id: string; theme: string; ru
 
   if (!timing.data) return <Status loading={timing.loading} error={timing.error} />;
   const breakdown = timing.data.breakdown;
-  const parts = breakdownParts(breakdown);
-  if (parts.length === 0) {
+  if (!hasTiming(breakdown)) {
     return (
       <div className="notice">
         <EmptyPage className="icon" aria-hidden="true" /> No step timing was recorded. Wrap the loop with{" "}
@@ -613,6 +617,13 @@ function TimingTab({ id, theme, running, live }: { id: string; theme: string; ru
       </div>
     );
   }
+  const isMixed = Boolean(breakdown.mixed_backends && (breakdown.segments?.length ?? 0) > 0);
+  const segments = isMixed ? (breakdown.segments ?? []) : [];
+  const parts = breakdownParts(breakdown);
+  const phaseNames = isMixed
+    ? [...new Set(segments.flatMap((seg) => breakdownParts(seg).map((part) => part.name)))]
+    : parts.map((part) => part.name);
+  const segmentScale = isMixed ? Math.max(0, ...segments.map((seg) => seg.total ?? 0)) : 0;
   const total = breakdown.total ?? 0;
   const outside = breakdown.outside_compute;
   return (
@@ -625,52 +636,107 @@ function TimingTab({ id, theme, running, live }: { id: string; theme: string; ru
           </button>
         </div>
       )}
-      <div className="tiles">
-        <div className="tile">
-          <div className="tile-label">Mean step</div>
-          <div className="tile-value num">{fmtMs(total)}</div>
-        </div>
-        {outside !== null && outside !== undefined && (
-          <div className={`tile${outside > 0.3 ? " warn" : ""}`}>
-            <div className="tile-label">Time outside compute</div>
-            <div className="tile-value num">{(100 * outside).toFixed(1)}%</div>
-            <div className="tile-note">
-              {outside > 0.3
-                ? "Data loading, transfer and overhead take a large share. A faster GPU will not fix that."
-                : "Most of each step is spent computing."}
-            </div>
+      {!isMixed && (
+        <div className="tiles">
+          <div className="tile">
+            <div className="tile-label">profiled step (synchronised)</div>
+            <div className="tile-value num">{fmtMs(breakdown.total)}</div>
+            <div className="tile-note">{fmtNum(breakdown.profiled_steps)} steps</div>
           </div>
-        )}
-        <div className="tile">
-          <div className="tile-label">Profiled steps</div>
-          <div className="tile-value num">{fmtNum(breakdown.profiled_steps)}</div>
+          <div className="tile">
+            <div className="tile-label">wall time per step (not synchronised)</div>
+            <div className="tile-value num">{fmtMs(breakdown.step_time_unprofiled)}</div>
+            <div className="tile-note">{fmtNum(breakdown.unprofiled_steps)} steps</div>
+          </div>
+          {outside !== null && outside !== undefined && (
+            <div className={`tile${outside > 0.3 ? " warn" : ""}`}>
+              <div className="tile-label">Time outside compute</div>
+              <div className="tile-value num">{(100 * outside).toFixed(1)}%</div>
+              <div className="tile-note">
+                {outside > 0.3
+                  ? "Data loading, transfer and overhead take a large share. A faster GPU will not fix that."
+                  : "Most of each step is spent computing."}
+              </div>
+            </div>
+          )}
         </div>
-      </div>
-      <Section title="Mean step breakdown" aside={<PhaseLegend names={parts.map((part) => part.name)} />}>
-        <StepBar breakdown={breakdown} />
-        <table className="data narrow">
-          <thead>
-            <tr>
-              <th>Phase</th>
-              <th className="num">Time</th>
-              <th className="num">Share</th>
-            </tr>
-          </thead>
-          <tbody>
-            {parts.map((part) => (
-              <tr key={part.name}>
-                <td>{part.name}</td>
-                <td className="num">{fmtMs(part.seconds)}</td>
-                <td className="num">{((100 * part.seconds) / total).toFixed(1)}%</td>
-              </tr>
+      )}
+      <Section title="Mean step breakdown" aside={<PhaseLegend names={phaseNames} />}>
+        {isMixed ? (
+          <>
+            {segments.map((seg, index) => (
+              <StepBar key={index} breakdown={seg} scale={segmentScale} label={segmentLabel(seg)} />
             ))}
-          </tbody>
-        </table>
-        {!breakdown.synced && (
-          <p className="muted small">
-            These timings were not synchronised with the device because no backend was registered, so GPU work may be
-            attributed to a later phase. Call <code>select_device(run)</code> for honest numbers.
-          </p>
+            <div className="table-wrap">
+              <table className="data">
+                <thead>
+                  <tr>
+                    <th>Segment</th>
+                    <th className="num">profiled step (synchronised)</th>
+                    <th className="num">wall time per step (not synchronised)</th>
+                    {phaseNames.map((name) => (
+                      <th key={name} className="num">
+                        {name}
+                      </th>
+                    ))}
+                    <th className="num">time outside compute</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {segments.map((seg, index) => {
+                    const segParts = breakdownParts(seg);
+                    return (
+                      <tr key={index}>
+                        <td>{segmentLabel(seg)}</td>
+                        <td className="num">{fmtStepWithCount(seg.total, seg.profiled_steps)}</td>
+                        <td className="num">{fmtStepWithCount(seg.step_time_unprofiled, seg.unprofiled_steps)}</td>
+                        {phaseNames.map((name) => (
+                          <td key={name} className="num">
+                            {fmtMs(segParts.find((part) => part.name === name)?.seconds)}
+                          </td>
+                        ))}
+                        <td className="num">
+                          {seg.outside_compute === null || seg.outside_compute === undefined
+                            ? "–"
+                            : `${(100 * seg.outside_compute).toFixed(1)}%`}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </>
+        ) : (
+          <>
+            <StepBar breakdown={breakdown} />
+            {parts.length > 0 && total > 0 && (
+              <table className="data narrow">
+                <thead>
+                  <tr>
+                    <th>Phase</th>
+                    <th className="num">Time</th>
+                    <th className="num">Share</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {parts.map((part) => (
+                    <tr key={part.name}>
+                      <td>{part.name}</td>
+                      <td className="num">{fmtMs(part.seconds)}</td>
+                      <td className="num">{((100 * part.seconds) / total).toFixed(1)}%</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+            {breakdown.synced === false && (
+              <p className="muted small">
+                These timings were not synchronised with the device because no backend was registered, so GPU work may be
+                attributed to a later phase. Call <code>select_device(run)</code> for honest numbers.
+              </p>
+            )}
+          </>
         )}
       </Section>
       <Section title="Per profiled step (ms)">
@@ -792,8 +858,8 @@ function ProvenanceTab({ detail }: { detail: Detail }) {
           <>
             <KeyValues
               rows={[
-                ["backend", show(backend.backend)],
-                ["requested", show(backend.requested)],
+                ["backend", detail.run ? <BackendChip run={detail.run} /> : show(backend.backend)],
+                ["requested", show(backend.requested ?? detail.run?.backend_requested)],
                 ["selected by", show(backend.selected_by)],
                 ["fallback from", show(backend.fallback_from)],
                 ["device", show(backend.device_name)],
@@ -820,6 +886,10 @@ function ProvenanceTab({ detail }: { detail: Detail }) {
               </p>
             ))}
           </>
+        ) : detail.run?.backend_status === "unverified" ? (
+          <p className="muted">
+            <BackendChip run={detail.run} /> {backendUnverifiedNote(detail.run)}
+          </p>
         ) : (
           <p className="muted">Not recorded. The script did not call select_device(run).</p>
         )}
@@ -827,7 +897,7 @@ function ProvenanceTab({ detail }: { detail: Detail }) {
       <Section title="Code">
         <KeyValues
           rows={[
-            ["commit", <span className="mono">{code?.commit ?? "no commits"}</span>],
+            ["commit", <span className="mono">{code?.commit ? show(code.commit) : "no commits"}</span>],
             ["branch", show(code?.branch)],
             ["uncommitted changes", code?.dirty ? "yes (saved as artifacts/dirty.patch)" : "no"],
             ["command", <span className="mono">{(command?.argv ?? []).join(" ")}</span>],
