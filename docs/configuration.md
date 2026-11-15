@@ -2,8 +2,6 @@
 
 Reapoch runs without any configuration. Settings say where runs are stored, which environment provides each backend, what a run records, how many checkpoints are kept, and how the dashboard looks.
 
-This page is the reference. The short version is in the [README](../README.md#configuration).
-
 ## The idea
 
 Settings come from several files. Each file is a layer, and a later layer overrides an earlier one, setting by setting. One file holds your own defaults for every project. A project can add a file that is committed with it, and a second file that never is.
@@ -19,7 +17,7 @@ A problem in a settings file never stops a training run. The entry is ignored, a
 | # | Layer | File | Committed? | What it may set |
 |---|---|---|---|---|
 | 1 | defaults | Built in | | |
-| 2 | global | `config.toml` in the config directory:<br>Windows: `%APPDATA%\training-tracker\config.toml`<br>macOS: `~/Library/Application Support/training-tracker/config.toml`<br>Linux: `$XDG_CONFIG_HOME/training-tracker/config.toml`, or `~/.config/training-tracker/config.toml` when that variable is not set | No. It is outside every repository. | Everything |
+| 2 | global | `config.toml` in the config directory (the folder `training-tracker` keeps its earlier name):<br>Windows: `%APPDATA%\training-tracker\config.toml`<br>macOS: `~/Library/Application Support/training-tracker/config.toml`<br>Linux: `$XDG_CONFIG_HOME/training-tracker/config.toml`, or `~/.config/training-tracker/config.toml` when that variable is not set | No. It is outside every repository. | Everything |
 | 3 | project | `tt.toml` in the project directory, on every system | Yes | Portable settings only. A machine setting written here is ignored, with a warning. |
 | 4 | local | `tt.local.toml` in the project directory, on every system | No. Git must ignore it. | Everything. Its machine settings count only if git does not track the file and the project directory has been approved (see [below](#machine-settings-and-approval)). |
 | 5 | environment | The variables `TT_HOME` and `TT_STRICT_DEVICE` | | `TT_HOME` is the store. `TT_STRICT_DEVICE` is `run.strict_device`: `1`, `true`, `yes` or `on` turn it on, and any other value that is not empty turns it off. |
@@ -168,7 +166,18 @@ datasets.mnist: path does not exist
 Settings are valid.
 ```
 
-To set up defaults for every project instead, use `tt config init --global` and `tt config set ... --global`. A small committed project file is in [examples/mnist_vae/tt.toml](../examples/mnist_vae/tt.toml).
+To set up defaults for every project instead, use `tt config init --global` and `tt config set ... --global`. A committed `tt.toml` can be this small (see [examples/mnist_vae/tt.toml](../examples/mnist_vae/tt.toml)):
+
+```toml
+project = "mnist-vae"
+
+[capture]
+git_patch = false          # do not save uncommitted changes with each run
+
+[checkpoints]
+keep_last = 2
+best_metric = "val/loss"
+```
 
 ## Every setting
 
@@ -179,7 +188,7 @@ All settings are optional. Text is at most 1000 characters. A colour is `#` and 
 | Setting | Type | Default | What it does |
 |---|---|---|---|
 | `project` | text | `""` | The project that runs started in this directory belong to. `tt run --project` and `tt.init(project=...)` come first. With none of the three, the name of the working directory is used. |
-| `store` | path | not set | Machine setting. Where runs are stored. `TT_HOME` overrides it, and without either the store is `~/.training-tracker`. `tt home` prints the store in use and the layer that chose it. |
+| `store` | path | not set | Machine setting. Where runs are stored. `TT_HOME` overrides it, and without either the store is `~/.training-tracker` (the folder keeps its earlier name). `tt home` prints the store in use and the layer that chose it. |
 
 `tt config show` prints the `store` setting, which is `null` when no file sets it. It does not show `TT_HOME`; `tt config path` and `tt home` do.
 
@@ -238,11 +247,11 @@ A list replaces the list of the layer below it, like every list. With `tt config
 | Setting | Type | Default | What it does |
 |---|---|---|---|
 | `config` | path | `""` | A TOML or JSON file of default hyperparameters. It is applied after the defaults in the script (`tt.init(config=...)`) and before a `--config FILE` argument and `key=value` overrides. It must be an existing file inside the project directory, otherwise it is ignored with a warning. |
-| `require_question` | true or false | `false` | `tt run` refuses to start without `--question`. |
-| `require_prediction` | true or false | `false` | `tt run` refuses to start without `--predict`. |
+| `require_question` | true or false | `false` | `tt run`, `tt queue add` and `tt sweep` refuse to proceed without `--question`. |
+| `require_prediction` | true or false | `false` | `tt run`, `tt queue add` and `tt sweep` refuse to proceed without `--predict`. |
 | `strict_device` | true or false | `false` | A run fails if the backend it asked for is unavailable, instead of using another one. `tt run --strict` and `TT_STRICT_DEVICE` override it. |
 
-The two `require_` settings are checked by `tt run` only. `tt queue add`, `tt sweep` and a script started directly are not checked.
+The two `require_` settings are enforced for `tt run`, `tt queue add` and `tt sweep`. A script started directly is not checked.
 
 ### `[capture]`
 
@@ -258,14 +267,14 @@ What a run records. All of these are portable, so they can be set per user or pe
 | `git_patch` | true or false | `true` | | Uncommitted changes are saved as a patch. | No `artifacts/dirty.patch`. The commit, the branch, whether the tree was dirty, the number of changed files and the hash of the changes are still recorded. |
 | `dataset_fingerprint` | `stat` or `content` | `stat` | | `stat` hashes names, sizes and modification times. `content` hashes every file's bytes. `run.dataset(..., method=...)` overrides it. | |
 | `packages` | true or false | `true` | | The installed packages are listed with their versions. | No package names or versions in `provenance.json`. A hash of the list and the environment fingerprint are still recorded, so two runs can still be told apart by environment. |
-| `env_vars` | true or false | `true` | | The environment variables on the [allow-list](../README.md#security-and-privacy) are recorded. | No environment variable is recorded anywhere in the run. |
-| `host_details` | true or false | `true` | | What identifies the machine and the user is recorded, in places that `tt export` leaves out. | No `local` block in `provenance.json`: no host name, user name, working directory, git root, interpreter or environment path, and no paths of the settings files. No host name in `status.json`. `launch.json` has no working directory, and only the kind and name of the environment. Absolute paths in the recorded command line and in the name of the config file are cut to their last component. Process ids are still recorded. |
+| `env_vars` | true or false | `true` | | The environment variables on the [allow-list](privacy.md) are recorded. | No environment variable is recorded anywhere in the run. |
+| `host_details` | true or false | `true` | | What identifies the machine and the user is recorded, in places that `tt export` leaves out. | No `local` block in `provenance.json`: no host name, user name, working directory, git root, interpreter or environment path, and no paths of the settings files. No host name in `status.json`. `launch.json` has no working directory, and only the kind and name of the environment. In the recorded command line (`shareable_argv`), any standalone argument that is an absolute path (such as a script path or the argument after a space-separated flag like `--config /abs/path.toml`) is cut to its last component, and any `name=value` or `--flag=value` argument whose value after `=` is an absolute path has that value cut to its last component while keeping `name=`. Process ids are still recorded. |
 
 Three things to know before turning switches off:
 
 - **A file that came with a project can turn a switch off, never back on.** A `tt.toml` you cloned, or a `tt.local.toml` that is committed or not approved, may switch recording off. It cannot switch on what your own settings turned off: that line is ignored, with a warning. Your global file and an approved `tt.local.toml` are your own and can set a switch either way.
 - **`host_details = false` takes away what `tt resume` needs.** The record then has no working directory and no environment path, and paths in the command are cut to their last part, so `tt resume` refuses such a run and says why. Continue it by starting the script yourself, in the same directory and environment, with `TT_RESUME_FROM=<run>` set. `tt analyze` runs in the current environment, or in the one given with `--env` or `--backend`.
-- **`host_details = false` also cuts paths you typed or printed.** An absolute path in a config value (`data=D:/data/mnist` is recorded as `mnist`), in the message of the error that ended the run, and in the captured output files is cut to its last part. Your terminal still shows the output as the script wrote it.
+- **`host_details = false` also cuts paths you typed or printed.** In `config.json`, an absolute path in a config value is cut to its last component (`"D:/data/mnist"` is stored as `"mnist"`), while in the recorded command line `data=D:/data/mnist` is stored as `data=mnist` and a standalone path argument is cut to its last component. Absolute paths in the message of the error that ended the run and in the captured output files are also cut to their last component. Your terminal still shows the output as the script wrote it.
 - **The queue.** The file of a waiting job holds the working directory and the command, because the queue has to run them. Once the job has run they are cut down in the same way. The lock file of a running queue worker holds the host name.
 
 ### `[checkpoints]`
@@ -433,7 +442,7 @@ This was a dry run: nothing has been deleted. Run it again with --apply to delet
 **What it keeps.** It looks only at runs that are over: finished, failed, stopped, or stale (a run whose process died). Of those, a run that last wrote anything less than `older_than_days` ago keeps all its checkpoints. For each older run it keeps:
 
 - the newest `keep_last` checkpoints;
-- the best one, unless `--no-keep-best` is given. The metric is the `[checkpoints] best_metric` the run recorded in its settings. If the run recorded none, `val/loss` is used, lower being better, when the checkpoints carry it. A metric that a script chose only with `run.checkpoints.configure(...)`, or through the Trainer, is not in that record. Set `[checkpoints] best_metric` and `mode` in `tt.toml` if the best checkpoint is not judged by `val/loss`;
+- the best one, unless `--no-keep-best` is given. To find which metric and mode define the best checkpoint, `tt gc` checks three places in order: first, the last `policy` record in `checkpoints/manifest.jsonl` (written whenever a checkpoint is saved, including after `run.checkpoints.configure(...)` or through the Trainer), if that record sets a non-empty `best_metric`; second, `settings.checkpoints` (`best_metric` and `mode`) in `provenance.json`, which holds what the settings files said when the run started; third, `val/loss` with mode `min` (lower being better), when at least one present checkpoint carries `val/loss` in its recorded metrics;
 - every checkpoint that another run declared as its starting point, so that no lineage is left pointing at a file that is gone;
 - every checkpoint without a recorded hash, because nothing shows whether another run started from it.
 
@@ -472,7 +481,7 @@ Registered models are copies outside the run and are never touched.
 ```
 
 - `capture` holds the values the run used, including a `timing_every` or `telemetry_interval` given to `tt.init()`.
-- `checkpoints` holds what the settings files said when the run started. A later `run.checkpoints.configure(...)` in the script is not written back. `tt gc` reads this table.
+- `checkpoints` in `provenance.json` holds what the settings files said when the run started; a later `run.checkpoints.configure(...)` in the script is not written back to `provenance.json`, but is written as a `policy` record in `checkpoints/manifest.jsonl` when a checkpoint is saved. `tt gc` reads the latest `policy` record in `checkpoints/manifest.jsonl` first, then falls back to this `settings.checkpoints` table in `provenance.json`, and then to `val/loss` (`min`) if any checkpoint carries it.
 - `run.config` is the name of the file, without its directory.
 - `layers` names the files that contributed at least one setting. It never holds a path.
 

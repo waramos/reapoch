@@ -1,6 +1,6 @@
 # Reapoch: Architecture Plan
 
-**Status:** Draft v0.1 · **Date:** 2026-11-13 · **Product:** Reapoch (Python package `training-tracker`, import `training_tracker`, CLI `tt`)
+**Status:** Draft v0.1 · **Date:** 2026-11-13 · **Product:** Reapoch (Python package `reapoch`, import `training_tracker`, CLI `tt`)
 
 A local-first system for training deep learning models on consumer AMD hardware and keeping an honest record of what happened: what ran, on which backend, in which environment, how fast, and with what result.
 
@@ -58,7 +58,7 @@ This document specifies the architecture. Section 20 defines the build order, re
 
 ### Constraints that drive the design
 
-1. **The development GPU is outside ROCm's official support list, and there are two ways to train on it anyway.** The first is a nightly ROCm build of PyTorch for Windows, the preferred GPU backend for now: a torch 2.15 pre-release with the `gfx1010` device package, in a plain Python 3.12 virtual environment rather than a pixi environment. In the authors' measurements on a convolutional vision workload it ran at about 12x the speed of the CPU and 33x that of `torch-directml`. It is unofficial for this card, nightlies are dated rather than versioned, and a later nightly may drop the device package. The second is `torch-directml`, pinned in its pixi environment to torch 2.3.1 on Python 3.11. Microsoft describes DirectML as being in maintenance mode (section 22), so that backend is frozen but stable. The two builds both install as `torch` and cannot share an environment. Neither can be assumed, so **the backend must be swappable per run** (section 8).
+1. **The development GPU is outside ROCm's official support list, and there are two ways to train on it anyway.** The first is a nightly ROCm build of PyTorch for Windows, the preferred GPU backend for now: a torch 2.15 pre-release with the `gfx1010` device package, in a plain Python 3.12 virtual environment rather than a pixi environment. In the authors' measurements on a convolutional vision workload it ran at about 12x the speed of the CPU and 33x that of `torch-directml`. This was measured on the author's machine before this project existed; the repository holds no script or stored result that reproduces it, and a reproducible benchmark is planned. It is unofficial for this card, nightlies are dated rather than versioned, and a later nightly may drop the device package. The second is `torch-directml`, pinned in its pixi environment to torch 2.3.1 on Python 3.11. Microsoft describes DirectML as being in maintenance mode (section 22), so that backend is frozen but stable. The two builds both install as `torch` and cannot share an environment. Neither can be assumed, so **the backend must be swappable per run** (section 8).
 2. **Training environments do not share a Python version.** The DirectML environment is Python 3.11, ROCm builds target their own Python version, and Kaggle has its own. Anything imported by a training script must install everywhere.
 3. **8 GB of VRAM.** Out-of-memory failures, effective batch size under gradient accumulation, and peak VRAM are routine concerns, and DirectML exposes no `torch.cuda` memory API to read them from.
 4. **One GPU.** Jobs run one at a time. Sweeps are a queue, not a scheduler.
@@ -86,7 +86,7 @@ These are the reasons to build rather than adopt. They describe the tools as the
 
 1. **Backend truth.** None of the tools we used recorded which compute backend actually executed a run, or flagged a "GPU" run that had silently fallen back to the CPU. We have had that failure happen.
 2. **AMD telemetry on Windows.** The GPU metrics we saw in these tools came from NVIDIA's management library. We found nothing that reports GPU load and VRAM for an AMD card running under DirectML on Windows.
-3. **Where the time goes.** The tools we used log step time as one number. In our own benchmarking, a naive end-to-end GPU timing understated compute throughput by about 10x, because it was mostly measuring host-to-device transfer. Training needs the same separation.
+3. **Where the time goes.** The tools we used log step time as one number. In our own benchmarking, a naive end-to-end GPU timing understated compute throughput by about 10x, because it was mostly measuring host-to-device transfer. This was measured on the author's machine before this project existed; the repository holds no script or stored result that reproduces it, and a reproducible benchmark is planned. Training needs the same separation.
 4. **Environment as data.** Lockfile hash, environment name, driver version, and exact torch build were not first-class in any of them, yet they are what differs between a run that works and one that does not.
 5. **Portable offline runs.** A run made on Kaggle should land in the same store as a local run, with no account or sync service.
 6. **Research discipline.** None of them asked for a prediction before the result exists, or tied a run to a declared baseline.
@@ -168,7 +168,7 @@ The two sides share only the filesystem. The training side works with the viewin
 ### Store layout
 
 ```
-$TT_HOME/                       or the `store` setting; default: ~/.training-tracker
+$TT_HOME/                       or the `store` setting; default: ~/.training-tracker (keeps its earlier name)
   .gitignore                    holds `*`, so a store inside a repository is never committed
   projects/                     each project's dashboard appearance, copied from its settings at run start
   index.sqlite                  rebuildable index
@@ -191,7 +191,7 @@ The store holds command lines, uncommitted diffs, logs and checkpoints. On Linux
 
 ### Run identity
 
-`run_id` is `YYYYMMDD-HHMMSS-xxxx`, where `xxxx` is four random base-36 characters. It is safe as a directory name on both platforms. Ids sort chronologically only down to the second. The index and the API therefore order runs by their `created` time, and by id only between runs with the same time; the command line (`tt ls`, and `latest` as a run reference) orders by id. Each run also has a human-readable `name`, which need not be unique.
+`run_id` is `YYYYMMDD-HHMMSS-xxxx`, where `xxxx` is four random base-36 characters. It is safe as a directory name on both platforms. Ids sort chronologically only down to the second. The index, the API, and the command line (`tt ls`, and `latest`, `last`, or `-1` as a run reference) all order runs by their recorded `created` time (falling back to `0.0` if missing), and by `id` only between runs with the same `created` time. Each run also has a human-readable `name`, which need not be unique.
 
 ### Files in a run
 
@@ -229,7 +229,7 @@ The store holds command lines, uncommitted diffs, logs and checkpoints. On Linux
 
 ### Single writer rule
 
-One process writes to a run. `tt.init()` records the owner PID. Calls from any other PID, such as Windows DataLoader workers that re-import the training module under the `spawn` start method, are no-ops with a single warning.
+One process writes to a run. Calling `tt.init()` in a spawned child process (`multiprocessing.parent_process() is not None`, such as a Windows DataLoader worker that re-imports the training module under the `spawn` start method) emits a single warning in that child and returns a `NullRun`, whose methods are silent no-ops (`timed` yields from the iterable, `phase` is a no-op context manager, and `should_stop` returns `False`). On an existing `Run`, `tt.init()` records the owner PID (`_owner_pid`): calls to `log`, `event`, `log_artifact`, `timed`, and `finish` from any other PID are silent no-ops without a warning, while `phase`, `should_stop`, `dataset`, lineage, and provenance calls do not check the PID.
 
 ### Run state machine
 
@@ -239,8 +239,10 @@ One process writes to a run. `tt.init()` records the owner PID. Calls from any o
             +---------> stopped     (stop-file honoured, or user interrupt)
 
  stale: derived when a run is read, never written by the run.
-        Condition: state is "running", nothing has been written for longer
-        than the threshold, and the recorded PIDs are not alive on this host.
+        Condition: state is "running", none of metrics/system.jsonl,
+        metrics/scalars.jsonl, status.json, or stdout.log has been modified
+        within STALE_AFTER_S (60 seconds), and either status.json names a
+        different host or neither pid nor supervisor_pid is alive on this host.
 ```
 
 `queued` is a state of a queue entry, not of a run. A run directory is created only when a job starts.
@@ -264,7 +266,7 @@ One process writes to a run. `tt.init()` records the owner PID. Calls from any o
 - Standard library only. Python 3.11 or newer.
 - Safe under the `spawn` start method.
 - Never raises from `log` into the training loop. Tracker failures become warnings and events.
-- CI runs the SDK tests on Python 3.11, 3.12 and 3.13 in environments that hold nothing but the test tools, and the whole suite on 3.14. One of those tests imports the SDK in an interpreter with site-packages switched off.
+- CI runs the SDK, store and environment tests (the `test-sdk` task in `pixi.toml`) on Python 3.11, 3.12 and 3.13 in environments that hold only `pytest`. In the `default` environment (`py314`, `dev`, `server`, which does not include PyTorch), `pytest` runs the non-PyTorch suite and skips tests that require `torch`; the PyTorch, Trainer, ONNX, and analysis tests run in the `torch` environment (`pixi run -e torch test-torch`, Python 3.12 with `pytorch-cpu`, `onnx`, and `onnxruntime`). One of the SDK tests imports the SDK in an interpreter with site-packages switched off.
 
 ### API surface
 
@@ -552,7 +554,7 @@ Written once to `provenance.json` at init:
 | Environment | Environment kind (`pixi`, `venv`, `python`), its name without a directory, SHA-256 of `pixi.lock` or of the installed-package list, Python version, installed package list with versions |
 | Hardware | CPU model and core counts, RAM size and speed, GPU name, driver version, VRAM, OS build |
 | Backend | The descriptor from section 8, which carries the torch version and build string |
-| Environment variables | Those on the allow-list below whose value is not a local path |
+| Environment variables | Those on the allow-list below that are not in `VIRTUAL_ENV`, `TT_HOME`, or `TT_RUN_DIR` and whose value does not hold a local path, with credential values replaced by `<redacted>` |
 | Data | Dataset alias and fingerprint for each dataset used |
 | Seed | Seed value and which generators were seeded |
 | Settings | The capture, checkpoint and run settings in effect, and the names of the settings layers they came from. The `[capture]` settings can leave the diff, the package list, the environment variables and the `local` block out of this snapshot (docs/configuration.md). |
@@ -564,7 +566,7 @@ Environment variables are captured from an allow-list only: `PIXI_ENVIRONMENT_NA
 
 ### The `local` block
 
-Everything in the snapshot that names this machine or its user is kept in one block, `local`, so that it can be left out in one step: host name, user name, working directory, git root, interpreter and environment prefix, the launcher's choice of environment with its paths, the paths of the settings files, and the allowed environment variables whose value holds a path (`VIRTUAL_ENV`, `TT_HOME` and `TT_RUN_DIR` always). `tt export`, the dashboard API and `tt show --json` leave the block out; `tt show --json --local` prints it. Reports and log-entry drafts do not read it.
+When `capture.host_details` is enabled, everything in the snapshot that names this machine or its user is kept in one block, `local`, so that it can be left out in one step: `host` (host name), `user` (user name), `cwd` (working directory), `git_root` (repository root, or `null`), `interpreter` (`sys.executable`), `prefix` (`sys.prefix`), `settings_files` (map of layer name to absolute path for each settings file that exists), `launched_as` (the launcher's environment record from `launch.json`, including its `path` or `manifest`, when launched with an environment), and, when `capture.env_vars` is also enabled, `env` (any set environment variable from the allow-list that is in `VIRTUAL_ENV`, `TT_HOME`, or `TT_RUN_DIR`, regardless of its value, plus any other allowed variable whose value holds an absolute or `~` path, with credential values replaced by `<redacted>`). `tt export`, the dashboard API and `tt show --json` leave the `local` block out; `tt show --json --local` and `tt export --keep-local` keep it. Reports and log-entry drafts do not read it.
 
 Two other files hold local details: `status.json` (host name, process ids) and `launch.json` (working directory, environment paths). Paths the user typed, on the command line or in the config, stay where they were given. What happens to all of these when a run is shared is in section 19.
 
@@ -585,7 +587,7 @@ A dataset fingerprint is a hash over the sorted list of relative file paths, siz
 ### Research-log integration
 
 - `question` and `prediction` are recorded at init, before any result exists. `tt run` accepts them as `--question` and `--predict`.
-- A run names its baseline, the id or name of a reference run, with `tt run --baseline` or `baseline=` in `tt.init()`. A project can require the question and the prediction: with `[run] require_question` or `require_prediction` set, `tt run` refuses to start without them. Baselines given as fixed metric values were planned and are not built.
+- A run names its baseline, the id or name of a reference run, with `tt run --baseline` or `baseline=` in `tt.init()`. A project can require the question and the prediction: with `[run] require_question` or `require_prediction` set, `tt run`, `tt queue add`, and `tt sweep` refuse to proceed without them. Baselines given as fixed metric values were planned and are not built.
 - `tt log-entry <run>` drafts an experiment-log entry in Markdown, with the commit, environment, seed, command, question, prediction, and a metric table already filled in, set against `--baseline <run>` if one is given. The human writes the interpretation. The draft is written to `docs/log/<date>-<run name>.md` under the current directory, or to the place given with `-o`.
 
 ---
@@ -836,7 +838,7 @@ training-tracker/
   .githooks/pre-push        runs the scanner before a push
   .github/workflows/ci.yml
   tests/
-  docs/                     api.md, configuration.md, environments.md, remote.md
+  docs/                     api.md, commands.md, configuration.md, environments.md, limits.md, privacy.md, remote.md
 ```
 
 ### Packaging
@@ -860,7 +862,7 @@ pixi with both platforms, ruff, pytest, a secret scanner with a pre-push hook, a
 
 ## 19. Security and privacy
 
-README.md has the user-facing account and docs/api.md the server's rules in full. This section states the design.
+[docs/privacy.md](docs/privacy.md) has the user-facing account and [docs/api.md](docs/api.md) the server's rules in full. This section states the design.
 
 ### What is recorded
 
@@ -970,7 +972,7 @@ Planned in this document and not built:
 
 | Item | Position |
 |---|---|
-| **Name** | `training-tracker` and `tt` are working titles. The package is not on a package index, so it is installed only from a clone (section 18). |
+| **Name** | The product is Reapoch, the Python package installs as `reapoch`, the import name is `training_tracker`, and the CLI command is `tt`. The package is not on a package index, so it is installed only from a checkout (section 18). |
 | **Dashboard cost** | A custom UI is the largest ongoing maintenance cost. Mitigation: two views at M3, static reports as a fallback that always works, no feature added to the UI before it exists in the CLI. |
 | **Frontend stack** | React and TypeScript are chosen for familiarity to reviewers and ecosystem depth. A server-rendered approach would be lighter. Revisit only if the toolchain becomes a burden. |
 | **ROCm nightly is a moving target** | The preferred local backend is an unofficial nightly for this card. Mitigation: backend swap is one flag, each new nightly passes `tt doctor --smoke` before use, and the build string is recorded on every run so a regression can be traced to a build. Keep the verified build frozen and install any newer nightly into a second environment rather than upgrading in place. |

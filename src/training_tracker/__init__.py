@@ -1,4 +1,4 @@
-"""training-tracker: local-first tracking for training runs.
+"""Reapoch: local-first tracking for training runs.
 
     import training_tracker as tt
 

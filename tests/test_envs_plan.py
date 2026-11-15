@@ -592,7 +592,7 @@ def test_the_files_of_a_new_project():
     data = tomllib.loads(toml.text)
     assert data == {"project": 'the "best" one'}
     assert settings.validate(data, "project") == (data, [])
-    assert toml.text.startswith("# training-tracker: settings for this project")
+    assert toml.text.startswith("# Reapoch: settings for this project")
     # train.py: uses the SDK and nothing that is not in the standard library.
     compile(train.text, "train.py", "exec")
     assert "import training_tracker as tt" in train.text

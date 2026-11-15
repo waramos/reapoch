@@ -981,7 +981,7 @@ def unset_value(path: Path, key: str) -> bool:
 
 
 _GLOBAL_TEMPLATE = """\
-# training-tracker: settings for this user on this machine.
+# Reapoch: settings for this user on this machine.
 # This file lives outside every repository, so nothing in it is ever committed.
 # Every line is optional. Remove the leading "# " from a line to use it.
 # To see the settings in effect and where each one comes from:  tt config show --origin
@@ -1047,7 +1047,7 @@ _GLOBAL_TEMPLATE = """\
 """
 
 _PROJECT_TEMPLATE = """\
-# training-tracker: settings for this project. This file is meant to be committed.
+# Reapoch: settings for this project. This file is meant to be committed.
 #
 # It holds portable settings only. Where runs are stored, which interpreters to
 # use and where datasets are describe one machine: put those in tt.local.toml,
@@ -1093,7 +1093,7 @@ _PROJECT_TEMPLATE = """\
 _LOCAL_TEMPLATE = """\
 # DO NOT COMMIT THIS FILE. Keep tt.local.toml in .gitignore.
 #
-# training-tracker: settings for this project on this machine. They say where
+# Reapoch: settings for this project on this machine. They say where
 # runs are stored, which interpreters to use and where datasets are, which is
 # nobody else's business and of no use on another machine.
 #
