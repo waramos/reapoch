@@ -1,4 +1,4 @@
-# training-tracker: settings for the MNIST VAE example. This file is committed.
+# Reapoch: settings for the MNIST VAE example. This file is committed.
 #
 # It holds portable settings only. Where runs are stored, which environment
 # provides each backend and where the MNIST files are describe one machine.
