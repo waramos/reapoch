@@ -82,6 +82,17 @@ class Trainer:
     `optimizer` is an optimizer created after the model was moved to the
     device, or a function that takes the parameters and returns one. The
     Trainer moves the model itself, so the function form is the safe one.
+
+    A short final accumulation is averaged over its actual batch count. A stop
+    request discards pending gradients and does not save the incomplete epoch.
+    Resume continues from the last saved epoch boundary, restoring model,
+    optimizer, scheduler, scaler, early-stopping count and global RNG state.
+    Python, torch CPU, initialized supported accelerator generators and NumPy
+    (if already imported) are captured. Data order repeats only when the loader
+    uses those generators and is recreated with the same data and settings;
+    custom generators, sampler cursors, worker RNGs, persistent workers and
+    callback state are not saved. Work after that boundary is repeated, and
+    backend changes or nondeterministic operations can change results.
     """
 
     def __init__(
@@ -184,7 +195,7 @@ class Trainer:
         latest = self.run.checkpoints.latest() if getattr(self.run, "resumed", False) else None
         if latest is None:
             return
-        state = load_checkpoint(latest)
+        state = load_checkpoint(latest, scaler=self.scaler, restore_rng=True)
         self.model.load_state_dict(state["model"])
         if "optimizer" in state:
             self.optimizer.load_state_dict(state["optimizer"])
@@ -193,6 +204,7 @@ class Trainer:
         self.step = int(state.get("step", 0))
         self.epoch = int(state.get("epoch", 0))
         self.best = state.get("best")
+        self._stale_epochs = int(state.get("stale_epochs", 0))
 
     def _autocast(self):  # noqa: ANN202
         if self.autocast_type is None:
@@ -228,7 +240,14 @@ class Trainer:
         self.model.train()
         return {_name("val", key): total / max(1, count) for key, total in totals.items()}
 
-    def _optimizer_step(self) -> None:
+    def _optimizer_step(self, batches: int | None = None) -> None:
+        if batches is not None and batches != self.grad_accum:
+            # Correct even scaled gradients before unscale checks for overflow.
+            factor = self.grad_accum / batches
+            for group in self.optimizer.param_groups:
+                for parameter in group["params"]:
+                    if parameter.grad is not None:
+                        parameter.grad.mul_(factor)
         # The gradient scaler may be unscaled only once per step, and both
         # callbacks and gradient clipping need the true gradients.
         observed = len(self.run.callbacks) > 0
@@ -263,6 +282,10 @@ class Trainer:
         last_metrics: dict[str, float] = {}
 
         while self.epoch < epochs:
+            if self.patience is not None and self._stale_epochs >= self.patience:
+                stopped_early = True
+                run.event("early_stop", epoch=self.epoch, monitor=self.monitor, best=self.best)
+                break
             run.callbacks.emit("on_epoch_start", self._context())
             pending = 0
             for batch in run.timed(train_loader):
@@ -290,9 +313,10 @@ class Trainer:
                 if run.should_stop():
                     break
             if run.should_stop():
+                self.optimizer.zero_grad(set_to_none=True)
                 break
             if pending:
-                self._optimizer_step()  # do not carry a partial accumulation across epochs
+                self._optimizer_step(pending)
             if self.scheduler is not None:
                 self.scheduler.step()
             self.epoch += 1
@@ -317,8 +341,10 @@ class Trainer:
                     self.optimizer,
                     self.scheduler,
                     metrics=metrics,
+                    scaler=self.scaler,
                     epoch=self.epoch,
                     best=self.best,
+                    stale_epochs=self._stale_epochs,
                 )
             if self.patience is not None and self._stale_epochs >= self.patience:
                 stopped_early = True

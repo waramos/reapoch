@@ -1,6 +1,6 @@
-import { EmptyPage, InfoCircle } from "iconoir-react";
-import { useEffect, useState } from "react";
-import { api, type DiffRow, type MetricSeries, useFetch } from "./api";
+import { EmptyPage, InfoCircle, WarningTriangle } from "iconoir-react";
+import { type ReactNode, useEffect, useState } from "react";
+import { api, type Breakdown, type Caution, type DiffRow, type MetricSeries, useFetch } from "./api";
 import { Chart, type Line } from "./Chart";
 import { fmtDuration, fmtMs, fmtNum, shortId, show } from "./format";
 import { useSettings } from "./settings";
@@ -9,15 +9,48 @@ import {
   breakdownParts,
   ChartControls,
   Flags,
+  fmtStepWithCount,
   groupKeys,
+  hasTiming,
   PhaseLegend,
   Section,
+  segmentLabel,
   StateBadge,
   Status,
   StepBar,
 } from "./ui";
 
-function DiffTable({ rows, labels, onlyDiffs }: { rows: DiffRow[]; labels: React.ReactNode[]; onlyDiffs: boolean }) {
+const CAUTION_SECTIONS = ["backend", "timing", "code", "data"];
+const PROVENANCE_SECTIONS = ["code", "data", "environment", "hardware", "backend", "seed"];
+
+function groupCautions(cautions: Caution[]): [string, Caution[]][] {
+  const bySection = new Map<string, Caution[]>();
+  for (const caution of cautions) {
+    const section = caution.section || "other";
+    bySection.set(section, [...(bySection.get(section) ?? []), caution]);
+  }
+  return [...bySection.entries()].sort(([a], [b]) => {
+    const ia = CAUTION_SECTIONS.indexOf(a);
+    const ib = CAUTION_SECTIONS.indexOf(b);
+    if (ia === -1 && ib === -1) return 0;
+    if (ia === -1) return 1;
+    if (ib === -1) return -1;
+    return ia - ib;
+  });
+}
+
+function orderProvenance(provenance: Record<string, DiffRow[]>): [string, DiffRow[]][] {
+  return Object.entries(provenance).sort(([a], [b]) => {
+    const ia = PROVENANCE_SECTIONS.indexOf(a);
+    const ib = PROVENANCE_SECTIONS.indexOf(b);
+    if (ia === -1 && ib === -1) return 0;
+    if (ia === -1) return 1;
+    if (ib === -1) return -1;
+    return ia - ib;
+  });
+}
+
+function DiffTable({ rows, labels, onlyDiffs }: { rows: DiffRow[]; labels: ReactNode[]; onlyDiffs: boolean }) {
   const shown = onlyDiffs ? rows.filter((row) => row.differs) : rows;
   if (shown.length === 0) return <p className="muted">No differences.</p>;
   return (
@@ -35,11 +68,15 @@ function DiffTable({ rows, labels, onlyDiffs }: { rows: DiffRow[]; labels: React
           {shown.map((row) => (
             <tr key={row.key} className={row.differs ? "differs" : undefined}>
               <td className="mono">{row.key}</td>
-              {row.values.map((value, index) => (
-                <td key={index} className="mono">
-                  {show(value)}
-                </td>
-              ))}
+              {row.values.map((value, index) => {
+                const formatted = show(value);
+                const fullTitle = typeof value === "string" && value !== formatted ? value : undefined;
+                return (
+                  <td key={index} className="mono" title={fullTitle}>
+                    {formatted}
+                  </td>
+                );
+              })}
             </tr>
           ))}
         </tbody>
@@ -103,9 +140,29 @@ export function Compare({ ids, theme }: { ids: string[]; theme: string }) {
     </a>
   ));
   const metricKeys = [...new Set(Object.values(series).flatMap((byKey) => Object.keys(byKey)))].sort();
-  const timings = data.timing;
-  const scale = Math.max(0, ...timings.map((timing) => timing.total ?? 0));
-  const phaseNames = [...new Set(timings.flatMap((timing) => breakdownParts(timing).map((part) => part.name)))];
+  const timingEntries: { key: string; label: ReactNode; breakdown: Breakdown }[] = data.timing.flatMap(
+    (timing, index) => {
+      if (timing.mixed_backends && (timing.segments?.length ?? 0) > 0) {
+        return timing.segments!.map((seg, segIndex) => ({
+          key: `${index}-${segIndex}`,
+          label: (
+            <span>
+              {labels[index]} <span className="muted small">{segmentLabel(seg)}</span>
+            </span>
+          ),
+          breakdown: seg,
+        }));
+      }
+      return [{ key: `${index}`, label: labels[index], breakdown: timing }];
+    },
+  );
+  const anyTiming = data.timing.some((timing) => hasTiming(timing));
+  const scale = Math.max(0, ...timingEntries.map((entry) => entry.breakdown.total ?? 0));
+  const phaseNames = [
+    ...new Set(timingEntries.flatMap((entry) => breakdownParts(entry.breakdown).map((part) => part.name))),
+  ];
+  const cautionGroups = groupCautions(data.cautions ?? []);
+  const provenanceSections = orderProvenance(data.provenance);
 
   return (
     <main>
@@ -126,9 +183,33 @@ export function Compare({ ids, theme }: { ids: string[]; theme: string }) {
             is the same.
           </>
         ) : (
-          "No recorded difference in config, code, environment, hardware or backend."
+          "No recorded difference in config, code, data, environment, hardware or backend."
         )}
       </div>
+      {cautionGroups.length > 0 && (
+        <div className="notice warn">
+          <div>
+            <WarningTriangle className="icon" aria-hidden="true" /> <strong>Cautions</strong>
+          </div>
+          {cautionGroups.map(([section, items]) => (
+            <div key={section} className="caution-group">
+              <span className="label">{section}</span>
+              <ul className="caution-list">
+                {items.map((caution, index) => {
+                  const runIndex = data.runs.findIndex((run) => run.id === caution.run);
+                  const runLabel =
+                    runIndex >= 0 ? labels[runIndex] : <span className="mono">{shortId(caution.run)}</span>;
+                  return (
+                    <li key={`${caution.run}-${caution.kind}-${index}`}>
+                      {runLabel}: {caution.text}
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          ))}
+        </div>
+      )}
 
       <div className="table-wrap">
         <table className="data">
@@ -263,43 +344,59 @@ export function Compare({ ids, theme }: { ids: string[]; theme: string }) {
       </Section>
 
       <Section title="Step time" aside={<PhaseLegend names={phaseNames} />}>
-        {scale === 0 ? (
+        {!anyTiming ? (
           <p className="muted">No step timing recorded.</p>
         ) : (
           <>
-            {timings.map((timing, index) => (
-              <StepBar key={index} breakdown={timing} scale={scale} label={labels[index]} />
+            {timingEntries.map((entry) => (
+              <StepBar key={entry.key} breakdown={entry.breakdown} scale={scale} label={entry.label} />
             ))}
             <div className="table-wrap">
               <table className="data">
                 <thead>
                   <tr>
                     <th>Phase (mean)</th>
-                    {labels.map((label, index) => (
-                      <th key={index} className="num">
-                        {label}
+                    {timingEntries.map((entry) => (
+                      <th key={entry.key} className="num">
+                        {entry.label}
                       </th>
                     ))}
                   </tr>
                 </thead>
                 <tbody>
+                  <tr>
+                    <td>profiled step (synchronised)</td>
+                    {timingEntries.map((entry) => (
+                      <td key={entry.key} className="num">
+                        {fmtStepWithCount(entry.breakdown.total, entry.breakdown.profiled_steps)}
+                      </td>
+                    ))}
+                  </tr>
+                  <tr>
+                    <td>wall time per step (not synchronised)</td>
+                    {timingEntries.map((entry) => (
+                      <td key={entry.key} className="num">
+                        {fmtStepWithCount(entry.breakdown.step_time_unprofiled, entry.breakdown.unprofiled_steps)}
+                      </td>
+                    ))}
+                  </tr>
                   {phaseNames.map((name) => (
                     <tr key={name}>
                       <td>{name}</td>
-                      {timings.map((timing, index) => (
-                        <td key={index} className="num">
-                          {fmtMs(breakdownParts(timing).find((part) => part.name === name)?.seconds)}
+                      {timingEntries.map((entry) => (
+                        <td key={entry.key} className="num">
+                          {fmtMs(breakdownParts(entry.breakdown).find((part) => part.name === name)?.seconds)}
                         </td>
                       ))}
                     </tr>
                   ))}
                   <tr>
                     <td>time outside compute</td>
-                    {timings.map((timing, index) => (
-                      <td key={index} className="num">
-                        {timing.outside_compute === null || timing.outside_compute === undefined
+                    {timingEntries.map((entry) => (
+                      <td key={entry.key} className="num">
+                        {entry.breakdown.outside_compute === null || entry.breakdown.outside_compute === undefined
                           ? "–"
-                          : `${(100 * timing.outside_compute).toFixed(1)}%`}
+                          : `${(100 * entry.breakdown.outside_compute).toFixed(1)}%`}
                       </td>
                     ))}
                   </tr>
@@ -321,8 +418,8 @@ export function Compare({ ids, theme }: { ids: string[]; theme: string }) {
       >
         <DiffTable rows={data.config} labels={labels} onlyDiffs={onlyDiffs} />
       </Section>
-      {Object.entries(data.provenance).map(([section, rows]) => (
-        <Section key={section} title={section[0].toUpperCase() + section.slice(1)}>
+      {provenanceSections.map(([section, rows]) => (
+        <Section key={section} title={section ? section[0].toUpperCase() + section.slice(1) : section}>
           <DiffTable rows={rows} labels={labels} onlyDiffs={onlyDiffs} />
         </Section>
       ))}

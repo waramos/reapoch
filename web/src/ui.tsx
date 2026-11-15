@@ -9,9 +9,9 @@ import {
   XmarkCircle,
 } from "iconoir-react";
 import { Component, type ErrorInfo, type ReactNode } from "react";
-import type { Breakdown, RunRow, RunState } from "./api";
+import type { Breakdown, RunRow, RunState, TimingSegment } from "./api";
 import { isHexColor } from "./colors";
-import { fmtMs } from "./format";
+import { fmtMs, fmtNum } from "./format";
 import { useSettings } from "./settings";
 
 interface ErrorBoundaryProps {
@@ -89,14 +89,55 @@ export function StateBadge({ state }: { state: RunState | string }) {
   );
 }
 
-/** The backend that actually ran. A fallback is shown on the chip itself. */
-export function BackendChip({ run }: { run: Pick<RunRow, "backend" | "fallback_from"> }) {
-  if (!run.backend) return <span className="muted">–</span>;
-  if (run.fallback_from) {
+export function backendUnverifiedNote(run: Pick<RunRow, "backend_requested">): string {
+  return run.backend_requested
+    ? `The script never reported which device it used. Requested: ${run.backend_requested}.`
+    : "The script never reported which device it used.";
+}
+
+/** The backend that actually ran, with its verification status in words. */
+export function BackendChip({
+  run,
+}: {
+  run: Pick<RunRow, "backend" | "fallback_from" | "backend_requested" | "backend_status">;
+}) {
+  const status = run.backend_status;
+  if (status === "unverified") {
     return (
-      <span className="chip warn" title={`${run.fallback_from} was requested but was not available`}>
+      <span className="chip warn" title={backendUnverifiedNote(run)}>
         <WarningTriangle className="icon" aria-hidden="true" />
-        {run.backend} ← {run.fallback_from}
+        not verified
+      </span>
+    );
+  }
+  if (!run.backend) return <span className="muted">–</span>;
+  if (status === "fallback" || run.fallback_from) {
+    const from = run.fallback_from ?? run.backend_requested;
+    return (
+      <span
+        className="chip warn"
+        title={from ? `${from} was requested but was not available` : "Requested backend was not available"}
+      >
+        <WarningTriangle className="icon" aria-hidden="true" />
+        {run.backend} ({from ? `fallback from ${from}` : "fallback"})
+      </span>
+    );
+  }
+  if (status === "mixed") {
+    return (
+      <span className="chip warn" title="The run was resumed on a different backend">
+        <WarningTriangle className="icon" aria-hidden="true" />
+        {run.backend} (changed during the run)
+      </span>
+    );
+  }
+  if (status === "reported") {
+    return (
+      <span
+        className={`chip backend-${run.backend}`}
+        title="The script registered a device; no check ran on it"
+      >
+        {run.backend} <span className="muted">(reported, not checked)</span>
       </span>
     );
   }
@@ -173,37 +214,80 @@ export function KeyValues({ rows }: { rows: [string, ReactNode][] }) {
 }
 
 export function breakdownParts(breakdown: Breakdown): { name: string; seconds: number }[] {
-  if (!breakdown.total) return [];
+  if (!breakdown.total || breakdown.total <= 0) return [];
   return [
     { name: "data", seconds: breakdown.data ?? 0 },
-    ...Object.entries(breakdown.phases ?? {}).map(([name, seconds]) => ({ name, seconds })),
+    ...Object.entries(breakdown.phases ?? {}).map(([name, seconds]) => ({ name, seconds: seconds ?? 0 })),
     { name: "other", seconds: breakdown.other ?? 0 },
   ];
+}
+
+export function hasTiming(breakdown: Breakdown): boolean {
+  if (breakdown.mixed_backends && (breakdown.segments?.length ?? 0) > 0) {
+    return breakdown.segments!.some(
+      (seg) =>
+        (seg.total !== null && seg.total !== undefined && seg.total > 0) ||
+        (seg.step_time_unprofiled !== null && seg.step_time_unprofiled !== undefined),
+    );
+  }
+  return (
+    (breakdown.total !== null && breakdown.total !== undefined && breakdown.total > 0) ||
+    (breakdown.step_time_unprofiled !== null && breakdown.step_time_unprofiled !== undefined)
+  );
+}
+
+export function segmentLabel(seg: TimingSegment): string {
+  const backend = seg.backend || "unverified";
+  return seg.framework ? `${backend} · ${seg.framework}` : backend;
+}
+
+export function fmtStepWithCount(seconds: number | null | undefined, steps: number | null | undefined): string {
+  if (seconds === null || seconds === undefined || !Number.isFinite(seconds)) {
+    return "–";
+  }
+  const base = fmtMs(seconds);
+  return steps !== null && steps !== undefined ? `${base} (${fmtNum(steps)} steps)` : base;
 }
 
 /** One horizontal stacked bar of mean step time. `scale` is the widest total on the page. */
 export function StepBar({ breakdown, scale, label }: { breakdown: Breakdown; scale?: number; label?: ReactNode }) {
   const { phaseColor } = useSettings();
   const parts = breakdownParts(breakdown);
-  const total = breakdown.total ?? 0;
-  if (parts.length === 0) return <div className="muted">no step timing recorded</div>;
-  const width = (100 * total) / (scale ?? total);
+  const total = breakdown.total ?? null;
+  if (parts.length === 0 && (breakdown.step_time_unprofiled === null || breakdown.step_time_unprofiled === undefined)) {
+    return <div className="muted">no step timing recorded</div>;
+  }
+  const denom = scale && scale > 0 ? scale : total && total > 0 ? total : 1;
+  const width = total && total > 0 ? Math.min(100, (100 * total) / denom) : 0;
   return (
-    <div className="stepbar-row">
+    <div className={label !== undefined ? "stepbar-row" : "stepbar-row no-label"}>
       {label !== undefined && <div className="stepbar-label">{label}</div>}
       <div className="stepbar-track">
-        <div className="stepbar" style={{ width: `${width}%` }} role="img" aria-label={`mean step ${fmtMs(total)}`}>
-          {parts.map((part, index) => (
-            <div
-              key={part.name}
-              className="stepbar-part"
-              style={{ width: `${(100 * part.seconds) / total}%`, background: phaseColor(part.name, index) }}
-              title={`${part.name}: ${fmtMs(part.seconds)} (${((100 * part.seconds) / total).toFixed(1)}%)`}
-            />
-          ))}
-        </div>
+        {parts.length > 0 && total && total > 0 ? (
+          <div className="stepbar" style={{ width: `${width}%` }} role="img" aria-label={`profiled step (synchronised) ${fmtMs(total)}`}>
+            {parts.map((part, index) => (
+              <div
+                key={part.name}
+                className="stepbar-part"
+                style={{ width: `${(100 * part.seconds) / total}%`, background: phaseColor(part.name, index) }}
+                title={`${part.name}: ${fmtMs(part.seconds)} (${((100 * part.seconds) / total).toFixed(1)}%)`}
+              />
+            ))}
+          </div>
+        ) : (
+          <span className="muted small">–</span>
+        )}
       </div>
-      <div className="stepbar-total num">{fmtMs(total)}</div>
+      <div className="stepbar-totals">
+        <span className="stepbar-total">
+          <span className="muted small">profiled step (synchronised): </span>
+          <span className="num">{fmtStepWithCount(breakdown.total, breakdown.profiled_steps)}</span>
+        </span>
+        <span className="stepbar-total">
+          <span className="muted small">wall time per step (not synchronised): </span>
+          <span className="num">{fmtStepWithCount(breakdown.step_time_unprofiled, breakdown.unprofiled_steps)}</span>
+        </span>
+      </div>
     </div>
   );
 }

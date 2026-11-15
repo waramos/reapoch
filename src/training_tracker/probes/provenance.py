@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import getpass
+import json
 import os
 import re
 import socket
@@ -41,7 +42,7 @@ def _git(args: list[str], cwd: Path) -> str | None:
 
 
 def git_info(cwd: Path | None = None) -> tuple[dict[str, Any], str | None]:
-    """Commit, branch and dirty state, plus the uncommitted diff if there is one.
+    """Commit, dirty diff hash and untracked metadata, plus a size-limited patch.
 
     Returns `({"available": False}, None)` outside a git repository.
     """
@@ -59,14 +60,41 @@ def git_info(cwd: Path | None = None) -> tuple[dict[str, Any], str | None]:
         "changed_files": len(status.splitlines()),
         "root": root,
     }
+    repository = Path(root)
+    # Binary patches distinguish changed binary files too; never run a repo's
+    # external diff or text-conversion program while collecting provenance.
+    args = ["diff", "--no-ext-diff", "--no-textconv", "--binary", "--full-index"]
+    diffs = (
+        [run_git([*args, "HEAD"], repository)]
+        if commit
+        else [
+            run_git([*args, "--cached"], repository),
+            run_git(args, repository),
+        ]
+    )
     patch = None
-    if status and commit:
-        # No external diff or text-conversion program: the repository's
-        # configuration could name one, and a patch should be plain text.
-        patch = _git(["diff", "--no-ext-diff", "--no-textconv", "HEAD"], cwd)
-        if patch and len(patch.encode("utf-8", errors="replace")) > _MAX_PATCH_BYTES:
+    if all(result is not None and result.returncode == 0 for result in diffs):
+        patch = "".join(result.stdout for result in diffs)
+        info["patch_sha256"] = sha256_text(patch)
+        if len(patch.encode("utf-8", errors="replace")) > _MAX_PATCH_BYTES:
             info["patch_omitted"] = "larger than 5 MB"
             patch = None
+        elif not patch:
+            patch = None
+    untracked = run_git(
+        ["ls-files", "--others", "--exclude-standard", "--full-name", "-z"], repository
+    )
+    if untracked is not None and untracked.returncode == 0:
+        names = sorted(name for name in untracked.stdout.split("\0") if name)
+        info["untracked_count"] = len(names)
+        try:
+            # A name may be private and a file may be huge: retain only the
+            # digest, and inspect metadata without following symlinks.
+            entries = [(name, (repository / name).lstat().st_size) for name in names]
+        except OSError:
+            pass
+        else:
+            info["untracked_sha256"] = sha256_text(json.dumps(entries, ensure_ascii=True))
     return info, patch
 
 

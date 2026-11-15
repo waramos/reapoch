@@ -452,8 +452,10 @@ The default order is a CUDA-reporting device first, then DirectML, then CPU.
 ### Fallback detection
 
 - If `requested` names a backend and a different one is selected because the requested one is unavailable, the run records a `backend_fallback` event and the dashboard marks the run. With `strict_device=true` it raises instead.
-- Partial fallbacks, where individual operators run on the CPU, are caught from the framework's own warnings. DirectML announces each unsupported operator through a Python warning and then runs it on the CPU. `select_device` hooks the warning machinery and records one `op_cpu_fallback` event per operator, naming it.
+- **Reported fallbacks** are operators the framework announced as falling back to CPU, read from warning text. One process-wide warning hook records one `op_cpu_fallback` event per operator on the active, unfinished run and calls the previous warning handler once. Each new run starts with no operators seen. Missing warnings do not prove that no other operators fell back.
 - A resumed run that continues on a different backend records a `backend_changed` event, and the earlier backend is kept under `backend_history`.
+
+Summaries expose `backend_status`: `mixed` when there is backend history; otherwise `unverified` when the current session registered no device, `fallback` when an unavailable request was replaced, `confirmed` when a successful FP32 capability probe identifies the selected device, and `reported` otherwise. The probe performs a 64-by-64 linear forward pass and requires CPU-reference cosine similarity above 0.999; confirmation may use cached evidence for that device, driver and torch build. It does not check the training workload or rule out framework fallbacks. Old capability flags without device evidence remain `reported`. The launch request stays available as `backend_requested` even for uninstrumented scripts.
 
 ### Capability probing
 
@@ -502,6 +504,7 @@ Not built: an NVIDIA probe, and the optional use of `psutil`. Both were in the o
 Notes:
 
 - Windows counter names are localised. The probe adds counters by their English names so it works on any display language.
+- The Windows probe selects the adapter where the tracked process holds most dedicated memory, or has engine activity if it holds none. That choice stays fixed for the probe's lifetime. Until the process appears (or without a PID), it uses the adapter with most dedicated memory in use and reconsiders each sample. `selection_rule` exposes `process_dedicated`, `process_engine`, or `adapter_dedicated` (`None` before a choice); samples contain numbers only. Installed VRAM still comes from the largest-memory registry adapter, whose identity is not mapped to a counter LUID.
 - Per-process VRAM comes from the OS counter keyed by PID. This is the only way to see VRAM use under DirectML. Under ROCm the torch memory statistics are recorded as well, and the two are shown side by side.
 - Temperature and power on Windows are not exposed by performance counters. They need AMD's ADLX SDK and are deferred.
 
@@ -525,6 +528,8 @@ Each step is divided into phases:
 
 Honest timing on a GPU requires synchronising before reading the clock, and synchronising every step slows training. So the breakdown is **sampled**: every Nth step (default 50) is a profiled step, where each phase ends with a synchronise. Other steps record wall time only. Profiled steps go to `metrics/timing.jsonl`.
 
+Each new timing record carries `session`: zero at first init, incremented at each resume. The counter is atomically persisted in `status.json.resumes` before timing starts; `provenance.backend_sessions` maps sessions to registered backend descriptors (or null when unverified). Reports show one row per consecutive stretch of the same backend and framework, excluding warm-up from profiled means. Legacy records without sessions use their timestamps and `backend_history.until`. Top-level means include only the current backend and framework. `step_time_unprofiled` weights each recorded `mean_total` by `n`, with `unprofiled_steps` their sum. This wall time has no added synchronisation and is labelled separately from profiled phase timings; trailing unprofiled steps without a later sampled record are not included.
+
 Two caveats the documentation must state plainly:
 
 - `loss.item()` forces a synchronise on its own. Calling it every step makes every step synchronous regardless of profiling.
@@ -542,7 +547,7 @@ Written once to `provenance.json` at init:
 
 | Group | Fields |
 |---|---|
-| Code | Git commit, branch, dirty flag, and the uncommitted diff saved as `artifacts/dirty.patch` |
+| Code | Git commit, branch, dirty flag, the SHA-256 of the uncommitted diff, the number of untracked files with a hash over their names and sizes (never the names or the contents), and the diff itself saved as `artifacts/dirty.patch` |
 | Command | Argument vector with credential values replaced (section 19), working directory relative to the repo root, entry script |
 | Environment | Environment kind (`pixi`, `venv`, `python`), its name without a directory, SHA-256 of `pixi.lock` or of the installed-package list, Python version, installed package list with versions |
 | Hardware | CPU model and core counts, RAM size and speed, GPU name, driver version, VRAM, OS build |
@@ -754,6 +759,12 @@ class Callback:
 - Every run carries a callback list (`run.add_callback`). The SDK itself emits `on_run_start`, `on_checkpoint` and `on_run_end`, so those hooks fire in a hand-written loop too.
 - The Trainer is a loop that emits all of the events in a fixed order. It takes a model, an optimiser or a function that makes one, data loaders, and a `training_step` function, and adds gradient accumulation, mixed precision gated on the `amp` capability, evaluation cadence, and early stopping.
 - Hand-written loops remain fully supported. The Trainer removes boilerplate; it is not required for any tracker feature.
+
+The final short gradient group is averaged over the batches actually accumulated, including for loaders without a length and with gradient scaling. A stop mid-epoch clears pending gradients, skips evaluation and checkpointing for that incomplete epoch, and leaves already completed updates in memory.
+
+Resume restores the last saved epoch boundary: model, optimizer, scheduler, scaler, best metric, stale-epoch count, Python `random`, torch CPU and supported accelerator RNG states (initialized CUDA/ROCm and XPU, available MPS), and NumPy's global RNG if already imported. Checkpoints contain tensors and plain values and still load with `weights_only=True`; older checkpoints omit the new state and retain the corresponding defaults. `load_checkpoint(..., restore_rng=True, scaler=scaler)` opts into restoration; ordinary inspection does not change generators. Unavailable accelerator states are skipped with a warning.
+
+Work since that saved boundary is repeated. The same data and loader settings can reproduce data order when they use the saved global generators. Independent generators, worker RNGs, persistent workers, sampler cursors and callback state are not saved; recreate loaders before iteration and manage those states yourself when used. Callback activity after the checkpoint snapshot, nondeterministic operations and backend changes can also change results; resume is not a guarantee of identical training.
 
 Reference points are Lightning Fabric and Keras callbacks: thin loop ownership, not a framework to subclass.
 

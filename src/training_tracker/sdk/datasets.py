@@ -7,6 +7,7 @@ Windows and Linux. The alias-to-path mapping lives in the machine config.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 from pathlib import Path
 from typing import Any
@@ -29,14 +30,42 @@ def resolve_alias(alias: str) -> Path:
     return Path(str(datasets[alias])).expanduser()
 
 
-def fingerprint_path(path: Path) -> dict[str, Any]:
-    """Cheap fingerprint: hash over relative paths, sizes and modification times.
+def fingerprint_path(path: Path, method: str = "stat") -> dict[str, Any]:
+    """Hash relative paths plus metadata (`stat`) or chunked file bytes (`content`).
 
-    It catches accidental changes without reading file contents.
+    `stat` is cheap but cannot detect changes that preserve sizes and mtimes.
     """
+    if method not in ("stat", "content"):
+        raise ValueError("dataset fingerprint method must be 'stat' or 'content'")
     path = Path(path)
     digest = hashlib.sha256()
     count, total = 0, 0
+    if method == "content":
+
+        def failed(error: OSError) -> None:
+            raise error
+
+        if path.is_file():
+            files = [(path.name, path)]
+        elif path.is_dir():
+            files = [
+                ((Path(directory) / name).relative_to(path).as_posix(), Path(directory) / name)
+                for directory, _, names in os.walk(path, onerror=failed)
+                for name in names
+            ]
+        else:
+            raise FileNotFoundError("dataset path is not a file or directory")
+        for relative, full in sorted(files):
+            content = hashlib.sha256()
+            with full.open("rb") as handle:
+                while chunk := handle.read(1024 * 1024):
+                    content.update(chunk)
+                    total += len(chunk)
+            # Frame each name and digest so filename delimiters cannot make
+            # different trees produce the same sequence of hashed records.
+            digest.update(json.dumps([relative, content.hexdigest()], ensure_ascii=True).encode())
+            count += 1
+        return {"sha256": digest.hexdigest(), "files": count, "bytes": total, "method": method}
     if path.is_file():
         stat = path.stat()
         digest.update(f"{path.name}|{stat.st_size}|{stat.st_mtime_ns}\n".encode())
@@ -58,14 +87,27 @@ def fingerprint_path(path: Path) -> dict[str, Any]:
     return {"sha256": digest.hexdigest(), "files": count, "bytes": total, "method": "stat"}
 
 
-def dataset_fingerprint(alias: str, path: Path, refresh: bool = False) -> dict[str, Any]:
-    """Fingerprint for an alias, cached for a day because large trees are slow to walk."""
-    cache = cache_dir() / "datasets" / f"{sha256_text(alias + '|' + str(path))[:16]}.json"
+def dataset_fingerprint(
+    alias: str,
+    path: Path,
+    refresh: bool = False,
+    *,
+    method: str = "stat",
+) -> dict[str, Any]:
+    """Cache each alias, path and method for a day; `refresh=True` rereads it."""
+    if method not in ("stat", "content"):
+        raise ValueError("dataset fingerprint method must be 'stat' or 'content'")
+    key = json.dumps([alias, str(path), method], ensure_ascii=True)
+    cache = cache_dir() / "datasets" / f"{sha256_text(key)[:16]}.json"
     if not refresh:
         cached = read_json(cache)
-        if cached and now() - cached.get("_cached_at", 0) < _CACHE_TTL_S:
+        if (
+            cached
+            and cached.get("method") == method
+            and now() - cached.get("_cached_at", 0) < _CACHE_TTL_S
+        ):
             return {k: v for k, v in cached.items() if k != "_cached_at"}
-    result = fingerprint_path(path)
+    result = fingerprint_path(path, method=method)
     try:
         atomic_write_json(cache, {**result, "_cached_at": now()})
     except OSError:

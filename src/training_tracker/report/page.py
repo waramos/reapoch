@@ -8,17 +8,20 @@ from typing import Any
 from ..store.reader import RunReader
 from .common import (
     DASH,
+    backend_label,
     capability_rows,
     cell,
     compare,
     event_fields,
+    event_label,
     fmt_duration,
     fmt_num,
     has_differences,
     metric_order,
     notable_events,
     run_label,
-    timing_breakdown,
+    timing_ms,
+    timing_rows,
     what_changed_line,
 )
 from .svg import Series, line_chart, plottable, stacked_bars
@@ -131,14 +134,16 @@ def _run_table(summaries: list[dict[str, Any]]) -> str:
     ]
     rows = []
     for s in summaries:
-        flags = "".join(f'<span class="flag">{_e(f)}</span>' for f in s["flags"]) or DASH
+        flags = (
+            "".join(f'<span class="flag">{_e(event_label(f))}</span>' for f in s["flags"]) or DASH
+        )
         steps = s.get("last_step")
         rows.append(
             [
                 _td(s["id"], "k"),
                 _td(s.get("name") or DASH),
                 _td(s["state"]),
-                _td(s.get("backend") or DASH),
+                _td(backend_label(s, short=True)),
                 _td(s.get("device_name") or DASH),
                 _td(s.get("framework") or DASH),
                 _td(fmt_duration(s.get("duration_s"))),
@@ -186,22 +191,45 @@ def _metric_charts(readers: list[RunReader], summaries: list[dict[str, Any]]) ->
 
 def _timing(readers: list[RunReader], summaries: list[dict[str, Any]]) -> str:
     rows = []
-    for reader, summary in zip(readers, summaries, strict=True):
-        t = timing_breakdown(reader)
-        if not t:
+    timings = timing_rows(readers)
+    for label, t in timings:
+        if not t["profiled_steps"]:
             continue
         segments = [("data", t["data"] * 1000)]
         segments += [(name, v * 1000) for name, v in t["phases"].items()]
         segments.append(("other", t["other"] * 1000))
-        rows.append((run_label(summary), segments))
-    if not rows:
+        rows.append((label, segments))
+    if not timings:
         return ""
-    chart = stacked_bars("Mean step time", rows, "ms")
+    chart = stacked_bars("Profiled mean step time", rows, "ms") if rows else ""
+    table = _table(
+        [
+            "Run / backend / framework",
+            "Profiled total (ms)",
+            "Profiled steps",
+            "Synced",
+            "Unprofiled wall time (ms)",
+            "Unprofiled steps",
+        ],
+        [
+            [
+                _td(label),
+                _td(timing_ms(t["total"])),
+                _td(t["profiled_steps"]),
+                _td(cell(t["synced"])),
+                _td(timing_ms(t["step_time_unprofiled"])),
+                _td(t["unprofiled_steps"]),
+            ]
+            for label, t in timings
+        ],
+    )
     note = (
         "<p class='note'>Mean over profiled steps, excluding the warm-up step. "
-        "Phases that were not synchronised may under-report device time.</p>"
+        "Profiled phases include added synchronisation when available; phases that were not "
+        "synchronised may under-report device time. Unprofiled wall time has no added "
+        "synchronisation and is weighted by the number of unprofiled steps.</p>"
     )
-    return f'<h2>Step-time breakdown</h2><div class="charts">{chart}</div>{note}'
+    return f'<h2>Step-time breakdown</h2><div class="charts">{chart}</div>{table}{note}'
 
 
 def _telemetry(readers: list[RunReader], summaries: list[dict[str, Any]]) -> str:
@@ -287,7 +315,7 @@ def _events(readers: list[RunReader], summaries: list[dict[str, Any]]) -> str:
         rows = [
             [
                 _td(fmt_num(e.get("t", start) - start) + " s", "k"),
-                _td(e.get("type", ""), "k"),
+                _td(event_label(e.get("type", "")), "k"),
                 _td(event_fields(e), "v"),
             ]
             for e in shown
@@ -298,7 +326,22 @@ def _events(readers: list[RunReader], summaries: list[dict[str, Any]]) -> str:
         )
     if not parts:
         return ""
-    return "<h2>Notable events</h2>" + "".join(parts)
+    return (
+        "<h2>Notable events</h2>"
+        + "".join(parts)
+        + "<p class='note'>Reported fallbacks come from framework warning text; "
+        "absence of a warning does not prove that no other operators fell back.</p>"
+    )
+
+
+def _comparison_cautions(comparison: dict) -> str:
+    cautions = comparison.get("cautions") or []
+    if not cautions:
+        return ""
+    items = "".join(
+        f"<li>{_e(c['run'])} ({_e(c['section'])}): {_e(c['text'])}</li>" for c in cautions
+    )
+    return f"<h2>Cautions</h2><ul>{items}</ul>"
 
 
 def build_html(readers: list[RunReader], generated: str) -> str:
@@ -310,6 +353,7 @@ def build_html(readers: list[RunReader], generated: str) -> str:
     sections = [
         f"<h1>{_e(title)}</h1>",
         f'<p class="lead">Generated {_e(generated)}</p>',
+        _comparison_cautions(comparison),
         f'<p class="lead"><strong>{_e(summary_line)}</strong></p>' if summary_line else "",
         "<h2>Runs</h2>",
         _run_table(summaries),

@@ -89,6 +89,8 @@ export interface SettingsResponse {
 
 export type RunState = "created" | "running" | "finished" | "failed" | "stopped" | "stale";
 
+export type BackendStatus = "confirmed" | "reported" | "fallback" | "mixed" | "unverified";
+
 export interface MetricSummary {
   last?: number | null;
   last_step?: number;
@@ -120,7 +122,8 @@ export interface RunRow {
   baseline: string | null;
   instrumented: boolean;
   backend: string | null;
-  backend_requested: string | null;
+  backend_requested?: string | null;
+  backend_status?: BackendStatus | null;
   fallback_from: string | null;
   device_name: string | null;
   framework: string | null;
@@ -147,14 +150,26 @@ export interface SystemSeries {
 }
 
 export interface Breakdown {
-  profiled_steps?: number;
-  total?: number;
-  data?: number;
-  phases?: Record<string, number>;
-  other?: number;
+  profiled_steps?: number | null;
+  total?: number | null;
+  data?: number | null;
+  phases?: Record<string, number | null>;
+  other?: number | null;
   outside_compute?: number | null;
   synced?: boolean;
+  step_time_unprofiled?: number | null;
+  unprofiled_steps?: number | null;
+  mixed_backends?: boolean;
+  segments?: TimingSegment[];
 }
+
+export interface TimingSegment extends Breakdown {
+  backend?: string | null;
+  framework?: string | null;
+  device_name?: string | null;
+  sessions?: number[];
+}
+
 export interface TimingRecord {
   step: number;
   t: number;
@@ -173,11 +188,19 @@ export interface RunEvent {
 }
 
 export interface Provenance {
-  code?: { available?: boolean; commit?: string | null; branch?: string | null; dirty?: boolean };
+  code?: {
+    available?: boolean;
+    commit?: string | null;
+    branch?: string | null;
+    dirty?: boolean;
+    patch_sha256?: string | null;
+    untracked_count?: number | null;
+    untracked_sha256?: string | null;
+  };
   command?: { argv?: string[]; entry?: string | null };
   environment?: Record<string, unknown>;
   hardware?: Record<string, unknown>;
-  datasets?: Record<string, { sha256?: string; files?: number; bytes?: number }>;
+  datasets?: Record<string, { sha256?: string; files?: number; bytes?: number; method?: string }>;
   seed?: { value: number; generators: string[] } | null;
   backend?: (Record<string, unknown> & { capabilities?: Record<string, unknown> }) | null;
   backend_history?: Record<string, unknown>[];
@@ -202,9 +225,20 @@ export interface DiffRow {
   values: unknown[];
   differs: boolean;
 }
+
+export type CautionSection = "backend" | "timing" | "code" | "data";
+
+export interface Caution {
+  run: string;
+  section: CautionSection | string;
+  kind: string;
+  text: string;
+}
+
 export interface Comparison {
   runs: RunRow[];
   what_changed: string[];
+  cautions?: Caution[];
   config: DiffRow[];
   provenance: Record<string, DiffRow[]>;
   metrics: { key: string; values: (MetricSummary | null)[] }[];

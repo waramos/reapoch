@@ -24,8 +24,8 @@ export function fmtTime(unix: number | null | undefined): string {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
 }
 
-export function fmtMs(seconds: number | undefined): string {
-  if (seconds === undefined) return "–";
+export function fmtMs(seconds: number | null | undefined): string {
+  if (seconds === null || seconds === undefined || !Number.isFinite(seconds)) return "–";
   const ms = seconds * 1000;
   return ms >= 100 ? `${ms.toFixed(0)} ms` : ms >= 1 ? `${ms.toFixed(2)} ms` : `${ms.toFixed(3)} ms`;
 }
@@ -38,6 +38,12 @@ export function fmtBytes(bytes: number): string {
 }
 
 export const shortId = (id: string): string => id.slice(-9);
+
+const LONG_HEX = /^[0-9a-f]{20,}$/i;
+
+export function shortHash(value: string): string {
+  return LONG_HEX.test(value) ? value.slice(0, 12) : value;
+}
 
 export function flatten(data: Record<string, unknown>, prefix = ""): Record<string, unknown> {
   const out: Record<string, unknown> = {};
@@ -54,7 +60,7 @@ export function flatten(data: Record<string, unknown>, prefix = ""): Record<stri
 export function show(value: unknown): string {
   if (value === null || value === undefined) return "–";
   if (typeof value === "number") return fmtNum(value, 6);
-  if (typeof value === "string") return value;
+  if (typeof value === "string") return shortHash(value);
   if (typeof value === "boolean") return String(value);
   try {
     return JSON.stringify(value) ?? "–";

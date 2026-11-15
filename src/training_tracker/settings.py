@@ -173,6 +173,7 @@ _SCHEMA: dict[str, Any] = {
         "timing_every": _Key("int", 50, 1, 1_000_000),
         "stdout": _flag(True),
         "git_patch": _flag(True),
+        "dataset_fingerprint": _Key("enum", "stat", choices=("stat", "content")),
         "packages": _flag(True),
         "env_vars": _flag(True),
         "host_details": _flag(True),
@@ -1018,6 +1019,7 @@ _GLOBAL_TEMPLATE = """\
 # timing_every = 50          # time every Nth step
 # stdout = true              # keep the script's output as stdout.log and stderr.log
 # git_patch = true           # save uncommitted changes as a patch
+# dataset_fingerprint = "stat"  # content reads every file; both methods cache for a day
 # packages = true            # list the installed packages
 # env_vars = true            # record a short allow-list of environment variables
 # host_details = true        # record user name, host name and local paths (never exported)
@@ -1066,6 +1068,7 @@ _PROJECT_TEMPLATE = """\
 # telemetry = true
 # step_timing = true
 # git_patch = true
+# dataset_fingerprint = "stat"
 
 # [checkpoints]
 # keep_last = 3              # 0 keeps every checkpoint during training
