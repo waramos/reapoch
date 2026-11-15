@@ -26,24 +26,29 @@
   --tile-pad-x: 14px;
   color-scheme: light;
 }
+/* The dark theme is the project's own palette: near-black, grays, off-white
+   and one red. The red is the accent only (links, the active page, the main
+   button, focus). It never says how a run went: a failure is the warmer,
+   orange `--err`, always beside an icon and a word, and a running run is
+   off-white. */
 :root[data-theme="dark"] {
-  --bg: #111418;
-  --panel: #1a1e24;
-  --text: #e4e8ee;
-  --muted: #9aa5b3;
-  --border: #303742;
-  --grid: #262c35;
-  --accent: #6cb6ff;
-  --accent-fg: #000000;
-  --hover: #222831;
+  --bg: #0f1012;
+  --panel: #18191c;
+  --text: #eeeff3;
+  --muted: #9b9ea6;
+  --border: #2f3136;
+  --grid: #25272b;
+  --accent: #f05b6c;
+  --accent-fg: #14060a;
+  --hover: #212327;
   --ok: #6fd3a0;
-  --ok-bg: #173526;
-  --err: #ff9a91;
-  --err-bg: #40201d;
+  --ok-bg: #15301f;
+  --err: #ff8a65;
+  --err-bg: #3b1d14;
   --warn: #f2c06b;
-  --warn-bg: #3d2f12;
-  --info-bg: #16304a;
-  --run: #6cb6ff;
+  --warn-bg: #3a2d12;
+  --info-bg: #2b2023;
+  --run: #d7dae0;
   color-scheme: dark;
 }
 :root[data-density="compact"] {
@@ -62,6 +67,8 @@ body {
   background: var(--bg);
   color: var(--text);
   font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  /* Sliders, checkboxes and radio buttons take the theme's accent, not the browser's blue. */
+  accent-color: var(--accent);
 }
 a { color: var(--accent); text-decoration: none; }
 a:hover { text-decoration: underline; }

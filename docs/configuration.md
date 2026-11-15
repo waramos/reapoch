@@ -313,7 +313,7 @@ How the dashboard looks. These are portable, and they are the only settings the 
 
 | Setting | Type | Default | Limits | What it does |
 |---|---|---|---|---|
-| `theme` | `system`, `light`, `dark` or `custom` | `system` | | `system` follows the operating system. `custom` uses `[ui.custom_theme]`. |
+| `theme` | `system`, `light`, `dark` or `custom` | `system` | | `system` follows the operating system. `dark` is near-black, grays and off-white with one red accent; the red never marks how a run went. `custom` uses `[ui.custom_theme]`. |
 | `accent` | colour, or `""` | `""` | | A colour for one project. It marks the project's name and tints the page when that project is in view. |
 | `density` | `comfortable` or `compact` | `comfortable` | | `compact` reduces padding and row height. |
 

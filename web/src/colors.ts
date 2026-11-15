@@ -478,7 +478,7 @@ export function applyThemeToDocument(
   if (rawProjectAccent) {
     const linkSurfaces =
       resolvedTheme === "dark"
-        ? ["#1a1e24", "#111418", "#222831", "#16304a", "#40201d"]
+        ? ["#18191c", "#0f1012", "#212327", "#2b2023", "#3b1d14"] // the dark theme's surfaces in style.css
         : ["#ffffff", "#f6f7f9", "#eef2f6", "#e2eefb", "#fbe4e2"];
     const accent = ensureTextContrast(rawProjectAccent, linkSurfaces, 4.5);
     root.style.setProperty("--accent", accent);
