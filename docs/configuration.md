@@ -250,7 +250,7 @@ What a run records. All of these are portable, so they can be set per user or pe
 
 | Setting | Type | Default | Limits | When it is on | What is left out when it is `false` |
 |---|---|---|---|---|---|
-| `telemetry` | true or false | `true` | | CPU, memory and GPU use are sampled while the run is alive. | No `metrics/system.jsonl`. No sampler runs, under `tt run` or in the script. The run has no peak memory or VRAM figures. |
+| `telemetry` | true or false | `true` | | CPU, memory, GPU use and supported GPU sensors are sampled while the run is alive. | No `metrics/system.jsonl`. No sampler runs, under `tt run` or in the script. The run has no telemetry peaks (memory, temperature or power). |
 | `telemetry_interval` | number | `2.0` | 0.2 to 3600 | Seconds between samples. `tt.init(telemetry_interval=...)` overrides it. | |
 | `step_timing` | true or false | `true` | | Step time is split into data loading, transfer and compute. | No `metrics/timing.jsonl`. `run.timed()` only iterates, and `run.phase()` does nothing. |
 | `timing_every` | whole number | `50` | 1 to 1,000,000 | Every Nth step is timed in full. `tt.init(timing_every=...)` overrides it. | |
