@@ -237,7 +237,12 @@ def test_supervisor_ctrl_c_writes_step_request(store, tmp_path, monkeypatch):
 
     def fake_wait(self, timeout=None):
         nonlocal raised
-        if not raised:
+        # Only the supervisor's own wait on the training process, in the main
+        # thread, is interrupted. Any other process the launcher starts (git,
+        # a hardware query, possibly from a worker thread) must wait normally:
+        # a KeyboardInterrupt raised there would end the whole test session.
+        supervising = timeout == 0.5 and threading.current_thread() is threading.main_thread()
+        if supervising and not raised:
             raised = True
             raise KeyboardInterrupt
         return orig_wait(self, timeout=timeout)
