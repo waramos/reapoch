@@ -134,6 +134,7 @@ Returned by the run list and embedded in run detail and live `run` messages.
 | `created`, `started_at`, `ended_at` | number or null | |
 | `duration_s` | number or null | null while running |
 | `state` | string | `created`, `running`, `finished`, `failed`, `stopped`, `stale` |
+| `stop_requested` | string or null | Pending control-file request: `step`, `epoch`, or null. Updated when a request is replaced or cancelled. |
 | `exit_code` | number or null | |
 | `failure` | object or null | `{type, message, stderr?}` |
 | `last_step` | number or null | |
@@ -184,7 +185,12 @@ Arrays in one series have equal length. A `null` value is a gap; break the line 
 | `GET /api/runs/{id}/logs` | `stream` (`stdout` or `stderr`), `tail` (bytes, default 65536) | `{text, size}` |
 | `GET /api/runs/{id}/artifacts/{path}` | | The file, shown inline or sent as a download: see [Artifacts](#artifacts). 404 for a path that is not inside the run's `artifacts/` directory: see [Names in URLs](#names-in-urls). |
 | `GET /api/compare` | `runs` (comma-separated ids, at least two) | Comparison, below |
-| `POST /api/runs/{id}/stop` | | `{ok: true}`. Requests a graceful stop. |
+| `POST /api/runs/{id}/stop` | Optional `{kind: "step" \| "epoch"}` or `{cancel: true}` | Empty body or `{}` requests `step`. Returns `{ok: true, stop_requested: "step" \| "epoch"}`. Cancel returns `{ok: true, stop_requested: null, cancelled: boolean}`; `cancelled` says whether a control file was removed, not whether the script had already acted. Kind and cancel are mutually exclusive. |
+
+Stop requests replace the previous kind. Unknown kinds, non-boolean `cancel`,
+unknown fields, and `kind` combined with `cancel: true` return 400. The existing
+host, origin and JSON content-type checks apply to all three forms. The run row's
+`stop_requested` reflects the control file, not an acknowledgement from the script.
 | `POST /api/runs/{id}/annotations` | JSON body: any of `{tags, add_tags, remove_tags, note, archived}` | `{tags, note, archived}`. 415 if the body is not sent as `application/json`. |
 | `GET /api/runs/{id}/analysis` | | `[{name, kind, title, step, created}]`, oldest first. Entries of the run's analysis manifest whose `name` is not a result name are left out. |
 | `GET /api/runs/{id}/analysis/{name}` | | The full analysis record. Its images are artifacts at `analysis/{name}/{key}.png`; entries of `images` that would lead outside `artifacts/` are left out. 404 if `name` is not a result name. |

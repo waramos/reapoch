@@ -29,6 +29,7 @@ from ..store.compare import (
     summarize,
     timing_breakdown,
 )
+from ..store.control import cancel_stop, request_stop
 from . import envspec
 from .supervisor import LaunchRequest, _sdk_path, launch
 
@@ -278,9 +279,13 @@ def cmd_resume(args: argparse.Namespace) -> int:
 
 def cmd_stop(args: argparse.Namespace) -> int:
     reader = _resolve(args.run)
-    private_mkdir(reader.paths.control_dir)
-    reader.paths.stop_file.touch()
-    print(f"stop requested for {reader.id}")
+    if args.cancel:
+        cancelled = cancel_stop(reader.paths.stop_file)
+        message = "stop request cancelled" if cancelled else "no stop request pending"
+        print(f"{message} for {reader.id}")
+    else:
+        request_stop(reader.paths.stop_file, args.at)
+        print(f"{args.at} stop requested for {reader.id}")
     return 0
 
 
@@ -372,6 +377,8 @@ def _show_text(reader: RunReader, info: dict[str, Any]) -> None:
     hardware = provenance.get("hardware") or {}
     code = provenance.get("code") or {}
     print(f"{info['id']}  {info['name']}  [{info['state']}]")
+    if info["stop_requested"]:
+        print(f"  stop pending {info['stop_requested']}")
     print(
         f"  project      {info['project']}" + (f"  group {info['group']}" if info["group"] else "")
     )
@@ -532,43 +539,67 @@ def _show_timings(reader: RunReader) -> None:
             print(f"  {'':<10} {'':>12}  with no synchronisation added")
 
 
+def _truncate(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    return text[:limit] if limit <= 3 else f"{text[: limit - 3]}..."
+
+
+def _fit_timing_table(
+    headers: list[str], rows: list[list[str]], max_width: int = 100
+) -> tuple[list[str], list[list[str]]]:
+    """Keep pivoted timing tables within `max_width` columns for up to four runs."""
+    n_data = len(headers) - 1
+    if n_data <= 0 or n_data > 4:
+        return headers, rows
+    budget = max_width - 2 * n_data
+    label_need = max([len(headers[0]), *(len(r[0]) for r in rows)])
+    data_needs = [
+        max([len(headers[i]), *(len(r[i]) for r in rows)]) for i in range(1, len(headers))
+    ]
+    if label_need + sum(data_needs) <= budget:
+        return headers, rows
+    label_reserve = min(label_need, 18)
+    col_cap = max(8, (budget - label_reserve) // n_data)
+    actual_data = sum(min(need, col_cap) for need in data_needs)
+    label_cap = max(1, min(label_need, budget - actual_data))
+    fitted_headers = [_truncate(headers[0], label_cap)] + [
+        _truncate(h, col_cap) for h in headers[1:]
+    ]
+    fitted_rows = [
+        [_truncate(r[0], label_cap), *[_truncate(c, col_cap) for c in r[1:]]] for r in rows
+    ]
+    return fitted_headers, fitted_rows
+
+
 def _print_timings(readers: list[RunReader]) -> None:
     timings = timing_rows(readers)
     if not timings:
         return
     names = sorted({p for _, t in timings for p in t["phases"]})
+    headings: list[str] = []
+    seen: dict[str, int] = {}
+    for label, t in timings:
+        short = label.split(" ", 1)[0]
+        backend = t.get("backend") or "unverified"
+        base = f"{short}/{backend}"
+        count = seen.get(base, 0) + 1
+        seen[base] = count
+        headings.append(base if count == 1 else f"{base}#{count}")
+    rows = [
+        ["data", *[timing_ms(t["data"]) for _, t in timings]],
+        *[[name, *[timing_ms(t["phases"].get(name)) for _, t in timings]] for name in names],
+        ["other", *[timing_ms(t["other"]) for _, t in timings]],
+        ["profiled total", *[timing_ms(t["total"]) for _, t in timings]],
+        ["profiled steps", *[str(t["profiled_steps"]) for _, t in timings]],
+        ["synced", *["yes" if t["synced"] else "no" for _, t in timings]],
+        ["unprofiled steps", *[str(t["unprofiled_steps"]) for _, t in timings]],
+        ["unprofiled wall", *[timing_ms(t["step_time_unprofiled"]) for _, t in timings]],
+    ]
+    headers, rows = _fit_timing_table(["phase", *headings], rows)
     print("\nstep time (ms): profiled phases use added synchronisation when available;")
     print("unprofiled wall time has no added synchronisation")
-    rows = [
-        [
-            label,
-            timing_ms(t["total"]),
-            timing_ms(t["data"]),
-            *[timing_ms(t["phases"].get(n)) for n in names],
-            timing_ms(t["other"]),
-            t["profiled_steps"],
-            t["synced"],
-            timing_ms(t["step_time_unprofiled"]),
-            t["unprofiled_steps"],
-        ]
-        for label, t in timings
-    ]
-    print(
-        _table(
-            [
-                "run / backend / framework",
-                "profiled total",
-                "data",
-                *names,
-                "other",
-                "profiled steps",
-                "synced",
-                "unprofiled wall time",
-                "unprofiled steps",
-            ],
-            rows,
-        )
-    )
+    print(_table(headers, rows))
 
 
 def cmd_validate(args: argparse.Namespace) -> int:
@@ -855,6 +886,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("stop", help="ask a run to stop gracefully")
     p.add_argument("run")
+    stop_mode = p.add_mutually_exclusive_group()
+    stop_mode.add_argument("--at", choices=("step", "epoch"), default="step")
+    stop_mode.add_argument("--cancel", action="store_true", help="withdraw a pending request")
     p.set_defaults(func=cmd_stop)
 
     p = sub.add_parser("ls", help="list runs, newest first")

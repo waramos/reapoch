@@ -35,6 +35,7 @@ from .._util import (
 from ..paths import runs_dir
 from ..probes import Sampler
 from ..probes import provenance as prov
+from ..store.control import StopKind, read_stop
 from ..store.layout import SCHEMA_VERSION, RunPaths
 from ..store.reader import find_run
 from ..store.writer import JsonlWriter
@@ -94,7 +95,13 @@ class NullRun:
     def phase(self, name: str) -> Iterator[None]:
         yield
 
-    def should_stop(self) -> bool:
+    @property
+    def stop_requested(self) -> StopKind | None:
+        return None
+
+    def should_stop(self, at: StopKind = "step") -> bool:
+        if at not in ("step", "epoch"):
+            raise ValueError("stop point must be step or epoch")
         return False
 
     def __getattr__(self, name: str) -> Callable[..., None]:
@@ -133,7 +140,9 @@ class Run:
         self._step = 0
         self._warned: set[str] = set()
         self._stop_checked_at = 0.0
-        self._stop_requested = False
+        self._stop_requested: StopKind | None = None
+        self._stop_acted_step = False
+        self._stop_acted_epoch = False
         self._telemetry_interval = telemetry_interval
         self._capture = capture if capture is not None else settings.load().section("capture")
 
@@ -260,16 +269,51 @@ class Run:
 
     # --- control -------------------------------------------------------------
 
-    def should_stop(self) -> bool:
-        """True once a graceful stop has been requested for this run."""
-        if self._stop_requested:
-            return True
-        if time.monotonic() - self._stop_checked_at >= 0.5:
-            self._stop_checked_at = time.monotonic()
-            if self.paths.stop_file.exists():
-                self._stop_requested = True
-                self.event("stop_requested")
+    def _refresh_stop_state(self) -> None:
+        if self._stop_acted_step:
+            return
+        now = time.monotonic()
+        if now - self._stop_checked_at < 0.5:
+            return
+        self._stop_checked_at = now
+        kind = read_stop(self.paths.stop_file)
+        if kind is None:
+            # Keep an already acted epoch stop even if the control file is later removed.
+            if self._stop_acted_epoch:
+                return
+            if self._stop_requested is not None:
+                self._stop_requested = None
+                self.event("stop_cancelled")
+            return
+        if kind != self._stop_requested:
+            self._stop_requested = kind
+            self.event("stop_requested", kind=kind)
+
+    @property
+    def stop_requested(self) -> StopKind | None:
+        """Kind of pending stop request observed for this run, or None."""
+        self._refresh_stop_state()
         return self._stop_requested
+
+    def should_stop(self, at: StopKind = "step") -> bool:
+        """True once a stop request applies at ``at`` (``'step'`` or ``'epoch'``)."""
+        if at not in ("step", "epoch"):
+            raise ValueError("stop point must be step or epoch")
+        if at == "step" and self._stop_acted_step:
+            return True
+        if at == "epoch" and (self._stop_acted_epoch or self._stop_acted_step):
+            return True
+        self._refresh_stop_state()
+        matched = (
+            self._stop_requested == "step" if at == "step" else self._stop_requested is not None
+        )
+        if not matched:
+            return False
+        if at == "step":
+            self._stop_acted_step = True
+        else:
+            self._stop_acted_epoch = True
+        return True
 
     def add_callback(self, callback: Callback) -> None:
         self.callbacks.add(callback)
@@ -434,7 +478,12 @@ class Run:
         if status is None:
             if self._failure is not None:
                 status = "failed"
-            elif self._interrupted or self._stop_requested or self.paths.stop_file.exists():
+            elif (
+                self._interrupted
+                or self._stop_acted_step
+                or self._stop_acted_epoch
+                or read_stop(self.paths.stop_file) is not None
+            ):
                 status = "stopped"
             else:
                 status = "finished"

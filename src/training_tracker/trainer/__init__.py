@@ -29,6 +29,7 @@ import torch
 from .._util import read_json, warn
 from ..paths import cache_dir
 from ..sdk.callbacks import Callback
+from ..store.control import StopKind
 from ..torch import BackendInfo, load_checkpoint, save_checkpoint, select_device
 
 __all__ = ["Trainer"]
@@ -279,6 +280,7 @@ class Trainer:
         self.model.train()
         self.optimizer.zero_grad(set_to_none=True)
         stopped_early = False
+        stop_kind: StopKind | None = None
         last_metrics: dict[str, float] = {}
 
         while self.epoch < epochs:
@@ -314,12 +316,30 @@ class Trainer:
                     break
             if run.should_stop():
                 self.optimizer.zero_grad(set_to_none=True)
+                stop_kind = "step"
+                checkpoints = getattr(run, "checkpoints", None)
+                last_ckpt_step = (
+                    checkpoints.latest_step() if hasattr(checkpoints, "latest_step") else None
+                )
+                repeated = max(0, self.step - (last_ckpt_step or 0))
+                run.event(
+                    "stop_discarded",
+                    steps=repeated,
+                    step=self.step,
+                    checkpoint_step=last_ckpt_step,
+                )
+                print(
+                    f"[tt] stop requested at step {self.step}; {repeated} step(s) since the "
+                    "last checkpoint will be repeated on resume",
+                    flush=True,
+                )
                 break
             if pending:
                 self._optimizer_step(pending)
             if self.scheduler is not None:
                 self.scheduler.step()
             self.epoch += 1
+            epoch_stop = bool(run.should_stop(at="epoch"))
 
             metrics = {}
             if val_loader is not None and self.epoch % self.eval_every == 0:
@@ -333,7 +353,8 @@ class Trainer:
                         self._stale_epochs = 0
                     else:
                         self._stale_epochs += 1
-            if self.epoch % self.checkpoint_every == 0 or self.epoch == epochs:
+            epoch_stop = epoch_stop or bool(run.should_stop(at="epoch"))
+            if self.epoch % self.checkpoint_every == 0 or self.epoch == epochs or epoch_stop:
                 save_checkpoint(
                     run,
                     self.step,
@@ -346,9 +367,13 @@ class Trainer:
                     best=self.best,
                     stale_epochs=self._stale_epochs,
                 )
+            if epoch_stop:
+                stop_kind = getattr(run, "stop_requested", None) or "epoch"
             if self.patience is not None and self._stale_epochs >= self.patience:
                 stopped_early = True
                 run.event("early_stop", epoch=self.epoch, monitor=self.monitor, best=self.best)
+                break
+            if epoch_stop:
                 break
 
         return {
@@ -356,6 +381,7 @@ class Trainer:
             "epochs": self.epoch,
             "best": self.best,
             "stopped_early": stopped_early,
-            "stop_requested": bool(run.should_stop()),
+            "stop_requested": stop_kind is not None,
+            "stop_kind": stop_kind,
             "metrics": last_metrics,
         }

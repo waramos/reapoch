@@ -212,7 +212,7 @@ The store holds command lines, uncommitted diffs, logs and checkpoints. On Linux
 | `checkpoints/` | Managed | Checkpoint files and `manifest.jsonl` |
 | `artifacts/` | Managed | Images, audio, plots, exported models, the uncommitted diff `dirty.patch`, and `manifest.jsonl` |
 | `analysis/` | By `tt analyze` | One JSON record per analysis result and `manifest.jsonl`; images go under `artifacts/analysis/` |
-| `control/stop` | Created to request stop | Presence asks the run to stop gracefully |
+| `control/stop` | Atomically replaced to request stop; removed to cancel | JSON `{"kind":"step"}` or `{"kind":"epoch"}`; an empty legacy file means `step` |
 
 `config.json` is JSON rather than YAML because the standard library cannot write YAML and the SDK takes no dependencies. Hand-written configuration files may be TOML, read with `tomllib`.
 
@@ -279,7 +279,8 @@ One process writes to a run. `tt.init()` records the owner PID. Calls from any o
 | `run.phase(name)` | Context manager timing a named phase of a step |
 | `run.checkpoints.save(state, step, metrics=None)` | Atomic checkpoint write with retention policy |
 | `run.checkpoints.latest()` / `.best()` | Paths for resume and evaluation |
-| `run.should_stop()` | True when the stop-file exists |
+| `run.should_stop(at="step")` | True when a stop applies at `"step"` or `"epoch"`; honours cancellations until it acts |
+| `run.stop_requested` | Pending stop kind observed for the run (`"step"`, `"epoch"`, or `None`) |
 | `run.finish(status=None)` | Close the run. Also registered with `atexit`. Without a status the run ends as `finished`, `stopped` or `failed`, according to what happened. |
 
 ### Configuration
@@ -608,7 +609,7 @@ tt run [--backend B[,B...]] [-e ENV] [--project P] [--name N] [--group G] [--tag
 
 ### Graceful stop
 
-Stopping is done by creating `control/stop` in the run directory. The training loop checks `run.should_stop()`. This works identically on Windows and Linux and from the dashboard, with no signal handling. If the run does not exit within a grace period, the supervisor terminates the process tree.
+Stopping is done by atomically writing `control/stop` in the run directory with `{"kind": "step"}` or `{"kind": "epoch"}`, or removing it to cancel. The training loop checks `run.should_stop()` (or `at="epoch"` at epoch boundaries), recording `stop_requested` and `stop_cancelled` events while honouring cancellations until `should_stop` returns true for that kind. This works identically on Windows and Linux and from the dashboard. For a step stop (including a first Ctrl+C), if the run does not exit within a grace period, the supervisor terminates the process tree; an epoch stop waits without a timeout unless replaced by a step stop or a second Ctrl+C.
 
 ### Queue
 
@@ -760,7 +761,7 @@ class Callback:
 - The Trainer is a loop that emits all of the events in a fixed order. It takes a model, an optimiser or a function that makes one, data loaders, and a `training_step` function, and adds gradient accumulation, mixed precision gated on the `amp` capability, evaluation cadence, and early stopping.
 - Hand-written loops remain fully supported. The Trainer removes boilerplate; it is not required for any tracker feature.
 
-The final short gradient group is averaged over the batches actually accumulated, including for loaders without a length and with gradient scaling. A stop mid-epoch clears pending gradients, skips evaluation and checkpointing for that incomplete epoch, and leaves already completed updates in memory.
+The final short gradient group is averaged over the batches actually accumulated, including for loaders without a length and with gradient scaling. A step stop mid-epoch clears pending gradients, skips evaluation and checkpointing for that incomplete epoch, records `stop_discarded` and prints once how many steps since the last checkpoint resume will repeat, and leaves already completed updates in memory. An epoch stop finishes the current epoch, runs validation if scheduled by `eval_every`, and saves a checkpoint even when `checkpoint_every` would skip that epoch. `Trainer.fit` returns `stop_kind` (`None`, `"step"`, or `"epoch"`) alongside `stop_requested`.
 
 Resume restores the last saved epoch boundary: model, optimizer, scheduler, scaler, best metric, stale-epoch count, Python `random`, torch CPU and supported accelerator RNG states (initialized CUDA/ROCm and XPU, available MPS), and NumPy's global RNG if already imported. Checkpoints contain tensors and plain values and still load with `weights_only=True`; older checkpoints omit the new state and retain the corresponding defaults. `load_checkpoint(..., restore_rng=True, scaler=scaler)` opts into restoration; ordinary inspection does not change generators. Unavailable accelerator states are skipped with a warning.
 

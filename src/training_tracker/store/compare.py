@@ -6,6 +6,7 @@ from typing import Any
 
 from .._util import sha256_text
 from ..sdk.config import flatten
+from .control import read_stop
 from .reader import RunReader
 from .shareable import shareable_name
 
@@ -112,6 +113,7 @@ def summarize(reader: RunReader) -> dict[str, Any]:
         "archived": annotations["archived"],
         "created": meta.get("created"),
         "state": reader.state(),
+        "stop_requested": read_stop(reader.paths.stop_file),
         "started_at": started,
         "ended_at": ended,
         "duration_s": (ended - started) if started and ended else None,

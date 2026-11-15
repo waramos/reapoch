@@ -135,6 +135,7 @@ class Indexer:
             paths.provenance_json,
             paths.checkpoint_manifest,
             paths.artifact_manifest,
+            paths.stop_file,
         ):
             try:
                 stat = path.stat()

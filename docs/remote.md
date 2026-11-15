@@ -42,6 +42,8 @@ tt pull lab [--since 7d] [--project NAME] [--follow]
 tt remote bootstrap lab          # copy the tracker's standard-library-only package to the remote
 tt run --on lab --backend cuda -- python train.py lr=1e-3
 tt stop RUN                      # reaches the remote run through its stop file
+tt stop RUN --at epoch           # finish the epoch before stopping
+tt stop RUN --cancel             # withdraw a request before the script acts
 ```
 
 - The tracker's SDK and launcher have no dependencies, so "installing" it remotely is copying one directory. `bootstrap` does that and records the version.
