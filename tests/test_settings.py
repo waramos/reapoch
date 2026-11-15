@@ -40,6 +40,16 @@ def load(**kwargs):
     return settings.load(quiet=True, **kwargs)
 
 
+def where(text: str, file: Path) -> Path:
+    """Where a path written in a settings file leads.
+
+    The examples here are written the Windows way, `D:/ml-runs`. That is an
+    absolute path on Windows only. Elsewhere it is a relative one, and a
+    relative path is taken from the directory of the file it is written in.
+    """
+    return Path(text) if Path(text).is_absolute() else file.parent / text
+
+
 # --- defaults and locations -----------------------------------------------------------
 
 
@@ -109,7 +119,7 @@ def test_later_layers_override_earlier_ones_key_by_key(env, monkeypatch):
     # Tables of machine settings merge entry by entry.
     assert loaded.get("datasets") == {
         "mnist": str(env.project / "data" / "mnist"),
-        "cifar": str(Path("D:/data/cifar")),
+        "cifar": str(where("D:/data/cifar", env.config / "config.toml")),
     }
     assert loaded.store() == env.project / "runs"
     assert loaded.sources["capture.telemetry"] == "global"
@@ -729,8 +739,8 @@ def test_set_value_creates_the_file_and_puts_top_level_keys_first(env):
     )
     loaded = load()
     assert loaded.warnings == []
-    assert loaded.store() == Path("D:/ml-runs")
-    assert loaded.get("datasets.mnist") == str(Path("D:\\data\\mnist"))
+    assert loaded.store() == where("D:/ml-runs", path)
+    assert loaded.get("datasets.mnist") == str(where("D:\\data\\mnist", path))
 
 
 def test_set_value_in_a_file_that_is_all_comments(env):

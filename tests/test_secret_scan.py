@@ -509,6 +509,38 @@ def test_entropy_layer_reads_utf16_and_writes_a_portable_baseline(repo, capsys):
     assert "GitHub Token" in {secret["type"] for secret in report["results"]["sub/wide.txt"]}
 
 
+def _short_name(path: Path) -> str | None:
+    """The 8.3 name Windows also knows a path by, or None where there is none."""
+    if os.name != "nt":
+        return None
+    import ctypes
+
+    buffer = ctypes.create_unicode_buffer(1024)
+    length = ctypes.windll.kernel32.GetShortPathNameW(str(path), buffer, len(buffer))
+    short = buffer.value if 0 < length < len(buffer) else ""
+    return short if short and short.lower() != str(path).lower() else None
+
+
+def test_entropy_layer_reads_utf16_when_the_temporary_directory_has_a_short_name(
+    repo, tmp_path, monkeypatch
+):
+    """Windows often gives the temporary directory by a short name: `C:\\Users\\LONGNA~1\\...`.
+
+    detect-secrets then took the UTF-8 copy of a UTF-16 file for a file outside
+    the directory it was started in and skipped it, so the file was not scanned
+    and the scan still passed.
+    """
+    long_name = tmp_path / "a temporary directory with a long name"
+    long_name.mkdir()
+    short = _short_name(long_name)
+    if short is None:
+        pytest.skip("no short names on this system or volume")
+    monkeypatch.setattr(scan_secrets.tempfile, "tempdir", short)
+    (repo / "wide.txt").write_text(FAKE_GITHUB + "\n", encoding="utf-16")
+    report = scan_secrets.entropy_report(["wide.txt"], repo)
+    assert list(report["results"]) == ["wide.txt"]
+
+
 # --- history ---------------------------------------------------------------------
 
 
