@@ -127,6 +127,8 @@ trainer.fit(train_loader, val_loader, epochs=3)
 
 It handles device transfer, step timing, logging, evaluation, checkpoints, resume, stop requests, early stopping, gradient accumulation, and mixed precision where the backend was measured to support it. Pass the optimizer as a function: on DirectML, moving a model to the device replaces its parameters, and an optimizer created beforehand trains nothing without raising an error. The Trainer refuses that setup. See [examples/mnist_vae/train_with_trainer.py](examples/mnist_vae/train_with_trainer.py).
 
+A short final accumulation uses the mean of the batches actually collected; a stop mid-epoch discards pending gradients. Resume restores the last saved epoch boundary, including the scaler, patience count and available global random generators. Work after that boundary is repeated. Data order repeats only with the same data and loader settings using those generators; worker state, custom generators and sampler cursors are not saved. See [the Trainer contract](ARCHITECTURE.md#16-trainer-abstraction).
+
 ## Export to ONNX with a check
 
 ```python

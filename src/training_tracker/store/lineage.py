@@ -397,8 +397,10 @@ def reproduce(reader: RunReader, cwd: Path | None = None) -> dict[str, Any]:
 
     for alias, recorded in (provenance.get("datasets") or {}).items():
         try:
-            current = fingerprint_path(resolve_alias(alias))["sha256"]
-        except (KeyError, OSError):
+            current = fingerprint_path(
+                resolve_alias(alias), method=recorded.get("method", "stat"),
+            )["sha256"]
+        except (KeyError, OSError, ValueError):
             current = None
         check(f"dataset {alias}", recorded.get("sha256"), current)
 

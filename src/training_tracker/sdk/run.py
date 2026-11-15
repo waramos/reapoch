@@ -283,11 +283,18 @@ class Run:
         except Exception as exc:  # noqa: BLE001
             warn(f"could not update provenance.{key}: {exc!r}")
 
-    def dataset(self, alias: str) -> Path:
-        """Resolve a dataset alias to a path and record its fingerprint."""
+    def dataset(self, alias: str, *, method: str | None = None, refresh: bool = False) -> Path:
+        """Resolve an alias and record a stat or content fingerprint.
+
+        Defaults to `capture.dataset_fingerprint`; `refresh=True` bypasses the
+        one-day cache, including for content hashes after data changes.
+        """
+        method = method if method is not None else self._capture.get("dataset_fingerprint", "stat")
+        if method not in ("stat", "content"):
+            raise ValueError("dataset fingerprint method must be 'stat' or 'content'")
         path = resolve_alias(alias)
         try:
-            fingerprint = dataset_fingerprint(alias, path)
+            fingerprint = dataset_fingerprint(alias, path, refresh=refresh, method=method)
             datasets = (read_json(self.paths.provenance_json, {}) or {}).get("datasets") or {}
             datasets[alias] = fingerprint
             self._amend_provenance("datasets", datasets)

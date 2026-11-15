@@ -206,12 +206,19 @@ def save_checkpoint(
     optimizer: torch.optim.Optimizer | None = None,
     scheduler: Any = None,
     metrics: dict[str, float] | None = None,
+    *,
+    scaler: Any = None,
+    capture_rng: bool = True,
     **extra: Any,
 ) -> Path:
     """Save model, optimiser and scheduler state through the run's checkpoint manager.
 
     `step` is the number of completed steps. Tensors are moved to the CPU first,
     so a checkpoint written under one backend resumes under another.
+    Also captures an optional gradient scaler and global RNG state by default:
+    Python, torch CPU, initialized CUDA/ROCm and XPU generators, available MPS,
+    and NumPy's global generator only if NumPy is already imported. Independent
+    generators, data-loader workers and sampler state are not captured.
 
     Keep `extra` to tensors and plain Python values (numbers, strings, lists,
     dicts). `load_checkpoint` reads the file back without unpickling arbitrary
@@ -222,6 +229,32 @@ def save_checkpoint(
         state["optimizer"] = _to_cpu(optimizer.state_dict())
     if scheduler is not None:
         state["scheduler"] = _to_cpu(scheduler.state_dict())
+    if scaler is not None:
+        state["scaler"] = _to_cpu(scaler.state_dict())
+    if capture_rng:
+        import random
+        import sys
+
+        rng: dict[str, Any] = {"python": random.getstate(), "torch_cpu": torch.get_rng_state()}
+        for name in ("cuda", "xpu", "mps"):
+            backend = getattr(torch, name, None)
+            if backend is None or not backend.is_available():
+                continue
+            if hasattr(backend, "is_initialized") and not backend.is_initialized():
+                continue
+            try:
+                if hasattr(backend, "get_rng_state_all"):
+                    rng[name] = _to_cpu(backend.get_rng_state_all())
+                elif hasattr(backend, "get_rng_state"):
+                    rng[name] = _to_cpu(backend.get_rng_state())
+            except (RuntimeError, NotImplementedError):
+                warn(f"could not capture {name} random generator state")
+        numpy = sys.modules.get("numpy")
+        if numpy is not None:
+            algorithm, keys, position, has_gauss, cached_gaussian = numpy.random.get_state()
+            # Plain lists keep NumPy state compatible with weights-only loading.
+            rng["numpy"] = (algorithm, keys.tolist(), position, has_gauss, cached_gaussian)
+        state["rng_state"] = rng
     state.update(_to_cpu(extra))
     return run.checkpoints.save(
         state, step=step, metrics=metrics, saver=lambda s, p: torch.save(s, p), suffix=".pt"
@@ -229,7 +262,8 @@ def save_checkpoint(
 
 
 def load_checkpoint(
-    path: str | Path, map_location: Any = "cpu", weights_only: bool = True
+    path: str | Path, map_location: Any = "cpu", weights_only: bool = True,
+    *, scaler: Any = None, restore_rng: bool = False,
 ) -> dict[str, Any]:
     """Load a checkpoint written by `save_checkpoint`.
 
@@ -240,15 +274,56 @@ def load_checkpoint(
     `weights_only=False` unpickles arbitrary objects, and unpickling can run
     any code the file's author chose. Pass it only for a file you created
     yourself, never for one that came from someone else or from `tt import`.
+
+    Pass `scaler` to restore it and `restore_rng=True` to restore saved global
+    generators; ordinary inspection leaves them alone. Missing keys in older
+    checkpoints are ignored. Unavailable accelerator states are skipped with a
+    warning, and NumPy state is restored only if NumPy is already imported.
     """
-    if not weights_only:
-        return torch.load(path, map_location=map_location, weights_only=False)
     try:
-        return torch.load(path, map_location=map_location, weights_only=True)
+        state = torch.load(path, map_location=map_location, weights_only=weights_only)
     except pickle.UnpicklingError as exc:
+        if not weights_only:
+            raise
         name = Path(path).name if isinstance(path, (str, os.PathLike)) else "this file"
         raise pickle.UnpicklingError(
             f"{name} is not a weights-only checkpoint, so it was not loaded. "
             "Reading it needs load_checkpoint(path, weights_only=False), which unpickles "
             "arbitrary code: only do that for a file you created yourself."
         ) from exc
+    if scaler is not None and state.get("scaler"):
+        scaler.load_state_dict(state["scaler"])
+    if restore_rng and state.get("rng_state"):
+        import random
+        import sys
+
+        rng = state["rng_state"]
+        if "python" in rng:
+            random.setstate(rng["python"])
+        if "torch_cpu" in rng:
+            torch.set_rng_state(rng["torch_cpu"].cpu())
+        for name in ("cuda", "xpu", "mps"):
+            if name not in rng:
+                continue
+            backend = getattr(torch, name, None)
+            if backend is None or not backend.is_available():
+                warn(f"could not restore {name} random generator state: backend unavailable")
+                continue
+            try:
+                if isinstance(rng[name], list):
+                    count = backend.device_count()
+                    for index, value in enumerate(rng[name][:count]):
+                        backend.set_rng_state(value.cpu(), index)
+                    if count != len(rng[name]):
+                        warn(f"{name} device count changed; random generator restore is partial")
+                else:
+                    backend.set_rng_state(rng[name].cpu())
+            except (RuntimeError, NotImplementedError):
+                warn(f"could not restore {name} random generator state")
+        numpy = sys.modules.get("numpy")
+        if numpy is not None and "numpy" in rng:
+            algorithm, keys, position, has_gauss, cached_gaussian = rng["numpy"]
+            numpy.random.set_state(
+                (algorithm, numpy.array(keys, dtype="uint32"), position, has_gauss, cached_gaussian)
+            )
+    return state

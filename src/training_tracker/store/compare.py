@@ -1,4 +1,4 @@
-"""Comparing runs: what differs in config, code, environment, hardware and backend."""
+"""Comparing runs: what differs in config, code, data, environment, hardware and backend."""
 
 from __future__ import annotations
 
@@ -106,10 +106,33 @@ def _differing(values: list[Any]) -> bool:
     return any(v != values[0] for v in values[1:])
 
 
+def _provenance_cautions(readers: list[RunReader], provenances: list[dict]) -> list[dict]:
+    cautions = []
+    for reader, provenance in zip(readers, provenances, strict=True):
+        code = provenance.get("code") or {}
+        if code.get("dirty") and not code.get("patch_sha256"):
+            cautions.append({
+                "run": reader.id, "section": "code", "kind": "missing_patch_hash",
+                "text": "This run is dirty without a recorded patch hash, so matching code cannot be established.",
+            })
+        if code.get("untracked_count", 0):
+            cautions.append({
+                "run": reader.id, "section": "code", "kind": "untracked_files",
+                "text": "This run has untracked files whose contents were not read, so matching code cannot be established.",
+            })
+        datasets = provenance.get("datasets") or {}
+        if any((record or {}).get("method", "stat") == "stat" for record in datasets.values()):
+            cautions.append({
+                "run": reader.id, "section": "data", "kind": "stat_fingerprint",
+                "text": "This run used stat dataset fingerprints, so sizes and times were compared but contents were not read.",
+            })
+    return cautions
+
+
 def compare(readers: list[RunReader]) -> dict[str, Any]:
     """Side-by-side comparison of two or more runs.
 
-    `what_changed` lists which of config, code, environment, hardware and
+    `what_changed` lists which of config, code, data, environment, hardware and
     backend differ, which is the question to answer before reading any chart.
     """
     summaries = [summarize(r) for r in readers]
@@ -121,12 +144,29 @@ def compare(readers: list[RunReader]) -> dict[str, Any]:
         config_rows.append({"key": key, "values": values, "differs": _differing(values)})
 
     provenances = [r.provenance() for r in readers]
+    datasets = [p.get("datasets") or {} for p in provenances]
+    aliases = sorted({alias for records in datasets for alias in records})
+    data_fields = {}
+    for alias in aliases:
+        data_fields[f"{alias}.present"] = [alias in records for records in datasets]
+        data_fields[f"{alias}.sha256"] = [(records.get(alias) or {}).get("sha256") for records in datasets]
+        data_fields[f"{alias}.method"] = [
+            (records.get(alias) or {}).get("method", "stat") if alias in records else None
+            for records in datasets
+        ]
 
     def field(section: str, name: str) -> list[Any]:
         return [(p.get(section) or {}).get(name) for p in provenances]
 
     sections = {
-        "code": {"commit": field("code", "commit"), "dirty": field("code", "dirty")},
+        "code": {
+            "commit": field("code", "commit"),
+            "dirty": field("code", "dirty"),
+            "patch_sha256": field("code", "patch_sha256"),
+            "untracked_count": field("code", "untracked_count"),
+            "untracked_sha256": field("code", "untracked_sha256"),
+        },
+        "data": data_fields,
         "environment": {
             "kind": field("environment", "kind"),
             "name": [shareable_name(name) for name in field("environment", "name")],
@@ -168,6 +208,7 @@ def compare(readers: list[RunReader]) -> dict[str, Any]:
         "config": config_rows,
         "provenance": provenance_rows,
         "what_changed": what_changed,
+        "cautions": _provenance_cautions(readers, provenances),
         "metrics": metrics,
         "timing": [timing_breakdown(r) for r in readers],
     }
