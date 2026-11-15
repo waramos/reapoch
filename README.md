@@ -197,4 +197,5 @@ Reapoch was built and tested on one Windows 11 machine with a Radeon RX 5700 XT.
 - [docs/limits.md](docs/limits.md): What has been tested and what has not, in full.
 - [docs/api.md](docs/api.md): Local HTTP API endpoints, schemas, and browser request guards for `tt serve`.
 - [docs/remote.md](docs/remote.md): Planned design for running jobs over SSH and pulling runs back to the local store.
+- [docs/remote-check.md](docs/remote-check.md): Checking Reapoch on another machine: a rented Colab GPU or your own Linux machine, in one command, with the evidence brought back.
 - [ARCHITECTURE.md](ARCHITECTURE.md): System design, run directory format, backend interface, telemetry probes, and milestone status.

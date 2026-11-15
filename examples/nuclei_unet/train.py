@@ -326,6 +326,11 @@ def main() -> None:
             f"epoch {epoch + 1}/{epochs}  val/loss {metrics['val/loss']:.4f}  "
             f"val/dice {metrics['val/dice']:.4f}  {metrics['train/images_per_s']:.1f} images/s"
         )
+        # `tt stop --at epoch` is honoured here, after the epoch's checkpoint, so a
+        # resume repeats nothing. (`run.should_stop()` above sees only a step stop.)
+        if run.should_stop(at="epoch"):
+            print("stop requested; exiting at the end of the epoch")
+            break
     run.finish()
 
 
