@@ -17,6 +17,7 @@ import {
 import { StrictMode, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { useStreamStatus } from "./api";
+import { Brand } from "./Brand";
 import { Compare } from "./Compare";
 import { Environments } from "./Environments";
 import { Hardware } from "./Hardware";
@@ -125,7 +126,7 @@ function App() {
     <>
       <header className="topbar">
         <a href="#/" className="brand">
-          training-tracker
+          <Brand />
         </a>
         <nav aria-label="Main">
           <a href="#/" aria-current={current === "runs" ? "page" : undefined}>

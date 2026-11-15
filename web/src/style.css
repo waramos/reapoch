@@ -106,7 +106,14 @@ button.active { border-color: var(--accent); color: var(--accent); }
   padding: 8px 20px; background: var(--panel); border-bottom: 1px solid var(--border);
   position: sticky; top: 0; z-index: 5;
 }
-.brand { font-weight: 700; color: var(--text); letter-spacing: -0.01em; }
+.brand { display: inline-flex; align-items: center; color: var(--text); flex: none; }
+.brand:hover { text-decoration: none; }
+.brand-lockup { display: inline-flex; align-items: center; gap: 6px; }
+.brand-mark { width: 23px; height: 23px; display: block; flex: none; }
+.brand-wordmark { width: 71px; height: 16px; display: block; flex: none; }
+@media (max-width: 560px) {
+  .brand-wordmark { display: none; }
+}
 .topbar nav { display: flex; gap: 4px; flex-wrap: wrap; }
 .topbar nav a { padding: var(--control-pad-y) var(--control-pad-x); border-radius: 5px; color: var(--muted); display: inline-flex; align-items: center; gap: 5px; }
 .topbar nav a[aria-current="page"] { background: var(--hover); color: var(--text); }
