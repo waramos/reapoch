@@ -39,16 +39,58 @@ import { Section, StateBadge, Status } from "./ui";
 
 const ENV_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const MAX_LOG_LINES = 2000;
+// One request returns at most 500 lines. This many pages hold more lines than
+// the page keeps, so it is only a guard against asking for ever.
+const MAX_LOG_PAGES = 40;
+// Characters no shell reads anything into.
+const PLAIN_ARGUMENT_RE = /^[A-Za-z0-9_\-./\\:=+,@~]*$/;
+const STORE_PLACEHOLDER = "<store>";
 
-/** Join an argv list with spaces, quoting any argument that contains a space. */
+/**
+ * Join an argument list for showing a step. An argument that holds anything a
+ * shell would act on, such as the `>` of `numpy>=2`, is put in quotes.
+ *
+ * This is for reading. The command to copy is `command_text` of a plan, which
+ * the server quotes for the shells of its platform.
+ */
 export function formatArgv(argv: unknown): string {
   if (!Array.isArray(argv)) return "";
   return argv
     .map((arg) => {
       const text = String(arg ?? "");
-      return text.includes(" ") ? `"${text.replace(/"/g, '\\"')}"` : text;
+      // `<store>` stands for the store directory and is shown as it is.
+      const rest = text.startsWith(STORE_PLACEHOLDER) ? text.slice(STORE_PLACEHOLDER.length) : text;
+      const plain = text !== "" && PLAIN_ARGUMENT_RE.test(rest);
+      return plain ? text : `"${text.replace(/"/g, '\\"')}"`;
     })
     .join(" ");
+}
+
+/**
+ * The packages typed into the form, one per line or separated by spaces. A
+ * comma after a package is dropped, so `einops, rich` is two packages; a comma
+ * inside one stays, so `numpy>=1.26,<2` and `name[a,b]` are one each.
+ */
+export function splitPackages(input: string): string[] {
+  return input
+    .split(/\s+/)
+    .map((word) => word.replace(/^,+|,+$/g, ""))
+    .filter(Boolean);
+}
+
+/** `3.14` from `3.14.2`: the version of a Python as the form offers it. */
+function majorMinor(version: string | null | undefined): string | null {
+  const match = typeof version === "string" ? /^(\d+\.\d+)/.exec(version) : null;
+  return match ? match[1] : null;
+}
+
+function byMinorVersion(a: string, b: string): number {
+  return Number(a.split(".")[1] ?? 0) - Number(b.split(".")[1] ?? 0);
+}
+
+/** A name for one row of the list of environments: two rows can share `name`. */
+function envRowKey(env: EnvInfo): string {
+  return `${env.managed ? "env" : "backend"}:${env.name}`;
 }
 
 function isJobActive(job: EnvJob | null | undefined): boolean {
@@ -106,6 +148,8 @@ export function Environments() {
   const [browsedPath, setBrowsedPath] = useState<string>("");
   const [newFolder, setNewFolder] = useState<string>("");
   const [pythonVersion, setPythonVersion] = useState<string>("3.12");
+  // Once the user has picked a version, a change of tool no longer changes it.
+  const pythonChosenRef = useRef<boolean>(false);
   const [torchPreset, setTorchPreset] = useState<string>("none");
   const [extraPackagesInput, setExtraPackagesInput] = useState<string>("");
   const [registerAs, setRegisterAs] = useState<string>("");
@@ -127,7 +171,7 @@ export function Environments() {
   const [copiedCommand, setCopiedCommand] = useState<boolean>(false);
   const commandPreRef = useRef<HTMLPreElement | null>(null);
 
-  // --- Environment check state (per environment name) ------------------------
+  // --- Environment check state (per row of the list, see `envRowKey`) ---------
   const [checkingByEnv, setCheckingByEnv] = useState<Record<string, boolean>>({});
   const [checkResultByEnv, setCheckResultByEnv] = useState<Record<string, EnvCheck>>({});
   const [checkErrorByEnv, setCheckErrorByEnv] = useState<Record<string, string>>({});
@@ -140,6 +184,10 @@ export function Environments() {
   const [logLines, setLogLines] = useState<string[]>([]);
   const logNextRef = useRef<number>(0);
   const logJobIdRef = useRef<string | null>(null);
+  // Requests for the log run one after the other, each from where the last got to.
+  const logQueueRef = useRef<Promise<void>>(Promise.resolve());
+  // Counts the times the log on show was reset: an answer from before is dropped.
+  const logEpochRef = useRef<number>(0);
   const logPreRef = useRef<HTMLPreElement | null>(null);
   const stickToBottomRef = useRef<boolean>(true);
   const initializedSelectionRef = useRef<boolean>(false);
@@ -237,10 +285,22 @@ export function Environments() {
     () => (Array.isArray(toolsData?.presets) ? toolsData.presets : []),
     [toolsData],
   );
-  const pythonVersions = useMemo<string[]>(
-    () => (Array.isArray(toolsData?.python_versions) ? toolsData.python_versions : []),
-    [toolsData],
+  // venv builds on a Python that is installed already. The one the server can
+  // always offer is its own, which the `venv` tool's version names.
+  const venvPython = useMemo<string | null>(
+    () => majorMinor(tools.find((t) => t.name === "venv")?.version),
+    [tools],
   );
+  const defaultPython =
+    typeof toolsData?.default_python === "string" && toolsData.default_python ? toolsData.default_python : "3.12";
+  const pythonVersions = useMemo<string[]>(() => {
+    const listed = Array.isArray(toolsData?.python_versions) ? [...toolsData.python_versions] : [];
+    if (venvPython && !listed.includes(venvPython)) {
+      listed.push(venvPython);
+      listed.sort(byMinorVersion);
+    }
+    return listed;
+  }, [toolsData, venvPython]);
   const roots = useMemo<EnvRoot[]>(
     () =>
       Array.isArray(toolsData?.roots) && toolsData.roots.length > 0
@@ -267,14 +327,17 @@ export function Environments() {
     [roots, root],
   );
 
-  // Parse extra packages split on spaces, commas, and newlines.
-  const parsedPackages = useMemo<string[]>(() => {
-    if (!extraPackagesInput.trim()) return [];
-    return extraPackagesInput
-      .split(/[\s,]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-  }, [extraPackagesInput]);
+  // The extra packages, one per line or separated by spaces. Not split at every
+  // comma: `numpy>=1.26,<2` and `name[a,b]` are one requirement each.
+  const parsedPackages = useMemo<string[]>(() => splitPackages(extraPackagesInput), [extraPackagesInput]);
+
+  // Until the user picks a version, it follows the tool as on the command
+  // line: venv builds on the Python the dashboard itself runs on, which is the
+  // one the server is sure to have; every other tool fetches the default.
+  useEffect(() => {
+    if (!toolsData || pythonChosenRef.current) return;
+    setPythonVersion(tool === "venv" && venvPython ? venvPython : defaultPython);
+  }, [toolsData, tool, venvPython, defaultPython]);
 
   // Resolved relative path under the selected root.
   const resolvedPath = useMemo<string>(() => {
@@ -337,9 +400,11 @@ export function Environments() {
     planSeqRef.current += 1;
     const seq = planSeqRef.current;
     setCopiedCommand(false);
+    // From this moment the plan on show is the plan of an earlier request.
+    // Create and Copy wait until the one for this request has arrived.
+    setPlanLoading(true);
 
     const timer = window.setTimeout(() => {
-      setPlanLoading(true);
       api
         .envPlan(envRequest)
         .then((res) => {
@@ -372,39 +437,61 @@ export function Environments() {
   const activeJobId = activeJob?.id ?? null;
   const activeJobRunning = isJobActive(activeJob);
 
-  // Reset log buffer when switching to a different job id.
-  useEffect(() => {
-    if (activeJobId !== logJobIdRef.current) {
-      logJobIdRef.current = activeJobId;
-      logNextRef.current = 0;
-      stickToBottomRef.current = true;
-      setLogLines([]);
-      if (activeJobId) {
-        let cancelled = false;
-        api
-          .envJobLog(activeJobId, 0)
-          .then((res) => {
-            if (cancelled || logJobIdRef.current !== activeJobId) return;
-            const incoming = Array.isArray(res?.lines) ? res.lines.map(String) : [];
-            if (typeof res?.next === "number") {
-              logNextRef.current = res.next;
-            } else {
-              logNextRef.current = incoming.length;
-            }
-            if (incoming.length > 0) {
-              setLogLines(incoming.slice(-MAX_LOG_LINES));
-            }
-          })
-          .catch(() => {
-            // ignore transient log fetch error
-          });
-        return () => {
-          cancelled = true;
-        };
+  // Fetch the log of the job on show from where the page has got to: one page
+  // of it, or with `toTheEnd` page after page until the server says that the
+  // last line has been handed out (`done`) or has nothing more for now.
+  //
+  // A page is at most 500 lines, and the last lines of a failed job are the
+  // ones that say what failed, so an ended job is always read to the end. The
+  // page keeps the last MAX_LOG_LINES lines. Given the job's line count
+  // (`total`), lines that would be dropped again are not fetched at all.
+  const fetchLog = useCallback((jobId: string, toTheEnd: boolean, total?: number): Promise<void> => {
+    const run = async () => {
+      const epoch = logEpochRef.current;
+      const current = () => logJobIdRef.current === jobId && logEpochRef.current === epoch;
+      if (!current()) return;
+      if (typeof total === "number" && total - logNextRef.current > MAX_LOG_LINES) {
+        logNextRef.current = total - MAX_LOG_LINES;
+        setLogLines([]);
       }
+      for (let page = 0; page < MAX_LOG_PAGES; page += 1) {
+        const before = logNextRef.current;
+        const res = await api.envJobLog(jobId, before).catch(() => null);
+        // Another job is on show by now, or this one was opened anew: not its lines.
+        if (!res || !current()) return;
+        const incoming = Array.isArray(res.lines) ? res.lines.map(String) : [];
+        logNextRef.current = typeof res.next === "number" ? res.next : before + incoming.length;
+        if (incoming.length > 0) {
+          setLogLines((prev) => {
+            const combined = [...prev, ...incoming];
+            return combined.length > MAX_LOG_LINES ? combined.slice(combined.length - MAX_LOG_LINES) : combined;
+          });
+        }
+        if (!toTheEnd || res.done === true || logNextRef.current <= before) return;
+      }
+    };
+    // One after the other, so that no two requests ask for the same lines.
+    const queued = logQueueRef.current.then(run, run);
+    logQueueRef.current = queued;
+    return queued;
+  }, []);
+
+  // Start the log anew when another job is put on show, and read what there is
+  // of it: for a job that has ended, all of it to its last line.
+  const activeJobLogLines = activeJob?.log_lines;
+  useEffect(() => {
+    if (activeJobId === logJobIdRef.current) return;
+    logJobIdRef.current = activeJobId;
+    logEpochRef.current += 1;
+    logNextRef.current = 0;
+    stickToBottomRef.current = true;
+    setLogLines([]);
+    if (activeJobId) {
+      void fetchLog(activeJobId, true, activeJobLogLines);
     }
-    return undefined;
-  }, [activeJobId]);
+    // Only a change of job starts the log anew, not each new count of its lines.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeJobId, fetchLog]);
 
   useEffect(() => {
     if (!activeJobId || !activeJobRunning) return;
@@ -415,26 +502,11 @@ export function Environments() {
       if (cancelled || busy) return;
       busy = true;
       try {
-        const [logRes, jobRes] = await Promise.all([
-          api.envJobLog(activeJobId, logNextRef.current).catch(() => null),
+        const [, jobRes] = await Promise.all([
+          fetchLog(activeJobId, false),
           api.envJob(activeJobId).catch(() => null),
         ]);
         if (cancelled || logJobIdRef.current !== activeJobId) return;
-
-        if (logRes) {
-          const incoming = Array.isArray(logRes.lines) ? logRes.lines.map(String) : [];
-          if (typeof logRes.next === "number") {
-            logNextRef.current = logRes.next;
-          } else {
-            logNextRef.current += incoming.length;
-          }
-          if (incoming.length > 0) {
-            setLogLines((prev) => {
-              const combined = [...prev, ...incoming];
-              return combined.length > MAX_LOG_LINES ? combined.slice(combined.length - MAX_LOG_LINES) : combined;
-            });
-          }
-        }
 
         const updatedJob = unwrapJob(jobRes);
         if (updatedJob) {
@@ -446,23 +518,11 @@ export function Environments() {
           });
 
           if (!isJobActive(updatedJob)) {
-            // Drain any final log lines written just before completion. Showing
-            // the ended job stops this polling (`cancelled` turns true while the
-            // request is under way), so only the job id decides whether the lines
-            // still belong on the page.
-            const finalLog = await api.envJobLog(activeJobId, logNextRef.current).catch(() => null);
-            if (finalLog && logJobIdRef.current === activeJobId) {
-              const tail = Array.isArray(finalLog.lines) ? finalLog.lines.map(String) : [];
-              if (typeof finalLog.next === "number") {
-                logNextRef.current = finalLog.next;
-              }
-              if (tail.length > 0) {
-                setLogLines((prev) => {
-                  const combined = [...prev, ...tail];
-                  return combined.length > MAX_LOG_LINES ? combined.slice(combined.length - MAX_LOG_LINES) : combined;
-                });
-              }
-            }
+            // The job has ended: read the rest of its log, however many pages
+            // that is. Showing the ended job stops this polling (`cancelled`
+            // turns true while the requests are under way), so `fetchLog`
+            // goes by the job on show, not by this effect.
+            await fetchLog(activeJobId, true, updatedJob.log_lines);
           }
         }
       } finally {
@@ -479,6 +539,23 @@ export function Environments() {
       window.clearInterval(timer);
     };
   }, [activeJobId, activeJobRunning]);
+
+  // The polling above follows the job on show only. While another listed job
+  // is still under way (the user opened an older one), the list is asked for
+  // again every two seconds, so that its row and the Create button do not
+  // stay "running" after it has ended.
+  const otherJobActive = recentJobs.some((j) => isJobActive(j) && j.id !== activeJobId);
+  useEffect(() => {
+    if (!otherJobActive) return undefined;
+    const timer = window.setInterval(() => {
+      void loadJobs(false);
+    }, 2000);
+    return () => {
+      window.clearInterval(timer);
+      // It has ended, or is on show now: either way the environments may have changed.
+      void loadEnvs();
+    };
+  }, [otherJobActive, loadJobs, loadEnvs]);
 
   // When the job on show ends, the environments and the jobs listed around it
   // have changed: load both again. This is an effect of its own because the
@@ -512,21 +589,23 @@ export function Environments() {
   };
 
   // --- Handlers --------------------------------------------------------------
-  const handleCheckEnv = async (envName: string) => {
-    if (!actionsOn || checkingByEnv[envName]) return;
-    setCheckingByEnv((prev) => ({ ...prev, [envName]: true }));
+  // The result is kept per row, not per name: an environment the tracker made
+  // and a backend entry set up by hand can carry the same name.
+  const handleCheckEnv = async (envName: string, rowKey: string) => {
+    if (!actionsOn || checkingByEnv[rowKey]) return;
+    setCheckingByEnv((prev) => ({ ...prev, [rowKey]: true }));
     setCheckErrorByEnv((prev) => {
       const next = { ...prev };
-      delete next[envName];
+      delete next[rowKey];
       return next;
     });
     try {
       const res = await api.envCheck(envName);
-      setCheckResultByEnv((prev) => ({ ...prev, [envName]: res }));
+      setCheckResultByEnv((prev) => ({ ...prev, [rowKey]: res }));
     } catch (reason: unknown) {
-      setCheckErrorByEnv((prev) => ({ ...prev, [envName]: formatErrorDetail(reason) }));
+      setCheckErrorByEnv((prev) => ({ ...prev, [rowKey]: formatErrorDetail(reason) }));
     } finally {
-      setCheckingByEnv((prev) => ({ ...prev, [envName]: false }));
+      setCheckingByEnv((prev) => ({ ...prev, [rowKey]: false }));
     }
   };
 
@@ -564,6 +643,11 @@ export function Environments() {
       if (updated) {
         setActiveJob(updated);
         setRecentJobs((prev) => prev.map((j) => (j.id === updated.id ? updated : j)));
+        if (!isJobActive(updated)) {
+          // Showing the ended job stops the polling, so the end of its log,
+          // the line that says it was cancelled included, is read here.
+          void fetchLog(updated.id, true, updated.log_lines);
+        }
       }
       void loadJobs(false);
     } catch (reason: unknown) {
@@ -573,12 +657,18 @@ export function Environments() {
     }
   };
 
-  const commandText = useMemo(() => {
-    if (Array.isArray(plan?.command) && plan.command.length > 0) {
-      return formatArgv(plan.command);
-    }
-    return "";
-  }, [plan]);
+  // The command as the page shows it, quoted for reading.
+  const commandForReading = useMemo(
+    () => (Array.isArray(plan?.command) && plan.command.length > 0 ? formatArgv(plan.command) : ""),
+    [plan],
+  );
+  // The command to copy is the server's own line, quoted for the shells of its
+  // platform. Null means that no quoting is safe in all of them: the command is
+  // then shown to read and typed by hand, and no Copy is offered. A server that
+  // sends no such line is older than this page, which then quotes by itself.
+  const commandUnsafeToPaste = plan !== null && plan.command_text === null;
+  const commandText =
+    typeof plan?.command_text === "string" ? plan.command_text : commandUnsafeToPaste ? "" : commandForReading;
 
   const selectCommandElementText = () => {
     const el = commandPreRef.current;
@@ -714,15 +804,16 @@ export function Environments() {
               <tbody>
                 {envsList.map((env) => {
                   const envBackends = Array.isArray(env.backends) ? env.backends : [];
-                  const checking = Boolean(checkingByEnv[env.name]);
-                  const checkRes = checkResultByEnv[env.name];
-                  const checkErr = checkErrorByEnv[env.name];
+                  const rowKey = envRowKey(env);
+                  const checking = Boolean(checkingByEnv[rowKey]);
+                  const checkRes = checkResultByEnv[rowKey];
+                  const checkErr = checkErrorByEnv[rowKey];
                   const toolOrKind =
                     env.tool && env.kind && env.tool !== env.kind
                       ? `${env.tool} (${env.kind})`
                       : (env.tool ?? env.kind ?? "–");
                   return (
-                    <tr key={env.name}>
+                    <tr key={rowKey}>
                       <td>
                         <strong>{env.name}</strong>{" "}
                         {!env.managed && (
@@ -764,7 +855,7 @@ export function Environments() {
                                 : `Check Python and PyTorch in ${env.name}`
                             }
                             onClick={() => {
-                              void handleCheckEnv(env.name);
+                              void handleCheckEnv(env.name, rowKey);
                             }}
                           >
                             <Check className="icon" aria-hidden="true" />
@@ -1021,7 +1112,10 @@ export function Environments() {
                     <select
                       id="env-python-select"
                       value={pythonVersion}
-                      onChange={(e) => setPythonVersion(e.target.value)}
+                      onChange={(e) => {
+                        pythonChosenRef.current = true;
+                        setPythonVersion(e.target.value);
+                      }}
                     >
                       {pythonVersions.map((ver) => (
                         <option key={ver} value={ver}>
@@ -1093,7 +1187,7 @@ export function Environments() {
                   <div className="setting-label">
                     <label htmlFor="env-packages-input">Extra packages</label>
                     <div className="muted small">
-                      Split on spaces, commas, and new lines (at most {maxPackages}).
+                      One per line or separated by spaces (at most {maxPackages}).
                     </div>
                   </div>
                   <div className="setting-control env-packages-controls">
@@ -1184,6 +1278,17 @@ export function Environments() {
                       <pre ref={commandPreRef} className="log small env-cmd-block">
                         {commandText}
                       </pre>
+                    </div>
+                  )}
+                  {commandUnsafeToPaste && commandForReading && (
+                    <div className="env-command-copy">
+                      <div className="env-command-header small muted">
+                        <span>
+                          Equivalent command. It holds a character that Windows shells read differently whatever the
+                          quoting, so it is not offered to copy: type it, or choose a location without such characters.
+                        </span>
+                      </div>
+                      <pre className="log small env-cmd-block">{commandForReading}</pre>
                     </div>
                   )}
                 </div>
@@ -1343,6 +1448,13 @@ export function Environments() {
                     <WarningCircle className="icon" aria-hidden="true" /> Job ended with state{" "}
                     <strong>{activeJob.state}</strong>
                     {activeJob.error ? `: ${activeJob.error}` : "."}
+                    {envsList.some((env) => env.managed && env.name === activeJob.request?.name) && (
+                      <div className="small env-full-line">
+                        What was created so far is recorded as environment <strong>{activeJob.request?.name}</strong>,
+                        so the same request is refused until it is removed. The dashboard does not delete anything; in
+                        a terminal: <code>tt env remove {activeJob.request?.name} --delete</code>
+                      </div>
+                    )}
                   </div>
                 )}
 

@@ -397,6 +397,11 @@ export interface EnvPlan {
   location: string;
   steps: EnvStep[];
   command: string[];
+  /**
+   * `command` as one line to paste into a terminal, quoted by the server for
+   * the shells of its platform. Null when no quoting is safe in all of them.
+   */
+  command_text?: string | null;
   warnings: string[];
 }
 
