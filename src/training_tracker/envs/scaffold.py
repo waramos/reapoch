@@ -11,7 +11,7 @@ FILES = (settings.PROJECT_FILE, "train.py", ".gitignore")
 _PROJECT_LINE = '# project = "my-project"\n'
 
 TRAIN_PY = '''\
-"""A small training loop instrumented with training-tracker.
+"""A small training loop instrumented with Reapoch.
 
 Run it directly:
 
