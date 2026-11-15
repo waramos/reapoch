@@ -34,6 +34,7 @@ from ..paths import runs_dir, tt_home
 from ..probes import Sampler
 from ..probes import provenance as prov
 from ..sdk.config import REDACTED, redact_argv, redacted_values
+from ..store.control import read_stop, request_stop
 from ..store.layout import SCHEMA_VERSION, TERMINAL_STATES, RunPaths
 from ..store.shareable import shareable_argv, shareable_launch, shareable_text
 from ..store.writer import JsonlWriter
@@ -340,7 +341,7 @@ def launch(request: LaunchRequest) -> LaunchResult:
         )
         sampler.start()
 
-    stop_requested_at: float | None = None
+    step_stop_seen_at: float | None = None
     forced = False
     interrupts = 0
     while True:
@@ -352,7 +353,9 @@ def launch(request: LaunchRequest) -> LaunchResult:
         except KeyboardInterrupt:
             interrupts += 1
             if interrupts == 1:
-                paths.stop_file.touch()
+                request_stop(paths.stop_file, "step")
+                if step_stop_seen_at is None:
+                    step_stop_seen_at = time.monotonic()
                 print(
                     "\n[tt] stop requested; waiting for the run to finish its step "
                     "(Ctrl+C again to kill it)",
@@ -363,10 +366,14 @@ def launch(request: LaunchRequest) -> LaunchResult:
                 forced = True
                 kill_process_tree(proc)
             continue
-        if stop_requested_at is None and paths.stop_file.exists():
-            stop_requested_at = time.monotonic()
-        if stop_requested_at is not None and not forced:
-            if time.monotonic() - stop_requested_at > request.stop_grace:
+        # Only step stops start the force-kill timer; epoch stops wait indefinitely.
+        if read_stop(paths.stop_file) == "step":
+            if step_stop_seen_at is None:
+                step_stop_seen_at = time.monotonic()
+        else:
+            step_stop_seen_at = None
+        if step_stop_seen_at is not None and not forced:
+            if time.monotonic() - step_stop_seen_at > request.stop_grace:
                 forced = True
                 events.write({"t": now(), "type": "stop_forced", "after_s": request.stop_grace})
                 kill_process_tree(proc)
@@ -379,7 +386,7 @@ def launch(request: LaunchRequest) -> LaunchResult:
 
     status = read_json(paths.status_json, {}) or {}
     sdk_state = status.get("state")
-    stop_seen = paths.stop_file.exists()
+    stop_seen = read_stop(paths.stop_file) is not None
     failure = status.get("failure")
     if forced:
         state = "stopped"

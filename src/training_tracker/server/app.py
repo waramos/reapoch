@@ -44,7 +44,7 @@ from fastapi.responses import (
 from fastapi.staticfiles import StaticFiles
 
 from .. import __version__, settings
-from .._util import json_line, now, pid_alive, private_mkdir, read_json, safe_join
+from .._util import json_line, now, pid_alive, read_json, safe_join
 from ..envs import JobManager
 from ..launcher import queue as job_queue
 from ..paths import queue_dir, runs_dir, tt_home
@@ -53,6 +53,7 @@ from ..probes.metrics import metric_metadata
 from ..store import analysis as analysis_store
 from ..store import lineage, registry
 from ..store.compare import compare, summarize, timing_breakdown
+from ..store.control import cancel_stop, request_stop
 from ..store.layout import valid_run_id
 from ..store.reader import RunReader, is_run_dir
 from ..store.shareable import (
@@ -679,11 +680,26 @@ def create_app(
         return result
 
     @app.post("/api/runs/{run_id}/stop")
-    def stop_run(run_id: str) -> dict[str, Any]:
+    def stop_run(
+        run_id: str,
+        body: dict[str, Any] | None = Body(None),  # noqa: B008
+    ) -> dict[str, Any]:
         reader = reader_for(run_id)
-        private_mkdir(reader.paths.control_dir)
-        reader.paths.stop_file.touch()
-        return {"ok": True}
+        body = body or {}
+        if set(body) - {"kind", "cancel"}:
+            raise HTTPException(400, "expected kind or cancel")
+        if not isinstance(body.get("cancel", False), bool):
+            raise HTTPException(400, "cancel must be a boolean")
+        if body.get("cancel"):
+            if "kind" in body:
+                raise HTTPException(400, "kind and cancel are mutually exclusive")
+            cancelled = cancel_stop(reader.paths.stop_file)
+            return {"ok": True, "stop_requested": None, "cancelled": cancelled}
+        kind = body.get("kind", "step")
+        if kind not in ("step", "epoch"):
+            raise HTTPException(400, "kind must be step or epoch")
+        request_stop(reader.paths.stop_file, kind)
+        return {"ok": True, "stop_requested": kind}
 
     @app.post("/api/runs/{run_id}/annotations")
     def annotate(run_id: str, change: dict[str, Any] = Body(...)) -> dict[str, Any]:  # noqa: B008

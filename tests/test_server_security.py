@@ -621,9 +621,12 @@ def test_an_analysis_result_cannot_be_saved_under_an_unsafe_name(run, name):
 def test_a_stop_request_creates_the_control_directory_for_its_owner_only(client, run, monkeypatch):
     shutil.rmtree(run.paths.control_dir)
     created = []
-    private_mkdir = server.private_mkdir
+    # The route writes the request through the stop-file module, which makes the directory.
+    from training_tracker.store import control
+
+    private_mkdir = control.private_mkdir
     monkeypatch.setattr(
-        server, "private_mkdir", lambda path: created.append(Path(path)) or private_mkdir(path)
+        control, "private_mkdir", lambda path: created.append(Path(path)) or private_mkdir(path)
     )
     assert client.post(f"/api/runs/{run.id}/stop").status_code == 200
     assert created == [run.paths.control_dir] and run.paths.stop_file.is_file()
