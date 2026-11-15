@@ -102,9 +102,9 @@ _INLINE_ARTIFACT_TYPES = {
     ".ogg": "audio/ogg",
 }
 
-_FALLBACK_PAGE = """<!doctype html><meta charset="utf-8"><title>training-tracker</title>
+_FALLBACK_PAGE = """<!doctype html><meta charset="utf-8"><title>Reapoch</title>
 <body style="font-family:system-ui;max-width:40rem;margin:4rem auto;line-height:1.5">
-<h1>training-tracker</h1>
+<h1>Reapoch</h1>
 <p>The API is running, but the dashboard has not been built.</p>
 <p>Build it with <code>pixi run -e web web-install</code> then
 <code>pixi run -e web web-build</code>, or use the API at <a href="/api/runs">/api/runs</a>.</p>
@@ -425,7 +425,7 @@ def create_app(
         indexer.close()
 
     app = FastAPI(
-        title="training-tracker",
+        title="Reapoch",
         version=__version__,
         lifespan=lifespan,
         default_response_class=PublicJSONResponse,
