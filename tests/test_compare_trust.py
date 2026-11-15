@@ -27,9 +27,18 @@ def make_reader(tmp_path, name="sample", provenance=None):
 
 
 def write_timing(reader, session, t, total, mean_total=0.5, n=2, **extra):
-    record = {"step": 1, "t": t, "total": total, "data": total / 4,
-              "phases": {"compute": total / 2}, "other": total / 4, "synced": True,
-              "mean_total": mean_total, "n": n, **extra}
+    record = {
+        "step": 1,
+        "t": t,
+        "total": total,
+        "data": total / 4,
+        "phases": {"compute": total / 2},
+        "other": total / 4,
+        "synced": True,
+        "mean_total": mean_total,
+        "n": n,
+        **extra,
+    }
     if session is not None:
         record["session"] = session
     JsonlWriter(reader.paths.timing).write(record)
@@ -39,8 +48,10 @@ def mixed_reader(tmp_path, legacy=False):
     cpu, gpu = backend("cpu"), backend("rocm")
     provenance = {"backend": gpu, "backend_history": [{**cpu, "until": 20}]}
     if not legacy:
-        provenance["backend_sessions"] = [{"session": 0, "backend": cpu},
-                                          {"session": 1, "backend": gpu}]
+        provenance["backend_sessions"] = [
+            {"session": 0, "backend": cpu},
+            {"session": 1, "backend": gpu},
+        ]
     reader = make_reader(tmp_path, provenance=provenance)
     first, second = (None, None) if legacy else (0, 1)
     write_timing(reader, first, 10, 1, mean_total=0.2, n=2)
@@ -79,11 +90,15 @@ def test_sessions_do_not_depend_on_record_timestamps(tmp_path):
 
 def test_consecutive_sessions_merge_but_a_return_to_a_backend_stays_separate(tmp_path):
     cpu, gpu = backend("cpu"), backend("rocm")
-    reader = make_reader(tmp_path, provenance={
-        "backend": cpu,
-        "backend_sessions": [{"session": i, "backend": b}
-                             for i, b in enumerate([cpu, cpu, gpu, cpu])],
-    })
+    reader = make_reader(
+        tmp_path,
+        provenance={
+            "backend": cpu,
+            "backend_sessions": [
+                {"session": i, "backend": b} for i, b in enumerate([cpu, cpu, gpu, cpu])
+            ],
+        },
+    )
     for i, total in enumerate([1, 1, 3, 5]):
         write_timing(reader, i, i, total)
     result = timing_breakdown(reader)
@@ -94,9 +109,13 @@ def test_consecutive_sessions_merge_but_a_return_to_a_backend_stays_separate(tmp
 
 def test_framework_changes_split_segments_even_on_the_same_backend(tmp_path):
     old, new = backend("cpu"), backend("cpu", framework="torch next")
-    reader = make_reader(tmp_path, provenance={
-        "backend": new, "backend_history": [{**old, "until": 20}],
-    })
+    reader = make_reader(
+        tmp_path,
+        provenance={
+            "backend": new,
+            "backend_history": [{**old, "until": 20}],
+        },
+    )
     write_timing(reader, None, 10, 1)
     write_timing(reader, None, 20, 3)
     result = timing_breakdown(reader)
@@ -116,29 +135,53 @@ def test_no_timing_is_empty_and_warmup_only_has_no_profiled_mean(tmp_path):
     assert build_html([reader], "test")
 
 
-@pytest.mark.parametrize(("provenance", "expected"), [
-    ({}, "unverified"),
-    ({"backend": backend("cpu")}, "reported"),
-    ({"backend": backend("cpu", capabilities={"fp32": True})}, "reported"),
-    ({"backend": backend("cpu", device="cpu",
-                         capabilities={"fp32": True, "device_checked": "cpu"})}, "confirmed"),
-    ({"backend": backend("cuda", device="cuda:1",
-                         capabilities={"fp32": True, "device_checked": "cuda:0"})}, "reported"),
-    ({"backend": backend("cpu", capabilities={"fp32": False})}, "reported"),
-    ({"backend": backend("cpu", fallback_from="rocm")}, "fallback"),
-    ({"backend": backend("cpu", fallback_from="rocm"),
-      "backend_history": [{**backend("rocm"), "until": 20}]}, "mixed"),
-])
+@pytest.mark.parametrize(
+    ("provenance", "expected"),
+    [
+        ({}, "unverified"),
+        ({"backend": backend("cpu")}, "reported"),
+        ({"backend": backend("cpu", capabilities={"fp32": True})}, "reported"),
+        (
+            {
+                "backend": backend(
+                    "cpu", device="cpu", capabilities={"fp32": True, "device_checked": "cpu"}
+                )
+            },
+            "confirmed",
+        ),
+        (
+            {
+                "backend": backend(
+                    "cuda", device="cuda:1", capabilities={"fp32": True, "device_checked": "cuda:0"}
+                )
+            },
+            "reported",
+        ),
+        ({"backend": backend("cpu", capabilities={"fp32": False})}, "reported"),
+        ({"backend": backend("cpu", fallback_from="rocm")}, "fallback"),
+        (
+            {
+                "backend": backend("cpu", fallback_from="rocm"),
+                "backend_history": [{**backend("rocm"), "until": 20}],
+            },
+            "mixed",
+        ),
+    ],
+)
 def test_backend_status_requires_device_execution_evidence(tmp_path, provenance, expected):
     assert summarize(make_reader(tmp_path, provenance=provenance))["backend_status"] == expected
 
 
 def test_unregistered_session_does_not_inherit_previous_confirmation(tmp_path):
-    reader = make_reader(tmp_path, provenance={
-        "backend": backend("cpu", device="cpu",
-                           capabilities={"fp32": True, "device_checked": "cpu"}),
-        "backend_sessions": [{"session": 1, "backend": None, "requested": "rocm"}],
-    })
+    reader = make_reader(
+        tmp_path,
+        provenance={
+            "backend": backend(
+                "cpu", device="cpu", capabilities={"fp32": True, "device_checked": "cpu"}
+            ),
+            "backend_sessions": [{"session": 1, "backend": None, "requested": "rocm"}],
+        },
+    )
     summary = summarize(reader)
     assert summary["backend_status"] == "unverified"
     assert summary["backend"] is None and summary["backend_requested"] == "rocm"
@@ -151,7 +194,10 @@ def test_uninstrumented_run_keeps_the_launch_request(tmp_path):
     summary = summarize(reader)
     assert summary["backend_status"] == "unverified" and summary["backend_requested"] == "rocm"
     for report in (build_markdown([reader], "test"), build_html([reader], "test")):
-        assert "backend not verified" in report and "requested: rocm" in report
+        # In the run table the column says it briefly; the caution says why.
+        assert "not verified" in report
+        assert "Backend not verified: the script never reported which device" in report
+        assert "requested: rocm" in report
 
 
 def test_comparison_cautions_identify_unverified_mixed_and_fallback_runs(tmp_path):
@@ -160,7 +206,8 @@ def test_comparison_cautions_identify_unverified_mixed_and_fallback_runs(tmp_pat
     fallback = make_reader(tmp_path, "fallback", {"backend": backend("cpu", fallback_from="rocm")})
     cautions = compare([unknown, mixed, fallback])["cautions"]
     assert [(c["run"], c["section"], c["kind"]) for c in cautions] == [
-        (unknown.id, "backend", "unverified"), (mixed.id, "backend", "mixed"),
+        (unknown.id, "backend", "unverified"),
+        (mixed.id, "backend", "mixed"),
         (fallback.id, "backend", "fallback"),
     ]
     assert all(set(c) == {"run", "section", "kind", "text"} for c in cautions)

@@ -41,6 +41,7 @@ def fingerprint_path(path: Path, method: str = "stat") -> dict[str, Any]:
     digest = hashlib.sha256()
     count, total = 0, 0
     if method == "content":
+
         def failed(error: OSError) -> None:
             raise error
 
@@ -49,7 +50,8 @@ def fingerprint_path(path: Path, method: str = "stat") -> dict[str, Any]:
         elif path.is_dir():
             files = [
                 ((Path(directory) / name).relative_to(path).as_posix(), Path(directory) / name)
-                for directory, _, names in os.walk(path, onerror=failed) for name in names
+                for directory, _, names in os.walk(path, onerror=failed)
+                for name in names
             ]
         else:
             raise FileNotFoundError("dataset path is not a file or directory")
@@ -86,7 +88,11 @@ def fingerprint_path(path: Path, method: str = "stat") -> dict[str, Any]:
 
 
 def dataset_fingerprint(
-    alias: str, path: Path, refresh: bool = False, *, method: str = "stat",
+    alias: str,
+    path: Path,
+    refresh: bool = False,
+    *,
+    method: str = "stat",
 ) -> dict[str, Any]:
     """Cache each alias, path and method for a day; `refresh=True` rereads it."""
     if method not in ("stat", "content"):
@@ -95,8 +101,11 @@ def dataset_fingerprint(
     cache = cache_dir() / "datasets" / f"{sha256_text(key)[:16]}.json"
     if not refresh:
         cached = read_json(cache)
-        if (cached and cached.get("method") == method
-                and now() - cached.get("_cached_at", 0) < _CACHE_TTL_S):
+        if (
+            cached
+            and cached.get("method") == method
+            and now() - cached.get("_cached_at", 0) < _CACHE_TTL_S
+        ):
             return {k: v for k, v in cached.items() if k != "_cached_at"}
     result = fingerprint_path(path, method=method)
     try:

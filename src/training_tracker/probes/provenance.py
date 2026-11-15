@@ -64,9 +64,14 @@ def git_info(cwd: Path | None = None) -> tuple[dict[str, Any], str | None]:
     # Binary patches distinguish changed binary files too; never run a repo's
     # external diff or text-conversion program while collecting provenance.
     args = ["diff", "--no-ext-diff", "--no-textconv", "--binary", "--full-index"]
-    diffs = [run_git([*args, "HEAD"], repository)] if commit else [
-        run_git([*args, "--cached"], repository), run_git(args, repository),
-    ]
+    diffs = (
+        [run_git([*args, "HEAD"], repository)]
+        if commit
+        else [
+            run_git([*args, "--cached"], repository),
+            run_git(args, repository),
+        ]
+    )
     patch = None
     if all(result is not None and result.returncode == 0 for result in diffs):
         patch = "".join(result.stdout for result in diffs)
@@ -76,7 +81,9 @@ def git_info(cwd: Path | None = None) -> tuple[dict[str, Any], str | None]:
             patch = None
         elif not patch:
             patch = None
-    untracked = run_git(["ls-files", "--others", "--exclude-standard", "--full-name", "-z"], repository)
+    untracked = run_git(
+        ["ls-files", "--others", "--exclude-standard", "--full-name", "-z"], repository
+    )
     if untracked is not None and untracked.returncode == 0:
         names = sorted(name for name in untracked.stdout.split("\0") if name)
         info["untracked_count"] = len(names)

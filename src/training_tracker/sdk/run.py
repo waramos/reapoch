@@ -629,8 +629,13 @@ def init(
     # Persist the counter before emitting any timing, including after a crash.
     stored = read_json(paths.provenance_json, {}) or {}
     sessions = list(stored.get("backend_sessions") or [])
-    sessions.append({"session": run.session, "backend": None,
-                     "requested": env.get("TT_BACKEND") or launch.get("backend")})
+    sessions.append(
+        {
+            "session": run.session,
+            "backend": None,
+            "requested": env.get("TT_BACKEND") or launch.get("backend"),
+        }
+    )
     run._amend_provenance("backend_sessions", sessions)
     # A stop request left over from the previous session must not stop this one.
     if existing:

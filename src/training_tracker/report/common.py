@@ -6,7 +6,13 @@ import json
 import math
 from typing import Any
 
-from ..store.compare import backend_label, compare, summarize, timing_breakdown
+from ..store.compare import (
+    backend_label,
+    compare,
+    current_backend,
+    summarize,
+    timing_breakdown,
+)
 from ..store.reader import RunReader
 
 # Events that the notable-events section leaves out.
@@ -134,12 +140,7 @@ def event_fields(event: dict) -> str:
 
 
 def capability_rows(readers: list[RunReader]) -> list[dict[str, Any]]:
-    caps = []
-    for reader in readers:
-        provenance = reader.provenance()
-        sessions = provenance.get("backend_sessions") or []
-        backend = (sessions[-1].get("backend") if sessions else provenance.get("backend")) or {}
-        caps.append(backend.get("capabilities") or {})
+    caps = [current_backend(r.provenance()).get("capabilities") or {} for r in readers]
     names = sorted({k for c in caps for k in c if k != "errors"})
     rows = []
     for name in names:

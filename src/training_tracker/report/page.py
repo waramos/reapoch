@@ -134,14 +134,16 @@ def _run_table(summaries: list[dict[str, Any]]) -> str:
     ]
     rows = []
     for s in summaries:
-        flags = "".join(f'<span class="flag">{_e(event_label(f))}</span>' for f in s["flags"]) or DASH
+        flags = (
+            "".join(f'<span class="flag">{_e(event_label(f))}</span>' for f in s["flags"]) or DASH
+        )
         steps = s.get("last_step")
         rows.append(
             [
                 _td(s["id"], "k"),
                 _td(s.get("name") or DASH),
                 _td(s["state"]),
-                _td(backend_label(s)),
+                _td(backend_label(s, short=True)),
                 _td(s.get("device_name") or DASH),
                 _td(s.get("framework") or DASH),
                 _td(fmt_duration(s.get("duration_s"))),
@@ -201,11 +203,25 @@ def _timing(readers: list[RunReader], summaries: list[dict[str, Any]]) -> str:
         return ""
     chart = stacked_bars("Profiled mean step time", rows, "ms") if rows else ""
     table = _table(
-        ["Run / backend / framework", "Profiled total (ms)", "Profiled steps", "Synced",
-         "Unprofiled wall time (ms)", "Unprofiled steps"],
-        [[_td(label), _td(timing_ms(t["total"])), _td(t["profiled_steps"]),
-          _td(cell(t["synced"])), _td(timing_ms(t["step_time_unprofiled"])),
-          _td(t["unprofiled_steps"])] for label, t in timings],
+        [
+            "Run / backend / framework",
+            "Profiled total (ms)",
+            "Profiled steps",
+            "Synced",
+            "Unprofiled wall time (ms)",
+            "Unprofiled steps",
+        ],
+        [
+            [
+                _td(label),
+                _td(timing_ms(t["total"])),
+                _td(t["profiled_steps"]),
+                _td(cell(t["synced"])),
+                _td(timing_ms(t["step_time_unprofiled"])),
+                _td(t["unprofiled_steps"]),
+            ]
+            for label, t in timings
+        ],
     )
     note = (
         "<p class='note'>Mean over profiled steps, excluding the warm-up step. "
@@ -310,9 +326,12 @@ def _events(readers: list[RunReader], summaries: list[dict[str, Any]]) -> str:
         )
     if not parts:
         return ""
-    return ("<h2>Notable events</h2>" + "".join(parts)
-            + "<p class='note'>Reported fallbacks come from framework warning text; "
-            "absence of a warning does not prove that no other operators fell back.</p>")
+    return (
+        "<h2>Notable events</h2>"
+        + "".join(parts)
+        + "<p class='note'>Reported fallbacks come from framework warning text; "
+        "absence of a warning does not prove that no other operators fell back.</p>"
+    )
 
 
 def _comparison_cautions(comparison: dict) -> str:
@@ -338,7 +357,6 @@ def build_html(readers: list[RunReader], generated: str) -> str:
         f'<p class="lead"><strong>{_e(summary_line)}</strong></p>' if summary_line else "",
         "<h2>Runs</h2>",
         _run_table(summaries),
-        "".join(f"<p>{_e(c['run'])}: {_e(c['text'])}</p>" for c in comparison["cautions"]),
         _questions(summaries),
         _metric_charts(readers, summaries),
         _timing(readers, summaries),

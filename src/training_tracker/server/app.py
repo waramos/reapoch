@@ -554,8 +554,14 @@ def create_app(
         offset: int = Query(0, ge=0),
     ) -> dict[str, Any]:
         rows, total = indexer.rows(project, state, q, archived, limit, offset)
-        # Existing indexes may predate backend_status; the directory is authoritative.
-        rows = [_public_row({**row, **summarize(reader_for(row["id"]))}) for row in rows]
+        # A row indexed before `backend_status` existed is read again from its
+        # directory. Rows that have it are served from the index as before.
+        rows = [
+            _public_row(
+                row if "backend_status" in row else {**row, **summarize(reader_for(row["id"]))}
+            )
+            for row in rows
+        ]
         metric_keys = sorted({k for row in rows for k in row.get("metrics", {})})
         param_keys = sorted({k for row in rows for k in row.get("params", {})})
         return {"runs": rows, "total": total, "metric_keys": metric_keys, "param_keys": param_keys}

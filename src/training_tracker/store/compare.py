@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from .._util import sha256_text
 from ..sdk.config import flatten
 from .reader import RunReader
 from .shareable import shareable_name
@@ -11,7 +12,12 @@ from .shareable import shareable_name
 _MISSING = None
 
 
-def _current_backend(provenance: dict[str, Any]) -> dict[str, Any]:
+def current_backend(provenance: dict[str, Any]) -> dict[str, Any]:
+    """The backend the run's latest session registered, or `{}` if it registered none.
+
+    A run that was resumed by a script which never reported a device has no
+    current backend, whatever an earlier session recorded.
+    """
     sessions = provenance.get("backend_sessions") or []
     return (sessions[-1].get("backend") if sessions else provenance.get("backend")) or {}
 
@@ -24,20 +30,39 @@ def _backend_status(provenance: dict[str, Any], backend: dict[str, Any]) -> str:
     if backend.get("fallback_from"):
         return "fallback"
     caps = backend.get("capabilities") or {}
-    if (caps.get("fp32") is True and caps.get("device_checked") is not None
-            and caps["device_checked"] == backend.get("device")):
+    checked = caps.get("device_checked")
+    if caps.get("fp32") is True and checked is not None and checked == backend.get("device"):
         return "confirmed"
     return "reported"
 
 
-def backend_label(summary: dict[str, Any]) -> str:
-    """Plain-language backend identity and the limits of its evidence."""
+_STATUS_NOTES = {
+    "reported": "reported, not checked",
+    "fallback": "fallback",
+    "mixed": "changed during the run",
+}
+
+
+def backend_label(summary: dict[str, Any], short: bool = False) -> str:
+    """The backend of a run in words, with how far it can be trusted.
+
+    A confirmed backend is shown by its name alone. `short` is for a table
+    column; the long form explains an unverified backend in a sentence.
+    """
     status = summary.get("backend_status", "unverified")
-    if status == "unverified" or not summary.get("backend"):
+    name = summary.get("backend")
+    if not name:
+        if short:
+            return "not verified"
         requested = summary.get("backend_requested") or "not recorded"
-        return ("backend not verified: the script never reported which device it used "
-                f"(requested: {requested})" + (" [mixed]" if status == "mixed" else ""))
-    return f"{summary['backend']} ({status})"
+        return (
+            "backend not verified: the script never reported which device it used "
+            f"(requested: {requested})"
+        )
+    note = _STATUS_NOTES.get(status)
+    if status == "fallback" and summary.get("fallback_from"):
+        note = f"fallback from {summary['fallback_from']}"
+    return f"{name} ({note})" if note else name
 
 
 def summarize(reader: RunReader) -> dict[str, Any]:
@@ -52,9 +77,9 @@ def summarize(reader: RunReader) -> dict[str, Any]:
     meta = reader.meta()
     status = reader.status()
     provenance = reader.provenance()
-    backend = _current_backend(provenance)
+    backend = current_backend(provenance)
     sessions = provenance.get("backend_sessions") or []
-    requested = (sessions[-1].get("requested") if sessions else None)
+    requested = sessions[-1].get("requested") if sessions else None
     hardware = provenance.get("hardware") or {}
     environment = provenance.get("environment") or {}
     code = provenance.get("code") or {}
@@ -99,7 +124,9 @@ def summarize(reader: RunReader) -> dict[str, Any]:
         "baseline": meta.get("baseline"),
         "instrumented": meta.get("instrumented", True),
         "backend": backend.get("backend"),
-        "backend_requested": backend.get("requested") or requested or reader.launch().get("backend"),
+        "backend_requested": backend.get("requested")
+        or requested
+        or reader.launch().get("backend"),
         "backend_status": _backend_status(provenance, backend),
         "fallback_from": backend.get("fallback_from"),
         "device_name": backend.get("device_name"),
@@ -126,19 +153,22 @@ def timing_breakdown(reader: RunReader) -> dict[str, Any]:
     if not records:
         return {}
     provenance = reader.provenance()
-    current = _current_backend(provenance)
+    current = current_backend(provenance)
     history = provenance.get("backend_history") or []
     sessions = provenance.get("backend_sessions") or []
     legacy = [dict(backend=b, sessions=[], records=[]) for b in [*history, current]]
-    modern = [dict(backend=s.get("backend") or {}, sessions=[s["session"]], records=[])
-              for s in sessions]
+    modern = [
+        dict(backend=s.get("backend") or {}, sessions=[s["session"]], records=[]) for s in sessions
+    ]
     by_session = {s["sessions"][0]: s for s in modern}
     for record in records:
         if record.get("session") in by_session:
             by_session[record["session"]]["records"].append(record)
         else:
-            index = next((i for i, b in enumerate(history)
-                          if record.get("t", 0) < b.get("until", 0)), len(history))
+            index = next(
+                (i for i, b in enumerate(history) if record.get("t", 0) < b.get("until", 0)),
+                len(history),
+            )
             legacy[index]["records"].append(record)
             if "session" in record and record["session"] not in legacy[index]["sessions"]:
                 legacy[index]["sessions"].append(record["session"])
@@ -156,20 +186,27 @@ def timing_breakdown(reader: RunReader) -> dict[str, Any]:
     if not stretches or identity(stretches[-1]["backend"]) != identity(current):
         stretches.append(dict(backend=current, sessions=[], records=[]))
     segments = [
-        {**{key: s["backend"].get(key) for key in ("backend", "framework", "device_name")},
-         "sessions": sorted(set(s["sessions"])), **_timing_figures(s["records"])}
+        {
+            **{key: s["backend"].get(key) for key in ("backend", "framework", "device_name")},
+            "sessions": sorted(set(s["sessions"])),
+            **_timing_figures(s["records"]),
+        }
         for s in stretches
     ]
-    selected = [r for s in stretches if identity(s["backend"]) == identity(current)
-                for r in s["records"]]
+    selected = [
+        r for s in stretches if identity(s["backend"]) == identity(current) for r in s["records"]
+    ]
     return {**_timing_figures(selected), "segments": segments, "mixed_backends": len(segments) > 1}
 
 
 def _timing_figures(records: list[dict[str, Any]]) -> dict[str, Any]:
     plain = [r for r in records if r.get("n", 0) > 0 and r.get("mean_total") is not None]
     unprofiled_steps = sum(r["n"] for r in plain)
-    unprofiled = (sum(r["mean_total"] * r["n"] for r in plain) / unprofiled_steps
-                  if unprofiled_steps else None)
+    unprofiled = (
+        sum(r["mean_total"] * r["n"] for r in plain) / unprofiled_steps
+        if unprofiled_steps
+        else None
+    )
     records = [r for r in records if not r.get("warmup")]
     count = len(records)
     phases: dict[str, float] = {}
@@ -187,7 +224,9 @@ def _timing_figures(records: list[dict[str, Any]]) -> dict[str, Any]:
         "data": data,
         "phases": means,
         "other": other,
-        "outside_compute": (1.0 - compute / total) if compute is not None and total and total > 0 else None,
+        "outside_compute": (1.0 - compute / total)
+        if compute is not None and total and total > 0
+        else None,
         "synced": bool(records) and all(bool(r.get("synced")) for r in records),
         "step_time_unprofiled": unprofiled,
         "unprofiled_steps": unprofiled_steps,
@@ -199,12 +238,18 @@ def _backend_cautions(summaries: list[dict[str, Any]]) -> list[dict[str, str]]:
     for summary in summaries:
         status = summary["backend_status"]
         if status == "unverified":
-            text = backend_label(summary) + "."
+            label = backend_label(summary)
+            text = label[0].upper() + label[1:] + "."
         elif status == "mixed":
-            text = "This run changed backend or framework; read its timing segments separately."
+            text = (
+                "This run changed backend or framework part-way; "
+                "its step timings are listed per backend."
+            )
         elif status == "fallback":
-            text = (f"Requested backend {summary['fallback_from']} was unavailable; "
-                    f"{summary['backend']} was used.")
+            text = (
+                f"The requested backend {summary['fallback_from']} was unavailable; "
+                f"{summary['backend']} was used."
+            )
         else:
             continue
         cautions.append({"run": summary["id"], "section": "backend", "kind": status, "text": text})
@@ -215,26 +260,74 @@ def _differing(values: list[Any]) -> bool:
     return any(v != values[0] for v in values[1:])
 
 
+def _differing_known(values: list[Any]) -> bool:
+    """Whether the recorded values differ, leaving out runs that recorded none.
+
+    A missing value is not a difference: it is something that cannot be
+    compared, and `_provenance_cautions` says so for the run concerned.
+    """
+    known = [v for v in values if v is not None]
+    return _differing(known) if known else False
+
+
+# What a run with no uncommitted changes and no untracked files records.
+_NO_PATCH = sha256_text("")
+_NO_UNTRACKED = sha256_text("[]")
+_CODE_IDENTITY = ("patch_sha256", "untracked_count", "untracked_sha256")
+
+
+def _code_identity(code: dict[str, Any]) -> dict[str, Any]:
+    """The patch hash and untracked-file figures of a run, filled in where they are certain.
+
+    Runs from before these were recorded have only the `dirty` flag, which
+    any uncommitted change or untracked file set. A run that was not dirty
+    therefore had neither, and compares equal to a clean run of today.
+    """
+    known = {name: code.get(name) for name in _CODE_IDENTITY}
+    if code.get("dirty") is False:
+        for name, clean in zip(_CODE_IDENTITY, (_NO_PATCH, 0, _NO_UNTRACKED), strict=True):
+            if known[name] is None:
+                known[name] = clean
+    return known
+
+
 def _provenance_cautions(readers: list[RunReader], provenances: list[dict]) -> list[dict]:
     cautions = []
     for reader, provenance in zip(readers, provenances, strict=True):
         code = provenance.get("code") or {}
+        found = []
         if code.get("dirty") and not code.get("patch_sha256"):
-            cautions.append({
-                "run": reader.id, "section": "code", "kind": "missing_patch_hash",
-                "text": "This run is dirty without a recorded patch hash, so matching code cannot be established.",
-            })
+            found.append(
+                (
+                    "code",
+                    "missing_patch_hash",
+                    "This run had uncommitted changes and recorded no hash of them, "
+                    "so it cannot be shown to have run the same code as another run.",
+                )
+            )
         if code.get("untracked_count", 0):
-            cautions.append({
-                "run": reader.id, "section": "code", "kind": "untracked_files",
-                "text": "This run has untracked files whose contents were not read, so matching code cannot be established.",
-            })
+            found.append(
+                (
+                    "code",
+                    "untracked_files",
+                    "This run's repository held untracked files, whose contents are not read, "
+                    "so it cannot be shown to have run the same code as another run.",
+                )
+            )
         datasets = provenance.get("datasets") or {}
         if any((record or {}).get("method", "stat") == "stat" for record in datasets.values()):
-            cautions.append({
-                "run": reader.id, "section": "data", "kind": "stat_fingerprint",
-                "text": "This run used stat dataset fingerprints, so sizes and times were compared but contents were not read.",
-            })
+            found.append(
+                (
+                    "data",
+                    "stat_fingerprint",
+                    "This run's dataset fingerprint covers file names, sizes and times; "
+                    "file contents were not read.",
+                )
+            )
+        cautions += [
+            {"run": reader.id, "section": section, "kind": kind, "text": text}
+            for section, kind, text in found
+        ]
     return cautions
 
 
@@ -258,7 +351,9 @@ def compare(readers: list[RunReader]) -> dict[str, Any]:
     data_fields = {}
     for alias in aliases:
         data_fields[f"{alias}.present"] = [alias in records for records in datasets]
-        data_fields[f"{alias}.sha256"] = [(records.get(alias) or {}).get("sha256") for records in datasets]
+        data_fields[f"{alias}.sha256"] = [
+            (records.get(alias) or {}).get("sha256") for records in datasets
+        ]
         data_fields[f"{alias}.method"] = [
             (records.get(alias) or {}).get("method", "stat") if alias in records else None
             for records in datasets
@@ -267,13 +362,13 @@ def compare(readers: list[RunReader]) -> dict[str, Any]:
     def field(section: str, name: str) -> list[Any]:
         return [(p.get(section) or {}).get(name) for p in provenances]
 
+    identities = [_code_identity(p.get("code") or {}) for p in provenances]
+    backends = [current_backend(p) for p in provenances]
     sections = {
         "code": {
             "commit": field("code", "commit"),
             "dirty": field("code", "dirty"),
-            "patch_sha256": field("code", "patch_sha256"),
-            "untracked_count": field("code", "untracked_count"),
-            "untracked_sha256": field("code", "untracked_sha256"),
+            **{name: [i[name] for i in identities] for name in _CODE_IDENTITY},
         },
         "data": data_fields,
         "environment": {
@@ -290,15 +385,19 @@ def compare(readers: list[RunReader]) -> dict[str, Any]:
             "fingerprint": field("hardware", "fingerprint"),
         },
         "backend": {
-            "backend": field("backend", "backend"),
-            "framework": field("backend", "framework"),
-            "device_name": field("backend", "device_name"),
-            "fallback_from": field("backend", "fallback_from"),
+            name: [b.get(name) for b in backends]
+            for name in ("backend", "framework", "device_name", "fallback_from")
         },
     }
+
+    def differs(section: str, name: str, values: list[Any]) -> bool:
+        # A run from before the code identity was recorded has nothing to compare.
+        unknowable = section == "code" and name in _CODE_IDENTITY
+        return _differing_known(values) if unknowable else _differing(values)
+
     provenance_rows = {
         section: [
-            {"key": name, "values": values, "differs": _differing(values)}
+            {"key": name, "values": values, "differs": differs(section, name, values)}
             for name, values in fields.items()
         ]
         for section, fields in sections.items()
@@ -317,8 +416,7 @@ def compare(readers: list[RunReader]) -> dict[str, Any]:
         "config": config_rows,
         "provenance": provenance_rows,
         "what_changed": what_changed,
-        "cautions": _provenance_cautions(readers, provenances),
+        "cautions": _backend_cautions(summaries) + _provenance_cautions(readers, provenances),
         "metrics": metrics,
         "timing": [timing_breakdown(r) for r in readers],
-        "cautions": _backend_cautions(summaries),
     }

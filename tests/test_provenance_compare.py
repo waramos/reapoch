@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from training_tracker._util import atomic_write_json
+from training_tracker._util import atomic_write_json, sha256_text
 from training_tracker.launcher import cli
 from training_tracker.probes import provenance
 from training_tracker.report.page import build_html
@@ -68,7 +68,9 @@ def test_unborn_repository_hashes_index_and_worktree_changes(git_readings, tmp_p
     assert len(diffs) == 2 and "--cached" in diffs[0] and "HEAD" not in diffs[1]
 
 
-def test_untracked_hash_reads_only_names_and_sizes_and_retains_no_names(git_readings, tmp_path, monkeypatch):
+def test_untracked_hash_reads_only_names_and_sizes_and_retains_no_names(
+    git_readings, tmp_path, monkeypatch
+):
     readings, calls = git_readings
     (tmp_path / "untracked-example.dat").write_bytes(b"abc")
     readings["untracked"] = "untracked-example.dat\0"
@@ -102,32 +104,49 @@ def make_reader(tmp_path, suffix, **record):
 
 @pytest.mark.parametrize("field", ["patch_sha256", "untracked_sha256", "untracked_count"])
 def test_same_commit_with_different_uncommitted_metadata_changes_code(tmp_path, field):
-    code = {"commit": "a" * 40, "dirty": True, "patch_sha256": "b" * 64,
-            "untracked_sha256": "c" * 64, "untracked_count": 1}
+    code = {
+        "commit": "a" * 40,
+        "dirty": True,
+        "patch_sha256": "b" * 64,
+        "untracked_sha256": "c" * 64,
+        "untracked_count": 1,
+    }
     changed = {**code, field: 2 if field == "untracked_count" else "d" * 64}
-    result = compare([make_reader(tmp_path, "aaaa", code=code),
-                      make_reader(tmp_path, "bbbb", code=changed)])
+    result = compare(
+        [make_reader(tmp_path, "aaaa", code=code), make_reader(tmp_path, "bbbb", code=changed)]
+    )
     assert result["what_changed"] == ["code"]
     assert next(r for r in result["provenance"]["code"] if r["key"] == field)["differs"]
 
 
 def test_old_dirty_runs_and_untracked_files_have_separate_cautions(tmp_path):
     old = make_reader(tmp_path, "aaaa", code={"commit": "a" * 40, "dirty": True})
-    new = make_reader(tmp_path, "bbbb", code={"dirty": True, "patch_sha256": "b" * 64,
-                                             "untracked_count": 2})
-    cautions = compare([old, new])["cautions"]
+    new = make_reader(
+        tmp_path, "bbbb", code={"dirty": True, "patch_sha256": "b" * 64, "untracked_count": 2}
+    )
+
+    # The same list also carries cautions about the backend; those are not under test here.
+    def about_code_and_data(readers):
+        return [c for c in compare(readers)["cautions"] if c["section"] in ("code", "data")]
+
+    cautions = about_code_and_data([old, new])
     assert [(c["run"], c["section"], c["kind"]) for c in cautions] == [
-        (old.id, "code", "missing_patch_hash"), (new.id, "code", "untracked_files"),
+        (old.id, "code", "missing_patch_hash"),
+        (new.id, "code", "untracked_files"),
     ]
     assert all(set(c) == {"run", "section", "kind", "text"} for c in cautions)
-    assert compare([make_reader(tmp_path, "cccc")])["cautions"] == []
+    assert about_code_and_data([make_reader(tmp_path, "cccc")]) == []
 
 
 def test_cautions_appear_in_cli_and_both_reports(tmp_path, monkeypatch, capsys):
     readers = [make_reader(tmp_path, suffix, code={"dirty": True}) for suffix in ("aaaa", "bbbb")]
     monkeypatch.setattr(cli, "_resolve", lambda ref: readers[int(ref)])
     assert cli.cmd_compare(argparse.Namespace(runs=["0", "1"], json=False)) == 0
-    outputs = [capsys.readouterr().out, build_html(readers, "example"), build_markdown(readers, "example")]
+    outputs = [
+        capsys.readouterr().out,
+        build_html(readers, "example"),
+        build_markdown(readers, "example"),
+    ]
     for output in outputs:
         assert "cautions" in output.lower()
         for caution in compare(readers)["cautions"]:
@@ -139,7 +158,39 @@ def test_cautions_appear_in_cli_and_both_reports(tmp_path, monkeypatch, capsys):
 def test_html_cautions_escape_run_ids_and_text():
     from training_tracker.report.page import _comparison_cautions
 
-    output = _comparison_cautions({"cautions": [
-        {"run": "<run>", "section": "code", "text": "<script>example</script>"},
-    ]})
+    output = _comparison_cautions(
+        {
+            "cautions": [
+                {"run": "<run>", "section": "code", "text": "<script>example</script>"},
+            ]
+        }
+    )
     assert "<script>" not in output and "&lt;script&gt;" in output
+
+
+def test_a_clean_run_from_before_the_patch_hash_matches_a_clean_run_of_today(tmp_path):
+    commit = "a" * 40
+    old = make_reader(tmp_path, "aaaa", code={"commit": commit, "dirty": False})
+    new = make_reader(
+        tmp_path,
+        "bbbb",
+        code={
+            "commit": commit,
+            "dirty": False,
+            "patch_sha256": sha256_text(""),
+            "untracked_count": 0,
+            "untracked_sha256": sha256_text("[]"),
+        },
+    )
+    assert "code" not in compare([old, new])["what_changed"]
+
+
+def test_an_unrecorded_patch_hash_is_a_caution_not_a_difference(tmp_path):
+    commit = "a" * 40
+    old = make_reader(tmp_path, "aaaa", code={"commit": commit, "dirty": True})
+    new = make_reader(
+        tmp_path, "bbbb", code={"commit": commit, "dirty": True, "patch_sha256": "b" * 64}
+    )
+    result = compare([old, new])
+    assert "code" not in result["what_changed"]
+    assert (old.id, "missing_patch_hash") in [(c["run"], c["kind"]) for c in result["cautions"]]

@@ -13,6 +13,7 @@ from __future__ import annotations
 import os
 import pickle
 import re
+import threading
 import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -80,36 +81,56 @@ class BackendInfo:
 
 
 _FALLBACK_OP = re.compile(r"operator '([^']+)'")
+# The operators already reported for each run that asked to be watched.
 _fallback_seen: WeakKeyDictionary = WeakKeyDictionary()
-_fallback_previous = warnings.showwarning
+# What `warnings.showwarning` was each time the hook was installed, oldest first.
+_fallback_forward: list[Any] = []
+_fallback_depth = threading.local()
 
 
 def _show_fallback_warning(message, category, filename, lineno, file=None, line=None):  # noqa: ANN001
-    text = str(message)
-    current = active_run()
-    if current is not None and not current._finished:
-        if "fall back to run on the CPU" in text or "fallback to CPU" in text:
-            seen = _fallback_seen.setdefault(current, set())
-            match = _FALLBACK_OP.search(text)
-            op = match.group(1) if match else "unknown"
-            if op not in seen:
-                seen.add(op)
-                current.event("op_cpu_fallback", op=op)
-    _fallback_previous(message, category, filename, lineno, file, line)
+    depth = getattr(_fallback_depth, "value", 0)
+    if depth == 0:
+        text = str(message)
+        current = active_run()
+        seen = _fallback_seen.get(current) if current is not None else None
+        if seen is not None and not current._finished:
+            if "fall back to run on the CPU" in text or "fallback to CPU" in text:
+                match = _FALLBACK_OP.search(text)
+                op = match.group(1) if match else "unknown"
+                if op not in seen:
+                    seen.add(op)
+                    current.event("op_cpu_fallback", op=op)
+    # Normally this forwards to the handler found at the latest install. If
+    # another library wrapped this hook and a later run then installed it
+    # again, that handler leads back here: each time round, forward to the
+    # handler found one install earlier, so the warning is shown exactly once.
+    index = len(_fallback_forward) - 1 - depth
+    if index < 0:
+        return
+    _fallback_depth.value = depth + 1
+    try:
+        _fallback_forward[index](message, category, filename, lineno, file, line)
+    finally:
+        _fallback_depth.value = depth
 
 
 def _watch_cpu_fallback(run: Any) -> None:
-    """Watch warning text for reported fallbacks, once per operator per run.
+    """Record the operators the framework reports as falling back to the CPU, once each.
 
-    These are operators the framework announced as falling back to CPU, not
-    evidence that no other fallbacks occurred. One process hook routes each
-    warning to the active, unfinished run and still calls the prior handler.
+    DirectML announces an unsupported operator through a Python warning and
+    then quietly runs it on the CPU, which makes a "GPU" run partly a CPU run.
+    This reads that warning text. It records what the framework announced: it
+    is not proof that nothing else fell back.
+
+    There is one hook per process however many runs ask to be watched. A
+    warning is recorded on the run that is active when it is raised, never on
+    a finished one, and whatever handled warnings before still handles them.
     """
-    global _fallback_previous
     _fallback_seen.setdefault(run, set())
     if warnings.showwarning is _show_fallback_warning:
         return
-    _fallback_previous = warnings.showwarning
+    _fallback_forward.append(warnings.showwarning)
     warnings.showwarning = _show_fallback_warning
 
 
@@ -272,8 +293,12 @@ def save_checkpoint(
 
 
 def load_checkpoint(
-    path: str | Path, map_location: Any = "cpu", weights_only: bool = True,
-    *, scaler: Any = None, restore_rng: bool = False,
+    path: str | Path,
+    map_location: Any = "cpu",
+    weights_only: bool = True,
+    *,
+    scaler: Any = None,
+    restore_rng: bool = False,
 ) -> dict[str, Any]:
     """Load a checkpoint written by `save_checkpoint`.
 

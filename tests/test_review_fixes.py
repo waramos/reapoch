@@ -146,7 +146,9 @@ def test_the_recorded_patch_never_uses_an_external_diff_program(monkeypatch, tmp
     def fake(args, cwd):
         calls.append(args)
         return subprocess.CompletedProcess(
-            args, 0, stdout={"rev-parse": str(tmp_path), "status": " M file"}.get(args[0], ""),
+            args,
+            0,
+            stdout={"rev-parse": str(tmp_path), "status": " M file"}.get(args[0], ""),
         )
 
     monkeypatch.setattr(provenance, "run_git", fake)

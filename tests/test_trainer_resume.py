@@ -20,9 +20,12 @@ def make_trainer(run, **kwargs):
     model = torch.nn.Linear(1, 1, bias=False)
     torch.nn.init.zeros_(model.weight)
     return Trainer(
-        run, model, lambda p: torch.optim.SGD(p, lr=1.0),
+        run,
+        model,
+        lambda p: torch.optim.SGD(p, lr=1.0),
         lambda model, batch, ctx: model(batch).mean(),
-        backend=select_device(run, backend="cpu", probe=False), **kwargs,
+        backend=select_device(run, backend="cpu", probe=False),
+        **kwargs,
     )
 
 
@@ -63,7 +66,9 @@ def test_stop_discards_pending_gradients_without_saving_an_incomplete_epoch(stor
 
 
 @pytest.mark.parametrize("saved_epochs", [2, 3])
-def test_patience_carries_over_resume_including_an_exhausted_budget(store, monkeypatch, saved_epochs):
+def test_patience_carries_over_resume_including_an_exhausted_budget(
+    store, monkeypatch, saved_epochs
+):
     options = {"patience": 2, "eval_step": lambda model, batch, ctx: torch.tensor(1.0)}
     batches = [torch.ones(1, 1)]
     run = tt.init(project="p", argv=[])
@@ -105,7 +110,13 @@ def test_checkpoint_without_new_state_keys_still_resumes(store, monkeypatch):
     run = tt.init(project="p", argv=[])
     trainer = make_trainer(run)
     path = save_checkpoint(
-        run, 2, trainer.model, trainer.optimizer, capture_rng=False, epoch=1, best=0.5,
+        run,
+        2,
+        trainer.model,
+        trainer.optimizer,
+        capture_rng=False,
+        epoch=1,
+        best=0.5,
     )
     state = load_checkpoint(path)
     assert not {"rng_state", "scaler", "stale_epochs"} & state.keys()
@@ -153,8 +164,10 @@ def test_accelerator_generator_states_round_trip_when_supported(store, monkeypat
     saved = [torch.tensor([1, 2], dtype=torch.uint8), torch.tensor([3, 4], dtype=torch.uint8)]
     restored = {}
     fake = SimpleNamespace(
-        is_available=lambda: True, is_initialized=lambda: True,
-        get_rng_state_all=lambda: saved, device_count=lambda: 2,
+        is_available=lambda: True,
+        is_initialized=lambda: True,
+        get_rng_state_all=lambda: saved,
+        device_count=lambda: 2,
         set_rng_state=lambda state, index: restored.update({index: state}),
     )
     monkeypatch.setattr(torch, "xpu", fake, raising=False)
@@ -166,8 +179,9 @@ def test_accelerator_generator_states_round_trip_when_supported(store, monkeypat
 
 def test_resume_reproduces_global_rng_shuffle_at_an_epoch_boundary(store, monkeypatch):
     def loader():
-        return torch.utils.data.DataLoader(torch.arange(1.0, 10.0).reshape(-1, 1),
-                                           batch_size=2, shuffle=True)
+        return torch.utils.data.DataLoader(
+            torch.arange(1.0, 10.0).reshape(-1, 1), batch_size=2, shuffle=True
+        )
 
     def noisy_step(model, batch, ctx):
         return model(batch).mean() * (random.random() + torch.rand(()))
