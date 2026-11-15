@@ -642,7 +642,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     from ..probes import default_probes, sample_once
     from ..probes.hardware import system_info
 
-    print(f"training-tracker {__version__}")
+    print(f"reapoch {__version__}")
     print(f"  store        {_tilde(tt_home())}")
     print(f"  store source {settings.load().store_source()}")
     print("  config       tt config path")

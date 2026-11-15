@@ -17,6 +17,17 @@ fastapi_testclient = pytest.importorskip("fastapi.testclient")
 from training_tracker.server.app import create_app  # noqa: E402
 
 
+def test_fallback_page_and_application_title_use_reapoch(store, tmp_path, monkeypatch):
+    monkeypatch.setattr("training_tracker.server.app.STATIC_DIR", tmp_path / "unbuilt")
+    app = create_app()
+    with fastapi_testclient.TestClient(app, base_url="http://127.0.0.1") as client:
+        assert app.title == "Reapoch"
+        response = client.get("/")
+        assert response.status_code == 200
+        assert "<title>Reapoch</title>" in response.text
+        assert "<h1>Reapoch</h1>" in response.text
+
+
 def _make_run(name, losses, **kwargs):
     kwargs.setdefault("argv", [])
     run = tt.init(project=kwargs.pop("project", "proj"), name=name, config={"lr": 0.1}, **kwargs)

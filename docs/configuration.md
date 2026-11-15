@@ -1,6 +1,6 @@
 # Configuration
 
-training-tracker runs without any configuration. Settings say where runs are stored, which environment provides each backend, what a run records, how many checkpoints are kept, and how the dashboard looks.
+Reapoch runs without any configuration. Settings say where runs are stored, which environment provides each backend, what a run records, how many checkpoints are kept, and how the dashboard looks.
 
 This page is the reference. The short version is in the [README](../README.md#configuration).
 

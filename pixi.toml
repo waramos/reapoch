@@ -9,7 +9,7 @@ description = "Local-first training tracker for consumer AMD hardware"
 # The package itself, editable, in every environment. It has no runtime
 # dependencies, which is what lets it install next to any torch build.
 [pypi-dependencies]
-training-tracker = { path = ".", editable = true }
+reapoch = { path = ".", editable = true }
 
 # ---------------------------------------------------------------------------
 # Python versions. The SDK supports 3.11+, because training environments are

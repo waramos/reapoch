@@ -1,6 +1,6 @@
-# Training Tracker: Architecture Plan
+# Reapoch: Architecture Plan
 
-**Status:** Draft v0.1 · **Date:** 2026-11-13 · **Working name:** `training-tracker` (package `training_tracker`, CLI `tt`)
+**Status:** Draft v0.1 · **Date:** 2026-11-13 · **Product:** Reapoch (Python package `training-tracker`, import `training_tracker`, CLI `tt`)
 
 A local-first system for training deep learning models on consumer AMD hardware and keeping an honest record of what happened: what ran, on which backend, in which environment, how fast, and with what result.
 
