@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import getpass
+import json
 
 import training_tracker as tt
 from training_tracker.report import write_log_entry, write_report
@@ -36,8 +36,18 @@ def test_single_run_report(monkeypatch, tmp_path):
 
 
 def test_two_run_report_marks_differences(monkeypatch, tmp_path):
+    account = "report-privacy-account-7f3b"
+    home = tmp_path / "report-privacy-home-7f3b"
+    home.mkdir()
+    for key in ("LOGNAME", "USER", "LNAME", "USERNAME"):
+        monkeypatch.setenv(key, account)
+    for key in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(key, str(home))
+    monkeypatch.chdir(home)
     a = make_run(monkeypatch, tmp_path, "run-a", [1.0, 0.8, 0.6])
     b = make_run(monkeypatch, tmp_path, "run-b", [1.0, 0.7, 0.4], argv=["lr=0.5"])
+    assert a.provenance()["local"]["user"] == account
+    assert a.provenance()["local"]["cwd"] == str(home)
     html_path, md_path = write_report([a, b], tmp_path / "out")
     html, md = read(html_path), read(md_path)
     assert "run-a" in html and "run-b" in html
@@ -45,7 +55,9 @@ def test_two_run_report_marks_differences(monkeypatch, tmp_path):
     assert "What differs: config" in html
     assert 'class="diff"' in html
     assert str(tmp_path) not in html and str(tmp_path) not in md
-    assert getpass.getuser() not in html
+    for output in (html, md):
+        for private in (account, str(home), home.as_posix(), json.dumps(str(home))[1:-1]):
+            assert private not in output
     assert any(line.startswith("| train/loss |") for line in md.splitlines())
     assert "What differs" in md
 

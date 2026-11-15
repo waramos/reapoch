@@ -315,6 +315,16 @@ def _events(readers: list[RunReader], summaries: list[dict[str, Any]]) -> str:
             "absence of a warning does not prove that no other operators fell back.</p>")
 
 
+def _comparison_cautions(comparison: dict) -> str:
+    cautions = comparison.get("cautions") or []
+    if not cautions:
+        return ""
+    items = "".join(
+        f"<li>{_e(c['run'])} ({_e(c['section'])}): {_e(c['text'])}</li>" for c in cautions
+    )
+    return f"<h2>Cautions</h2><ul>{items}</ul>"
+
+
 def build_html(readers: list[RunReader], generated: str) -> str:
     comparison = compare(readers)
     summaries = comparison["runs"]
@@ -324,6 +334,7 @@ def build_html(readers: list[RunReader], generated: str) -> str:
     sections = [
         f"<h1>{_e(title)}</h1>",
         f'<p class="lead">Generated {_e(generated)}</p>',
+        _comparison_cautions(comparison),
         f'<p class="lead"><strong>{_e(summary_line)}</strong></p>' if summary_line else "",
         "<h2>Runs</h2>",
         _run_table(summaries),

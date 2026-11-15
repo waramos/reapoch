@@ -1,7 +1,7 @@
 """What leaves the machine when a run is shared, and how far an imported run is trusted.
 
 The export tests build a run with the real launcher and the real SDK, then look
-for this machine's user name, host name, home directory and store path in every
+for a synthetic user name and home, and the host and store path in every
 member of the bundle. The import tests hand `import_run` bundles that a careful
 exporter would never write.
 
@@ -46,11 +46,21 @@ _TT_VARS = ("TT_RUN_DIR", "TT_RESUME", "TT_RESUME_FROM", "TT_SUPERVISED", "TT_BA
 # --- finding this machine in a bundle ----------------------------------------------
 
 
+@pytest.fixture(scope="module", autouse=True)
+def synthetic_identity(tmp_path_factory):
+    home = tmp_path_factory.mktemp("sharing-privacy-home-7f3b")
+    with pytest.MonkeyPatch.context() as patch:
+        for key in ("LOGNAME", "USER", "LNAME", "USERNAME"):
+            patch.setenv(key, "sharing-privacy-account-7f3b")
+        for key in ("HOME", "USERPROFILE"):
+            patch.setenv(key, str(home))
+        yield
+
+
 def _identifiers(store: Path) -> dict[str, str]:
     """What must not appear in a shared bundle, by label."""
     found = {"host": socket.gethostname(), "home": str(Path.home()), "store": str(store)}
-    if len(getpass.getuser()) >= 3:  # the export leaves shorter names alone
-        found["user"] = getpass.getuser()
+    found["user"] = getpass.getuser()
     return found
 
 
@@ -109,7 +119,7 @@ SCRIPT = """
 
 
 @pytest.fixture(scope="module")
-def launched(tmp_path_factory, hardware_cache):
+def launched(tmp_path_factory, hardware_cache, synthetic_identity):
     """A run that failed and was resumed, recorded by the real launcher and SDK.
 
     Its stdout and stderr name a path under the home directory, its command
@@ -421,8 +431,6 @@ def test_export_leaves_out_files_an_import_would_refuse(store, tmp_path, capsys)
 
 def test_export_keeps_json_lines_valid_when_a_metric_is_named_after_the_user(store, tmp_path):
     user = getpass.getuser()
-    if len(user) < 3:
-        pytest.skip("the export only hides user names of three characters or more")
     run = tt.init(project="p", argv=[])
     run.log({f"{user}/loss": 0.25, "plain": 1.0}, step=0)
     run.finish()

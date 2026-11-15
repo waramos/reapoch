@@ -454,6 +454,14 @@ def _show_text(reader: RunReader, info: dict[str, Any]) -> None:
             print(f"  {entry.get('kind', 'file'):<7} {entry['file']}")
 
 
+def _print_comparison_cautions(result: dict) -> None:
+    cautions = result.get("cautions") or []
+    if cautions:
+        print("\ncautions")
+        for caution in cautions:
+            print(f"  {caution['run']} ({caution['section']}): {caution['text']}")
+
+
 def cmd_compare(args: argparse.Namespace) -> int:
     readers = [_resolve(ref) for ref in args.runs]
     if len(readers) < 2:
@@ -465,6 +473,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
     ids = [r["id"][-9:] for r in result["runs"]]
     changed = ", ".join(result["what_changed"]) or "nothing recorded"
     print(f"what differs: {changed}\n")
+    _print_comparison_cautions(result)
     rows = [["state", *[r["state"] for r in result["runs"]]]]
     rows += [["backend", *[backend_label(r) for r in result["runs"]]]]
     rows += [["time", *[_fmt_duration(r["duration_s"]) for r in result["runs"]]]]

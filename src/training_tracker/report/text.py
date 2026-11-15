@@ -49,6 +49,15 @@ def _diff_rows(rows: list[dict[str, Any]], several: bool) -> list[list[Any]]:
     return [[("≠ " if several and r["differs"] else "") + r["key"], *r["values"]] for r in rows]
 
 
+def _comparison_cautions(comparison: dict) -> list[str]:
+    cautions = comparison.get("cautions") or []
+    if not cautions:
+        return []
+    return ["## Cautions", "", *[
+        f"- {_md(c['run'])} ({_md(c['section'])}): {_md(c['text'])}" for c in cautions
+    ], ""]
+
+
 def build_markdown(readers: list[RunReader], generated: str) -> str:
     comparison = compare(readers)
     summaries = comparison["runs"]
@@ -56,6 +65,7 @@ def build_markdown(readers: list[RunReader], generated: str) -> str:
     labels = [run_label(s) for s in summaries]
     out = ["# Run report" if not several else f"# Run comparison ({len(readers)} runs)", ""]
     out += [f"Generated {generated}", ""]
+    out += _comparison_cautions(comparison)
     if several:
         out += [f"**{what_changed_line(comparison)}**", ""]
 

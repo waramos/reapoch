@@ -145,9 +145,11 @@ def test_the_recorded_patch_never_uses_an_external_diff_program(monkeypatch, tmp
 
     def fake(args, cwd):
         calls.append(args)
-        return {"rev-parse": "x", "status": " M file"}.get(args[0], "patch")
+        return subprocess.CompletedProcess(
+            args, 0, stdout={"rev-parse": str(tmp_path), "status": " M file"}.get(args[0], ""),
+        )
 
-    monkeypatch.setattr(provenance, "_git", fake)
+    monkeypatch.setattr(provenance, "run_git", fake)
     provenance.git_info(tmp_path)
     (diff,) = [args for args in calls if args[0] == "diff"]
     assert "--no-ext-diff" in diff and "--no-textconv" in diff

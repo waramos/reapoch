@@ -130,7 +130,11 @@ def gpu_static_info() -> dict:
 
 
 class WindowsGpuProbe(Probe):
-    """GPU utilisation and VRAM via PDH counters; per-process values when pid is given."""
+    """GPU utilisation and VRAM via PDH counters; per-process values when pid is given.
+
+    `selection_rule` is process_dedicated, process_engine, adapter_dedicated,
+    or None before a choice; a process-selected adapter stays fixed for this probe.
+    """
 
     name = "gpu_windows"
 
@@ -140,6 +144,8 @@ class WindowsGpuProbe(Probe):
         self._counters: dict[str, ctypes.c_void_p] = {}
         self._ok = False
         self._vram_total_mb: float | None = None
+        self._process_luid: str | None = None
+        self.selection_rule: str | None = None
         if sys.platform != "win32":
             return
         try:
@@ -231,10 +237,35 @@ class WindowsGpuProbe(Probe):
                 p = parse_instance(inst)
                 if p is not None:
                     dedicated[str(p["luid"])] = dedicated.get(str(p["luid"]), 0.0) + val
-            if not dedicated:
-                return out
-            luid = max(dedicated, key=lambda k: dedicated[k])
-            out["gpu/vram_used_mb"] = dedicated[luid] / _MB
+            engine = self._read_array("engine")
+            process_memory: dict[str, float] = defaultdict(float)
+            if pid is not None:
+                for inst, val in self._read_array("proc_dedicated"):
+                    p = parse_instance(inst)
+                    if p is not None and p["pid"] == str(pid):
+                        process_memory[str(p["luid"])] += val
+            luid = self._process_luid
+            if luid is None and process_memory and max(process_memory.values()) > 0:
+                luid = max(process_memory, key=process_memory.get)
+                self.selection_rule = "process_dedicated"
+                self._process_luid = luid
+            if luid is None and pid is not None:
+                activity: dict[str, float] = defaultdict(float)
+                for inst, val in engine:
+                    p = parse_instance(inst)
+                    if p is not None and p["pid"] == str(pid) and p["engtype"] is not None:
+                        activity[str(p["luid"])] += max(0.0, val)
+                if activity and max(activity.values()) > 0:
+                    luid = max(activity, key=activity.get)
+                    self.selection_rule = "process_engine"
+                    self._process_luid = luid
+            if luid is None:
+                if not dedicated:
+                    return out
+                luid = max(dedicated, key=dedicated.get)
+                self.selection_rule = "adapter_dedicated"
+            if luid in dedicated:
+                out["gpu/vram_used_mb"] = dedicated[luid] / _MB
 
             if self._vram_total_mb:
                 out["gpu/vram_total_mb"] = float(self._vram_total_mb)
@@ -249,19 +280,13 @@ class WindowsGpuProbe(Probe):
             if have_shared:
                 out["gpu/vram_shared_mb"] = shared / _MB
 
-            engine = self._read_array("engine")
             if engine or "engine" in self._counters:
                 out["gpu/util"] = self._engine_util(engine, luid, None)
                 if pid is not None:
                     out["proc/gpu_util"] = self._engine_util(engine, luid, pid)
 
             if pid is not None and "proc_dedicated" in self._counters:
-                total = 0.0
-                for inst, val in self._read_array("proc_dedicated"):
-                    p = parse_instance(inst)
-                    if p is not None and p["luid"] == luid and p["pid"] == str(pid):
-                        total += val
-                out["proc/vram_mb"] = total / _MB
+                out["proc/vram_mb"] = process_memory.get(luid, 0.0) / _MB
         except Exception:
             return out
         return out
