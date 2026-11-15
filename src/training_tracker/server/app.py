@@ -49,6 +49,7 @@ from ..envs import JobManager
 from ..launcher import queue as job_queue
 from ..paths import queue_dir, runs_dir, tt_home
 from ..probes.hardware import system_info
+from ..probes.metrics import metric_metadata
 from ..store import analysis as analysis_store
 from ..store import lineage, registry
 from ..store.compare import compare, summarize, timing_breakdown
@@ -582,6 +583,7 @@ def create_app(
             "events": _public_events(reader.events()[-500:]),
             "metric_keys": indexer.metric_keys(run_id),
             "system_keys": system_keys,
+            "system_metadata": metric_metadata(system_keys),
         }
 
     @app.get("/api/runs/{run_id}/metrics")
@@ -595,7 +597,8 @@ def create_app(
     @app.get("/api/runs/{run_id}/system")
     def run_system(run_id: str, max_points: int = Query(1000, ge=10, le=100000)) -> dict[str, Any]:
         reader_for(run_id)
-        return {"series": indexer.system_series(run_id, max_points)}
+        series = indexer.system_series(run_id, max_points)
+        return {"series": series, "metadata": metric_metadata(series)}
 
     @app.get("/api/runs/{run_id}/timing")
     def run_timing(run_id: str) -> dict[str, Any]:

@@ -498,17 +498,23 @@ A probe is a small class with `available()` and `sample()`. Probes are selected 
 |---|---|---|---|
 | CPU and RAM | Both | OS calls through the standard library: `ctypes` on Windows, `/proc` on Linux | Utilisation, process RSS, system memory |
 | GPU, Windows | Windows | Performance counters through `pdh.dll` via `ctypes` | Engine utilisation, adapter dedicated and shared memory, per-process dedicated memory |
+| GPU, Windows AMD | Windows | ADL PMLog through `atiadlxx.dll` via `ctypes` | Edge, hotspot, memory and regulator temperatures; whole-chip power; fan RPM and percent; graphics/memory clocks; voltages |
 | GPU, Linux AMD | Linux | `amdgpu` sysfs and hwmon | `gpu_busy_percent`, VRAM used and total, temperature, power |
+| GPU, NVIDIA | Windows and Linux | NVML through `nvml.dll` / `libnvidia-ml.so.1` via `ctypes` | Utilisation, VRAM used/total, temperature, power, fan percent, graphics/memory clocks, reported per-process VRAM |
 | GPU, torch | Both | `torch.cuda` memory statistics when `memory_api` is true | Allocated and reserved, peak |
 
-Not built: an NVIDIA probe, and the optional use of `psutil`. Both were in the original plan. On Linux with an NVIDIA GPU, the torch memory statistics are the only GPU telemetry.
+Probes use the standard library only. Windows vendor DLLs are loaded by full path from the OS system directory. Missing libraries are checked once per probe instance; unavailable instances are excluded from sampling. Failed sensor calls omit their keys without discarding other successful calls.
 
 Notes:
 
 - Windows counter names are localised. The probe adds counters by their English names so it works on any display language.
 - The Windows probe selects the adapter where the tracked process holds most dedicated memory, or has engine activity if it holds none. That choice stays fixed for the probe's lifetime. Until the process appears (or without a PID), it uses the adapter with most dedicated memory in use and reconsiders each sample. `selection_rule` exposes `process_dedicated`, `process_engine`, or `adapter_dedicated` (`None` before a choice); samples contain numbers only. Installed VRAM still comes from the largest-memory registry adapter, whose identity is not mapped to a counter LUID.
 - Per-process VRAM comes from the OS counter keyed by PID. This is the only way to see VRAM use under DirectML. Under ROCm the torch memory statistics are recorded as well, and the two are shown side by side.
-- Temperature and power on Windows are not exposed by performance counters. They need AMD's ADLX SDK and are deferred.
+- ADL uses the first answering display entry. PCI location groups entries into physical cards; if multiple cards answer, the hardware probe's GPU name is preferred. `adapter_index`, `selection_rule` and `ambiguous` expose the choice. Identical names or missing PCI identities cannot identify the training card reliably. Only supported PMLog sensors are emitted, including reported zero values.
+- NVML defaults to index 0. The first `CUDA_VISIBLE_DEVICES` UUID (including a unique prefix), a single-GPU ordinal, or a numeric ordinal under `CUDA_DEVICE_ORDER=PCI_BUS_ID` can narrow it. Ambiguous numeric ordering, empty/invalid masks and MIG selectors disable the probe. `device_index` and `selection_rule` expose the choice. This reads the sampler's environment, not the child's CUDA state. Per-process memory is omitted when absent or unavailable (including WDDM's sentinel).
+- When NVML is active, it owns vendor GPU telemetry as a group: AMD values do not fill missing NVIDIA readings on mixed-card systems. Otherwise AMD supplies it. Windows counters run last and win shared utilisation/memory keys; their adapter selection remains independent. The flat keys cannot represent multiple GPUs separately.
+- `tt doctor` lists active and unavailable platform probes, keys actually read, selection details, and a merged sample. Temperature (`gpu/temp_c`, `gpu/temp_hotspot_c`) and power (`gpu/power_w`) peaks join the memory peaks in status, `tt show`, and HTML/Markdown reports. Labels and units live in `probes/metrics.py` and are exposed by the dashboard API. Memory keys use bytes / 1024² with the existing MB label.
+- AMD `gpu/power_w` is ASIC power; NVML includes associated circuitry and may average over a second, depending on GPU generation. These are vendor readings, not interchangeable board-power estimates. The current dashboard still has fixed chart groups and labels all peak tiles MB; its frontend needs a separate update to use the API metadata and chart the additional sensors.
 
 ### Who samples
 

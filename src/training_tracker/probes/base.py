@@ -19,8 +19,15 @@ platform-specific code:
     proc/gpu_util       GPU utilisation attributable to the tracked process
     gpu/temp_c          GPU temperature
     gpu/power_w         GPU power draw
+    gpu/temp_hotspot_c  GPU hotspot temperature (AMD ADL)
+    gpu/temp_mem_c      GPU memory temperature (AMD ADL)
+    gpu/fan_rpm         GPU fan RPM (AMD ADL)
+    gpu/fan_pct         GPU fan percentage
+    gpu/clock_mhz       GPU graphics clock
+    gpu/mem_clock_mhz   GPU memory clock
 
-A probe returns only the keys it can measure.
+A probe returns only the keys it can measure. `metrics.py` lists all labels
+and units, including ADL regulator temperatures and voltages.
 """
 
 from __future__ import annotations
