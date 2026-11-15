@@ -180,7 +180,7 @@ Reapoch was built and tested on one Windows 11 machine with a Radeon RX 5700 XT.
 
 - **Linux and CUDA are untested in real training runs.**
 - **`tt env create` has not downloaded PyTorch in automated tests**; `conda` and `mamba` commands follow their documentation only.
-- **No GPU temperature or power on Windows.**
+- **GPU sensors are tested on one card.** Temperature, power, fan and clocks are read on Windows for AMD cards and on Windows and Linux for NVIDIA cards; only the AMD path has run on real hardware.
 - **ONNX export and Trainer mixed precision are tested on CPU only.**
 - **Sweeps are grid or random only** (no Bayesian search).
 - **Model analyses are exercised on small models**, and cost scales with model and data size (`--option max_batches=N`, `--option points=N`).
