@@ -44,6 +44,8 @@ class Step:
     # kind "run": the exact argument list; argv[0] is an absolute path to the
     # tool or interpreter.
     argv: tuple[str, ...] = ()
+    # kind "run": the directory the command starts in. None, which is what
+    # `plan` gives every command, is an empty directory the runner makes.
     cwd: str | None = None
     path: str | None = None  # kind "write"/"mkdir": the file or directory
     text: str | None = None  # kind "write": see above
@@ -108,6 +110,9 @@ class Request:
     index_url: str | None = None  # command line only: used in place of the preset's index
     interpreter: str | None = None  # venv: the Python that creates the environment
     has_manifest: bool = False  # pixi: a pixi.toml is already there, so none is created
+    # pixi: that manifest is installed as it is. No Python version was asked
+    # for, so the one it requires stays, and `python` is not what gets installed.
+    keeps_python: bool = False
     register: Registration | None = None
     project: Project | None = None
     # The location as the dashboard gave it: a root id and a path below that root.

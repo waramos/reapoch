@@ -9,7 +9,9 @@ from __future__ import annotations
 import builtins
 import json
 import os
+import shlex
 import subprocess
+import sys
 import tomllib
 
 import pytest
@@ -24,6 +26,7 @@ from training_tracker.envs import (
     Tool,
     describe,
     equivalent_command,
+    paste_text,
     plan,
     presets_for,
     project_steps,
@@ -40,7 +43,7 @@ TORCH = ["torch", "torchvision"]
 # --- the command that creates the environment -------------------------------------------
 
 CREATE = {
-    ("linux", "venv"): [["/usr/bin/python3.12", "-m", "venv", "/home/you/envs/demo"]],
+    ("linux", "venv"): [["/usr/bin/python3.12", "-P", "-m", "venv", "/home/you/envs/demo"]],
     ("linux", "uv"): [["/opt/bin/uv", "venv", "/home/you/envs/demo", "--python", "3.12"]],
     ("linux", "pixi"): [
         ["/opt/bin/pixi", "init", "/home/you/envs/demo"],
@@ -74,7 +77,7 @@ CREATE = {
             "pip",
         ]
     ],
-    ("darwin", "venv"): [["/usr/bin/python3.12", "-m", "venv", "/Users/you/envs/demo"]],
+    ("darwin", "venv"): [["/usr/bin/python3.12", "-P", "-m", "venv", "/Users/you/envs/demo"]],
     ("darwin", "uv"): [["/opt/bin/uv", "venv", "/Users/you/envs/demo", "--python", "3.12"]],
     ("darwin", "pixi"): [
         ["/opt/bin/pixi", "init", "/Users/you/envs/demo"],
@@ -108,7 +111,7 @@ CREATE = {
             "pip",
         ]
     ],
-    ("win32", "venv"): [["C:\\Python312\\python.exe", "-m", "venv", "D:\\ml\\envs\\demo"]],
+    ("win32", "venv"): [["C:\\Python312\\python.exe", "-P", "-m", "venv", "D:\\ml\\envs\\demo"]],
     ("win32", "uv"): [["C:\\tools\\uv.exe", "venv", "D:\\ml\\envs\\demo", "--python", "3.12"]],
     ("win32", "pixi"): [
         ["C:\\tools\\pixi.exe", "init", "D:\\ml\\envs\\demo"],
@@ -157,7 +160,7 @@ def test_each_tool_creates_the_environment_with_this_command(platform, tool):
 # environment is under Scripts on Windows and bin elsewhere; a conda prefix
 # keeps it at the top on Windows.
 INSTALL = {
-    ("linux", "venv"): ["/home/you/envs/demo/bin/python", "-m", "pip", "install"],
+    ("linux", "venv"): ["/home/you/envs/demo/bin/python", "-P", "-m", "pip", "install"],
     ("linux", "uv"): [
         "/opt/bin/uv",
         "pip",
@@ -172,9 +175,9 @@ INSTALL = {
         "/home/you/envs/demo/pixi.toml",
         "--pypi",
     ],
-    ("linux", "conda"): ["/home/you/envs/demo/bin/python", "-m", "pip", "install"],
-    ("linux", "mamba"): ["/home/you/envs/demo/bin/python", "-m", "pip", "install"],
-    ("darwin", "venv"): ["/Users/you/envs/demo/bin/python", "-m", "pip", "install"],
+    ("linux", "conda"): ["/home/you/envs/demo/bin/python", "-P", "-m", "pip", "install"],
+    ("linux", "mamba"): ["/home/you/envs/demo/bin/python", "-P", "-m", "pip", "install"],
+    ("darwin", "venv"): ["/Users/you/envs/demo/bin/python", "-P", "-m", "pip", "install"],
     ("darwin", "uv"): [
         "/opt/bin/uv",
         "pip",
@@ -189,9 +192,9 @@ INSTALL = {
         "/Users/you/envs/demo/pixi.toml",
         "--pypi",
     ],
-    ("darwin", "conda"): ["/Users/you/envs/demo/bin/python", "-m", "pip", "install"],
-    ("darwin", "mamba"): ["/Users/you/envs/demo/bin/python", "-m", "pip", "install"],
-    ("win32", "venv"): ["D:\\ml\\envs\\demo\\Scripts\\python.exe", "-m", "pip", "install"],
+    ("darwin", "conda"): ["/Users/you/envs/demo/bin/python", "-P", "-m", "pip", "install"],
+    ("darwin", "mamba"): ["/Users/you/envs/demo/bin/python", "-P", "-m", "pip", "install"],
+    ("win32", "venv"): ["D:\\ml\\envs\\demo\\Scripts\\python.exe", "-P", "-m", "pip", "install"],
     ("win32", "uv"): [
         "C:\\tools\\uv.exe",
         "pip",
@@ -206,8 +209,8 @@ INSTALL = {
         "D:\\ml\\envs\\demo\\pixi.toml",
         "--pypi",
     ],
-    ("win32", "conda"): ["D:\\ml\\envs\\demo\\python.exe", "-m", "pip", "install"],
-    ("win32", "mamba"): ["D:\\ml\\envs\\demo\\python.exe", "-m", "pip", "install"],
+    ("win32", "conda"): ["D:\\ml\\envs\\demo\\python.exe", "-P", "-m", "pip", "install"],
+    ("win32", "mamba"): ["D:\\ml\\envs\\demo\\python.exe", "-P", "-m", "pip", "install"],
 }
 # How each tool is told to use another package index.
 INDEX_OPTION = {
@@ -260,6 +263,7 @@ def test_some_whole_commands_written_out():
     ]
     assert commands(plan(make_request("venv", "cuda", "win32"), tools_for("win32")))[-1] == [
         "D:\\ml\\envs\\demo\\Scripts\\python.exe",
+        "-P",
         "-m",
         "pip",
         "install",
@@ -281,6 +285,7 @@ def test_some_whole_commands_written_out():
     ]
     assert commands(plan(make_request("conda", "directml", "win32"), tools_for("win32")))[-1] == [
         "D:\\ml\\envs\\demo\\python.exe",
+        "-P",
         "-m",
         "pip",
         "install",
@@ -312,8 +317,8 @@ def test_extra_packages_are_installed_after_pytorch_and_from_the_default_index()
     steps = plan(request, tools_for("linux"))
     python = "/home/you/envs/demo/bin/python"
     assert commands(steps)[1:] == [
-        [python, "-m", "pip", "install", "--index-url", CPU_INDEX, "torch", "torchvision"],
-        [python, "-m", "pip", "install", "einops", "numpy>=2"],
+        [python, "-P", "-m", "pip", "install", "--index-url", CPU_INDEX, "torch", "torchvision"],
+        [python, "-P", "-m", "pip", "install", "einops", "numpy>=2"],
     ]
     assert [step.label for step in steps if step.kind == "run"] == [
         "Create the environment",
@@ -343,6 +348,7 @@ def test_without_a_preset_the_index_is_where_the_extra_packages_come_from():
     request = make_request("venv", "none", "linux", index_url=mirror, packages=("einops",))
     assert commands(plan(request, tools_for("linux")))[-1] == [
         "/home/you/envs/demo/bin/python",
+        "-P",
         "-m",
         "pip",
         "install",
@@ -399,7 +405,23 @@ def test_pixi_does_not_create_a_manifest_that_is_already_there():
 def test_venv_uses_the_interpreter_that_was_found_for_the_version():
     request = make_request("venv", "none", "linux", python="3.11", interpreter="/opt/py/python3.11")
     assert commands(plan(request, tools_for("linux"))) == [
-        ["/opt/py/python3.11", "-m", "venv", "/home/you/envs/demo"]
+        ["/opt/py/python3.11", "-P", "-m", "venv", "/home/you/envs/demo"]
+    ]
+
+
+def test_python_keeps_the_working_directory_off_its_search_path_where_it_can():
+    """`-P` is known from Python 3.11. An older interpreter is given the command without it."""
+    request = make_request("venv", "none", "linux", python="3.10", interpreter="/opt/py/python3.10")
+    assert commands(plan(request, tools_for("linux"))) == [
+        ["/opt/py/python3.10", "-m", "venv", "/home/you/envs/demo"]
+    ]
+    request = make_request("conda", "none", "win32", python="3.9", packages=("einops",))
+    assert commands(plan(request, tools_for("win32")))[-1] == [
+        "D:\\ml\\envs\\demo\\python.exe",
+        "-m",
+        "pip",
+        "install",
+        "einops",
     ]
 
 
@@ -436,8 +458,8 @@ def test_the_whole_plan_in_order():
     ]
     mkdir, create, marker, record, _, _, registration = steps
     assert mkdir.path == "D:\\ml\\envs"
-    # Every command runs in the directory that holds the environment.
-    assert {step.cwd for step in steps if step.kind == "run"} == {"D:\\ml\\envs"}
+    # No command is told where to start: the runner starts each in an empty directory.
+    assert {step.cwd for step in steps} == {None}
     assert create.argv[0] == "C:\\tools\\uv.exe"
 
     assert marker.path == "D:\\ml\\envs\\demo\\.tt-env.json"
@@ -552,7 +574,8 @@ def test_a_project_is_scaffolded_before_its_environment_is_created():
         ("run", ["/usr/bin/git", "init", "/home/you/work/demo"]),
         ("run", ["/opt/bin/uv", "venv", "/home/you/work/demo/.venv", "--python", "3.12"]),
     ]
-    assert {step.cwd for step in steps if step.kind == "run"} == {"/home/you/work/demo"}
+    # Not in the project either: it may be a directory that arrived from elsewhere.
+    assert {step.cwd for step in steps} == {None}
     assert steps[:5] == project_steps(project, "linux")
 
 
@@ -605,7 +628,7 @@ def test_a_dry_run_shows_each_command_as_it_would_be_typed():
     ]
     request = make_request("venv", "none", "linux", packages=("numpy>=2",))
     assert describe(plan(request, tools_for("linux"))[-1], "linux") == (
-        "/home/you/envs/demo/bin/python -m pip install 'numpy>=2'"
+        "/home/you/envs/demo/bin/python -P -m pip install 'numpy>=2'"
     )
 
 
@@ -625,10 +648,11 @@ def test_a_step_is_sent_to_the_dashboard_with_the_tools_bare_name():
     }
     steps = plan(make_request("venv", "cpu", "linux"), tools_for("linux"))
     assert step_dict(steps[1])["argv"][0] == "python3.12"
-    assert step_dict(steps[-1])["argv"][:4] == ["python", "-m", "pip", "install"]
+    assert step_dict(steps[-1])["argv"][:5] == ["python", "-P", "-m", "pip", "install"]
 
 
 def test_the_command_that_asks_for_the_same_thing():
+    """It says where the environment goes and which file is written: see tests/test_env_cli.py."""
     request = make_request(
         "uv",
         "cpu",
@@ -648,10 +672,12 @@ def test_the_command_that_asks_for_the_same_thing():
         "3.12",
         "--torch",
         "cpu",
+        "--in-store",
         "--with",
         "einops",
         "--register-as",
         "cpu",
+        "--global",
     ]
     in_a_root = make_request("pixi", "none", "linux", root="0", path="work/demo")
     assert equivalent_command(in_a_root) == [
@@ -692,6 +718,99 @@ def test_the_command_that_asks_for_the_same_thing():
         "--torch",
         "none",
     ]
+
+
+# --- a command as text to paste into a terminal -----------------------------------------
+
+# Arguments a request can hold that mean something to a shell: version
+# specifiers, and directory names that may have arrived from elsewhere.
+SPECIFIERS = ["numpy>=2", "torch<3", "name[a,b]>=1,<2", "pkg!=1.0", "pkg==1.*"]
+HOSTILE_ANYWHERE = ["a&calc", "b;calc", "c|calc", "(d)", "e f", "g'h", "i^j", "{k}", "#l", "m>n"]
+HOSTILE_ON_POSIX = ["c$(calc)", "`calc`", "$HOME", 'say "hi"', "100%", "a\\b", "*", "~"]
+
+
+def test_a_command_to_paste_is_quoted_wherever_a_shell_would_read_something_into_it():
+    """Typed as it stands, `numpy>=2` sends the output to a file called `=2`."""
+    argv = ["tt", "env", "create", "demo", "--path", "D:\\ml\\R&D\\b;calc\\.venv", "--global"]
+    argv += ["--with", "numpy>=2", "--with", "name[a,b]<3", "--with", "einops"]
+    assert paste_text(argv, "win32") == (
+        'tt env create demo --path "D:\\ml\\R&D\\b;calc\\.venv" --global '
+        '--with "numpy>=2" --with "name[a,b]<3" --with einops'
+    )
+    # A backslash is quoted too: a bash on Windows would read it as an escape.
+    assert paste_text(["tt", "--path", "D:\\ml\\x", "D:\\"], "win32") == (
+        'tt --path "D:\\ml\\x" "D:\\\\"'
+    )
+    assert paste_text(["tt", "--path", "D:\\my ml\\x", "~\\x", ""], "win32") == (
+        'tt --path "D:\\my ml\\x" "~\\x" ""'
+    )
+
+    argv = ["tt", "env", "create", "demo", "--path", "/home/you/ml/c$(calc)/it's/.venv"]
+    argv += ["--with", "numpy>=2", "--with", "einops"]
+    assert paste_text(argv, "linux") == (
+        "tt env create demo --path '/home/you/ml/c$(calc)/it'\"'\"'s/.venv' "
+        "--with 'numpy>=2' --with einops"
+    )
+    for platform in ("linux", "darwin"):
+        for argument in (*SPECIFIERS, *HOSTILE_ANYWHERE, *HOSTILE_ON_POSIX):
+            assert shlex.split(paste_text(["tt", argument], platform)) == ["tt", argument]
+
+
+@pytest.mark.parametrize("argument", ["c$(calc)", "$HOME", "`calc`", "%COMSPEC%", 'a"&calc&"'])
+def test_no_text_is_offered_where_the_two_windows_shells_would_read_it_differently(argument):
+    """PowerShell expands `$` and a backtick inside double quotes, and cmd.exe expands `%`.
+
+    cmd.exe does not know single quotes, so nothing protects from both.
+    """
+    assert paste_text(["tt", "env", "create", "demo", "--path", argument], "win32") is None
+    assert paste_text(["tt", argument], "linux") is not None
+
+
+def read_by(shell: list[str], suffix: str, line: str, tmp_path) -> list[str]:
+    """The arguments a shell hands to a program when it is given a line to run."""
+    script = tmp_path / f"line{suffix}"
+    # Windows PowerShell reads a script as UTF-8 only when it starts with a byte order mark.
+    script.write_text(line + "\n", encoding="utf-8-sig" if suffix == ".ps1" else "utf-8")
+    result = subprocess.run(
+        [*shell, str(script)],
+        cwd=tmp_path,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
+
+
+def test_a_shell_reads_the_pasted_text_as_exactly_these_arguments(tmp_path):
+    """Run by the real shells: nothing is redirected, nothing more is started."""
+    show = tmp_path / "show.py"
+    show.write_text("import json, sys\nprint(json.dumps(sys.argv[1:]))\n", encoding="utf-8")
+    program = [sys.executable, "-I", str(show)]
+    windows = sys.platform == "win32"
+    arguments = [*SPECIFIERS, *HOSTILE_ANYWHERE, *([] if windows else HOSTILE_ON_POSIX)]
+    arguments += ["--path", str(tmp_path / "R&D" / "b;calc" / ".venv")]
+    line = paste_text([*program, *arguments], "win32" if windows else "linux")
+    assert line is not None, "the directory of the test holds a character no quoting covers"
+
+    written = ["show.py"]
+    if not windows:
+        assert read_by(["sh"], ".sh", line, tmp_path) == arguments
+        written.append("line.sh")
+    else:
+        system = os.path.join(os.environ.get("SystemRoot", "C:\\Windows"), "System32")
+        cmd = [os.path.join(system, "cmd.exe"), "/d", "/c"]
+        assert read_by(cmd, ".cmd", "@" + line, tmp_path) == arguments
+        written.append("line.cmd")
+        powershell = os.path.join(system, "WindowsPowerShell", "v1.0", "powershell.exe")
+        if os.path.isfile(powershell):
+            options = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"]
+            # `&` runs a program whose name is written in quotes, as the interpreter's path is.
+            assert read_by([powershell, *options], ".ps1", "& " + line, tmp_path) == arguments
+            written.append("line.ps1")
+    # No redirection took place: nothing was written but the files of the test.
+    assert sorted(entry.name for entry in tmp_path.iterdir()) == sorted(written)
 
 
 # --- the table of PyTorch builds --------------------------------------------------------
@@ -756,12 +875,29 @@ def test_the_table_holds_only_install_lines_by_package_name():
 
 
 def test_a_build_for_hardware_the_machine_lacks_gets_a_warning_not_a_refusal():
-    assert "no NVIDIA GPU" in hardware_warning("cuda", "AMD Radeon RX 5700 XT")
-    assert "no NVIDIA GPU" in hardware_warning("cuda", ""), "a machine known to have no GPU"
+    """The description names one GPU, so the warning says what was seen, not what is there.
+
+    A machine with a second GPU, an integrated one beside an NVIDIA card,
+    must not be told as a fact that it has no NVIDIA GPU.
+    """
+    assert hardware_warning("cuda", "AMD Radeon RX 5700 XT") == (
+        "The GPU the tracker recorded for this machine (AMD Radeon RX 5700 XT) is not an "
+        "NVIDIA GPU. If the machine has no other, the CUDA build will install but not use one."
+    )
+    assert hardware_warning("cuda", "0x8086:0x9a49").startswith(
+        "The GPU the tracker recorded for this machine (0x8086:0x9a49) is not an NVIDIA GPU."
+    )
+    assert hardware_warning("cuda", "") == (
+        "The tracker recorded no GPU for this machine. Without an NVIDIA GPU the CUDA build "
+        "will install but not use one."
+    ), "a machine described without a GPU"
     assert hardware_warning("cuda", None) is None, "nothing is claimed about an unknown machine"
     assert hardware_warning("cuda", "NVIDIA GeForce RTX 4070") is None
     assert hardware_warning("cuda", "0x10de:0x2786") is None  # how Linux names it
-    assert "no AMD GPU" in hardware_warning("rocm", "NVIDIA GeForce RTX 4070")
+    assert hardware_warning("rocm", "NVIDIA GeForce RTX 4070").endswith(
+        "is not an AMD GPU. If the machine has no other, the ROCm build will install but not "
+        "use one."
+    )
     assert hardware_warning("rocm", "AMD Radeon RX 5700 XT") is None
     assert hardware_warning("rocm", "0x1002:0x731f") is None
     assert hardware_warning("cpu", None) is None and hardware_warning("directml", None) is None

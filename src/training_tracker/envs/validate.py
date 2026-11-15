@@ -47,6 +47,24 @@ BACKEND = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 _WORD = r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?"
 _SPECIFIER = r"(?:==|~=|!=|<=|>=|<|>)[0-9][A-Za-z0-9.*+!_-]*"
 PACKAGE = re.compile(rf"{_WORD}(?:\[{_WORD}(?:,{_WORD})*\])?(?:{_SPECIFIER}(?:,{_SPECIFIER})*)?")
+# A name that ends like this is not taken for a distribution by pip and uv,
+# but for a file in the directory they start in: an archive or a wheel, which
+# is a path in everything but its spelling. The endings are pip's and uv's own.
+_ARCHIVE_ENDINGS = (
+    ".zip",
+    ".whl",
+    ".tar",
+    ".tgz",
+    ".tbz",
+    ".txz",
+    ".tlz",
+    ".tar.gz",
+    ".tar.bz2",
+    ".tar.xz",
+    ".tar.zst",
+    ".tar.lz",
+    ".tar.lzma",
+)
 INDEX_URL = re.compile(r"https?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+")
 _ROOT_ID = re.compile(r"[0-9]{1,3}")
 _MAX_PACKAGE_CHARS = 200
@@ -54,6 +72,8 @@ _MAX_PATH_CHARS = 1000
 _MAX_URL_CHARS = 500
 # How many directories a picker is shown at once.
 MAX_DIRECTORIES = 500
+# What no file name on Windows can hold, besides the separators and the colon.
+_NEVER_IN_A_WINDOWS_NAME = frozenset('<>"|*?')
 
 _DASHBOARD_FIELDS = (
     "name",
@@ -73,6 +93,7 @@ _COMMAND_FIELDS = (
     "torch",
     "packages",
     "path",
+    "in_store",
     "register_as",
     "project",
     "index_url",
@@ -182,6 +203,12 @@ def _torch(value: Any, machine: Machine, python: str | None, problems: list[str]
     return value
 
 
+def _named_like_an_archive(requirement: str) -> bool:
+    """True if the name of a requirement, without extras and versions, ends like an archive."""
+    name = re.split(r"[\[=~!<>]", requirement, maxsplit=1)[0]
+    return name.lower().endswith(_ARCHIVE_ENDINGS)
+
+
 def _packages(value: Any, problems: list[str]) -> tuple[str, ...]:
     if value is None:
         return ()
@@ -192,13 +219,20 @@ def _packages(value: Any, problems: list[str]) -> tuple[str, ...]:
         problems.append(f"at most {MAX_PACKAGES} packages can be given, not {len(value)}")
     good = []
     for item in value[:MAX_PACKAGES]:
-        if isinstance(item, str) and len(item) <= _MAX_PACKAGE_CHARS and PACKAGE.fullmatch(item):
-            good.append(item)
-        else:
+        if not (
+            isinstance(item, str) and len(item) <= _MAX_PACKAGE_CHARS and PACKAGE.fullmatch(item)
+        ):
             problems.append(
                 f"the package {_show(item)} is not a plain requirement such as numpy, "
                 "numpy>=2 or name[extra]==1.2: no addresses, paths, options or spaces"
             )
+        elif _named_like_an_archive(item):
+            problems.append(
+                f"the package {_show(item)} is named like an archive or a wheel, which pip "
+                "and uv would read as a file, not as the name of a distribution"
+            )
+        else:
+            good.append(item)
     return tuple(good)
 
 
@@ -264,6 +298,9 @@ def inside_root(root: Path, relative: Any) -> tuple[Path | None, str | None]:
             return None, f"the path {shown} must be relative, without empty, '.' or '..' parts"
         if part != part.strip(" ") or part.endswith(".") or is_windows_device(part):
             return None, f"the path {shown} has a part that cannot be a directory name on Windows"
+        if os.name == "nt" and _NEVER_IN_A_WINDOWS_NAME & set(part):
+            # Said now: a job would only fail when it comes to creating the directory.
+            return None, f"the path {shown} has a part that cannot be a directory name on Windows"
     try:
         base = root.resolve(strict=True)
     except (OSError, RuntimeError):
@@ -280,8 +317,11 @@ def inside_root(root: Path, relative: Any) -> tuple[Path | None, str | None]:
             return None, f"the path {shown} passes through a link or a junction"
         if not stat.S_ISDIR(info.st_mode):
             return None, f"the path {shown} passes through something that is not a directory"
-    candidate = base.joinpath(*parts)
-    if not _resolved(candidate).is_relative_to(base):
+    # The directory as it is on disk, not as it was typed: Windows also knows
+    # it by a short name (`LONGDI~1`) and by any spelling of its case, and what
+    # is recorded has to be the path `tt env remove --delete` finds again.
+    candidate = _resolved(base.joinpath(*parts))
+    if not candidate.is_relative_to(base):
         return None, f"the path {shown} leaves the workspace root"
     return candidate, None
 
@@ -351,18 +391,31 @@ def _dashboard_directory(
 
 
 def _command_directory(
-    path: Any, machine: Machine, name: str | None, project: bool, problems: list[str]
+    path: Any,
+    in_store: Any,
+    machine: Machine,
+    name: str | None,
+    project: bool,
+    problems: list[str],
 ) -> tuple[Path | None, bool]:
     """The directory the command line names, and whether the environment goes inside it.
 
     Without a path the environment goes to its default place: inside the
-    project `tt` was started in, or else to envs/NAME in the store.
+    project `tt` was started in, or else to envs/NAME in the store. With
+    `in_store` (`--in-store`) it goes to the store also inside a project.
     """
+    if in_store is not None and not isinstance(in_store, bool):
+        problems.append("in_store must be true or false")
+    elif in_store and (path is not None or project):
+        problems.append(
+            "--in-store says where the environment goes, so it is given without a path "
+            "and without a project"
+        )
     if path is None:
         if project:
             problems.append("a project needs a directory")
             return None, True
-        if machine.project_root is not None:
+        if machine.project_root is not None and in_store is not True:
             return _resolved(machine.project_root), True
         return (_resolved(machine.store / "envs" / name) if name else None), False
     if not isinstance(path, str) or not path or len(path) > _MAX_PATH_CHARS or _has_control(path):
@@ -386,7 +439,34 @@ def _default_place(tool: str, directory: Path) -> Path:
     return directory / (".venv" if tool in ("uv", "venv") else ".conda")
 
 
-def _check_location(tool: str, location: Path, problems: list[str]) -> bool:
+def _arrived_with_the_directory(location: Path, problems: list[str]) -> None:
+    """What the dashboard refuses in a directory that is already there, for pixi.
+
+    A `pixi.toml` or `pixi.lock` decides which channels, package indexes and
+    dependencies pixi installs, a dependency by path included, which is built
+    by running its own code. The directory may have arrived from elsewhere,
+    and a request from a browser names no package index and no program. pixi
+    also adds lines to `.gitignore` and `.gitattributes`: one that is a link
+    would be written to wherever it leads, which may be outside the root.
+    """
+    for name in ("pixi.toml", "pixi.lock"):
+        if os.path.lexists(location / name):
+            problems.append(
+                f"{location} already has a {name}, which decides what pixi installs and where "
+                "from. The dashboard creates a pixi environment only where it writes the "
+                "manifest itself. Choose a directory without one, or read the file and run "
+                "`tt env create NAME --tool pixi` in that directory"
+            )
+            return
+    for name in (".gitignore", ".gitattributes"):
+        info = _lstat(location / name)
+        if info is not None and is_link(info):
+            problems.append(
+                f"{location / name} is a link, and pixi would write to the file it leads to"
+            )
+
+
+def _check_location(tool: str, location: Path, dashboard: bool, problems: list[str]) -> bool:
     """Look at what is where the environment will go. True if a pixi.toml is already there."""
     if tool != "pixi":
         if os.path.lexists(location):
@@ -402,6 +482,8 @@ def _check_location(tool: str, location: Path, problems: list[str]) -> bool:
         return False
     if os.path.lexists(location / ".pixi") or os.path.lexists(location / MARKER_FILE):
         problems.append(f"{location} already holds a pixi environment")
+    if dashboard:
+        _arrived_with_the_directory(location, problems)
     manifest = (location / "pixi.toml").is_file()
     if not manifest and os.path.lexists(location / "pyproject.toml"):
         problems.append(
@@ -448,8 +530,13 @@ def _project(
 
 
 def _registration(
-    data: dict[str, Any], machine: Machine, dashboard: bool, problems: list[str]
+    data: dict[str, Any],
+    machine: Machine,
+    dashboard: bool,
+    new_project: Path | None,
+    problems: list[str],
 ) -> Registration | None:
+    """Where `register_as` is written. `new_project` is the directory of a project being made."""
     backend = data.get("register_as")
     target = None if dashboard else data.get("target")
     if backend is None:
@@ -475,13 +562,38 @@ def _registration(
     if target not in (None, "global", "local"):
         problems.append("the settings file to register in must be global or local")
         return None
-    layer, file = config_cli.target_file(target, key)
+    if new_project is not None and target != "global":
+        # The environment is the new project's own, so its setting goes to that
+        # project's local file: not to the project the command was typed in,
+        # and not to a directory that is no project at all.
+        layer, file = "local", new_project / settings.LOCAL_FILE
+    else:
+        layer, file = config_cli.target_file(target, key)
     try:
         # What `tt config set` would refuse is refused before anything is created.
         config_cli.approval_needed(layer, file, key)
     except ValueError as exc:
         problems.append(f"the environment cannot be registered for {backend}: {exc}")
     return Registration(backend, layer, str(file))
+
+
+def _taken_by_a_backend(name: str, entry: Any, register: Registration | None) -> str | None:
+    """Why an environment may not be called `name`, if a backend of that name has another one.
+
+    An environment that was set up by hand is listed under the name of its
+    backend. Two rows of one name could not be told apart: `tt env check` and
+    `tt env remove` would always mean the one the tracker created.
+    """
+    configured = settings.load(quiet=True).get("backends.environments") or {}
+    taking_over = register is not None and register.backend == name
+    if name not in configured or taking_over or registry.same_environment(configured[name], entry):
+        return None
+    return (
+        f"{name} is the name of a backend that has another environment in the settings, and "
+        "the two could not be told apart by name (tt env list). Choose another name, or "
+        f"register the new environment for backend {name}, which then takes the place of the "
+        "other"
+    )
 
 
 def _warnings(
@@ -519,7 +631,7 @@ def validate_project(
     """
     problems: list[str] = []
     warnings: list[str] = []
-    place, _ = _command_directory(directory, machine, None, True, problems)
+    place, _ = _command_directory(directory, None, machine, None, True, problems)
     if name is None and place is not None:
         name = place.name
     checked = None
@@ -537,9 +649,10 @@ def validate_request(
     `data` has the fields the dashboard sends: `name`, `tool`, `python`,
     `torch`, `packages`, `root`, `path`, `register_as` and `project`. From the
     command line (`dashboard=False`) there is no `root`: `path` is a path as
-    typed, or missing for the default place. The command line may also give
-    `index_url`, `target` (`global` or `local`, for the registration) and
-    `git` inside `project`.
+    typed, or missing for the default place, which `in_store` makes the store
+    also inside a project. The command line may also give `index_url`,
+    `target` (`global` or `local`, for the registration) and `git` inside
+    `project`.
 
     The second value lists every problem as a plain sentence; it is empty
     exactly when the first is a request. Warnings are in the request.
@@ -562,7 +675,6 @@ def validate_request(
     torch = _torch(data.get("torch"), machine, python, problems)
     packages = _packages(data.get("packages"), problems)
     index_url = _index_url(data.get("index_url"), dashboard, problems)
-    register = _registration(data, machine, dashboard, problems)
 
     # Where it goes: the directory the request names, and the environment in it.
     root, path = data.get("root"), data.get("path")
@@ -573,16 +685,29 @@ def validate_request(
         directory = _dashboard_directory(root, path, machine, name, wants_project, problems)
         inside = wants_project
     else:
-        directory, inside = _command_directory(path, machine, name, wants_project, problems)
+        directory, inside = _command_directory(
+            path, data.get("in_store"), machine, name, wants_project, problems
+        )
     project = None
     if wants_project:
         project_name, git = _project_fields(data["project"], dashboard, problems)
         project = _project(project_name, git, directory, machine, problems, warnings)
+    register = _registration(
+        data, machine, dashboard, directory if wants_project else None, problems
+    )
     location = None
     has_manifest = False
     if directory is not None and tool is not None:
         location = _default_place(tool, directory) if inside else directory
-        has_manifest = _check_location(tool, location, problems)
+        has_manifest = _check_location(tool, location, dashboard, problems)
+    # A pixi.toml that was there says which Python it wants. That stays, unless
+    # a version was asked for by name; then it is replaced, and that is said.
+    keeps_python = has_manifest and data.get("python") is None
+    if has_manifest and not keeps_python and python is not None:
+        warnings.append(
+            f"{location / 'pixi.toml'} is already there: --python {python} replaces the "
+            "Python requirement its manifest has."
+        )
 
     # What only shows when the fields are put together.
     preset = presets.find(torch, machine.platform, python)[0]
@@ -603,6 +728,11 @@ def validate_request(
             f"an environment called {name} is recorded already (tt env list); remove it "
             "first, or choose another name"
         )
+    if name is not None and tool is not None and location is not None:
+        entry = registry.entry_for(tool, str(location), machine.platform)
+        taken = _taken_by_a_backend(name, entry, register)
+        if taken:
+            problems.append(taken)
 
     if problems:
         return None, problems
@@ -619,6 +749,7 @@ def validate_request(
         index_url=index_url,
         interpreter=interpreter,
         has_manifest=has_manifest,
+        keeps_python=keeps_python,
         register=register,
         project=project,
         root=root if dashboard else None,

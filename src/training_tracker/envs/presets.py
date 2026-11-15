@@ -202,12 +202,23 @@ def hardware_warning(name: str, gpu: str | None) -> str | None:
     None if that is not known, in which case nothing is said. Installing the
     build is allowed either way: the machine may get the GPU later, and the
     detection is a best effort.
+
+    The description the tracker keeps names one GPU only. A machine may have
+    a second one, an integrated GPU beside the card that matters, so the
+    warning says what was recorded, not what the machine has.
     """
-    if gpu is None:
+    wanted = {"cuda": ("nvidia", "an NVIDIA GPU", "CUDA"), "rocm": ("amd", "an AMD GPU", "ROCm")}
+    if gpu is None or name not in wanted:
         return None
-    vendor = _vendor(gpu)
-    if name == "cuda" and vendor != "nvidia":
-        return "This machine has no NVIDIA GPU; the CUDA build will install but not use one."
-    if name == "rocm" and vendor != "amd":
-        return "This machine has no AMD GPU; the ROCm build will install but not use one."
-    return None
+    vendor, needed, build = wanted[name]
+    if _vendor(gpu) == vendor:
+        return None
+    if not gpu:
+        return (
+            f"The tracker recorded no GPU for this machine. Without {needed} the {build} "
+            "build will install but not use one."
+        )
+    return (
+        f"The GPU the tracker recorded for this machine ({gpu}) is not {needed}. If the "
+        f"machine has no other, the {build} build will install but not use one."
+    )

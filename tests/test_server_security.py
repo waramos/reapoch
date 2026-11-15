@@ -923,3 +923,47 @@ def test_free_text_loses_home_and_store_directories_and_nothing_else(store, tmp_
         "data": f"{shown}{os.sep}data",
         "cache": "D:/datasets/example",
     }
+
+
+def test_free_text_loses_a_home_directory_however_a_tool_spells_it(store, tmp_path, monkeypatch):
+    """The log of an environment job is whatever a package manager printed.
+
+    Git Bash, Cygwin and WSL write `C:\\Users\\NAME` as a path below a mount,
+    and an address may hold the separators or the colon percent-encoded.
+    """
+    home = tmp_path / "Example Person"
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    redact = server._Redactor(store)
+    for text, shown in (
+        (f"/c/Users/{USER}/x", "~/x"),
+        (f"/mnt/c/Users/{USER}/x", "~/x"),
+        (f"/cygdrive/d/users/{USER}/x", "~/x"),
+        (f"cp '/c/Users/{USER}/a.txt' /mnt/c/Users/{USER}", "cp '~/a.txt' ~"),
+        (f"C:%5CUsers%5C{USER}", "~"),
+        (f"c:%5cusers%5c{USER}%5Cx y", "~ y"),
+        (f"C%3A/Users/{USER}/x", "~/x"),
+        (f"%2Fhome%2F{USER}", "~"),
+    ):
+        assert redact(text) == shown, text
+    if sys.platform == "win32":
+        # This machine's own home and store, on whatever drive they are.
+        for directory, shown in ((home, "~"), (store, "<store>")):
+            drive, rest = os.path.splitdrive(str(directory))
+            below = rest.replace("\\", "/")
+            for mount in ("/", "/mnt/", "/cygdrive/"):
+                spelled = f"{mount}{drive[0].lower()}{below}/project/x.py"
+                assert redact(f"reading {spelled}") == f"reading {shown}/project/x.py"
+            encoded = str(directory).replace("\\", "%5C")
+            assert redact(f"{encoded}%5Cproject") == f"{shown}%5Cproject"
+    # Not a home directory: left exactly as it is.
+    for text in (
+        "analysis/c/users/plot.png",
+        "https://example.com/c/users/someone",
+        "/c/data/set",
+        "/mnt/data/users",
+        "/d/datasets/example",
+        "100%5C",
+        "a%2Fb",
+        "50% of users",
+    ):
+        assert redact(text) == text

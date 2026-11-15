@@ -47,6 +47,7 @@ from ..envs import (
     list_directories,
     list_environments,
     on_path,
+    paste_text,
     plan,
     step_dict,
     this_machine,
@@ -165,11 +166,15 @@ def attach(
     def make_plan(body: Any = Body(None)) -> dict[str, Any]:  # noqa: B008
         # Runs nothing and writes nothing: validation only looks at what is on disk.
         request, steps = planned(body)
+        command = equivalent_command(request)
         return {
             "request": request.as_dict(),
             "location": request.location,
             "steps": [step_dict(step) for step in steps],
-            "command": equivalent_command(request),
+            "command": command,
+            # The same command as one line to paste, quoted here and not in the
+            # page: null when no quoting is safe in every shell of this platform.
+            "command_text": paste_text(command, request.platform),
             "warnings": list(request.warnings),
         }
 

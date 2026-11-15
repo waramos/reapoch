@@ -42,7 +42,8 @@ def add_environment_arguments(parser: argparse.ArgumentParser, tool_required: bo
     parser.add_argument(
         "--python",
         metavar="VERSION",
-        help="the Python version, such as 3.12. Default: 3.12, and for venv the Python tt runs on",
+        help="the Python version, such as 3.12. Default: 3.12; for venv the Python tt runs on; "
+        "for pixi with a pixi.toml that is already there, the one that manifest asks for",
     )
     parser.add_argument(
         "--torch",
@@ -67,7 +68,8 @@ def add_environment_arguments(parser: argparse.ArgumentParser, tool_required: bo
         "--register-as",
         metavar="BACKEND",
         help="use the environment for this backend: writes backends.environments.BACKEND, "
-        "to tt.local.toml inside a project and to the global settings file otherwise",
+        "to tt.local.toml inside a project (of a new project: its own) and to the global "
+        "settings file otherwise",
     )
     group = parser.add_mutually_exclusive_group()
     group.add_argument(
@@ -131,9 +133,14 @@ def _summary(request: Request) -> str:
     lines = [f"Created environment {request.name} with {request.tool} in {request.location}"]
     lines.append(f"  check it   tt env check {request.name}")
     if request.register is not None:
-        lines.append(f"  use it     tt run --backend {request.register.backend} -- python train.py")
+        how = ["--backend", request.register.backend]
     else:
-        lines.append(f"  use it     tt run -e {_use_flag(entry)} -- python train.py")
+        how = ["-e", _use_flag(entry)]
+    # Quoted like a dry run's commands: a path with a space in it is one argument.
+    use = envs.command_text(["tt", "run", *how, "--", "python", "train.py"], request.platform)
+    # The script of a new project, and a setting in its local file, are in that project.
+    where = "     (in that directory)" if request.project is not None else ""
+    lines.append(f"  use it     {use}{where}")
     return "\n".join(lines)
 
 
@@ -203,7 +210,7 @@ def cmd_tools(args: argparse.Namespace) -> int:
 
 def cmd_create(args: argparse.Namespace) -> int:
     data = request_fields(args)
-    data.update(name=args.name, path=args.path)
+    data.update(name=args.name, path=args.path, in_store=args.in_store)
     return create(data, args.dry_run, "tt env create")
 
 
@@ -318,11 +325,19 @@ def register(sub: Any) -> None:
         description=(
             "Create an environment. Without --path it goes into the project you are in "
             "(.venv for uv and venv, the project directory itself for pixi, .conda for conda "
-            "and mamba), and outside a project to envs/NAME in the store."
+            "and mamba), and outside a project, or with --in-store, to envs/NAME in the store."
         ),
     )
     p.add_argument("name", metavar="NAME", help="what the tracker calls the environment")
-    p.add_argument("--path", metavar="DIR", help="where it goes; for pixi, where pixi.toml goes")
+    where = p.add_mutually_exclusive_group()
+    where.add_argument(
+        "--path", metavar="DIR", help="where it goes; for pixi, where pixi.toml goes"
+    )
+    where.add_argument(
+        "--in-store",
+        action="store_true",
+        help="put it into the store, at envs/NAME, also when you are inside a project",
+    )
     add_environment_arguments(p, tool_required=True)
     p.set_defaults(func=cmd_create)
 

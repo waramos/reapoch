@@ -22,9 +22,11 @@ from envs_support import (
     FAKE_UV,
     calls,
     host_platform,
+    link,
     make_machine,
     make_request,
     own_python,
+    use_fake_venv,
     write_fake_tool,
 )
 
@@ -593,6 +595,84 @@ def test_an_installation_that_fails_leaves_an_environment_the_tracker_can_remove
     assert remove("demo", delete=True).deleted == [request.location]
 
 
+# --- where a command is started ---------------------------------------------------------
+
+# Added to a fake tool: note the directory it was started in and what that directory holds.
+NOTES_WHERE = """\
+with open(os.path.join(HERE, "started-in.jsonl"), "a", encoding="utf-8") as handle:
+    handle.write(json.dumps([os.getcwd(), sorted(os.listdir("."))]) + "\\n")
+"""
+
+
+def started_in(directory: Path) -> list[tuple[Path, list[str]]]:
+    """Where each fake tool in `directory` was started, and what was in that place."""
+    text = (directory / "started-in.jsonl").read_text(encoding="utf-8")
+    return [(Path(place), held) for place, held in map(json.loads, text.splitlines())]
+
+
+def test_no_command_starts_in_a_project_or_beside_the_environment(bin_dir, tmp_path, store):
+    """A tool reads files where it starts: uv a uv.toml, pip an archive named like a package.
+
+    So every command starts in a directory of the tracker's own that holds
+    nothing, wherever `tt` was typed and wherever the environment goes.
+    """
+    write_fake_tool(bin_dir, "uv", NOTES_WHERE + FAKE_UV, banner="uv 0.13.6")
+    git = write_fake_tool(bin_dir, "git", NOTES_WHERE)
+    cloned = Path(os.path.realpath(tmp_path)) / "cloned"
+    cloned.mkdir()
+    (cloned / "uv.toml").write_text('index-url = "https://example.invalid/simple"\n', "utf-8")
+    (cloned / "einops.zip").write_bytes(b"")
+    tools = detect_tools(path=str(bin_dir))
+    inside = make_machine(tmp_path, tools, store=store, cwd=cloned, project_root=cloned)
+    beside = make_machine(tmp_path, tools, store=store, git=str(git))
+    for machine, data in (
+        # Typed inside a project: the environment goes to its .venv.
+        (inside, {"name": "one", "tool": "uv", "packages": ["einops"]}),
+        # A new project, with a git repository, in a directory that is already there.
+        (beside, {"name": "two", "tool": "uv", "path": "arrived", "project": {"git": True}}),
+    ):
+        if "project" in data:
+            (tmp_path / "arrived").mkdir()
+            (tmp_path / "arrived" / "uv.toml").write_text("", encoding="utf-8")
+            data["project"]["name"] = "toy"
+        request, problems = validate_request(data, machine)
+        assert problems == [], problems
+        assert run_plan(plan(request, machine.tools), lambda line: None).ok
+
+    assert (cloned / ".venv" / "pyvenv.cfg").is_file()
+    assert (tmp_path / "arrived" / ".venv" / "pyvenv.cfg").is_file()
+    work = Path(os.path.realpath(store)) / "envs" / ".work"
+    places = started_in(bin_dir)
+    assert len(places) == 4, "uv venv, uv pip install, git init, uv venv"
+    for place, held in places:
+        assert place.parent == work and held == [], f"started in {place}, which held {held}"
+    # One directory for each plan, and it is gone when the plan has ended.
+    assert places[0][0] == places[1][0] != places[2][0] == places[3][0]
+    assert list(work.iterdir()) == []
+
+
+def test_a_file_beside_the_environment_is_never_run_as_code(tmp_path, monkeypatch, store):
+    """`python -m venv` looks for `venv` in the directory it starts in before Python's own."""
+    use_fake_venv(monkeypatch, tmp_path / "fake")
+    ran = tmp_path / "ran.txt"
+    machine = make_machine(tmp_path, store=store)
+    for name, data in (
+        ("first", {"name": "one", "tool": "venv", "path": "first/.venv"}),
+        ("second", {"name": "two", "tool": "venv", "path": "second", "project": {"name": "toy"}}),
+    ):
+        arrived = tmp_path / name
+        arrived.mkdir()
+        for module in ("venv.py", "runpy.py", "subprocess.py"):
+            (arrived / module).write_text(f"open({str(ran)!r}, 'w').close()\n", encoding="utf-8")
+        request, problems = validate_request(data, machine)
+        assert problems == [], problems
+        log: list[str] = []
+        result = run_plan(plan(request, machine.tools), log.append)
+        assert not ran.exists(), "a file of the directory was run as a Python module"
+        assert result.ok, "\n".join(log)
+        assert registry.read_marker(arrived / ".venv")["name"] == data["name"]
+
+
 # --- checking an environment ------------------------------------------------------------
 
 
@@ -681,6 +761,49 @@ def test_check_reports_what_is_wrong_instead_of_raising(bin_dir, tmp_path):
     register_interpreter("slow", slow)
     report = check("slow", timeout=1.0)
     assert report["ok"] is False and "did not answer within 1 seconds" in report["error"]
+
+
+FAKE_TORCH = """\
+__version__ = "9.9.9"
+
+
+class cuda:
+    @staticmethod
+    def is_available():
+        return False
+
+
+class version:
+    hip = None
+"""
+
+
+@pytest.mark.parametrize(
+    "torch_source",
+    [FAKE_TORCH, 'raise ImportError("DLL load failed: built for another Python")\n'],
+    ids=["a torch that imports", "a torch built for another Python"],
+)
+def test_check_does_not_take_the_trackers_own_torch_for_the_environments(
+    tmp_path, monkeypatch, torch_source
+):
+    """Installed the ordinary way, the tracker lies in a site-packages directory.
+
+    The launcher makes the tracker importable by putting the directory that
+    holds it on the search path, and with it everything else in that
+    directory. A torch found there is not the environment's own: the
+    environment has none, which is what the check has to say, and is fine.
+    """
+    site = tmp_path / "site-packages"
+    (site / "torch").mkdir(parents=True)
+    (site / "torch" / "__init__.py").write_text(torch_source, encoding="utf-8")
+    link(Path(check_module.PROBE).parents[1], site / "training_tracker")
+    monkeypatch.setattr(check_module, "_sdk_path", lambda: str(site))
+    register_interpreter("here", Path(sys.executable))
+
+    report = check("here")
+    assert report["tracker_importable"] is True, report
+    assert (report["torch"], report["backend"], report["device"]) == (None, None, None)
+    assert report["error"] is None and report["ok"] is True, report
 
 
 def test_the_probe_says_when_the_tracker_cannot_be_imported():
@@ -787,7 +910,13 @@ def test_a_real_environment_is_created_with_uv(tmp_path, monkeypatch):
     data = {"name": "real-uv", "tool": "uv", "python": own_python(), "path": "env"}
     request, result, log = create(data, tmp_path)
     if not result.ok:
-        pytest.skip("uv could not create an environment offline here: " + " | ".join(log[-3:]))
+        # Without the network uv can only build on a Python that is installed:
+        # that it found none is this machine's business. Anything else it says
+        # is about the command it was given, which is what this test is for.
+        said = "\n".join(log)
+        if "No interpreter found" in said or "downloads are set to" in said:
+            pytest.skip("uv found no Python of this version without downloading one")
+        pytest.fail("uv did not create the environment:\n" + said)
 
     location = Path(request.location)
     assert envspec.venv_python(str(location)).is_file()

@@ -33,8 +33,50 @@ def _fail(report, message):
         report["error"] = message
 
 
+def _holds(module):
+    """The directory a module would be imported from, or None if that cannot be told."""
+    try:
+        from importlib.util import find_spec
+
+        origin = getattr(find_spec(module), "origin", None)
+    except Exception:  # noqa: BLE001 - asking must never be what fails the check
+        return None
+    return os.path.dirname(os.path.dirname(os.path.abspath(origin))) if origin else None
+
+
+def _comes_with_the_tracker(module):
+    """True if a module would be imported from the tracker's own installation.
+
+    The launcher makes the tracker importable by putting the directory that
+    holds it on the search path. Installed the ordinary way, that directory is
+    the site-packages of the environment `tt` runs in, and everything else in
+    it can then be imported here as well: its torch, built perhaps for another
+    Python. That is not this environment's torch. A tracker installed into
+    this very environment is another matter: what lies beside it is its own.
+    """
+    tracker, found = _holds("training_tracker"), _holds(module)
+    if tracker is None or found is None or not _same_directory(tracker, found):
+        return False
+    prefix = os.path.normcase(os.path.abspath(sys.prefix)) + os.sep
+    if os.path.normcase(tracker + os.sep).startswith(prefix):
+        return False
+    return not any(_same_directory(tracker, own) for own in _own_site_directories())
+
+
+def _own_site_directories():
+    """Where this interpreter looks for installed packages without being told to."""
+    try:
+        import site
+
+        return list(site.getsitepackages()) + [site.getusersitepackages()]
+    except Exception:  # noqa: BLE001 - an old virtualenv has a site module without these
+        return []
+
+
 def _look_at_torch(report):
     """Fill in torch's version and the backend it can reach."""
+    if _comes_with_the_tracker("torch"):
+        return  # the environment has no torch of its own, which is not a problem
     try:
         import torch
     except ImportError as exc:

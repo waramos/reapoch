@@ -246,6 +246,7 @@ class JobManager:
                 # The one constant that holds the limit, read when the job starts.
                 timeout=model.TIMEOUT_S,
                 on_step=lambda index, state, code: self._step(job, index, state, code),
+                store=self._store,
             )
             state, error, registered = result.state, result.error, result.registered
         except Exception as exc:  # noqa: BLE001 - a job always reaches an end state

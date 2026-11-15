@@ -1,15 +1,18 @@
 """Carrying out a plan, one step after the other. Standard library only.
 
-`run_plan` does nothing that is not a step of the plan it is given. It can be
-called from any thread: the dashboard runs a job in one, and stops it by
-setting an event.
+`run_plan` does nothing that is not a step of the plan it is given, with one
+exception: the empty directory its commands are started in, which it makes in
+the store and removes again (see `work_directory`). It can be called from any
+thread: the dashboard runs a job in one, and stops it by setting an event.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
+import tempfile
 import threading
 import time
 import tomllib
@@ -33,6 +36,8 @@ OnStep = Callable[[int, str, int | None], None]
 
 # How often a running command is looked at for the cancel event and the time limit.
 _POLL_S = 0.2
+# The directory in the store, under `envs`, that holds the working directories of plans.
+WORK_DIRECTORY = ".work"
 
 
 @dataclass
@@ -120,12 +125,32 @@ def run_command(
         pump.join(timeout=5.0)
 
 
-def _run(step: Step, log: Log, cancel: threading.Event | None, deadline: float | None) -> int:
+def work_directory(store: Path | None = None) -> Path:
+    """A new, empty directory in the store for the commands of one plan to start in.
+
+    A program reads files in the directory it starts in without being asked
+    to. Python run with `-m` imports a module from there before its own
+    library, pip takes a requirement named like an archive for a file there,
+    uv reads a `uv.toml` there and in the directories above, and cmd.exe
+    looks there first for a program that a batch file names. The directory
+    `tt` was typed in and the place an environment goes may both hold files
+    that arrived from elsewhere, so no command is started in either.
+    """
+    store = Path(os.path.realpath(tt_home() if store is None else store))
+    ensure_store(store)
+    base = store / "envs" / WORK_DIRECTORY
+    private_mkdir(base)
+    return Path(tempfile.mkdtemp(prefix="plan-", dir=base))
+
+
+def _run(
+    step: Step, cwd: str, log: Log, cancel: threading.Event | None, deadline: float | None
+) -> int:
     """Carry out a `run` step with the environment variables of this process."""
     env = dict(os.environ)
     # So that Python tools write each line as it happens, in an encoding known here.
     env.update(PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
-    return run_command(step.argv, log, cwd=step.cwd, env=env, cancel=cancel, deadline=deadline)
+    return run_command(step.argv, log, cwd=cwd, env=env, cancel=cancel, deadline=deadline)
 
 
 def _mkdir(path: Path) -> None:
@@ -191,6 +216,7 @@ def run_plan(
     cancel: threading.Event | None = None,
     timeout: float | None = None,
     on_step: OnStep | None = None,
+    store: Path | None = None,
 ) -> PlanResult:
     """Carry out the steps in order and stop at the first that fails.
 
@@ -200,10 +226,21 @@ def run_plan(
     as `cancelled`. `timeout` is a limit in seconds for the whole plan; past it
     the plan ends as `timeout` in the same way. `on_step` is told each step's
     state as it changes. Steps after a failure are `skipped`.
+
+    The commands start in an empty directory made for this plan in `store`
+    (default: the store in effect) and removed when the plan has ended.
     """
     deadline = None if timeout is None else time.monotonic() + timeout
     result = PlanResult("done", [StepResult() for _ in steps])
     platform = "win32" if os.name == "nt" else "posix"
+    work: list[Path] = []  # made when the first command needs it
+
+    def started_in(step: Step) -> str:
+        if step.cwd is not None:
+            return step.cwd
+        if not work:
+            work.append(work_directory(store))
+        return str(work[0])
 
     def say(line: str) -> None:
         try:
@@ -216,21 +253,21 @@ def run_plan(
         if on_step is not None:
             on_step(index, state, exit_code)
 
-    for index, step in enumerate(steps):
+    def carry_out(index: int, step: Step) -> None:
         if result.state != "done":
             mark(index, "skipped")
-            continue
+            return
         if cancel is not None and cancel.is_set():
             result.state, result.error = "cancelled", "cancelled before this step started"
             mark(index, "skipped")
-            continue
+            return
         mark(index, "running")
         say(f"== {step.label}")
         exit_code = None
         try:
             if step.kind == "run":
                 say("$ " + command_text(step.argv, platform))
-                exit_code = _run(step, say, cancel, deadline)
+                exit_code = _run(step, started_in(step), say, cancel, deadline)
                 if exit_code != 0:
                     program = bare_name(step.argv[0])
                     raise RuntimeError(f"{program} ended with exit code {exit_code}")
@@ -252,4 +289,12 @@ def run_plan(
         else:
             say(f"!! {result.error}")
             mark(index, "failed", exit_code)
+
+    try:
+        for index, step in enumerate(steps):
+            carry_out(index, step)
+    finally:
+        # Also reached on Ctrl+C. A directory that cannot be removed yet is empty and stays.
+        for directory in work:
+            shutil.rmtree(directory, ignore_errors=True)
     return result

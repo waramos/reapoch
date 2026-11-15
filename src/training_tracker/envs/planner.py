@@ -40,6 +40,13 @@ UV_DEFAULT_INDEX_SINCE = (0, 4, 23)
 PIXI_INDEX_SINCE = (0, 70, 1)
 # Characters that mean nothing to cmd.exe or PowerShell, so need no quotes when shown.
 _PLAIN_ON_WINDOWS = re.compile(r"[A-Za-z0-9_\-./\\:=+,@~]+")
+# The same for text that is pasted. A backslash and a tilde are quoted there
+# too: a bash on Windows reads both when they stand without quotes.
+_PLAIN_TO_PASTE = re.compile(r"[A-Za-z0-9_\-./:=+,@]+")
+# What no quoting protects in both Windows shells at once. Inside double quotes
+# PowerShell still expands `$` and a backtick, and cmd.exe still expands `%`.
+# cmd.exe does not know single quotes, and a double quote ends its quoting.
+_NEVER_ON_WINDOWS = frozenset('$`%"')
 
 
 def _program(tools: Mapping[str, Tool], name: str) -> str:
@@ -90,89 +97,87 @@ def _installs(request: Request) -> list[tuple[str, tuple[str, ...], str | None]]
     return installs
 
 
-def _pip(interpreter: str, packages: tuple[str, ...], index: str | None) -> tuple[str, ...]:
+def _module(interpreter: str, python: str, *arguments: str) -> tuple[str, ...]:
+    """`PYTHON -m ...`, with the working directory kept off the module search path.
+
+    For `-m` Python searches the directory it is started in before its own
+    library, so a `venv.py` or a `logging.py` lying there would be run. The
+    runner starts every command in an empty directory of its own. `-P` says
+    the same once more to Python itself, which knows the option from 3.11.
+    """
+    newer = tuple(int(part) for part in python.split(".")) >= (3, 11)
+    return (interpreter, *(("-P",) if newer else ()), "-m", *arguments)
+
+
+def _pip(
+    interpreter: str, python: str, packages: tuple[str, ...], index: str | None
+) -> tuple[str, ...]:
     options = ("--index-url", index) if index else ()
-    return (interpreter, "-m", "pip", "install", *options, *packages)
+    return _module(interpreter, python, "pip", "install", *options, *packages)
 
 
 # --- one function per tool: the steps that create, and the steps that fill -------------
 
 
-def _venv(request: Request, tools: Mapping[str, Tool], cwd: str) -> tuple[list[Step], list[Step]]:
+def _venv(request: Request, tools: Mapping[str, Tool]) -> tuple[list[Step], list[Step]]:
     interpreter = request.interpreter or _program(tools, "venv")
     inside = registry.interpreter_in("venv", request.location, request.platform)
-    create = [
-        Step(
-            "run",
-            "Create the environment",
-            argv=(interpreter, "-m", "venv", request.location),
-            cwd=cwd,
-        )
-    ]
+    argv = _module(interpreter, request.python, "venv", request.location)
+    create = [Step("run", "Create the environment", argv=argv)]
     fill = [
-        Step("run", label, argv=_pip(inside, packages, index), cwd=cwd)
+        Step("run", label, argv=_pip(inside, request.python, packages, index))
         for label, packages, index in _installs(request)
     ]
     return create, fill
 
 
-def _uv(request: Request, tools: Mapping[str, Tool], cwd: str) -> tuple[list[Step], list[Step]]:
+def _uv(request: Request, tools: Mapping[str, Tool]) -> tuple[list[Step], list[Step]]:
     uv = _program(tools, "uv")
     inside = registry.interpreter_in("uv", request.location, request.platform)
     version = version_tuple(tools["uv"].version)
     # An unknown version gets the older spelling, which every uv accepts.
     flag = "--default-index" if version and version >= UV_DEFAULT_INDEX_SINCE else "--index-url"
-    create = [
-        Step(
-            "run",
-            "Create the environment",
-            argv=(uv, "venv", request.location, "--python", request.python),
-            cwd=cwd,
-        )
-    ]
+    argv = (uv, "venv", request.location, "--python", request.python)
+    create = [Step("run", "Create the environment", argv=argv)]
     fill = []
     for label, packages, index in _installs(request):
         options = (flag, index) if index else ()
         argv = (uv, "pip", "install", "--python", inside, *options, *packages)
-        fill.append(Step("run", label, argv=argv, cwd=cwd))
+        fill.append(Step("run", label, argv=argv))
     return create, fill
 
 
-def _pixi(request: Request, tools: Mapping[str, Tool], cwd: str) -> tuple[list[Step], list[Step]]:
+def _pixi(request: Request, tools: Mapping[str, Tool]) -> tuple[list[Step], list[Step]]:
     pixi = _program(tools, "pixi")
     manifest = registry.entry_for("pixi", request.location, request.platform)["manifest"]
     add = (pixi, "add", "--manifest-path", manifest)
     create = []
     if not request.has_manifest:
-        create.append(
-            Step("run", "Create pixi.toml", argv=(pixi, "init", request.location), cwd=cwd)
-        )
-    fill = [
-        Step(
-            "run",
-            "Create the environment",
-            argv=(*add, f"python={request.python}.*"),
-            cwd=cwd,
-        )
-    ]
+        create.append(Step("run", "Create pixi.toml", argv=(pixi, "init", request.location)))
+    if request.keeps_python:
+        # `pixi add python=...` would replace the Python the project's own manifest asks for.
+        argv = (pixi, "install", "--manifest-path", manifest)
+    else:
+        argv = (*add, f"python={request.python}.*")
+    fill = [Step("run", "Create the environment", argv=argv)]
     for label, packages, index in _installs(request):
         if index:
             problem = pixi_index_problem(tools.get("pixi"))
             if problem:
                 raise ValueError(problem)
         options = ("--index", index) if index else ()
-        fill.append(Step("run", label, argv=(*add, "--pypi", *options, *packages), cwd=cwd))
+        fill.append(Step("run", label, argv=(*add, "--pypi", *options, *packages)))
     return create, fill
 
 
-def _conda(request: Request, tools: Mapping[str, Tool], cwd: str) -> tuple[list[Step], list[Step]]:
+def _conda(request: Request, tools: Mapping[str, Tool]) -> tuple[list[Step], list[Step]]:
     program = _program(tools, request.tool)
     inside = registry.interpreter_in(request.tool, request.location, request.platform)
     # pip is asked for by name: conda-forge's python package no longer brings it.
     argv = (program, "create", "--yes", "--prefix", request.location, f"python={request.python}")
-    create = [Step("run", "Create the environment", argv=(*argv, "pip"), cwd=cwd)]
+    create = [Step("run", "Create the environment", argv=(*argv, "pip"))]
     fill = [
-        Step("run", label, argv=_pip(inside, packages, index), cwd=cwd)
+        Step("run", label, argv=_pip(inside, request.python, packages, index))
         for label, packages, index in _installs(request)
     ]
     return create, fill
@@ -213,14 +218,8 @@ def project_steps(project: Project, platform: str) -> list[Step]:
             )
         )
     if project.git:
-        steps.append(
-            Step(
-                "run",
-                "Start a git repository",
-                argv=(project.git, "init", project.directory),
-                cwd=project.directory,
-            )
-        )
+        argv = (project.git, "init", project.directory)
+        steps.append(Step("run", "Start a git repository", argv=argv))
     return steps
 
 
@@ -234,7 +233,8 @@ def _records(request: Request) -> list[Step]:
     record = {
         "tool": request.tool,
         "path": request.location,
-        "python": request.python,
+        # Empty when it is not known: a manifest that was there decides it.
+        "python": "" if request.keeps_python else request.python,
         "torch": request.torch,
         "created": request.created,
         "entry": entry,
@@ -277,15 +277,18 @@ def plan(request: Request, tools: Mapping[str, Tool]) -> list[Step]:
     that whatever fails afterwards can still be removed with `tt env remove`;
     the installs; and last the registration for a backend. Raises ValueError
     when a tool cannot do what the request needs.
+
+    No command is given a directory to start in. Every path in an argument
+    list is absolute, and the runner starts each command in an empty directory
+    of its own: never in the project or beside the environment, where files
+    that arrived from elsewhere may lie (see `runner.work_directory`).
     """
-    parent = registry.paths_of(request.platform).dirname(request.location)
     if request.project is not None:
         steps = project_steps(request.project, request.platform)
-        cwd = request.project.directory
     else:
+        parent = registry.paths_of(request.platform).dirname(request.location)
         steps = [Step("mkdir", "Create the directory the environment goes into", path=parent)]
-        cwd = parent
-    create, fill = _TOOLS[request.tool](request, tools, cwd)
+    create, fill = _TOOLS[request.tool](request, tools)
     steps += create + _records(request) + fill
     if request.register is not None:
         steps.append(_registration(request))
@@ -295,15 +298,17 @@ def plan(request: Request, tools: Mapping[str, Tool]) -> list[Step]:
 # --- showing a plan ---------------------------------------------------------------------
 
 
-def _quoted_for_windows(argument: str) -> str:
+def _quoted_for_windows(argument: str, plain: re.Pattern[str] = _PLAIN_ON_WINDOWS) -> str:
     """An argument in double quotes, unless it is made of characters no Windows shell reads.
 
     `numpy>=2` typed as it stands would send output to a file called `=2`.
     """
     text = subprocess.list2cmdline([argument])
-    if text.startswith('"') or _PLAIN_ON_WINDOWS.fullmatch(argument):
+    if text.startswith('"') or plain.fullmatch(argument):
         return text
-    return f'"{text}"'
+    # A backslash right before the closing quote would be read as escaping it.
+    doubled = "\\" * (len(text) - len(text.rstrip("\\")))
+    return f'"{text}{doubled}"'
 
 
 def command_text(argv: tuple[str, ...] | list[str], platform: str) -> str:
@@ -311,6 +316,24 @@ def command_text(argv: tuple[str, ...] | list[str], platform: str) -> str:
     if platform == "win32":
         return " ".join(_quoted_for_windows(argument) for argument in argv)
     return shlex.join(argv)
+
+
+def paste_text(argv: tuple[str, ...] | list[str], platform: str) -> str | None:
+    """One command as text to paste into a terminal, or None if there is no such text.
+
+    This text is run, by whatever shell it is pasted into: sh, bash or zsh,
+    and on Windows cmd.exe or PowerShell. So every argument that holds more
+    than plain characters is quoted: `numpy>=2` must not send the output to a
+    file called `=2`, and a directory called `a&calc` must not start calc.
+    Elsewhere single quotes cover everything. On Windows the two shells read
+    an argument that holds `$`, a backtick, `%` or a double quote differently
+    whatever the quoting, and then no text is offered at all.
+    """
+    if platform != "win32":
+        return shlex.join(argv)
+    if any(_NEVER_ON_WINDOWS & set(argument) for argument in argv):
+        return None
+    return " ".join(_quoted_for_windows(argument, _PLAIN_TO_PASTE) for argument in argv)
 
 
 def describe(step: Step, platform: str) -> str:
@@ -342,8 +365,11 @@ def step_dict(step: Step) -> dict[str, object]:
 def equivalent_command(request: Request) -> list[str]:
     """The `tt` command that asks for the same thing as a request.
 
-    A dashboard that may not run anything offers this to copy. A location in
-    the store is the command's own default, so it is not spelled out.
+    A dashboard that may not run anything offers this to copy. It may be
+    typed anywhere, also inside a project, where `tt env create` would by
+    default put the environment into the project and its setting into the
+    project's local file. So the command says where the environment goes
+    (`--in-store` or `--path`) and which settings file is written.
     """
     if request.project is not None:
         command = ["tt", "project", "new", request.project.directory]
@@ -351,12 +377,12 @@ def equivalent_command(request: Request) -> list[str]:
     else:
         command = ["tt", "env", "create", request.name]
     command += ["--tool", request.tool, "--python", request.python, "--torch", request.torch]
-    if request.project is None and request.root != "store":
-        command += ["--path", request.location]
+    if request.project is None:
+        command += ["--in-store"] if request.root == "store" else ["--path", request.location]
     for package in request.packages:
         command += ["--with", package]
     if request.index_url:
         command += ["--index-url", request.index_url]
     if request.register is not None:
-        command += ["--register-as", request.register.backend]
+        command += ["--register-as", request.register.backend, f"--{request.register.layer}"]
     return command

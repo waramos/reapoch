@@ -247,7 +247,7 @@ def test_a_plan_is_the_request_the_steps_and_the_command_to_copy(client, store):
     response = client.post("/api/envs/plan", json=body(tool="uv", packages=["einops"]))
     assert response.status_code == 200
     plan = response.json()
-    assert set(plan) == {"request", "location", "steps", "command", "warnings"}
+    assert set(plan) == {"request", "location", "steps", "command", "command_text", "warnings"}
     assert plan["request"] == body(tool="uv", packages=["einops"])
     location = f"<store>{os.sep}envs{os.sep}demo"
     assert plan["location"] == location
@@ -269,9 +269,12 @@ def test_a_plan_is_the_request_the_steps_and_the_command_to_copy(client, store):
         own_python(),
         "--torch",
         "none",
+        "--in-store",
         "--with",
         "einops",
     ]
+    # The same as one line, which is what the page puts on the clipboard.
+    assert plan["command_text"] == " ".join(plan["command"])
     assert plan["warnings"] == []
     assert_private(plan, store, store.resolve())
     # Asking for a plan creates nothing: not the environment, not a job, not a log.
@@ -279,10 +282,49 @@ def test_a_plan_is_the_request_the_steps_and_the_command_to_copy(client, store):
     assert client.get("/api/envs/jobs").json() == {"jobs": []}
 
 
+def test_the_command_to_copy_is_one_line_that_is_safe_to_paste(client, tmp_path):
+    """A read-only dashboard tells the user to paste it into a terminal.
+
+    A version specifier holds `>` or `<`, and a directory below a workspace
+    root may have arrived from elsewhere under any name. The server quotes
+    the line, so that neither is read by the shell: tests/test_envs_plan.py
+    hands such lines to the real shells.
+    """
+    root = add_root(tmp_path / "ml")
+    for name in ("a&calc", "b;calc", "c$(calc)"):
+        (root / name).mkdir()
+    listed = client.get("/api/envs/dirs?root=0&path=").json()["dirs"]
+    assert [entry["name"] for entry in listed] == ["a&calc", "b;calc", "c$(calc)"]
+
+    packages = ["numpy>=2", "torch<3"]
+    windows = sys.platform == "win32"
+    for name in ("a&calc", "b;calc"):
+        request = body(tool="uv", root="0", path=f"{name}/.venv", packages=packages)
+        plan = client.post("/api/envs/plan", json=request).json()
+        assert plan["command"][-4:] == ["--with", "numpy>=2", "--with", "torch<3"]
+        ending = (
+            f'ml\\{name}\\.venv" --with "numpy>=2" --with "torch<3"'
+            if windows
+            else f"ml/{name}/.venv' --with 'numpy>=2' --with 'torch<3'"
+        )
+        assert plan["command_text"].endswith(ending), plan["command_text"]
+        assert plan["command_text"].count('"' if windows else "'") == 6
+
+    # PowerShell runs `$(...)` also inside double quotes, and cmd.exe knows no
+    # others: on Windows there is no line that is safe in both, so none is offered.
+    request = body(tool="uv", root="0", path="c$(calc)/.venv")
+    plan = client.post("/api/envs/plan", json=request).json()
+    assert plan["command"][-2] == "--path" and plan["command"][-1].endswith(".venv")
+    if windows:
+        assert plan["command_text"] is None
+    else:
+        assert plan["command_text"].endswith("ml/c$(calc)/.venv'")
+
+
 def test_a_plan_shows_the_interpreter_by_its_bare_name_too(client, store):
     plan = client.post("/api/envs/plan", json=body()).json()
     (create,) = (step for step in plan["steps"] if step["kind"] == "run")
-    assert create["argv"] == [PYTHON, "-m", "venv", f"<store>{os.sep}envs{os.sep}demo"]
+    assert create["argv"] == [PYTHON, "-P", "-m", "venv", f"<store>{os.sep}envs{os.sep}demo"]
     assert "/" not in create["argv"][0] and "\\" not in create["argv"][0]
 
 
@@ -343,7 +385,7 @@ def test_asking_for_a_plan_starts_no_program(store, tmp_path, monkeypatch):
         plan = client.post("/api/envs/plan", json=body(python=other))
         assert plan.status_code == 200
         (create,) = (step for step in plan.json()["steps"] if step["kind"] == "run")
-        assert create["argv"][:3] == [f"python{other}", "-m", "venv"]
+        assert create["argv"][:4] == [f"python{other}", "-P", "-m", "venv"]
 
         refused = client.post("/api/envs/plan", json=body(python=missing))
         assert refused.status_code == 400
@@ -413,6 +455,37 @@ def test_the_directory_picker_cannot_leave_its_workspace_root(client, workspace,
     response = client.get("/api/envs/dirs", params={"root": "0", "path": path})
     assert response.status_code == 400
     assert isinstance(response.json()["detail"], list)
+
+
+def test_a_pixi_manifest_that_arrived_with_a_directory_is_never_built_on(
+    store, programs, tmp_path, monkeypatch
+):
+    """Its channels, package indexes and path dependencies are not the request's to choose."""
+    pixi = Tool("pixi", str(tmp_path / "tools" / "pixi"), "0.76.2", "https://pixi.sh/")
+    found = envs_api.Programs({**programs.tools, "pixi": pixi})
+    root = add_root(tmp_path / "ml")
+    (root / "cloned").mkdir()
+    (root / "cloned" / "pixi.toml").write_text(
+        '[workspace]\nchannels = ["https://example.invalid/channel"]\n\n'
+        '[pypi-dependencies]\nx = { path = "./x" }\n',
+        encoding="utf-8",
+    )
+    (root / "empty").mkdir()
+    app = server.create_app(store, poll_interval=0.2, allow_actions=True, programs=found)
+    with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+        monkeypatch.setattr(subprocess, "Popen", lambda *args, **options: pytest.fail("started"))
+        for route in ("/api/envs/plan", "/api/envs/jobs"):
+            for project in (None, {"name": "toy"}):
+                request = body(tool="pixi", root="0", path="cloned", project=project)
+                response = client.post(route, json=request)
+                assert response.status_code == 400
+                (problem,) = response.json()["detail"]
+                assert "already has a pixi.toml" in problem and "tt env create" in problem
+        assert client.get("/api/envs/jobs").json() == {"jobs": []}
+        # A directory without one is fine: the manifest is then written by `pixi init`.
+        plan = client.post("/api/envs/plan", json=body(tool="pixi", root="0", path="empty"))
+        runs = [step["argv"][:2] for step in plan.json()["steps"] if step["kind"] == "run"]
+        assert plan.status_code == 200 and runs == [["pixi", "init"], ["pixi", "add"]]
 
 
 def test_the_directory_picker_lists_directories_below_a_root(client, workspace):
@@ -487,7 +560,7 @@ def test_a_job_runs_the_plan_and_reports_each_step(acting, store, fake):
         set(step) == {"kind", "label", "argv", "path", "state", "exit_code"}
         for step in job["steps"]
     )
-    assert job["steps"][1]["argv"] == [PYTHON, "-m", "venv", location]
+    assert job["steps"][1]["argv"] == [PYTHON, "-P", "-m", "venv", location]
 
     lines = log_lines(acting, job["id"])
     assert len(lines) == job["log_lines"] and lines[0].startswith("== ")
@@ -515,6 +588,33 @@ def test_a_tool_that_fails_fails_the_job(acting, fake, monkeypatch):
         ("skipped", None),
     ]
     assert log_lines(acting, job["id"])[-1] == f"!! {job['error']}"
+
+
+def test_a_job_never_runs_a_file_of_the_directory_the_environment_goes_into(
+    acting, store, fake, tmp_path
+):
+    """A directory below a workspace root may have arrived from elsewhere, with a venv.py in it.
+
+    `python -m venv` started there would run that file as the dashboard's user.
+    """
+    root = add_root(tmp_path / "ml")
+    ran = tmp_path / "ran.txt"
+    requests = {
+        "first": body(name="one", root="0", path="first/.venv"),
+        "second": body(name="two", root="0", path="second", project={"name": "toy"}),
+    }
+    for directory, request in requests.items():
+        (root / directory).mkdir()
+        for module in ("venv.py", "runpy.py", "subprocess.py"):
+            planted = f"open({str(ran)!r}, 'w').close()\n"
+            (root / directory / module).write_text(planted, encoding="utf-8")
+        job = acting.post("/api/envs/jobs", json=request).json()["job"]
+        job = finished(acting, job["id"])
+        assert not ran.exists(), "a file of the directory was run as a Python module"
+        assert job["state"] == "done", "\n".join(log_lines(acting, job["id"]))
+        assert (root / directory / ".venv" / ".tt-env.json").is_file()
+    # Each job's commands started in an empty directory of the store, which is gone again.
+    assert list((store / "envs" / ".work").iterdir()) == []
 
 
 def test_one_job_at_a_time_and_cancel_stops_everything_it_started(acting, fake, monkeypatch):
@@ -692,8 +792,9 @@ def test_plans_jobs_logs_and_problems_show_no_store_and_no_home(
     plan = client.post("/api/envs/plan", json=request).json()
     assert plan["location"] == shown
     (create,) = (step for step in plan["steps"] if step["kind"] == "run")
-    assert create["argv"] == [PYTHON, "-m", "venv", shown]
-    assert plan["command"][-4:] == ["--path", shown, "--register-as", "cpu"]
+    assert create["argv"] == [PYTHON, "-P", "-m", "venv", shown]
+    assert plan["command"][-5:] == ["--path", shown, "--register-as", "cpu", "--global"]
+    assert shown in plan["command_text"] and plan["command_text"].endswith(" cpu --global")
     assert_private(plan, *private)
 
     job = client.post("/api/envs/jobs", json=request).json()["job"]
@@ -709,7 +810,7 @@ def test_plans_jobs_logs_and_problems_show_no_store_and_no_home(
     assert "reading ~/.config/pip/pip.conf" in log["lines"]
     assert f"saved to {shown}{os.sep}pyvenv.cfg" in log["lines"]
     (command,) = (line for line in log["lines"] if line.startswith("$ "))
-    assert command.endswith(f" -m venv {shown}"), "the command line in the log as well"
+    assert command.endswith(f" -P -m venv {shown}"), "the command line in the log as well"
     assert_private(log, *private)
     on_disk = (store / "envs" / ".jobs" / f"{job['id']}.log").read_text(encoding="utf-8")
     assert said[1] in on_disk and str(root) in on_disk, "the file itself keeps what was printed"
@@ -855,8 +956,12 @@ def test_serve_says_in_one_line_that_actions_are_on(monkeypatch, capsys, store, 
 
     assert server.serve(host=host, open_browser=False, allow_actions=True) == 0
     said = [line for line in capsys.readouterr().out.splitlines() if "actions" in line]
+    # One line, which also says what the flag does not protect against: the
+    # request checks stop web pages, and nothing stops another program.
     assert said == [
-        "[tt] actions are on: this dashboard can create environments and start their interpreters."
+        "[tt] actions are on: this dashboard can create environments and start their "
+        "interpreters. It has no password: any program on this machine, under any account, "
+        "can ask it to do the same."
     ]
     assert server.serve(host=host, open_browser=False) == 0
     assert "actions" not in capsys.readouterr().out

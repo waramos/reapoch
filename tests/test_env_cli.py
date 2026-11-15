@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 from envs_support import FAKE_UV, calls, host_platform, own_python, write_fake_tool
 
-from training_tracker import settings
+from training_tracker import envs, settings
 from training_tracker.envs import registry
 from training_tracker.launcher import envspec
 from training_tracker.launcher.cli import _tilde, main
@@ -417,8 +417,12 @@ def test_project_new_writes_three_files_and_replaces_nothing(work, bin_dir, caps
 def test_project_new_can_start_a_repository_and_an_environment(work, bin_dir, capsys):
     arguments = ["project", "new", "my vae", "--git", "--tool", "uv", "--torch", "none"]
     assert main([*arguments, "--with", "einops"]) == 0
+    out = capsys.readouterr().out
     project = work / "my vae"
     location = project / ".venv"
+    # The line to type next is one a shell reads as it is meant: the path has a space in it.
+    flag = f'"venv:{location}"' if sys.platform == "win32" else f"'venv:{location}'"
+    assert _tilde(f"  use it     tt run -e {flag} -- python train.py") in out
     inside = registry.interpreter_in("uv", str(location), host_platform())
     assert tool_calls(bin_dir) == [
         ["init", str(project)],
@@ -433,6 +437,60 @@ def test_project_new_can_start_a_repository_and_an_environment(work, bin_dir, ca
 
     assert main(["project", "new", "second", "--tool", "uv", "--env-name", "chosen"]) == 0
     assert set(registry.read()) == {"my-vae", "chosen"}
+
+
+def test_project_new_registers_the_environment_in_the_new_project(work, monkeypatch, capsys):
+    """Not in the directory the command was typed in: that is not the project."""
+    arguments = ["project", "new", "vae", "--tool", "uv", "--register-as", "cpu"]
+    assert main([*arguments, "--local"]) == 0
+    out = capsys.readouterr().out
+    new = work / "vae"
+    assert sorted(entry.name for entry in work.iterdir()) == ["vae"], "nothing beside the project"
+    local = tomllib.loads((new / "tt.local.toml").read_text(encoding="utf-8"))
+    assert local == {"backends": {"environments": {"cpu": {"venv": str(new / ".venv")}}}}
+    # The file this command created is approved, and no other directory is.
+    assert settings.is_trusted(new) and not settings.is_trusted(work)
+    assert not settings.global_config_path().exists()
+
+    # Without --local it is the same: the environment is the new project's own.
+    assert main(["project", "new", "second", "--tool", "uv", "--register-as", "cuda"]) == 0
+    second = tomllib.loads((work / "second" / "tt.local.toml").read_text(encoding="utf-8"))
+    assert second["backends"]["environments"] == {"cuda": {"venv": str(work / "second" / ".venv")}}
+    # --global is the machine's own file, as everywhere.
+    arguments = ["project", "new", "third", "--tool", "uv", "--register-as", "rocm", "--global"]
+    assert main(arguments) == 0
+    assert not (work / "third" / "tt.local.toml").exists()
+    stored = tomllib.loads(settings.global_config_path().read_text(encoding="utf-8"))
+    assert stored["backends"]["environments"] == {"rocm": {"venv": str(work / "third" / ".venv")}}
+    assert sorted(entry.name for entry in work.iterdir()) == ["second", "third", "vae"]
+
+    # What the summary says to type works in the new project: the backend has its environment.
+    assert "tt run --backend cpu -- python train.py" in out
+    monkeypatch.setenv("TT_PROJECT_DIR", str(new))
+    monkeypatch.chdir(new)
+    settings._forget()
+    assert envspec.for_backend("cpu").path == str(new / ".venv")
+    assert envspec.for_backend("cuda") is None, "another project's environment is not this one's"
+
+
+def test_project_new_typed_inside_a_project_leaves_that_project_alone(project, tmp_path, capsys):
+    assert main(["project", "new", "../other", "--tool", "uv", "--register-as", "cpu"]) == 0
+    other = project.parent / "other"
+    assert sorted(entry.name for entry in project.iterdir()) == ["tt.toml"]
+    assert not settings.is_trusted(project) and settings.is_trusted(other)
+    local = tomllib.loads((other / "tt.local.toml").read_text(encoding="utf-8"))
+    assert local == {"backends": {"environments": {"cpu": {"venv": str(other / ".venv")}}}}
+    assert not settings.global_config_path().exists()
+
+    # A local file that is already in the directory may have arrived with it: never approved
+    # on the way, and refused before anything is created.
+    arrived = project.parent / "arrived"
+    arrived.mkdir()
+    (arrived / "tt.local.toml").write_text('store = "elsewhere"\n', encoding="utf-8")
+    message = refusal(["project", "new", "../arrived", "--tool", "uv", "--register-as", "cpu"])
+    assert "has not been approved" in message
+    assert not settings.is_trusted(arrived)
+    assert sorted(entry.name for entry in arrived.iterdir()) == ["tt.local.toml"]
 
 
 def test_environment_options_need_a_tool(work, bin_dir):
@@ -453,6 +511,52 @@ def refusal_without_git(arguments: list[str]) -> str:
         return refusal(arguments)
     finally:
         os.environ["PATH"] = previous
+
+
+# --- the command a read-only dashboard offers to copy -----------------------------------
+
+
+def test_the_command_the_dashboard_offers_asks_for_the_same_thing_inside_a_project(
+    project, tmp_path, capsys
+):
+    """A request from the dashboard says where the environment goes and registers globally.
+
+    Typed inside a project, `tt env create` would by default put the environment
+    into the project and the setting into its tt.local.toml. So the command to
+    copy has to say both things itself: its dry run is the dashboard's plan.
+    """
+    root = Path(os.path.realpath(tmp_path)) / "ml"
+    root.mkdir()
+    settings.set_value(settings.global_config_path(), "projects.roots", [str(root)])
+    machine = envs.this_machine()
+    assert machine.project_root == project
+    asked = {"name": "demo", "tool": "uv", "python": "3.12", "torch": "none"}
+    for where in (
+        {"root": "store", "path": "", "register_as": "cpu"},
+        {"root": "store", "path": ""},
+        {"root": "0", "path": "work/env", "register_as": "cpu", "packages": ["einops"]},
+        {"root": "0", "path": "vae", "project": {"name": "my vae"}, "register_as": "cuda"},
+    ):
+        request, problems = envs.validate_request({**asked, **where}, machine, dashboard=True)
+        assert problems == [], problems
+        steps = envs.plan(request, machine.tools)
+        command = envs.equivalent_command(request)
+        assert command[0] == "tt"
+        assert main([*command[1:], "--dry-run"]) == 0
+        printed = capsys.readouterr().out.splitlines()
+        assert printed == [envs.describe(step, request.platform) for step in steps], command
+    assert sorted(entry.name for entry in project.iterdir()) == ["tt.toml"]
+
+
+def test_in_store_puts_the_environment_into_the_store_also_inside_a_project(project, store):
+    assert main(["env", "create", "demo", "--tool", "uv", "--in-store"]) == 0
+    location = Path(os.path.realpath(store)) / "envs" / "demo"
+    assert registry.read()["demo"]["path"] == str(location)
+    assert (location / "pyvenv.cfg").is_file() and not (project / ".venv").exists()
+    # It is another way of saying where, so it does not go together with --path.
+    with pytest.raises(SystemExit) as stopped:
+        main(["env", "create", "two", "--tool", "uv", "--in-store", "--path", "x"])
+    assert stopped.value.code == 2
 
 
 # --- end to end -------------------------------------------------------------------------

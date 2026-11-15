@@ -258,6 +258,11 @@ def _same(a: envspec.EnvSpec | None, b: envspec.EnvSpec | None) -> bool:
     )
 
 
+def same_environment(a: Any, b: Any) -> bool:
+    """True if two `backends.environments` values run the same environment."""
+    return _same(_spec(a, Path.cwd()), _spec(b, Path.cwd()))
+
+
 def _manifest(spec: envspec.EnvSpec, effective: settings.Settings) -> str:
     """The manifest a pixi entry uses: its own, or the one of the project `tt` is run from."""
     return spec.manifest or str((effective.project_root or Path.cwd()) / "pixi.toml")
@@ -306,7 +311,8 @@ def list_environments(effective: settings.Settings | None = None) -> list[dict[s
                 "kind": spec.kind if spec else None,
                 "location": record["path"],
                 "exists": bool(spec) and _exists(spec, effective),
-                "python": record["python"],
+                # Not recorded for a pixi manifest that was there before: it decides.
+                "python": record["python"] or None,
                 "torch": record["torch"],
                 "created": record["created"],
                 "backends": backends,

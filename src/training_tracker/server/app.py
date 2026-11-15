@@ -145,25 +145,40 @@ class SafeJSONResponse(JSONResponse):
 # values, notes) cannot be listed field by field, so every string in every
 # JSON response also goes through a `_Redactor`.
 
-_SEP = r"[\\/]+"
+# Between two parts of a path: either slash, also doubled, and also
+# percent-encoded, as an address writes them.
+_SEP = r"(?:[\\/]|%5[Cc]|%2[Ff])+"
+# How a path on a Windows drive begins when a tool of Git Bash, WSL or Cygwin
+# writes it: `/c/Users`, `/mnt/c/Users`, `/cygdrive/c/Users`.
+_MOUNTS = ("/", "/mnt/", "/cygdrive/")
 # Home directories of any user on any system: a run in the store may have been
-# made on another machine. The last segment is the user name.
+# made on another machine, and the log of an environment job is whatever a
+# package manager printed. The last segment is the user name.
 _PROFILE_DIR = re.compile(
     r"(?i)(?:"
-    r"(?<!\w)[a-z]:" + _SEP + r"(?:users|documents and settings)"  # C:\Users
+    r"(?<!\w)[a-z](?::|%3a)" + _SEP + r"(?:users|documents and settings)"  # C:\Users
     # /home and /Users at the start of a path, but not the host of scheme://home/...
     r"|(?<![\w.~/\\-])(?!(?<=:)//(?!/))" + _SEP + r"(?:home|users)"
+    # The same directory on a Windows drive, below a mount: /c/Users, /mnt/c/Users.
+    r"|(?<![\w.~/\\-])/(?:mnt/|cygdrive/)?[a-z]/users"
     r")" + _SEP + r"[^\\/:*?\"<>|\[\];=,+\s]+"
 )
 
 
 def _path_pattern(path: str) -> str | None:
-    """A pattern for `path` written with either separator, single or doubled."""
-    parts = [re.escape(part) for part in re.split(_SEP, path) if part]
+    """A pattern for `path` written with either separator, single, doubled or encoded."""
+    parts = [re.escape(part) for part in re.split(r"[\\/]+", path) if part]
     if not parts:
         return None
     lead = _SEP if path[0] in "\\/" else ""
     return r"(?<![\w.~-])" + lead + _SEP.join(parts) + r"(?![\w-])(?!\.\w)"
+
+
+def _below_a_mount(path: str) -> list[str]:
+    """A path on a Windows drive as Git Bash, WSL and Cygwin write it: `/c/Users/...`."""
+    if len(path) < 3 or path[1] != ":" or not path[0].isalpha() or path[2] not in "\\/":
+        return []
+    return [mount + path[0].lower() + path[2:] for mount in _MOUNTS]
 
 
 def _directory_pattern(directory: Path | None) -> re.Pattern[str] | None:
@@ -175,6 +190,7 @@ def _directory_pattern(directory: Path | None) -> re.Pattern[str] | None:
         spellings.add(str(directory.resolve()))
     except OSError:
         pass
+    spellings.update([mounted for text in spellings for mounted in _below_a_mount(text)])
     patterns = [_path_pattern(text) for text in sorted(spellings, key=len, reverse=True)]
     patterns = [pattern for pattern in patterns if pattern]
     return re.compile("|".join(patterns), re.IGNORECASE) if patterns else None
@@ -197,7 +213,7 @@ class _Redactor:
         self._home = _directory_pattern(home)
 
     def __call__(self, text: str) -> str:
-        if "/" not in text and "\\" not in text:
+        if "/" not in text and "\\" not in text and "%" not in text:
             return text
         if self._store is not None:
             text = self._store.sub("<store>", text)
@@ -807,9 +823,12 @@ def serve(
     url = f"http://{'127.0.0.1' if host in ('0.0.0.0', '::') else host}:{port}"
     print(f"[tt] dashboard at {url}  (store: {tt_home()})", flush=True)
     if allow_actions:
+        # The request checks stop web pages, not programs: said here, so that the
+        # flag is not taken for more than it is on a machine other people use.
         print(
             "[tt] actions are on: this dashboard can create environments and start their "
-            "interpreters.",
+            "interpreters. It has no password: any program on this machine, under any "
+            "account, can ask it to do the same.",
             flush=True,
         )
     if open_browser:

@@ -32,7 +32,7 @@ By default no request can make the server start a program. `tt serve --allow-act
 - The flag exists on the command line only. No settings file and no environment variable turns it on, so nothing that arrives with a project can.
 - It is refused together with a `--host` that is not a loopback address: `tt serve` then prints why and exits with status 2.
 - `tt serve` prints one line at start when actions are on. `GET /api/settings` and `GET /api/envs/tools` both say whether they are, in `actions`.
-- The checks in the table above apply to these routes like to any other.
+- The checks in the table above apply to these routes like to any other. They stop web pages, not programs. There is no authentication, so with actions on any program on this machine that can reach the port, under any account, can start a job, and a job installs packages, which is running code as the account that started `tt serve`. Turn actions on only where you trust every account and program on the machine: see [environments.md](environments.md#from-the-dashboard).
 
 What a request can and cannot name with actions on is described under [Environments](#environments).
 
@@ -111,7 +111,7 @@ Free text cannot be listed field by field: log tails, failure messages and their
 - the home directory of the user running the server is replaced by `~`;
 - anything of the form `C:\Users\NAME`, `/home/NAME` or `/Users/NAME` is replaced by `~`, because a run can come from another machine.
 
-Either path separator is recognised, single or doubled, in any letter case. Other paths in free text, such as a dataset directory in the config or a script's location in a traceback, are sent as recorded. This is a best effort: a script that prints a user name or a host name on its own, outside a path, will still show it in the log.
+Either path separator is recognised, single or doubled, in any letter case, and so are the spellings other tools use for the same directories: a Windows drive below a mount, as Git Bash, WSL and Cygwin write it (`/c/Users/NAME`, `/mnt/c/Users/NAME`, `/cygdrive/c/Users/NAME`), and separators or the colon percent-encoded as in an address (`C:%5CUsers%5CNAME`, `C%3A/Users/NAME`). Other paths in free text, such as a dataset directory in the config or a script's location in a traceback, are sent as recorded. This is a best effort: a script that prints a user name or a host name on its own, outside a path, will still show it in the log.
 
 The environment routes are covered by the same rule, and by nothing more: the argument lists of a plan, an environment's location, the label of a workspace root, the problems of a refused request and every line of a job's log go through it. So `D:/ml/demo` is sent as it is, and an environment in the store is at `<store>/envs/demo`. The log file of a job, in the store, keeps what the package manager printed. Where a tool is installed is never sent: in a step, the first argument is the tool's bare name, such as `uv` or `python`.
 
@@ -196,7 +196,7 @@ Arrays in one series have equal length. A `null` value is a gap; break the line 
 | `GET /api/stream` | | Server-sent events, below |
 | `GET /api/envs/tools` | | The tools found, the PyTorch builds, the workspace roots and whether actions are on: see [Environments](#environments) |
 | `GET /api/envs` | | `{envs: Env[]}`: the environments the tracker created or the settings name |
-| `POST /api/envs/plan` | JSON body: an environment request | `{request, location, steps, command, warnings}`. Runs nothing. 400 with a list of problems. |
+| `POST /api/envs/plan` | JSON body: an environment request | `{request, location, steps, command, command_text, warnings}`. Runs nothing. 400 with a list of problems. |
 | `GET /api/envs/dirs` | `root` (the id of a workspace root), `path` (relative, default empty) | `{root, path, parent, dirs: [{name, project}], truncated}`. 400 for a path that is refused or does not exist. |
 | `POST /api/envs/jobs` | JSON body: an environment request | 201 `{job: EnvJob}`. Needs actions: 403 without. 400 with a list of problems, 409 while another job runs. |
 | `GET /api/envs/jobs` | | `{jobs: EnvJob[]}`, newest first, at most 20 |
@@ -343,7 +343,7 @@ The five tools are always listed, found or not. They are looked for on `PATH` on
  "exists": true, "python": "3.12", "torch": "cpu", "created": 1731580000.0, "backends": ["cpu"]}
 ```
 
-`managed` is true for an environment the tracker created. One that is only in `backends.environments` is listed under the name of its backend, with `tool`, `python`, `torch` and `created` null. `kind` is the launcher's kind: `venv`, `python` or `pixi`. `backends` are the backends that run in it.
+`managed` is true for an environment the tracker created. One that is only in `backends.environments` is listed under the name of its backend, with `tool`, `python`, `torch` and `created` null. `python` is also null for a pixi environment created from the command line on a `pixi.toml` that was already there, without `--python`: the manifest decides the version. `kind` is the launcher's kind: `venv`, `python` or `pixi`. `backends` are the backends that run in it.
 
 **The request**, the body of `POST /api/envs/plan` and `POST /api/envs/jobs`:
 
@@ -354,17 +354,17 @@ The five tools are always listed, found or not. They are looked for on `PATH` on
 
 | Field | Accepted |
 |---|---|
-| `name` | A letter or digit followed by up to 63 letters, digits, `.`, `_` or `-`; not a Windows device name; not the name of an environment that is recorded already |
+| `name` | A letter or digit followed by up to 63 letters, digits, `.`, `_` or `-`; not a Windows device name; not the name of an environment that is recorded already; not the name of a backend that has another environment in the settings, unless `register_as` is that backend |
 | `tool` | `uv`, `pixi`, `venv`, `conda` or `mamba`, and only one that was found at start-up |
 | `python` | `3.9` to `3.19`, written like that. venv needs an interpreter of that version: the server's own, or a `pythonX.Y` that was on `PATH` at start-up |
 | `torch` | The name of a preset that is available here, or `none` |
-| `packages` | At most 40 plain requirements: a name, optional extras in brackets, optional version specifiers. No address, path, option, space or environment marker |
+| `packages` | At most 40 plain requirements: a name, optional extras in brackets, optional version specifiers. No address, path, option, space or environment marker, and no name that ends like an archive or a wheel (`.zip`, `.whl`, `.tar.gz` and the like), which pip and uv would read as a file |
 | `root` | A root id from `/api/envs/tools` |
 | `path` | With `root: "store"` it must be empty, and the environment goes to `envs/<name>` in the store. With a workspace root it is a relative path below that root, written with `/` |
 | `register_as` | `rocm`, `cuda`, `directml`, `cpu` or null |
 | `project` | null, or `{"name": ...}` to start a project in the directory `path` names, with the environment at its default place inside it. Needs a workspace root |
 
-Any other key is refused, so a request cannot bring its own steps, a path to a tool, an interpreter or a package index: the index of a PyTorch build comes from the preset table. A `path` is refused if it is absolute, has a drive letter or any other `:`, a backslash, an empty, `.` or `..` part, a part that Windows reads as a device or would rename, or if it passes through a symbolic link or a junction below the root. The directory must not exist yet, except for pixi, which may be given a directory without an environment in it.
+Any other key is refused, so a request cannot bring its own steps, a path to a tool, an interpreter or a package index: the index of a PyTorch build comes from the preset table. A `path` is refused if it is absolute, has a drive letter or any other `:`, a backslash, an empty, `.` or `..` part, a part that Windows reads as a device or would rename, or if it passes through a symbolic link or a junction below the root. The directory must not exist yet, except for pixi, which may be given a directory that holds no environment, no `pixi.toml` and no `pixi.lock`, and in which `.gitignore` and `.gitattributes` are not links: pixi writes all four, and a manifest or lock file that is already there would decide what is installed and from where.
 
 A request that is not acceptable gets 400 with `{"detail": string[]}`: every problem at once, each a sentence.
 
@@ -379,12 +379,15 @@ A request that is not acceptable gets 400 with `{"detail": string[]}`: every pro
     {"kind": "run", "label": "Create the environment", "argv": ["uv", "venv", "<store>/envs/demo", "--python", "3.12"], "path": null},
     {"kind": "write", "label": "Mark the directory as created by the tracker", "argv": [], "path": "<store>/envs/demo/.tt-env.json"}
   ],
-  "command": ["tt", "env", "create", "demo", "--tool", "uv", "--python", "3.12", "--torch", "cpu", "--with", "einops", "--register-as", "cpu"],
+  "command": ["tt", "env", "create", "demo", "--tool", "uv", "--python", "3.12", "--torch", "cpu", "--in-store", "--with", "einops", "--register-as", "cpu", "--global"],
+  "command_text": "tt env create demo --tool uv --python 3.12 --torch cpu --in-store --with einops --register-as cpu --global",
   "warnings": ["..."]
 }
 ```
 
-A step is a program to run (`run`, with its argument list), a file to write (`write`) or a directory to create (`mkdir`). `command` is the one `tt` command that asks for the same thing, for a dashboard that may not start it. Paths have the separators of the machine, so on Windows the location above reads `<store>\envs\demo`.
+A step is a program to run (`run`, with its argument list), a file to write (`write`) or a directory to create (`mkdir`). Paths have the separators of the machine, so on Windows the location above reads `<store>\envs\demo`.
+
+`command` is the one `tt` command that asks for the same thing, for a dashboard that may not start it. It can be typed anywhere, also inside a project, so it says where the environment goes (`--in-store`, or `--path`) and which settings file is written (`--global`). `command_text` is that command as one line to paste into a terminal, and is what the page copies. The server quotes it for the shells of its own platform, so that a version specifier such as `numpy>=2` is not read as a redirection and a directory name is not read as a second command: single quotes elsewhere, double quotes on Windows, where the line is right in both `cmd.exe` and PowerShell. On Windows `command_text` is null when an argument holds `$`, a backtick, `%` or a double quote, which the two shells read differently whatever the quoting; a directory name can hold the first three.
 
 `POST /api/envs/jobs` validates the same body again, builds the plan again and starts carrying it out. It never reads steps from the request. One job runs at a time. A job is stopped, with every process it started, when it is cancelled, when it has run for `limits.timeout_seconds`, and when the server stops.
 

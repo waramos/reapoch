@@ -282,6 +282,13 @@ def test_each_kind_of_environment_exists_when_its_interpreter_or_manifest_does(b
         assert next(row for row in list_environments() if row["name"] == tool)["exists"] is True
 
 
+def test_a_python_version_that_was_not_recorded_is_listed_as_not_known(base):
+    """A pixi manifest that was there before decides the Python, so none is written down."""
+    registry.add("mine", {**record_for(base / "mine", "pixi"), "python": ""})
+    (row,) = list_environments()
+    assert row["managed"] is True and row["tool"] == "pixi" and row["python"] is None
+
+
 def test_a_name_is_looked_up_in_the_registry_first_then_among_the_backends(base):
     demo = make_env(base / "demo")
     use_for("cpu", demo)

@@ -258,7 +258,7 @@ def test_venv_needs_an_interpreter_of_the_version_asked_for(machine, tmp_path):
     found = make_machine(tmp_path, machine.tools, find_python=lambda version: f"/opt/py/{version}")
     request = accepted({"name": "demo", "tool": "venv", "python": other}, found)
     assert request.interpreter == f"/opt/py/{other}"
-    assert plan(request, found.tools)[1].argv[:3] == (f"/opt/py/{other}", "-m", "venv")
+    assert plan(request, found.tools)[1].argv[:4] == (f"/opt/py/{other}", "-P", "-m", "venv")
     # Asking for the version tt runs on needs no search.
     same = accepted({"name": "demo", "tool": "venv", "python": own_python()}, machine)
     assert same.interpreter == sys.executable
@@ -303,7 +303,8 @@ def test_a_build_for_a_gpu_the_machine_lacks_is_allowed_with_a_warning(machine, 
     )
     request = accepted({"name": "demo", "tool": "uv", "torch": "cuda"}, amd)
     assert request.warnings == (
-        "This machine has no NVIDIA GPU; the CUDA build will install but not use one.",
+        "The GPU the tracker recorded for this machine (AMD Radeon RX 5700 XT) is not an "
+        "NVIDIA GPU. If the machine has no other, the CUDA build will install but not use one.",
     )
     assert accepted({"name": "demo", "tool": "uv", "torch": "rocm"}, amd).warnings == ()
     # The GPU is only looked for when the build needs one.
@@ -351,6 +352,33 @@ GOOD_PACKAGES = [
     "x",
     "typing_extensions>=4.12.2",
     "pkg==1!2.0.post1",
+    # Dots are part of many names; only the endings of archives are not.
+    "zope.interface",
+    "ruamel.yaml>=0.18",
+    "backports.lzma",
+    "zipp",
+    "x.gz",
+]
+# Names that pip and uv read as a file in the directory they start in.
+ARCHIVE_NAMES = [
+    "payload.zip",
+    "helpers.whl",
+    "x.tar.gz",
+    "setup.tgz",
+    "a.tar",
+    "a.tar.bz2",
+    "a.tbz",
+    "a.tar.xz",
+    "a.txz",
+    "a.tar.lz",
+    "a.tlz",
+    "a.tar.lzma",
+    "a.tar.zst",
+    "X.ZIP",
+    "Payload.Whl",
+    "payload.zip[extra]",
+    "payload.zip==1.0",
+    "x.tar.gz>=1,<2",
 ]
 BAD_PACKAGES = [
     *HOSTILE,
@@ -425,6 +453,21 @@ def test_requirements_that_are_refused(machine, package):
     problem = one_problem({"name": "demo", "tool": "uv", "packages": [package]}, machine)
     assert problem.startswith("the package ") and "is not a plain requirement" in problem
     assert "\n" not in problem and "\x00" not in problem
+
+
+@pytest.mark.parametrize("package", ARCHIVE_NAMES)
+@pytest.mark.parametrize("dashboard", [False, True])
+def test_a_package_named_like_an_archive_is_refused(machine, package, dashboard):
+    """pip installs `payload.zip` from a file of that name, if one lies where it starts.
+
+    A source archive is installed by running its own setup script. "No paths"
+    has to hold for a name that is a path in everything but its spelling.
+    """
+    data = {"name": "demo", "tool": "venv", "packages": [package]}
+    if dashboard:
+        data["root"] = "store"
+    problem = one_problem(data, machine, dashboard=dashboard)
+    assert problem.startswith("the package ") and "named like an archive" in problem
 
 
 def test_nothing_that_is_accepted_as_a_package_can_be_read_as_an_option_or_a_path():
@@ -525,6 +568,30 @@ def test_inside_a_project_the_default_place_is_in_the_project(machine, tmp_path)
         assert request.project is None, "no project is scaffolded unless one is asked for"
 
 
+def test_in_store_means_the_store_also_inside_a_project(machine, tmp_path):
+    """`--in-store`: what the command a read-only dashboard offers says for the store."""
+    project = tmp_path / "work"
+    project.mkdir()
+    here = make_machine(tmp_path, machine.tools, project_root=project)
+    in_the_store = Path(os.path.realpath(tmp_path / "store" / "envs" / "demo"))
+    for tool in ("uv", "pixi", "conda"):
+        request = accepted({"name": "demo", "tool": tool, "in_store": True}, here)
+        assert Path(request.location) == in_the_store
+    assert Path(accepted({"name": "demo", "tool": "uv", "in_store": False}, here).location) == (
+        Path(os.path.realpath(project)) / ".venv"
+    )
+    # It says where, so it goes with neither a path nor a project, and it is true or false.
+    for more in ({"path": "x"}, {"path": "x", "project": {"name": "x"}}):
+        problem = one_problem({"name": "demo", "tool": "uv", "in_store": True, **more}, here)
+        assert problem.startswith("--in-store says where the environment goes")
+    assert one_problem({"name": "demo", "tool": "uv", "in_store": "yes"}, here) == (
+        "in_store must be true or false"
+    )
+    # The dashboard names the store as a root instead.
+    data = {"name": "demo", "tool": "uv", "root": "store", "in_store": True}
+    assert refused(data, here, dashboard=True) == ["unknown field 'in_store'"]
+
+
 def test_a_path_is_taken_from_the_working_directory_and_may_start_with_a_tilde(
     machine, tmp_path, monkeypatch
 ):
@@ -576,7 +643,8 @@ def test_pixi_may_use_a_directory_that_exists_but_not_one_with_an_environment(ma
     (work / "pixi.toml").write_text("[workspace]\n", encoding="utf-8")
     request = accepted(data, machine)
     assert request.has_manifest is True
-    assert [step.argv[1] for step in plan(request, machine.tools) if step.kind == "run"] == ["add"]
+    runs = [step.argv[1] for step in plan(request, machine.tools) if step.kind == "run"]
+    assert runs == ["install"], "no pixi init: the manifest that is there is used"
 
     (work / ".pixi").mkdir()
     assert "already holds a pixi environment" in one_problem(data, machine)
@@ -598,6 +666,46 @@ def test_pixi_may_use_a_directory_that_exists_but_not_one_with_an_environment(ma
     link(work, tmp_path / "linked")
     # The link is followed, as everything is that the user typed.
     assert accepted({"name": "demo", "tool": "pixi", "path": "linked"}, machine).has_manifest
+
+
+def test_pixi_keeps_the_python_of_a_manifest_that_is_already_there(machine, tmp_path):
+    """A project's own pixi.toml says which Python it wants. Only --python changes that."""
+    work = tmp_path / "work"
+    work.mkdir()
+    pinned = '[workspace]\nchannels = ["conda-forge"]\n\n[dependencies]\npython = "3.11.*"\n'
+    (work / "pixi.toml").write_text(pinned, encoding="utf-8")
+    manifest = str(Path(os.path.realpath(work)) / "pixi.toml")
+    pixi = machine.tools["pixi"].path
+    data = {"name": "demo", "tool": "pixi", "path": "work", "packages": ["einops"]}
+
+    request = accepted(data, machine)
+    assert request.has_manifest and request.keeps_python and request.warnings == ()
+    steps = plan(request, machine.tools)
+    assert [step.argv for step in steps if step.kind == "run"] == [
+        (pixi, "install", "--manifest-path", manifest),
+        (pixi, "add", "--manifest-path", manifest, "--pypi", "einops"),
+    ]
+    # Which Python that is, is not known here, so none is recorded.
+    record = json.loads(next(step.text for step in steps if step.path == request.registry))
+    assert record["demo"]["python"] == ""
+
+    # Asked for by name, the version is set in the manifest, and that is said first.
+    request = accepted({**data, "python": "3.12"}, machine)
+    assert request.has_manifest and not request.keeps_python
+    assert [step.argv for step in plan(request, machine.tools) if step.kind == "run"][0] == (
+        pixi,
+        "add",
+        "--manifest-path",
+        manifest,
+        "python=3.12.*",
+    )
+    (warning,) = request.warnings
+    assert "pixi.toml" in warning and "3.12" in warning and "replace" in warning
+    # A manifest the tracker creates itself gets the version, asked for or not.
+    fresh = accepted({"name": "demo", "tool": "pixi", "path": "fresh"}, machine)
+    assert not fresh.keeps_python and fresh.warnings == ()
+    runs = [step.argv for step in plan(fresh, machine.tools) if step.kind == "run"]
+    assert [argv[1] for argv in runs] == ["init", "add"] and runs[1][-1] == "python=3.12.*"
 
 
 # --- where it goes, from the dashboard --------------------------------------------------
@@ -722,6 +830,63 @@ def test_a_path_through_a_link_is_refused_wherever_the_link_points(rooted, tmp_p
     assert list(outside.iterdir()) == []
 
 
+def file_link(target: Path, name: Path) -> bool:
+    """Make `name` a symbolic link to a file. False where this account may not create one."""
+    try:
+        os.symlink(target, name)
+    except OSError:
+        return False  # Windows without the right to create symbolic links
+    return True
+
+
+def test_the_dashboard_never_builds_on_a_pixi_manifest_that_is_already_there(rooted, tmp_path):
+    """A pixi.toml decides channels, package indexes and dependencies, one by path included.
+
+    The directory may have arrived from elsewhere, and a request from a
+    browser names no package index and no program. So the dashboard creates a
+    pixi environment only where the manifest is its own.
+    """
+    projects = tmp_path / "ml" / "projects"
+    (projects / "notes.txt").write_text("mine", encoding="utf-8")
+    data = dashboard(tool="pixi", root="0", path="projects")
+    assert accepted(data, rooted, dashboard=True).has_manifest is False
+
+    arrived = (
+        '[workspace]\nchannels = ["https://example.invalid/channel"]\n\n'
+        '[pypi-options]\nindex-url = "https://example.invalid/simple"\n\n'
+        '[pypi-dependencies]\nx = { path = "./x" }\n'
+    )
+    for name, text in (("pixi.toml", arrived), ("pixi.lock", "version: 6\n")):
+        (projects / name).write_text(text, encoding="utf-8")
+        for request in (data, {**data, "project": {"name": "toy"}}):
+            problem = one_problem(request, rooted, dashboard=True)
+            assert f"already has a {name}" in problem and "tt env create" in problem
+        (projects / name).unlink()
+    # The command line may: the user typed it, in a directory of their choice.
+    (projects / "pixi.toml").write_text(arrived, encoding="utf-8")
+    typed = {"name": "demo", "tool": "pixi", "path": str(projects)}
+    assert accepted(typed, rooted).has_manifest is True
+
+
+def test_the_dashboard_refuses_a_link_where_pixi_would_write(rooted, tmp_path):
+    """pixi adds lines to .gitignore and .gitattributes: through a link, outside the root."""
+    projects = tmp_path / "ml" / "projects"
+    outside = tmp_path / "outside.txt"
+    outside.write_text("not in the workspace root\n", encoding="utf-8")
+    data = dashboard(tool="pixi", root="0", path="projects")
+    for name in (".gitignore", ".gitattributes", "pixi.toml", "pixi.lock"):
+        if not file_link(outside, projects / name):
+            pytest.skip("this account may not create symbolic links")
+        for request in (data, {**data, "project": {"name": "toy"}}):
+            problem = one_problem(request, rooted, dashboard=True)
+            assert name in problem
+        (projects / name).unlink()
+    assert outside.read_text(encoding="utf-8") == "not in the workspace root\n"
+    # A .gitignore that is a plain file is fine: pixi adds its lines to it.
+    (projects / ".gitignore").write_text("*.pt\n", encoding="utf-8")
+    assert accepted(data, rooted, dashboard=True)
+
+
 def test_inside_root_on_its_own(tmp_path):
     root = tmp_path / "ml"
     (root / "a").mkdir(parents=True)
@@ -736,6 +901,32 @@ def test_inside_root_on_its_own(tmp_path):
     # The root itself may be reached through a link: it is the user's own setting.
     link(root, tmp_path / "shortcut")
     assert inside_root(tmp_path / "shortcut", "a") == (real / "a", None)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="short names are a Windows thing")
+def test_a_path_is_recorded_as_it_is_on_disk_not_as_it_was_typed(rooted, tmp_path):
+    """Windows also knows a directory by a short name, and by any spelling of its case.
+
+    `tt env remove --delete` compares the recorded path with the real one, so
+    a path recorded under another spelling could never be deleted again.
+    """
+    root = tmp_path / "ml"
+    (root / "LongDirectoryName").mkdir()
+    on_disk = str(Path(os.path.realpath(root)) / "LongDirectoryName" / "env")
+    # Compared as text: two paths that differ only in case are equal to Windows.
+    assert str(inside_root(root, "LONGDIRECTORYNAME/env")[0]) == on_disk
+    request = accepted(dashboard(root="0", path="longdirectoryname/env"), rooted, dashboard=True)
+    assert request.location == on_disk
+    if not (root / "LONGDI~1").is_dir():
+        pytest.skip("this volume keeps no short names")
+    assert str(inside_root(root, "LONGDI~1/env")[0]) == on_disk
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="what a name may hold differs by system")
+@pytest.mark.parametrize("path", ["a<b", 'a"b', "a|b", "a*b", "a?b", "x/a>b/y"])
+def test_a_name_windows_cannot_have_is_refused_before_a_job_fails_on_it(rooted, path):
+    problem = one_problem(dashboard(root="0", path=path), rooted, dashboard=True)
+    assert problem.startswith("the path") and "cannot be a directory name on Windows" in problem
 
 
 def test_the_directories_below_a_root_are_listed_for_a_picker(tmp_path):
@@ -896,6 +1087,25 @@ def test_a_name_that_is_recorded_already_is_refused(machine):
     problem = one_problem({"name": "demo", "tool": "uv"}, machine)
     assert problem.startswith("an environment called demo is recorded already")
     assert accepted({"name": "other", "tool": "uv"}, machine)
+
+
+def test_a_new_environment_is_not_called_like_a_backend_that_has_another_one(machine, tmp_path):
+    """`tt env list` would show two rows called cpu, and check and remove reach only one."""
+    by_hand = {"venv": str(Path(os.path.realpath(tmp_path)) / "by-hand")}
+    settings.set_value(settings.global_config_path(), "backends.environments.cpu", by_hand)
+    for data, options in (
+        ({"name": "cpu", "tool": "uv"}, {}),
+        ({"name": "cpu", "tool": "uv", "register_as": "cuda"}, {}),
+        ({"name": "cpu", "tool": "uv", "root": "store"}, {"dashboard": True}),
+    ):
+        problem = one_problem(data, machine, **options)
+        assert problem.startswith("cpu is the name of a backend that has another environment")
+    # Taking the backend over is what a name like that usually means, and is fine.
+    request = accepted({"name": "cpu", "tool": "uv", "register_as": "cpu"}, machine)
+    assert "takes its place" in request.warnings[0]
+    # So is the name of a backend that already runs in the very directory this one goes to.
+    assert accepted({"name": "cpu", "tool": "uv", "path": "by-hand"}, machine)
+    assert accepted({"name": "cuda", "tool": "uv"}, machine), "a backend without an environment"
 
 
 def test_a_registry_that_cannot_be_read_stops_a_request_before_anything_is_created(machine):
