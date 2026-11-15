@@ -231,8 +231,11 @@ def test_cli_timings_use_one_row_per_segment(tmp_path, capsys):
     from training_tracker.launcher.cli import _print_timings
 
     _print_timings([mixed_reader(tmp_path)])
-    lines = [line for line in capsys.readouterr().out.splitlines() if "segment" in line]
-    assert len(lines) == 2 and "/ cpu /" in lines[0] and "/ rocm /" in lines[1]
+    out = capsys.readouterr().out
+    header = next(line for line in out.splitlines() if line.startswith("phase"))
+    # One column per backend the run was on, in time order, never a blended column.
+    assert header.split()[1:] == [h for h in header.split()[1:] if h.endswith(("/cpu", "/rocm"))]
+    assert header.index("/cpu") < header.index("/rocm")
 
 
 def test_session_counter_is_persisted_before_timing_and_increments_on_resume(store, monkeypatch):

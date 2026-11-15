@@ -9,6 +9,8 @@ tt ls                                                 # recent runs
 tt show latest                                        # config, backend, metrics, step time
 tt compare <run> <run>                                # what differs, side by side
 tt stop <run>                                         # ask a run to stop after its current step
+tt stop <run> --at epoch                              # ask it to finish its epoch, checkpoint, then stop
+tt stop <run> --cancel                                # withdraw a stop request not yet acted on
 tt resume <run> --backend directml                    # continue from the last checkpoint
 tt serve                                              # dashboard at http://127.0.0.1:8765
 ```
