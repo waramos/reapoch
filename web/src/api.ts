@@ -84,6 +84,7 @@ export interface SettingsResponse {
   layers: ConfigLayer[];
   warnings: string[];
   store_free_bytes: number | null;
+  actions?: boolean;
 }
 
 export type RunState = "created" | "running" | "finished" | "failed" | "stopped" | "stale";
@@ -323,6 +324,141 @@ export interface ReproResult {
   checks: { name: string; recorded: unknown; current: unknown; status: string; note: string | null }[];
 }
 
+export interface EnvTool {
+  name: string;
+  available: boolean;
+  version: string | null;
+  site: string;
+}
+
+export interface EnvPreset {
+  name: string;
+  label: string;
+  available: boolean;
+  reason: string | null;
+  note: string;
+  packages: string[];
+}
+
+export interface EnvRoot {
+  id: string;
+  label: string;
+}
+
+export interface EnvToolsResponse {
+  actions: boolean;
+  platform: string;
+  tools: EnvTool[];
+  presets: EnvPreset[];
+  python_versions: string[];
+  default_python: string;
+  roots: EnvRoot[];
+  backends: string[];
+  limits: {
+    max_packages: number;
+    timeout_seconds: number;
+  };
+}
+
+export interface EnvInfo {
+  name: string;
+  managed: boolean;
+  tool: string | null;
+  kind: string;
+  location: string;
+  exists: boolean;
+  python: string | null;
+  torch: string | null;
+  created: number | null;
+  backends: string[];
+}
+
+export interface EnvRequest {
+  name: string;
+  tool: string;
+  python: string;
+  torch: string;
+  packages: string[];
+  root: string;
+  path: string;
+  register_as: string | null;
+  project: { name: string } | null;
+}
+
+export interface EnvStep {
+  kind: "run" | "write" | "mkdir" | string;
+  label: string;
+  argv: string[];
+  path: string | null;
+}
+
+export interface EnvPlan {
+  request: EnvRequest;
+  location: string;
+  steps: EnvStep[];
+  command: string[];
+  /**
+   * `command` as one line to paste into a terminal, quoted by the server for
+   * the shells of its platform. Null when no quoting is safe in all of them.
+   */
+  command_text?: string | null;
+  warnings: string[];
+}
+
+export type EnvJobStepState = "pending" | "running" | "done" | "failed" | "skipped";
+
+export interface EnvJobStep extends EnvStep {
+  state: EnvJobStepState;
+  exit_code: number | null;
+}
+
+export type EnvJobState = "queued" | "running" | "done" | "failed" | "cancelled" | "timeout";
+
+export interface EnvJob {
+  id: string;
+  state: EnvJobState;
+  request: EnvRequest;
+  location: string;
+  steps: EnvJobStep[];
+  current_step: number | null;
+  created: number;
+  started: number | null;
+  ended: number | null;
+  error: string | null;
+  registered: { backend: string } | null;
+  log_lines: number;
+}
+
+export interface EnvJobLog {
+  lines: string[];
+  next: number;
+  done: boolean;
+}
+
+export interface EnvCheck {
+  name: string;
+  ok: boolean;
+  python: string | null;
+  torch: string | null;
+  backend: string | null;
+  device: string | null;
+  tracker_importable: boolean;
+  error: string | null;
+}
+
+export interface EnvDirEntry {
+  name: string;
+  project: boolean;
+}
+
+export interface EnvDirs {
+  root: string;
+  path: string;
+  parent: string | null;
+  dirs: EnvDirEntry[];
+  truncated: boolean;
+}
+
 export type StreamMessage =
   | { type: "run"; run: string; row: RunRow }
   | { type: "scalars"; run: string; records: { step: number; t: number; m: Record<string, number | null> }[] }
@@ -331,20 +467,69 @@ export type StreamMessage =
   | { type: "removed"; run: string }
   | { type: "error"; error: string; run?: string };
 
+export class ApiError extends Error {
+  status: number;
+  detail: string;
+  problems: string[];
+
+  constructor(status: number, detail: string, problems: string[]) {
+    super(`${status}: ${detail}`);
+    this.name = "ApiError";
+    this.status = status;
+    this.detail = detail;
+    this.problems = problems;
+  }
+}
+
+export function isErrorStatus(reason: unknown, status: number): boolean {
+  if (reason instanceof ApiError) return reason.status === status;
+  const msg = reason instanceof Error ? reason.message : String(reason ?? "");
+  return msg.startsWith(`${status}:`) || msg.startsWith(`${status} `);
+}
+
+export function extractErrorProblems(reason: unknown): string[] {
+  if (reason instanceof ApiError && reason.problems.length > 0) {
+    return reason.problems;
+  }
+  const msg = reason instanceof Error ? reason.message : String(reason ?? "");
+  const stripped = msg.replace(/^\d{3}:\s*/, "");
+  const parts = stripped
+    .split(";")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return parts.length > 0 ? parts : [stripped || "Request failed"];
+}
+
+export function formatErrorDetail(reason: unknown): string {
+  if (reason instanceof ApiError) return reason.detail;
+  const msg = reason instanceof Error ? reason.message : String(reason ?? "");
+  return msg.replace(/^\d{3}:\s*/, "") || msg;
+}
+
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, init);
   if (!response.ok) {
     let detail = response.statusText;
+    let problems: string[] = [];
     try {
       const body = (await response.json()) as { detail?: unknown; problems?: unknown; error?: unknown };
-      if (typeof body.detail === "string") detail = body.detail;
-      else if (Array.isArray(body.detail)) detail = body.detail.map(String).join("; ");
-      else if (Array.isArray(body.problems)) detail = body.problems.map(String).join("; ");
-      else if (typeof body.error === "string") detail = body.error;
+      if (typeof body.detail === "string") {
+        detail = body.detail;
+        problems = [body.detail];
+      } else if (Array.isArray(body.detail)) {
+        problems = body.detail.map(String);
+        detail = problems.join("; ");
+      } else if (Array.isArray(body.problems)) {
+        problems = body.problems.map(String);
+        detail = problems.join("; ");
+      } else if (typeof body.error === "string") {
+        detail = body.error;
+        problems = [body.error];
+      }
     } catch {
       // keep the status text
     }
-    throw new Error(`${response.status}: ${detail}`);
+    throw new ApiError(response.status, detail, problems.length > 0 ? problems : [detail]);
   }
   return (await response.json()) as T;
 }
@@ -397,6 +582,34 @@ export const api = {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
+    }),
+  envTools: () => request<EnvToolsResponse>("api/envs/tools"),
+  envs: () => request<{ envs: EnvInfo[] }>("api/envs"),
+  envPlan: (req: EnvRequest) =>
+    request<EnvPlan>("api/envs/plan", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(req),
+    }),
+  envDirs: (root: string, path = "") =>
+    request<EnvDirs>(`api/envs/dirs?root=${enc(root)}&path=${enc(path)}`),
+  envJobs: () => request<{ jobs: EnvJob[] }>("api/envs/jobs"),
+  envJob: (id: string) => request<{ job: EnvJob }>(`api/envs/jobs/${enc(id)}`),
+  envJobLog: (id: string, after = 0) =>
+    request<EnvJobLog>(`api/envs/jobs/${enc(id)}/log?after=${after}`),
+  envStartJob: (req: EnvRequest) =>
+    request<{ job: EnvJob }>("api/envs/jobs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(req),
+    }),
+  envCancelJob: (id: string) =>
+    request<{ job: EnvJob }>(`api/envs/jobs/${enc(id)}/cancel`, { method: "POST" }),
+  envCheck: (name: string) =>
+    request<EnvCheck>("api/envs/check", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name }),
     }),
 };
 

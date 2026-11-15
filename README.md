@@ -61,7 +61,7 @@ tt serve                                              # dashboard at http://127.
 
 The dashboard has a Settings page for its appearance: the theme, the colours of plots, and which tabs and pages are shown. It can change nothing else.
 
-Other commands: `tt config` (settings, [below](#configuration)), `tt gc` (free disk space, [below](#free-disk-space)), `tt doctor`, `tt validate`, `tt tag`, `tt rm`, `tt export`, `tt import`, `tt report`, `tt log-entry`, `tt reindex`, `tt home`. Each has `--help`.
+Other commands: `tt config` (settings, [below](#configuration)), `tt env` and `tt project` (environments and new projects, [below](#create-an-environment)), `tt gc` (free disk space, [below](#free-disk-space)), `tt doctor`, `tt validate`, `tt tag`, `tt rm`, `tt export`, `tt import`, `tt report`, `tt log-entry`, `tt reindex`, `tt home`. Each has `--help`.
 
 `tt report <run...>` writes a self-contained HTML page and a Markdown companion, `tt-report_<timestamp>.html` and `.md`, into the current directory or the place given with `-o`.
 
@@ -212,6 +212,24 @@ It trains a small model on each configured backend, compares the numbers with th
 
 It also times mixed precision against full precision, because working is not the same as helping. On the RX 5700 XT under ROCm, mixed precision computes correctly and runs at 0.23x the speed of full precision on a convolutional model, since the card has no half-precision matrix hardware. The Trainer warns if you enable it on a backend where it was measured as slower.
 
+## Create an environment
+
+`tt env` creates the environment for a backend with uv, pixi, venv, conda or mamba, whichever is installed, and `tt project new` starts a project directory.
+
+```powershell
+tt env tools                                                    # which tools are installed, which PyTorch builds apply
+tt env create cuda-env --tool uv --torch cuda --dry-run         # print the commands, run nothing
+tt env create cuda-env --tool uv --torch cuda --register-as cuda
+tt env check cuda-env                                           # Python, torch and the backend torch sees
+tt env list
+tt env remove cuda-env --delete                                 # forget it and delete what was created
+tt project new D:/ml/vae --tool uv --torch cpu                  # tt.toml, train.py, .gitignore and an environment
+```
+
+`--torch` installs a PyTorch build from a short table: `cpu`, `cuda`, `rocm` (Linux) or `directml` (Windows). Each row is the install line of the project that publishes the build. `--register-as` writes the `[backends.environments]` entry, by the same rules as `tt config set`. The tracker itself is not installed into the environment.
+
+`tt env remove --delete` deletes a directory only if the tracker created it: the directory must be the one it recorded, must not be a link, and must still hold the marker file the tracker put there. [docs/environments.md](docs/environments.md) has every command, how each tool is driven, where the install lines come from, and the safety rules.
+
 ## Security and privacy
 
 The tracker itself makes no network calls. Runs are written to the store, which is `~/.training-tracker` unless the `store` setting or `TT_HOME` names another directory (`tt home` prints it), and nothing leaves it unless you export, report or copy it. A store still describes the machine it was made on. This section says what is recorded and what leaves when you share a run.
@@ -233,6 +251,8 @@ This is pattern matching, and it errs in both directions. It cannot see inside o
 **Settings that arrive with a project.** A `tt.toml` comes with a clone, so it is not trusted with anything that names a program or a directory. It cannot choose where runs are written, which interpreter is started, where datasets are read from, or what `tt gc` deletes: those settings are ignored there, with a warning. `tt.local.toml` can set them, but only when git does not track the file and you have approved the project directory on this machine. `tt config trust` approves it, and a `tt.local.toml` that `tt config init --local` creates, or that `tt config set` creates for one of those settings, is approved with it. A `tt.local.toml` inside a downloaded archive therefore does nothing to those settings until you approve the directory, so read the file first. The search for these files never goes above the root of the git repository, and outside a repository it looks at the working directory only, so a file left in a shared parent directory is never read. [docs/configuration.md](docs/configuration.md#machine-settings-and-approval) has the rules.
 
 **The dashboard.** `tt serve` binds to `127.0.0.1` and has no authentication: anything that can reach the port can read runs and stop them. `--host` binds another address and prints a warning; use it only on a network you trust. To keep other web sites out, the server refuses requests addressed to a host name that is not the local machine, requests a browser marks as coming from another site, and request bodies that are not JSON. It sends no header that would let another origin read a response, and its responses leave out the machine details listed above. The Settings page can change the dashboard's appearance and nothing else: what a run records, where runs are stored and which programs are started cannot be changed from a browser. [docs/api.md](docs/api.md) describes every check.
+
+**Actions from the dashboard are off by default.** As started by `tt serve`, the dashboard cannot start a program: its Environments page shows the plan for a new environment and the `tt` command to copy. `tt serve --allow-actions` lets the page create the environment itself, cancel that job, and check an environment by starting its interpreter. That runs a package manager, which downloads and runs other people's code, on a request from a browser, so it is your decision each time you start the dashboard: the flag exists on the command line only, no settings file or environment variable can turn it on, and it is refused together with a `--host` that is not this machine. The dashboard still has no password, and its request checks stop web pages, not programs: with actions on, any program on this machine, under any account, that can reach the port can start such a job as you. Turn them on only on a machine where you trust all of those, not on a shared server. Even with it, a request cannot name a program, a package index or steps of its own. It names one of the tools that were on `PATH` when the dashboard started, and a directory that is either in the store or inside one of the workspace roots you listed in `projects.roots`; a path that leaves its root or passes through a link is refused. One job runs at a time, for at most 30 minutes, and is stopped with everything it started when you cancel it or stop the dashboard. The only setting a job can write is the environment of a built-in backend, in your global settings file, for the environment it just created. Nothing can be removed from the dashboard. A job's log is full of local paths: the page shows it with the store and home directories shortened, the file stays in the store, and it is never exported. [docs/environments.md](docs/environments.md#from-the-dashboard) has the details.
 
 **Imported runs are untrusted.** `tt import` checks every name in a bundle before it writes anything, and refuses a bundle that could put a file outside the run directory. The run is tagged `imported`, and nothing it recorded is executed: `tt resume` refuses it, and `tt analyze` and `tt repro` ignore the environment and directory it names. The dashboard serves every artifact as an inert file. PNG, JPEG, GIF and WebP images and common audio types are shown; everything else, including HTML and SVG, is a download.
 
@@ -288,6 +308,7 @@ Working, with tests:
 - ROCm, DirectML, CUDA and CPU backends, with capability probing and the smoke test.
 - Windows telemetry for CPU, RAM, GPU utilisation and per-process VRAM.
 - Layered settings with `tt config`: a global file, a committed project file and an uncommitted local one, with machine settings kept out of committed files and project approval.
+- Creating environments with `tt env` and projects with `tt project new`. The commands for every tool are checked by tests on every platform; creating one for real is tested with venv, and with uv and the first step of pixi where they are installed.
 - Switches for what a run records, and `tt gc` for freeing disk space, with a dry run by default.
 - The index database, the HTTP API with a live event stream, and the dashboard (runs, run detail, compare, queue, models, hardware, settings).
 - Portable run bundles, static HTML reports, and experiment-log drafts.
@@ -299,6 +320,7 @@ Known limits:
 
 - **Linux is untested.** The code avoids Windows-only mechanisms, the Linux GPU probe is tested against a fake sysfs tree, and CI is set up to run the tests on Ubuntu, but no training run has been made on Linux.
 - **CUDA is untested.** It shares its implementation with ROCm, which is tested.
+- **`tt env create` has installed no PyTorch build in a test.** Tests never download packages. The install commands are the ones the PyTorch and Microsoft pages give, and were not run. conda and mamba were not installed on the development machine, so their commands follow their documentation only.
 - **No GPU temperature or power on Windows.**
 - **ONNX export is tested on CPU only**, with ONNX Runtime's CPU provider. It needs the `onnx` and `onnxruntime` packages in the training environment.
 - **Mixed precision in the Trainer is untested on a GPU.** The code path is exercised on CPU only.

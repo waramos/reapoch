@@ -738,7 +738,12 @@ def cmd_serve(args: argparse.Namespace) -> int:
             '    pip install -e ".[server]"\n'
             "or start the dashboard with `pixi run serve`, whose environment already has them."
         ) from None
-    return serve(host=args.host, port=args.port, open_browser=not args.no_browser)
+    return serve(
+        host=args.host,
+        port=args.port,
+        open_browser=not args.no_browser,
+        allow_actions=args.allow_actions,
+    )
 
 
 def cmd_reindex(args: argparse.Namespace) -> int:
@@ -908,6 +913,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8765)
     p.add_argument("--no-browser", action="store_true")
+    # A flag only, on purpose: no settings file and no environment variable can
+    # turn it on, so nothing that arrives with a project can.
+    p.add_argument(
+        "--allow-actions",
+        action="store_true",
+        help="let the dashboard create environments and start their interpreters. Off by "
+        "default, and refused together with a --host that is not this machine",
+    )
     p.set_defaults(func=cmd_serve)
 
     p = sub.add_parser("reindex", help="rebuild the index database from run directories")
@@ -924,11 +937,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-o", "--output")
     p.set_defaults(func=cmd_log_entry)
 
-    # `tt queue`, `tt sweep`, `tt promote` and `tt models` live in their own modules.
-    from . import config_cli, gc_cli, queue_cli, registry_cli, trace_cli
+    # `tt queue`, `tt sweep`, `tt promote`, `tt models`, `tt env` and `tt project` live in
+    # their own modules.
+    from . import config_cli, env_cli, gc_cli, project_cli, queue_cli, registry_cli, trace_cli
 
     config_cli.register(sub)
+    env_cli.register(sub)
     gc_cli.register(sub)
+    project_cli.register(sub)
     queue_cli.register(sub)
     registry_cli.register(sub)
     trace_cli.register(sub)

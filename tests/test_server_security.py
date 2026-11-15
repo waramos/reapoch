@@ -19,9 +19,11 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 import pytest
+from envs_support import own_python, use_fake_venv
 
 import training_tracker as tt
 from training_tracker import settings
+from training_tracker.envs import detect_tools, validate_request
 from training_tracker.launcher import queue
 from training_tracker.launcher.envspec import EnvSpec
 from training_tracker.launcher.supervisor import LaunchRequest
@@ -31,6 +33,7 @@ from training_tracker.store.analysis import list_results, load_result, save_resu
 
 fastapi_testclient = pytest.importorskip("fastapi.testclient")
 from training_tracker.server import app as server  # noqa: E402
+from training_tracker.server import envs_api  # noqa: E402
 from training_tracker.server.app import STATIC_DIR, create_app  # noqa: E402
 
 # Written out here, not imported, so that weakening the server fails a test.
@@ -229,7 +232,24 @@ STATE_CHANGING = (
     "/api/runs/{run_id}/annotations",
     "/api/queue/{job_id}/cancel",
     "/api/settings/ui",
+    # Environments. A plan changes nothing, but making one looks at the disk.
+    "/api/envs/plan",
+    "/api/envs/jobs",
+    "/api/envs/jobs/{env_job_id}/cancel",
+    "/api/envs/check",
 )
+# A request to create an environment, as the dashboard sends it.
+ENV_REQUEST = {
+    "name": "demo",
+    "tool": "venv",
+    "python": own_python(),
+    "torch": "none",
+    "packages": [],
+    "root": "store",
+    "path": "",
+    "register_as": None,
+    "project": None,
+}
 CROSS_SITE = {
     "origin": {"Origin": "https://evil.example"},
     "opaque origin": {"Origin": "null"},
@@ -246,7 +266,46 @@ LOCAL = {
 }
 
 
+@pytest.fixture
+def acting(run, tmp_path, monkeypatch):
+    """A dashboard started with `--allow-actions`, which notes what its environment routes did.
+
+    Without the flag the environment routes refuse whoever asks. In the tests
+    below a refusal has to come from the request checks, so the flag is on.
+    Nothing real is started: `python -m venv` runs a fake that waits to be
+    stopped, the server is told which tools it found, and checking an
+    environment is only counted.
+    """
+    use_fake_venv(monkeypatch, tmp_path / "fake")
+    monkeypatch.setenv("FAKE_VENV_SLEEP", "120")
+    reached = {"plan": 0, "check": 0}
+
+    def validate(*args, **options):
+        reached["plan"] += 1
+        return validate_request(*args, **options)
+
+    def check(name):
+        reached["check"] += 1
+        return {"name": name, "ok": True}
+
+    monkeypatch.setattr(envs_api, "validate_request", validate)
+    monkeypatch.setattr(envs_api, "check", check)
+    programs = envs_api.Programs(detect_tools(str(tmp_path / "an-empty-path")))
+    app = create_app(poll_interval=0.2, allow_actions=True, programs=programs)
+    with fastapi_testclient.TestClient(app, base_url="http://127.0.0.1") as test_client:
+        test_client.reached = reached
+        yield test_client  # leaving stops the job that is still running
+
+
 def _send(client, route, run, job, headers):
+    if route in ("/api/envs/plan", "/api/envs/jobs"):
+        return client.post(route, json=ENV_REQUEST, headers=headers)
+    if route == "/api/envs/check":
+        return client.post(route, json={"name": "demo"}, headers=headers)
+    if route == "/api/envs/jobs/{env_job_id}/cancel":
+        # There has to be a job to cancel. It is started the way the dashboard starts one.
+        started = client.post("/api/envs/jobs", json=ENV_REQUEST).json()["job"]
+        return client.post(route.format(env_job_id=started["id"]), headers=headers)
     path = route.format(run_id=run.id, job_id=job["id"])
     if route.endswith("/annotations"):
         return client.post(path, json={"add_tags": ["keeper"]}, headers=headers)
@@ -256,7 +315,15 @@ def _send(client, route, run, job, headers):
     return client.post(path, headers=headers)
 
 
-def _changed(route, run, job):
+def _changed(client, route, run, job):
+    if route == "/api/envs/plan":
+        return client.reached["plan"] > 0
+    if route == "/api/envs/check":
+        return client.reached["check"] > 0
+    if route == "/api/envs/jobs":
+        return client.get(route).json()["jobs"] != []
+    if route == "/api/envs/jobs/{env_job_id}/cancel":
+        return client.get("/api/envs/jobs").json()["jobs"][0]["state"] == "cancelled"
     if route.endswith("/stop"):
         return run.paths.stop_file.exists()
     if route.endswith("/annotations"):
@@ -277,18 +344,22 @@ def test_the_cross_site_tests_cover_every_state_changing_route(client):
 
 @pytest.mark.parametrize("route", STATE_CHANGING)
 @pytest.mark.parametrize("headers", CROSS_SITE.values(), ids=list(CROSS_SITE))
-def test_a_page_on_another_site_cannot_change_state(client, run, job, route, headers):
-    response = _send(client, route, run, job, headers)
+def test_a_page_on_another_site_cannot_change_state(acting, run, job, route, headers):
+    response = _send(acting, route, run, job, headers)
     assert response.status_code == 403
-    assert not _changed(route, run, job)
+    assert response.json()["detail"] in (
+        "cross-site request refused",
+        "cross-origin request refused",
+    )
+    assert not _changed(acting, route, run, job)
 
 
 @pytest.mark.parametrize("route", STATE_CHANGING)
 @pytest.mark.parametrize("headers", LOCAL.values(), ids=list(LOCAL))
-def test_the_dashboard_and_command_line_clients_can_change_state(client, run, job, route, headers):
-    response = _send(client, route, run, job, headers)
-    assert response.status_code == 200
-    assert _changed(route, run, job)
+def test_the_dashboard_and_command_line_clients_can_change_state(acting, run, job, route, headers):
+    response = _send(acting, route, run, job, headers)
+    assert response.status_code == (201 if route == "/api/envs/jobs" else 200)
+    assert _changed(acting, route, run, job)
 
 
 def test_other_sites_cannot_read_the_api_but_can_link_to_the_dashboard(client, run):
@@ -852,3 +923,47 @@ def test_free_text_loses_home_and_store_directories_and_nothing_else(store, tmp_
         "data": f"{shown}{os.sep}data",
         "cache": "D:/datasets/example",
     }
+
+
+def test_free_text_loses_a_home_directory_however_a_tool_spells_it(store, tmp_path, monkeypatch):
+    """The log of an environment job is whatever a package manager printed.
+
+    Git Bash, Cygwin and WSL write `C:\\Users\\NAME` as a path below a mount,
+    and an address may hold the separators or the colon percent-encoded.
+    """
+    home = tmp_path / "Example Person"
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    redact = server._Redactor(store)
+    for text, shown in (
+        (f"/c/Users/{USER}/x", "~/x"),
+        (f"/mnt/c/Users/{USER}/x", "~/x"),
+        (f"/cygdrive/d/users/{USER}/x", "~/x"),
+        (f"cp '/c/Users/{USER}/a.txt' /mnt/c/Users/{USER}", "cp '~/a.txt' ~"),
+        (f"C:%5CUsers%5C{USER}", "~"),
+        (f"c:%5cusers%5c{USER}%5Cx y", "~ y"),
+        (f"C%3A/Users/{USER}/x", "~/x"),
+        (f"%2Fhome%2F{USER}", "~"),
+    ):
+        assert redact(text) == shown, text
+    if sys.platform == "win32":
+        # This machine's own home and store, on whatever drive they are.
+        for directory, shown in ((home, "~"), (store, "<store>")):
+            drive, rest = os.path.splitdrive(str(directory))
+            below = rest.replace("\\", "/")
+            for mount in ("/", "/mnt/", "/cygdrive/"):
+                spelled = f"{mount}{drive[0].lower()}{below}/project/x.py"
+                assert redact(f"reading {spelled}") == f"reading {shown}/project/x.py"
+            encoded = str(directory).replace("\\", "%5C")
+            assert redact(f"{encoded}%5Cproject") == f"{shown}%5Cproject"
+    # Not a home directory: left exactly as it is.
+    for text in (
+        "analysis/c/users/plot.png",
+        "https://example.com/c/users/someone",
+        "/c/data/set",
+        "/mnt/data/users",
+        "/d/datasets/example",
+        "100%5C",
+        "a%2Fb",
+        "50% of users",
+    ):
+        assert redact(text) == text

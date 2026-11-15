@@ -8,7 +8,7 @@ This page is the reference. The short version is in the [README](../README.md#co
 
 Settings come from several files. Each file is a layer, and a later layer overrides an earlier one, setting by setting. One file holds your own defaults for every project. A project can add a file that is committed with it, and a second file that never is.
 
-Some settings describe one machine: where the store is (the directory that holds your runs), which Python interpreters to start, where datasets are, and how the store is cleaned up. These are called machine settings here. They are of no use on another machine, and they name your disks and directories, so they do not belong in a repository. They also decide which program is run and where files are written and deleted. A file that arrived with someone else's project must never be able to set them. Machine settings are therefore read only from files that are yours: one file per user that sits outside every repository, and one file per project that git ignores.
+Some settings describe one machine: where the store is (the directory that holds your runs), which Python interpreters to start, where datasets are, how the store is cleaned up, and in which directories the dashboard may create environments. These are called machine settings here. They are of no use on another machine, and they name your disks and directories, so they do not belong in a repository. They also decide which program is run and where files are written and deleted. A file that arrived with someone else's project must never be able to set them. Machine settings are therefore read only from files that are yours: one file per user that sits outside every repository, and one file per project that git ignores.
 
 Everything else is a portable setting. A project can commit those.
 
@@ -25,7 +25,7 @@ A problem in a settings file never stops a training run. The entry is ignored, a
 | 5 | environment | The variables `TT_HOME` and `TT_STRICT_DEVICE` | | `TT_HOME` is the store. `TT_STRICT_DEVICE` is `run.strict_device`: `1`, `true`, `yes` or `on` turn it on, and any other value that is not empty turns it off. |
 | 6 | explicit | Command-line flags and arguments to `tt.init()` | | What the flag or argument names, for that one command or run |
 
-The config directory also holds two files that the tools write themselves: `ui.json`, what the dashboard's Settings page saved, and `trusted.json`, the list of approved project directories.
+The config directory also holds three files that the tools write themselves: `ui.json`, what the dashboard's Settings page saved; `trusted.json`, the list of approved project directories; and `envs.json`, the list of environments that `tt env create` made (see [environments.md](environments.md#what-is-recorded-where)).
 
 How layers combine:
 
@@ -45,7 +45,7 @@ Two environment variables override the locations:
 
 | Variable | Effect |
 |---|---|
-| `TT_CONFIG_DIR` | The config directory. `config.toml`, `ui.json` and `trusted.json` are read from and written to this directory. |
+| `TT_CONFIG_DIR` | The config directory. `config.toml`, `ui.json`, `trusted.json` and `envs.json` are read from and written to this directory. |
 | `TT_PROJECT_DIR` | The project directory, with no search. Set to an empty value, it turns project settings off: neither `tt.toml` nor `tt.local.toml` is read. |
 
 `tt config path` prints what was found:
@@ -68,11 +68,12 @@ These are the machine settings:
 - `store`
 - every entry of `[backends.environments]`
 - every entry of `[datasets]`
+- `roots` under `[projects]`
 - everything under `[gc]`
 
 They are read from the global file and from `tt.local.toml`, and from nowhere else. Three rules keep that safe.
 
-**A committed project file cannot set them.** `tt.toml` comes with a clone. If it could set `store`, a stranger's repository could choose where your runs are written. If it could set `[backends.environments]`, `tt run --backend` and `tt doctor` would start an interpreter of their choosing. If it could set `[gc]`, it could make `tt gc` delete more. A machine setting in `tt.toml` is ignored, and the warning says where to put it:
+**A committed project file cannot set them.** `tt.toml` comes with a clone. If it could set `store`, a stranger's repository could choose where your runs are written. If it could set `[backends.environments]`, `tt run --backend` and `tt doctor` would start an interpreter of their choosing. If it could set `[projects]`, it could widen where the dashboard may create directories. If it could set `[gc]`, it could make `tt gc` delete more. A machine setting in `tt.toml` is ignored, and the warning says where to put it:
 
 ```
 tt.toml: 'store' describes one machine and is ignored here; put it in tt.local.toml, which is not committed
@@ -89,7 +90,7 @@ tt.local.toml: 'store' is ignored because this project directory has not been ap
 `tt config trust` approves the project directory you are in. It prints what that allows:
 
 ```
-Approved this project directory. Its tt.local.toml, as long as git does not track it, may now choose where runs are stored, which interpreters are run, where datasets are and how the store is cleaned up.
+Approved this project directory. Its tt.local.toml, as long as git does not track it, may now choose where runs are stored, which interpreters are run, where datasets are, how the store is cleaned up and where the dashboard may create environments.
 ```
 
 Read `tt.local.toml` before you approve a directory you did not create. `tt config untrust` withdraws the approval.
@@ -204,6 +205,8 @@ torch    = "torch"                                       # a pixi environment of
 
 Names are at most 100 characters. With `tt config set`, write the value as `venv:PATH`, `python:PATH`, `pixi:NAME` or `pixi:NAME@MANIFEST`.
 
+`tt env create --register-as NAME` creates an environment and writes its entry here in one go, by the same rules as `tt config set`. See [environments.md](environments.md).
+
 ### `[datasets]`
 
 Machine setting. Each entry is a short name for a dataset directory. A script asks for it with `run.dataset("mnist")`, and the run records the name and a fingerprint of the files, never the path.
@@ -212,6 +215,21 @@ Machine setting. Each entry is a short name for a dataset directory. A script as
 [datasets]
 mnist = "D:/data/mnist"
 ```
+
+### `[projects]`
+
+| Setting | Type | Default | Limits | What it does |
+|---|---|---|---|---|
+| `roots` | list of directories | `[]` | At most 64 | Machine setting. The workspace roots: the directories in which the dashboard may create environments and projects, when it was started with `tt serve --allow-actions`. With an empty list it can create environments only in the store, under `envs`. |
+
+```toml
+[projects]
+roots = ["D:/ml", "~/experiments"]
+```
+
+A request from the dashboard names a root and a path below it. The path is refused if it leaves the root or passes through a symbolic link or a junction. The command line is not bound by this setting: `tt env create --path` and `tt project new` take the directory you type.
+
+A list replaces the list of the layer below it, like every list. With `tt config set`, write the value as JSON: `tt config set projects.roots '["D:/ml"]'`.
 
 ### `[run]`
 
@@ -291,11 +309,11 @@ The two `keep_last` settings read differently at zero. `[checkpoints] keep_last 
 
 ### `[ui]`
 
-How the dashboard looks. These are portable, and they are the only settings the dashboard can change.
+How the dashboard looks. These are portable, and they are the only settings the dashboard's Settings page can change. One other setting can be written from the dashboard, and only when it was started with `tt serve --allow-actions`: a job that creates an environment can make it the environment of a built-in backend, in the global file (see [environments.md](environments.md#from-the-dashboard)).
 
 | Setting | Type | Default | Limits | What it does |
 |---|---|---|---|---|
-| `theme` | `system`, `light`, `dark` or `custom` | `system` | | `system` follows the operating system. `custom` uses `[ui.custom_theme]`. |
+| `theme` | `system`, `light`, `dark` or `custom` | `system` | | `system` follows the operating system. `dark` is near-black, grays and off-white with one red accent; the red never marks how a run went. `custom` uses `[ui.custom_theme]`. |
 | `accent` | colour, or `""` | `""` | | A colour for one project. It marks the project's name and tints the page when that project is in view. |
 | `density` | `comfortable` or `compact` | `comfortable` | | `compact` reduces padding and row height. |
 
@@ -323,7 +341,7 @@ How the dashboard looks. These are portable, and they are the only settings the 
 | Settings | What they show |
 |---|---|
 | `metrics`, `system`, `step_time`, `analysis`, `logs`, `config`, `provenance`, `lineage`, `files`, `events` | Tabs of the run page |
-| `queue`, `models`, `hardware` | Pages in the top bar |
+| `queue`, `models`, `hardware`, `environments` | Pages in the top bar |
 
 `[ui.charts]`
 

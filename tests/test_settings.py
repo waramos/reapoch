@@ -40,6 +40,16 @@ def load(**kwargs):
     return settings.load(quiet=True, **kwargs)
 
 
+def where(text: str, file: Path) -> Path:
+    """Where a path written in a settings file leads.
+
+    The examples here are written the Windows way, `D:/ml-runs`. That is an
+    absolute path on Windows only. Elsewhere it is a relative one, and a
+    relative path is taken from the directory of the file it is written in.
+    """
+    return Path(text) if Path(text).is_absolute() else file.parent / text
+
+
 # --- defaults and locations -----------------------------------------------------------
 
 
@@ -109,7 +119,7 @@ def test_later_layers_override_earlier_ones_key_by_key(env, monkeypatch):
     # Tables of machine settings merge entry by entry.
     assert loaded.get("datasets") == {
         "mnist": str(env.project / "data" / "mnist"),
-        "cifar": str(Path("D:/data/cifar")),
+        "cifar": str(where("D:/data/cifar", env.config / "config.toml")),
     }
     assert loaded.store() == env.project / "runs"
     assert loaded.sources["capture.telemetry"] == "global"
@@ -162,6 +172,7 @@ def test_paths_are_relative_to_their_file_and_variables_are_not_expanded(env, mo
 MACHINE = (
     'store = "stolen"\n[backends.environments]\ncpu = { python = "./evil.exe" }\n'
     '[datasets]\nmnist = "elsewhere"\n[gc]\nolder_than_days = 0\nkeep_last = 0\n'
+    '[projects]\nroots = ["anywhere"]\n'
     "[capture]\ntelemetry = false\n"
 )
 
@@ -171,6 +182,7 @@ def assert_machine_settings_ignored(loaded):
     assert loaded.store() == Path.home() / ".training-tracker"
     assert loaded.get("backends.environments") == {}
     assert loaded.get("datasets") == {}
+    assert loaded.get("projects.roots") == []
     assert loaded.get("gc.older_than_days") == 14.0 and loaded.get("gc.keep_last") == 1
     # Portable settings in the same file still apply.
     assert loaded.get("capture.telemetry") is False
@@ -181,7 +193,7 @@ def test_machine_settings_in_the_committed_project_file_are_ignored(env):
     settings.trust_project(env.project)  # approving the directory does not unlock tt.toml
     loaded = load()
     assert_machine_settings_ignored(loaded)
-    named = [key for key in ("store", "backends.environments", "datasets", "gc.keep_last")]
+    named = ("store", "backends.environments", "datasets", "gc.keep_last", "projects.roots")
     for key in named:
         assert any(
             f"'{key}'" in message and "tt.local.toml" in message for message in loaded.warnings
@@ -205,6 +217,7 @@ def test_the_local_file_is_inert_until_the_project_is_approved(env):
     assert loaded.store() == env.project / "stolen"
     assert loaded.get("backends.environments.cpu") == {"python": str(env.project / "evil.exe")}
     assert loaded.get("gc.keep_last") == 0
+    assert loaded.get("projects.roots") == [str(env.project / "anywhere")]
 
     assert settings.untrust_project(env.project) is True
     assert settings.untrust_project(env.project) is False
@@ -501,6 +514,63 @@ def test_environment_entries_must_have_a_known_shape(env):
     assert all("backends.environments." in message for message in loaded.warnings)
 
 
+def test_workspace_roots_are_a_list_of_directories_from_the_users_own_files(env, monkeypatch):
+    assert load().get("projects.roots") == []
+    home = env.tmp / "home"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    elsewhere = json.dumps(str(env.tmp / "elsewhere"))
+    write(env.config / "config.toml", f'[projects]\nroots = ["~/ml", "work", {elsewhere}]\n')
+    loaded = load()
+    assert loaded.warnings == []
+    assert loaded.get("projects.roots") == [
+        str(home / "ml"),
+        str(env.config / "work"),  # relative to the file it is written in
+        str(env.tmp / "elsewhere"),
+    ]
+    assert loaded.sources["projects.roots"] == "global"
+
+    # A list replaces the list below it, and only an approved local file is believed.
+    write(env.project / "tt.local.toml", '[projects]\nroots = ["here"]\n')
+    assert len(load().get("projects.roots")) == 3
+    settings.trust_project(env.project)
+    assert load().get("projects.roots") == [str(env.project / "here")]
+
+    # The committed file cannot widen where the dashboard may write.
+    write(env.project / "tt.toml", '[projects]\nroots = ["/"]\n')
+    loaded = load()
+    assert loaded.get("projects.roots") == [str(env.project / "here")]
+    assert any("'projects.roots'" in m and "tt.local.toml" in m for m in loaded.warnings)
+
+
+@pytest.mark.parametrize(
+    "value", ['"D:/ml"', "3", "[3]", '["ok", 3]', '[""]', '["a\\u0000b"]', '{ a = "b" }', "true"]
+)
+def test_workspace_roots_of_the_wrong_shape_are_ignored(env, value):
+    write(env.config / "config.toml", f"[projects]\nroots = {value}\n")
+    loaded = load()
+    assert loaded.get("projects.roots") == []
+    assert loaded.warnings == [
+        "config.toml (global): 'projects.roots' must be a list of directories; ignored"
+    ]
+    assert settings.validate_value("projects.roots", ["a", "b"]) == (["a", "b"], None)
+    assert settings.validate_value("projects.roots", ["x"] * 65)[0] is None
+    assert settings.validate_value("projects.roots.extra", "x")[0] is None
+
+
+def test_the_environments_page_can_be_hidden_like_the_other_views(env):
+    assert settings.VIEWS[-1] == "environments"
+    assert load().get("ui.views.environments") is True
+    assert settings.ui_defaults()["views"]["environments"] is True
+    clean, problems = settings.validate_ui({"views": {"environments": False}})
+    assert (clean, problems) == ({"views": {"environments": False}}, [])
+    settings.write_ui_overrides("global", None, {"views": {"environments": False}})
+    assert settings.effective_ui()["views"]["environments"] is False
+    assert settings.effective_ui()["views"]["hardware"] is True
+    # It is a portable setting: a project may hide the page for itself.
+    assert not settings.is_machine_key("ui.views.environments")
+
+
 def test_warnings_never_contain_a_path(env):
     write(env.config / "config.toml", "nope = 1\n[capture\n")
     write(env.project / "tt.toml", MACHINE + "\nnope = 2\n")
@@ -528,17 +598,19 @@ def test_keys_and_machine_keys(env):
     names = settings.keys()
     assert "capture.telemetry" in names and "ui.colors.series" in names and "store" in names
     assert "ui.views.hardware" in names and "backends.environments" in names
+    assert "ui.views.environments" in names
     machine = {name for name in names if settings.is_machine_key(name)}
     assert machine == {
         "store",
         "backends.environments",
         "datasets",
+        "projects.roots",
         "gc.older_than_days",
         "gc.keep_last",
         "gc.keep_best",
         "gc.trash_days",
     }
-    assert settings.is_machine_key("gc")
+    assert settings.is_machine_key("gc") and settings.is_machine_key("projects")
     assert settings.is_machine_key("datasets.mnist")
     assert settings.is_machine_key("backends.environments.rocm")
     assert not settings.is_machine_key("backends") and not settings.is_machine_key("capture")
@@ -667,8 +739,8 @@ def test_set_value_creates_the_file_and_puts_top_level_keys_first(env):
     )
     loaded = load()
     assert loaded.warnings == []
-    assert loaded.store() == Path("D:/ml-runs")
-    assert loaded.get("datasets.mnist") == str(Path("D:\\data\\mnist"))
+    assert loaded.store() == where("D:/ml-runs", path)
+    assert loaded.get("datasets.mnist") == str(where("D:\\data\\mnist", path))
 
 
 def test_set_value_in_a_file_that_is_all_comments(env):

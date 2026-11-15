@@ -91,7 +91,10 @@ def test_pid_alive():
 def test_machine_config_tolerates_a_byte_order_mark(store):
     store.mkdir(parents=True, exist_ok=True)
     global_config_path().write_bytes(b'\xef\xbb\xbf[datasets]\nmnist = "D:/data"\n')
-    assert load_machine_config()["datasets"]["mnist"] == str(Path("D:/data"))
+    # `D:/data` is absolute on Windows only; elsewhere it is taken from the file's directory.
+    written = Path("D:/data")
+    expected = written if written.is_absolute() else global_config_path().parent / written
+    assert load_machine_config()["datasets"]["mnist"] == str(expected)
 
 
 def test_machine_config_with_a_syntax_error_is_ignored(store, capsys):

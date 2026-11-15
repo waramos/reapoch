@@ -18,9 +18,14 @@ def _root() -> Path:
     return settings.find_project_root() or Path.cwd()
 
 
-def _target(args: argparse.Namespace, key: str = "") -> tuple[str, Path]:
+def target_file(kind: str | None, key: str = "") -> tuple[str, Path]:
+    """The layer and file a setting is written to.
+
+    `kind` is `global`, `project` or `local`, or None to choose by the setting:
+    inside a project a machine setting goes to the local file and any other to
+    `tt.toml`; outside a project everything goes to the global file.
+    """
     root = settings.find_project_root()
-    kind = args.target
     if kind is None:
         kind = ("local" if settings.is_machine_key(key) else "project") if root else "global"
     if kind == "global":
@@ -29,6 +34,48 @@ def _target(args: argparse.Namespace, key: str = "") -> tuple[str, Path]:
         # The local file in effect, which may sit above this project in the repository.
         return kind, settings.find_local_file() or (root or Path.cwd()) / settings.LOCAL_FILE
     return kind, (root or Path.cwd()) / settings.PROJECT_FILE
+
+
+def _target(args: argparse.Namespace, key: str = "") -> tuple[str, Path]:
+    return target_file(args.target, key)
+
+
+def approval_needed(kind: str, path: Path, key: str) -> bool:
+    """True if writing this setting to this file must also approve the project directory.
+
+    Raises ValueError, before anything is written, when the setting may not be
+    written there at all.
+    """
+    machine = settings.is_machine_key(key)
+    if kind == "project" and machine:
+        raise ValueError("machine settings belong in --local or --global, never tt.toml")
+    if kind == "local" and machine and settings._git_tracks(path):
+        raise ValueError("tt.local.toml is tracked; untrack it before writing machine settings")
+    # Writing the first machine setting creates the local file, and a file this
+    # command created is one the user wrote. A local file that was already here
+    # may have arrived with the project: approving it is a decision of its own,
+    # never a side effect.
+    if kind == "local" and machine and not settings.is_trusted(path.parent):
+        if path.exists():
+            raise ValueError(
+                f"{settings.LOCAL_FILE} already exists here and this project has "
+                "not been approved on this machine. Read the file, then run "
+                "'tt config trust'"
+            )
+        return True
+    return False
+
+
+def write_setting(kind: str, path: Path, key: str, value: Any) -> None:
+    """Write one checked value by the rules of `tt config set`.
+
+    `tt env create --register-as` writes a machine setting through this too, so
+    that it can never do what `tt config set` would refuse.
+    """
+    approve = approval_needed(kind, path, key)
+    settings.set_value(path, key, value)
+    if approve:
+        settings.trust_project(path.parent)
 
 
 def _origin(effective: settings.Settings, key: str) -> str:
@@ -155,7 +202,8 @@ def cmd_config(args: argparse.Namespace) -> int:
                     print(
                         f"Approved this project directory. Its {settings.LOCAL_FILE}, as long as "
                         "git does not track it, may now choose where runs are stored, which "
-                        "interpreters are run, where datasets are and how the store is cleaned up."
+                        "interpreters are run, where datasets are, how the store is cleaned up "
+                        "and where the dashboard may create environments."
                     )
                 else:
                     print("This project directory is already approved.")
@@ -173,33 +221,8 @@ def cmd_config(args: argparse.Namespace) -> int:
         elif action in ("set", "unset", "init"):
             key = getattr(args, "key", "")
             kind, path = _target(args, key)
-            machine = settings.is_machine_key(key)
             if action == "set":
-                value = _value(key, args.value)
-                if kind == "project" and machine:
-                    raise ValueError(
-                        "machine settings belong in --local or --global, never tt.toml"
-                    )
-                if kind == "local" and machine and settings._git_tracks(path):
-                    raise ValueError(
-                        "tt.local.toml is tracked; untrack it before writing machine settings"
-                    )
-                # Writing the first machine setting creates the local file, and
-                # a file this command created is one the user wrote. A local
-                # file that was already here may have arrived with the project:
-                # approving it is a decision of its own, never a side effect.
-                approve = False
-                if kind == "local" and machine and not settings.is_trusted(path.parent):
-                    if path.exists():
-                        raise ValueError(
-                            f"{settings.LOCAL_FILE} already exists here and this project has "
-                            "not been approved on this machine. Read the file, then run "
-                            "'tt config trust'"
-                        )
-                    approve = True
-                settings.set_value(path, key, value)
-                if approve:
-                    settings.trust_project(path.parent)
+                write_setting(kind, path, key, _value(key, args.value))
             elif action == "unset":
                 if not settings.unset_value(path, key):
                     print(f"{key} was not set in the {kind} settings file.")

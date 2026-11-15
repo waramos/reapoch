@@ -9,6 +9,10 @@ name, and requests sent by a page on another site, are refused. Artifacts are
 served as inert files, because a run can be imported from a bundle that someone
 else made. Responses leave out the details that identify this machine: they
 are what people screenshot and paste.
+
+The server starts no program for a request unless it was started with
+`tt serve --allow-actions`, which lets the dashboard create environments and
+start their interpreters. Those routes are in `envs_api.py`.
 """
 
 from __future__ import annotations
@@ -20,6 +24,7 @@ import math
 import re
 import shutil
 import socket
+import sys
 import threading
 import webbrowser
 from collections.abc import Callable
@@ -40,6 +45,7 @@ from fastapi.staticfiles import StaticFiles
 
 from .. import __version__, settings
 from .._util import json_line, now, pid_alive, private_mkdir, read_json, safe_join
+from ..envs import JobManager
 from ..launcher import queue as job_queue
 from ..paths import queue_dir, runs_dir, tt_home
 from ..probes.hardware import system_info
@@ -57,6 +63,7 @@ from ..store.shareable import (
     shareable_provenance,
     shareable_status,
 )
+from . import envs_api
 from .indexer import Indexer
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -138,25 +145,40 @@ class SafeJSONResponse(JSONResponse):
 # values, notes) cannot be listed field by field, so every string in every
 # JSON response also goes through a `_Redactor`.
 
-_SEP = r"[\\/]+"
+# Between two parts of a path: either slash, also doubled, and also
+# percent-encoded, as an address writes them.
+_SEP = r"(?:[\\/]|%5[Cc]|%2[Ff])+"
+# How a path on a Windows drive begins when a tool of Git Bash, WSL or Cygwin
+# writes it: `/c/Users`, `/mnt/c/Users`, `/cygdrive/c/Users`.
+_MOUNTS = ("/", "/mnt/", "/cygdrive/")
 # Home directories of any user on any system: a run in the store may have been
-# made on another machine. The last segment is the user name.
+# made on another machine, and the log of an environment job is whatever a
+# package manager printed. The last segment is the user name.
 _PROFILE_DIR = re.compile(
     r"(?i)(?:"
-    r"(?<!\w)[a-z]:" + _SEP + r"(?:users|documents and settings)"  # C:\Users
+    r"(?<!\w)[a-z](?::|%3a)" + _SEP + r"(?:users|documents and settings)"  # C:\Users
     # /home and /Users at the start of a path, but not the host of scheme://home/...
     r"|(?<![\w.~/\\-])(?!(?<=:)//(?!/))" + _SEP + r"(?:home|users)"
+    # The same directory on a Windows drive, below a mount: /c/Users, /mnt/c/Users.
+    r"|(?<![\w.~/\\-])/(?:mnt/|cygdrive/)?[a-z]/users"
     r")" + _SEP + r"[^\\/:*?\"<>|\[\];=,+\s]+"
 )
 
 
 def _path_pattern(path: str) -> str | None:
-    """A pattern for `path` written with either separator, single or doubled."""
-    parts = [re.escape(part) for part in re.split(_SEP, path) if part]
+    """A pattern for `path` written with either separator, single, doubled or encoded."""
+    parts = [re.escape(part) for part in re.split(r"[\\/]+", path) if part]
     if not parts:
         return None
     lead = _SEP if path[0] in "\\/" else ""
     return r"(?<![\w.~-])" + lead + _SEP.join(parts) + r"(?![\w-])(?!\.\w)"
+
+
+def _below_a_mount(path: str) -> list[str]:
+    """A path on a Windows drive as Git Bash, WSL and Cygwin write it: `/c/Users/...`."""
+    if len(path) < 3 or path[1] != ":" or not path[0].isalpha() or path[2] not in "\\/":
+        return []
+    return [mount + path[0].lower() + path[2:] for mount in _MOUNTS]
 
 
 def _directory_pattern(directory: Path | None) -> re.Pattern[str] | None:
@@ -168,6 +190,7 @@ def _directory_pattern(directory: Path | None) -> re.Pattern[str] | None:
         spellings.add(str(directory.resolve()))
     except OSError:
         pass
+    spellings.update([mounted for text in spellings for mounted in _below_a_mount(text)])
     patterns = [_path_pattern(text) for text in sorted(spellings, key=len, reverse=True)]
     patterns = [pattern for pattern in patterns if pattern]
     return re.compile("|".join(patterns), re.IGNORECASE) if patterns else None
@@ -190,7 +213,7 @@ class _Redactor:
         self._home = _directory_pattern(home)
 
     def __call__(self, text: str) -> str:
-        if "/" not in text and "\\" not in text:
+        if "/" not in text and "\\" not in text and "%" not in text:
             return text
         if self._store is not None:
             text = self._store.sub("<store>", text)
@@ -352,13 +375,28 @@ class Broadcaster:
 
 
 def create_app(
-    home: Path | None = None, poll_interval: float = 1.0, allow_any_host: bool = False
+    home: Path | None = None,
+    poll_interval: float = 1.0,
+    allow_any_host: bool = False,
+    allow_actions: bool = False,
+    programs: envs_api.Programs | None = None,
 ) -> FastAPI:
+    """The dashboard server for one store.
+
+    `allow_actions` is what `tt serve --allow-actions` turns on: the dashboard
+    may then create environments and start their interpreters. Only the caller
+    can turn it on: no setting and no environment variable is read for it. It
+    is refused together with `allow_any_host`. `programs` are the tools found
+    at start-up; left out, they are looked for when a route first needs them.
+    """
+    if allow_actions and allow_any_host:
+        raise ValueError("actions are offered on a loopback address only")
     indexer = Indexer(home)
     broadcaster = Broadcaster()
     stop = threading.Event()
     store = Path(home) if home is not None else tt_home()
     redact = _Redactor(store)
+    env_jobs = JobManager(store)
 
     class PublicJSONResponse(SafeJSONResponse):
         """JSON without non-finite numbers, the store path or home directories."""
@@ -381,6 +419,8 @@ def create_app(
         thread.start()
         yield
         stop.set()
+        # A package manager must not go on running after the dashboard is gone.
+        await asyncio.to_thread(env_jobs.close)
         thread.join(timeout=5.0)
         indexer.close()
 
@@ -477,6 +517,8 @@ def create_app(
                 for _ in effective.warnings
             ],
             "store_free_bytes": free,
+            # Whether this dashboard may start anything: `tt serve --allow-actions`.
+            "actions": allow_actions,
         }
 
     @app.get("/api/settings")
@@ -692,6 +734,15 @@ def create_app(
             )
         return listed
 
+    envs_api.attach(
+        app,
+        store=store,
+        actions=allow_actions,
+        programs=programs,
+        jobs=env_jobs,
+        respond=PublicJSONResponse,
+    )
+
     @app.get("/api/stream")
     async def stream(request: Request) -> StreamingResponse:
         client = broadcaster.subscribe()
@@ -738,19 +789,48 @@ def create_app(
     return app
 
 
-def serve(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = True) -> int:
+def serve(
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    open_browser: bool = True,
+    allow_actions: bool = False,
+) -> int:
     import uvicorn
 
     loopback = host in _LOOPBACK_HOSTS
+    if allow_actions and not loopback:
+        # Without authentication, anyone who can reach the address could use them.
+        print(
+            f"[tt] --allow-actions is refused together with --host {host}: a dashboard that "
+            "can create environments and start their interpreters is offered on this machine "
+            "only (127.0.0.1, localhost or ::1).",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 2
     if not loopback:
         print(
             f"[tt] WARNING: binding to {host}. The dashboard has no authentication; anyone "
             "who can reach this address can read your runs and stop them.",
             flush=True,
         )
-    app = create_app(allow_any_host=not loopback)
+    app = create_app(
+        allow_any_host=not loopback,
+        allow_actions=allow_actions,
+        # Looked for now, once: a request can never make the server look again.
+        programs=envs_api.find_programs(),
+    )
     url = f"http://{'127.0.0.1' if host in ('0.0.0.0', '::') else host}:{port}"
     print(f"[tt] dashboard at {url}  (store: {tt_home()})", flush=True)
+    if allow_actions:
+        # The request checks stop web pages, not programs: said here, so that the
+        # flag is not taken for more than it is on a machine other people use.
+        print(
+            "[tt] actions are on: this dashboard can create environments and start their "
+            "interpreters. It has no password: any program on this machine, under any "
+            "account, can ask it to do the same.",
+            flush=True,
+        )
     if open_browser:
         threading.Timer(1.0, lambda: webbrowser.open(url)).start()
     uvicorn.run(app, host=host, port=port, log_level="warning")

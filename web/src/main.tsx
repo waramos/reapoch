@@ -6,6 +6,7 @@ import {
   Cpu,
   Cube,
   HalfMoon,
+  Packages,
   Palette,
   Pause,
   Settings as SettingsIcon,
@@ -17,6 +18,7 @@ import { StrictMode, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { useStreamStatus } from "./api";
 import { Compare } from "./Compare";
+import { Environments } from "./Environments";
 import { Hardware } from "./Hardware";
 import { Models, Queue } from "./Queue";
 import { RunDetail } from "./RunDetail";
@@ -91,6 +93,17 @@ function App() {
     ) : (
       <DisabledViewNotice name="Models" />
     );
+  } else if (parts[0] === "environments") {
+    current = "environments";
+    view = !viewReady ? (
+      <main>
+        <Status loading error={null} />
+      </main>
+    ) : views.environments ? (
+      <Environments />
+    ) : (
+      <DisabledViewNotice name="Environments" />
+    );
   } else if (parts[0] === "settings") {
     current = "settings";
     view = <Settings />;
@@ -135,6 +148,12 @@ function App() {
             <a href="#/hardware" aria-current={current === "hardware" ? "page" : undefined}>
               <Cpu className="icon" aria-hidden="true" />
               Hardware
+            </a>
+          )}
+          {views.environments && (
+            <a href="#/environments" aria-current={current === "environments" ? "page" : undefined}>
+              <Packages className="icon" aria-hidden="true" />
+              Environments
             </a>
           )}
           <a href="#/settings" aria-current={current === "settings" ? "page" : undefined}>

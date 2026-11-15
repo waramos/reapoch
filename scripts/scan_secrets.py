@@ -497,7 +497,13 @@ def entropy_report(files: Iterable[str], root: Path) -> dict:
             continue  # Reported as unreadable by pattern_findings().
     report = scan(in_place, root)
     if transcoded:
-        with tempfile.TemporaryDirectory() as copy:
+        with tempfile.TemporaryDirectory() as made:
+            # The directory under its real name. On Windows the temporary
+            # directory is often given by a short name (`C:\Users\LONGNA~1\...`);
+            # detect-secrets compares a file's real path with the directory it
+            # was started in, takes a file below a short name for one outside
+            # it, and skips it without a word.
+            copy = os.path.realpath(made)
             for name, text in transcoded.items():
                 target = Path(copy) / name
                 target.parent.mkdir(parents=True, exist_ok=True)

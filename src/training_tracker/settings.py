@@ -13,9 +13,10 @@ key by key:
 Two rules keep this safe once a project is shared.
 
 Machine settings stay off the record. Where the store is, which interpreters
-provide each backend, where datasets live and how the store is cleaned up
-describe one person's machine. They are read only from the global file and from
-`tt.local.toml`, which is gitignored.
+provide each backend, where datasets live, how the store is cleaned up and in
+which directories the dashboard may create environments describe one person's
+machine. They are read only from the global file and from `tt.local.toml`,
+which is gitignored.
 
 A file that arrived with a project cannot point the tool at a program or a
 directory. `tt.toml` may hold only portable settings; machine settings written
@@ -113,6 +114,7 @@ VIEWS = (
     "queue",
     "models",
     "hardware",
+    "environments",
 )
 
 # A colour is written into a style sheet, so nothing but six hex digits is accepted.
@@ -152,6 +154,12 @@ _SCHEMA: dict[str, Any] = {
         "environments": _Key("environments", {}, machine=True),
     },
     "datasets": _Key("datasets", {}, machine=True),
+    # Workspace roots: the directories in which the dashboard may create
+    # environments and projects. A machine setting: a project that arrived from
+    # elsewhere must not be able to widen where a browser can write.
+    "projects": {
+        "roots": _Key("pathlist", [], machine=True),
+    },
     "run": {
         "config": _Key("path", ""),
         "require_question": _flag(False),
@@ -395,6 +403,12 @@ def _check(spec: _Key, value: Any, key: str, report: _Report) -> tuple[Any, str 
             return "", None
         path = _path(value, report.base)
         return (path, None) if path else (None, "must be a path")
+    if kind == "pathlist":
+        problem = "must be a list of directories"
+        if not isinstance(value, list) or len(value) > _MAX_ITEMS:
+            return None, problem
+        paths = [_path(item, report.base) for item in value]
+        return (paths, None) if all(paths) else (None, problem)
     if kind in ("datasets", "environments"):
         if not isinstance(value, dict):
             return None, "must be a table"
@@ -989,6 +1003,12 @@ _GLOBAL_TEMPLATE = """\
 # Short names for dataset directories: run.dataset("mnist")
 # [datasets]
 # mnist = "D:/data/mnist"
+
+# Directories in which the dashboard may create environments and projects,
+# when it was started with "tt serve --allow-actions". Without any, it can
+# create environments only inside the store.
+# [projects]
+# roots = ["D:/ml"]
 
 # What a run records. Turning things off makes runs lighter and more private.
 # [capture]
