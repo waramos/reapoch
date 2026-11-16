@@ -320,3 +320,32 @@ def test_rows_indexed_by_an_older_summary_are_built_again(store):
     )
     indexer.poll(full=True)
     assert indexer.row(reader.id)["backend_status"] == "failed"
+
+
+def test_a_readable_gpu_name_is_not_a_hardware_change(tmp_path):
+    old = {
+        "gpu": "0x1002:0x731f",
+        "gpu_driver": "7.0.0-42-generic",
+        "cpu": "Ryzen",
+        "fingerprint": "0abf7138e17b",
+    }
+    new = {
+        "gpu": "Advanced Micro Devices, Inc. [AMD/ATI] Navi 10",
+        "gpu_pci_id": "0x1002:0x731f",
+        "gpu_driver": "amdgpu (kernel 7.0.0-42-generic)",
+        "gpu_driver_fingerprint": "7.0.0-42-generic",
+        "cpu": "Ryzen",
+        "fingerprint": "0abf7138e17b",
+    }
+    same = compare([make_reader(tmp_path, "a", {"hardware": old}),
+                    make_reader(tmp_path, "b", {"hardware": new})])  # fmt: skip
+    assert "hardware" not in same["what_changed"]
+    rows = {row["key"]: row for row in same["provenance"]["hardware"]}
+    assert rows["gpu"]["values"] == [old["gpu"], new["gpu"]]  # still shown as recorded
+    assert not rows["gpu"]["differs"] and not rows["gpu_driver"]["differs"]
+
+    other = {**new, "gpu_pci_id": "0x1002:0x73bf", "fingerprint": "ffffffffffff"}
+    changed = compare([make_reader(tmp_path, "c", {"hardware": new}),
+                       make_reader(tmp_path, "d", {"hardware": other})])  # fmt: skip
+    assert "hardware" in changed["what_changed"]
+    assert {row["key"]: row for row in changed["provenance"]["hardware"]}["gpu"]["differs"]

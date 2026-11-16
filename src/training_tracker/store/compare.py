@@ -411,7 +411,19 @@ def compare(readers: list[RunReader]) -> dict[str, Any]:
         },
     }
 
+    # The GPU's name and driver are shown as recorded, but whether they differ
+    # is decided by what the hardware fingerprint hashes: on Linux the PCI ID
+    # and kernel release, which older records stored in `gpu` and
+    # `gpu_driver` themselves. A readable name alone is not a new GPU.
+    hardwares = [p.get("hardware") or {} for p in provenances]
+    hardware_identity = {
+        "gpu": [h.get("gpu_pci_id") or h.get("gpu") for h in hardwares],
+        "gpu_driver": [h.get("gpu_driver_fingerprint") or h.get("gpu_driver") for h in hardwares],
+    }
+
     def differs(section: str, name: str, values: list[Any]) -> bool:
+        if section == "hardware" and name in hardware_identity:
+            return _differing(hardware_identity[name])
         # A run from before the code identity was recorded has nothing to compare.
         unknowable = section == "code" and name in _CODE_IDENTITY
         return _differing_known(values) if unknowable else _differing(values)
