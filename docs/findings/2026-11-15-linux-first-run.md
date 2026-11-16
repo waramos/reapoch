@@ -210,6 +210,8 @@ The deferred preset work is now confirmed: `tt env create --torch rocm --gpu-tar
 - **NVIDIA hardware fields on Linux.** C5 got the driver right (`580.82.07` from `/sys/module/nvidia/version`). The name stayed a PCI ID, because the Colab image has no `pci.ids`, and VRAM was recorded as `0.0`, because NVIDIA publishes no size in sysfs. Both now come from NVML for NVIDIA cards. A size that cannot be read is recorded as unknown rather than 0, and the fingerprint is unchanged.
 - **Profiled step times were wrong on GPU-bound models.** On the T4, "other" was 49% of each profiled step, and the profiled total (541 ms) was twice the unprofiled wall time (262 ms). Unprofiled steps never synchronise, so a profiled step's first phase waited for the previous step's queued GPU work, outside every phase. A profiled step now synchronises before its clock starts. This changes step-time breakdowns recorded from now on, not earlier ones.
 
+After the fixes, `colab.sh --quick` on a T4 passed 10 of 10 steps. `tt doctor` gives `gpu Tesla T4`, `gpu_driver 580.82.07` and `gpu_vram_mb 15360.0`, with the fingerprint unchanged (`782e420eaad7`). The probe's VRAM in use now agrees with `nvidia-smi` (0 against 0), as do utilisation, total memory, temperature and power. The quick check's runs are too short to reach a profiled step (one every 50 steps), so the timing fix is covered by a unit test only, not yet by a run on hardware.
+
 ## Status (branch `fix/linux-first-run`)
 
 | Item | Status | Notes |
