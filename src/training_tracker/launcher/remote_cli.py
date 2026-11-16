@@ -1,0 +1,159 @@
+"""`tt remote` and `tt pull`: name remote stores, and copy their runs into this one.
+
+    tt remote add NAME URL     ssh://[user@]host[:port]/path or colab://SESSION/path
+    tt remote ls               the remotes, with what was pulled from each and when
+    tt remote rm NAME          forget a remote; the runs already pulled stay
+    tt pull NAME|URL           copy what is new; --follow keeps doing it
+
+docs/remote.md describes the design, and the security rules it keeps.
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+import signal
+import sys
+import time
+from typing import Any
+
+from .. import settings
+from ..paths import tt_home
+from ..remote.pull import PullError, _load_state, _state_path, follow, pull_once
+from ..remote.transport import Remote, parse_url
+from .config_cli import target_file, write_setting
+
+_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+
+
+def _bytes(count: int) -> str:
+    for unit in ("B", "KB", "MB", "GB"):
+        if count < 1024 or unit == "GB":
+            return f"{count:.0f} {unit}" if unit == "B" else f"{count:.1f} {unit}"
+        count /= 1024
+    return f"{count} B"
+
+
+def _configured() -> dict[str, str]:
+    remotes = settings.load(refresh=True, quiet=True).get("remotes") or {}
+    return remotes if isinstance(remotes, dict) else {}
+
+
+def resolve(spec: str) -> Remote:
+    """A remote by its name in the settings, or a URL given directly."""
+    if "://" in spec:
+        return parse_url(spec)
+    url = _configured().get(spec)
+    if not url:
+        raise ValueError(f"no remote named {spec!r}; add one with 'tt remote add {spec} URL'")
+    return parse_url(url, name=spec)
+
+
+def cmd_remote(args: argparse.Namespace) -> int:
+    from .cli import _fmt_time, _table, _tilde
+
+    try:
+        if args.action == "add":
+            if not _NAME.fullmatch(args.name):
+                raise ValueError("a remote name is letters, digits, '-' and '_', up to 64")
+            remote = parse_url(args.url, name=args.name)
+            key = f"remotes.{args.name}"
+            kind, path = target_file(args.target, key)
+            write_setting(kind, path, key, args.url.strip())
+            print(f"Added remote {args.name}: {remote.label()}")
+            print(f"{kind}: {_tilde(path)}")
+        elif args.action == "ls":
+            remotes = _configured()
+            if not remotes:
+                print("No remotes. Add one with 'tt remote add NAME URL'.")
+                return 0
+            rows = []
+            for name, url in sorted(remotes.items()):
+                try:
+                    remote = parse_url(url, name=name)
+                except ValueError as exc:
+                    rows.append([name, url, "-", f"unusable: {exc}"])
+                    continue
+                state = _load_state(_state_path(tt_home(), remote), remote)
+                pulled = state.get("pulled_at")
+                rows.append([name, remote.label(), len(state["runs"]),
+                             _fmt_time(pulled) if pulled else "never"])  # fmt: skip
+            print(_table(["NAME", "URL", "RUNS", "LAST PULL"], rows))
+        elif args.action == "rm":
+            key = f"remotes.{args.name}"
+            removed = False
+            for kind in ("local", "global"):
+                _, path = target_file(kind, key)
+                if path.exists() and settings.unset_value(path, key):
+                    print(f"Removed the setting {key} ({kind}).")
+                    removed = True
+            if not removed:
+                raise ValueError(f"no remote named {args.name!r}")
+            print("Runs already pulled from it stay in the store.")
+    except (ValueError, OSError) as exc:
+        raise SystemExit(f"tt remote: {exc}") from None
+    return 0
+
+
+def cmd_pull(args: argparse.Namespace) -> int:
+    try:
+        remote = resolve(args.remote)
+    except ValueError as exc:
+        raise SystemExit(f"tt pull: {exc}") from None
+    options: dict[str, Any] = {"runs": args.run or None, "checkpoints": args.checkpoints}
+
+    def report(changed: dict[str, dict[str, int]] | None, error: str | None) -> None:
+        stamp = time.strftime("%H:%M:%S")
+        if error:
+            print(f"[tt] {stamp} pull failed: {error}", file=sys.stderr, flush=True)
+            return
+        for run, entry in sorted((changed or {}).items()):
+            print(f"[tt] {stamp} {run}: {entry['files']} file(s), {_bytes(entry['bytes'])}",
+                  flush=True)  # fmt: skip
+        if not changed and not args.follow:
+            print("[tt] nothing new")
+
+    if not args.follow:
+        try:
+            report(pull_once(remote, **options), None)
+        except PullError as exc:
+            raise SystemExit(f"tt pull: {exc}") from None
+        return 0
+
+    stopping = []
+
+    def stop(*_: Any) -> None:
+        stopping.append(True)
+
+    signal.signal(signal.SIGTERM, stop)
+    print(f"[tt] following {remote.label()} every {args.interval:g} s; Ctrl+C to stop", flush=True)
+    try:
+        return follow(
+            remote, report, interval=args.interval, stop=lambda: bool(stopping), **options
+        )
+    except KeyboardInterrupt:
+        return 0
+
+
+def register(sub: Any) -> None:
+    p = sub.add_parser("remote", help="name remote stores that tt pull copies runs from")
+    actions = p.add_subparsers(dest="action", required=True)
+    add = actions.add_parser("add", help="ssh://[user@]host[:port]/path or colab://SESSION/path")
+    add.add_argument("name", metavar="NAME")
+    add.add_argument("url", metavar="URL")
+    group = add.add_mutually_exclusive_group()
+    for kind in ("global", "local"):
+        group.add_argument("--" + kind, dest="target", action="store_const", const=kind)
+    actions.add_parser("ls", help="list the remotes and when each was last pulled")
+    rm = actions.add_parser("rm", help="forget a remote; its pulled runs stay")
+    rm.add_argument("name", metavar="NAME")
+    p.set_defaults(func=cmd_remote)
+
+    p = sub.add_parser("pull", help="copy new runs and new data from a remote store")
+    p.add_argument("remote", metavar="NAME|URL", help="a name from tt remote ls, or a URL")
+    p.add_argument("--follow", action="store_true", help="keep pulling while runs are live")
+    p.add_argument("--interval", type=float, default=10.0, metavar="SECONDS",
+                   help="seconds between pulls with --follow (default 10)")  # fmt: skip
+    p.add_argument("--run", action="append", metavar="RUN_ID", help="only this run (repeatable)")
+    p.add_argument("--checkpoints", action="store_true", help="copy checkpoint files too")
+    p.set_defaults(func=cmd_pull)

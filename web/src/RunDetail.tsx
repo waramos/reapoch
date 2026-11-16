@@ -283,6 +283,11 @@ export function RunDetail({ id, theme }: { id: string; theme: string }) {
           <h1>{run.name ?? run.id}</h1>
           <StateBadge state={run.state} />
           <BackendChip run={run} />
+          {run.remote && (
+            <span className="chip" title="Copied from a remote store by tt pull; updates while it is followed">
+              pulled from {run.remote}
+            </span>
+          )}
           {run.backend_status === "unverified" && <span className="muted small">{backendUnverifiedNote(run)}</span>}
           <Flags flags={run.flags.filter((f) => f !== "backend_fallback")} />
         </div>
