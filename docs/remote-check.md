@@ -43,6 +43,8 @@ Then a quick pass to see that everything is wired up (one seed, two epochs, a sm
 ./scripts/remote_check/colab.sh --gpu L4     # another accelerator
 ```
 
+While the job runs, the driver also follows the session with `tt pull --follow` over `colab ssh`. The check's runs then appear in the local store and dashboard as they train, marked `@colab`, and a last pull after the job copies their final state. `colab ssh` needs an SSH key: pass one with `--identity KEY` or `REAPOCH_COLAB_KEY`, or let `colab` use `~/.ssh/id_ed25519.pub`. Without a key, or with `--no-follow`, the runs come home as bundles as before. The follower's output goes to `remote-check-results-<date>-follow.log`.
+
 The driver builds a wheel of this checkout, creates the runtime, uploads the wheel, a zip of `examples/` and a settings file, runs the job, downloads `remote-check-results-<date>.zip` and **always releases the runtime at the end**, also when a step fails. A runtime that is left running uses up your account's compute allowance, so if the driver itself is killed, run `colab stop -s reapoch-check`.
 
 Most of the time goes on preparing the data (a download of 83 MB, then a few minutes reading mask files) and then on training.

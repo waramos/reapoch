@@ -127,6 +127,22 @@ tt repro <run>                 # what would differ if this run were repeated now
 
 A run declares what it starts from with `run.use_model("name")`, `run.use_checkpoint(path)` or `run.use_run(other, role="teacher")`. Outputs need no declaration: every checkpoint and artifact is already recorded with its hash. `tt repro` compares the recorded code, hardware, datasets and input models with their present state, and warns when an unpinned model reference would now load a newer version.
 
+## Follow runs on another machine
+
+```bash
+tt remote add lab ssh://me@lab-box/~/.training-tracker      # a machine you reach over ssh
+tt remote add colab colab://reapoch-check/content/reapoch_check/work/tt_home
+tt remote ls                     # the remotes, how many runs came from each, and when
+tt pull lab                      # copy what is new
+tt pull lab --follow             # keep copying every 10 s (--interval) while runs are live
+tt pull lab --run RUN_ID         # one run; --checkpoints copies checkpoint files too
+tt remote rm lab                 # forget the remote; runs already pulled stay
+```
+
+A pull copies run directories from the remote store into this one, so remote runs sit in `tt ls` (marked `@lab`), `tt compare` and the dashboard beside local runs. While a remote run trains, `--follow` keeps the local copy a few seconds behind. Only what changed crosses the network: metric, event and log files are append-only, so each pull sends only the bytes they gained. A pulled run is marked like an imported one, and nothing it recorded is ever run here. A local run, or one from another remote, is never overwritten. A pulled run that you delete here is not pulled again.
+
+The remote needs Python 3.8 or newer, and nothing of Reapoch: a pull sends a small program on the ssh connection's standard input. `ssh://` uses your own `ssh` client and keys with `BatchMode=yes`. `colab://SESSION/PATH` uses `colab ssh -s SESSION`, which needs an SSH key. `?identity=PATH` names the key, and `?python=NAME` the remote interpreter. Remotes are machine settings, `[remotes]` in the global file or `tt.local.toml`, never `tt.toml`. [remote.md](remote.md) has the design and its security rules.
+
 ## Install for development
 
 The `reapoch` package is not on PyPI yet. Install it from a checkout of this repository for now.

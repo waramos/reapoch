@@ -604,6 +604,7 @@ def test_keys_and_machine_keys(env):
         "store",
         "backends.environments",
         "datasets",
+        "remotes",
         "projects.roots",
         "gc.older_than_days",
         "gc.keep_last",
@@ -611,7 +612,7 @@ def test_keys_and_machine_keys(env):
         "gc.trash_days",
     }
     assert settings.is_machine_key("gc") and settings.is_machine_key("projects")
-    assert settings.is_machine_key("datasets.mnist")
+    assert settings.is_machine_key("datasets.mnist") and settings.is_machine_key("remotes.lab")
     assert settings.is_machine_key("backends.environments.rocm")
     assert not settings.is_machine_key("backends") and not settings.is_machine_key("capture")
     assert not settings.is_machine_key("nonsense")
