@@ -267,6 +267,11 @@ export function Runs() {
                   </td>
                   <td>
                     <a href={`#/runs/${row.id}`}>{row.name ?? row.id}</a>
+                    {row.remote && (
+                      <span className="chip small" title={`Pulled from the remote ${row.remote}`}>
+                        @{row.remote}
+                      </span>
+                    )}
                     {row.project && (
                       <span className="muted">
                         {" "}

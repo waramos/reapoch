@@ -108,6 +108,8 @@ export interface RunRow {
   tags: string[];
   note: string;
   archived: boolean;
+  /** The remote a pulled run came from: its name in the settings, or `ssh` or `colab`. */
+  remote?: string | null;
   created: number | null;
   started_at: number | null;
   ended_at: number | null;
