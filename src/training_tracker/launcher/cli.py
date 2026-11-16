@@ -729,7 +729,9 @@ SMOKE_TIMEOUT_S = 180
 def _smoke(
     backend: str, spec: envspec.EnvSpec, probe_compile: bool, timeout: float = SMOKE_TIMEOUT_S
 ) -> dict[str, Any]:
-    command = ["python", "-m", "training_tracker.torch.smoke", "--backend", backend]
+    from .._util import kill_process_tree, own_process_group
+
+    command = [envspec.default_python(), "-m", "training_tracker.torch.smoke", "--backend", backend]
     if probe_compile:
         command.append("--probe-compile")
     env = dict(os.environ)
@@ -744,7 +746,23 @@ def _smoke(
         argv[0] = executable
     started = time.perf_counter()
     try:
-        result = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=timeout)
+        proc = subprocess.Popen(
+            argv,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            **own_process_group(),
+        )
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except BaseException:
+            # A time limit, or Ctrl+C: the child has a group of its own, so it
+            # hears neither. Nothing it started may be left holding the device.
+            kill_process_tree(proc)
+            proc.communicate()
+            raise
+        result = subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
     except subprocess.TimeoutExpired:
         return {
             "ok": False,

@@ -231,7 +231,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         print(f"[tt] {reader.id} is an imported run: the environment it recorded is not used",
               file=sys.stderr, flush=True)  # fmt: skip
     command = [
-        "python", "-m", "training_tracker.analysis.runner",
+        envspec.default_python(), "-m", "training_tracker.analysis.runner",
         "--run-dir", str(reader.paths.root),
         "--spec", str(spec_path.resolve()) + (f":{function}" if function else ""),
         "--checkpoint", args.checkpoint,

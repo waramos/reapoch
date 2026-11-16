@@ -300,25 +300,39 @@ def _taskkill() -> str:
     return os.path.join(root, "System32", "taskkill.exe")
 
 
-def kill_process_tree(proc: subprocess.Popen) -> None:
+def kill_process_tree(proc: subprocess.Popen, grace: float = 10.0) -> None:
     """Stop a child started with `own_process_group()` and every process below it."""
-    if proc.poll() is not None:
-        return
-    try:
-        if sys.platform == "win32":
+    if sys.platform == "win32":
+        if proc.poll() is not None:
+            return
+        try:
             subprocess.run(
                 [_taskkill(), "/PID", str(proc.pid), "/T", "/F"],
                 capture_output=True,
                 timeout=30,
             )
-        else:
-            os.killpg(proc.pid, signal.SIGTERM)
+        except (OSError, subprocess.SubprocessError):
+            proc.kill()
+        return
+
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+        deadline = time.monotonic() + grace
+        while time.monotonic() < deadline:
+            proc.poll()  # reap the leader so it cannot keep the group alive
             try:
-                proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                os.killpg(proc.pid, signal.SIGKILL)
+                os.killpg(proc.pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
     except (OSError, subprocess.SubprocessError):
         proc.kill()
+    finally:
+        proc.wait()
 
 
 def run_git(
