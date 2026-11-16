@@ -401,3 +401,45 @@ def test_attribution_uses_corrupted_gradient_before_inplace_nonlinearity():
     )
     assert _rows(steering) == [[0, 1, 0], [1, 3, 2]]
     _unchanged(model, before)
+
+
+def test_full_recovery_explanation_is_only_for_whole_layers():
+    model = torch.nn.Sequential(torch.nn.Identity(), torch.nn.Identity())
+    inputs = torch.ones(2, 2)
+    report = patching.activation_patching(None, model, inputs, inputs * 0, ["0", "1"], lambda x: x)
+    assert any("sequential model" in item.get("text", "") for item in report["blocks"])
+    partial = patching.activation_patching(
+        None, model, inputs, inputs * 0, ["0"], lambda x: x[:, 0], units=[0]
+    )
+    assert not any("sequential model" in item.get("text", "") for item in partial["blocks"])
+
+
+def test_nonlinear_estimate_marks_unreliable_rows_and_names_them():
+    model = torch.nn.Sequential(torch.nn.Identity(), torch.nn.ReLU())
+    clean, corrupted = torch.ones(2, 1), -torch.ones(2, 1)
+    actual = patching.activation_patching(None, model, clean, corrupted, ["0", "1"], lambda x: x)
+    report = patching.attribution_patching(
+        None, model, clean, corrupted, ["0", "1"], lambda x: x, real_patching=actual
+    )
+    comparison = [item for item in report["blocks"] if item["type"] == "table"][1]
+    assert comparison["rows"][0][-1] == "linear estimate unreliable here"
+    assert comparison["rows"][1][-1] == ""
+    assert "Linear estimate unreliable here: layer 0." in report["summary"]
+
+
+def test_steering_labels_from_context_and_options(tmp_path):
+    ctx = Context(
+        Branches(),
+        "cpu",
+        layers=["signal"],
+        metric=lambda x: x,
+        inputs=torch.zeros(2, 2),
+        positive_inputs=torch.ones(2, 2),
+        negative_inputs=torch.zeros(2, 2),
+        extra={"positive_label": "digit 1", "negative_label": "digit 0"},
+    )
+    sink = Sink(tmp_path / "run", step=1)
+    patching.ANALYSES["steering"](ctx, sink, {"negative_label": "digit 2"})
+    record = load_result(sink.run_dir, sink.recorded[-1])
+    assert "digit 1 minus digit 2" in record["data"]["summary"]
+    assert record["params"]["positive_label"] == "digit 1"

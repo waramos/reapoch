@@ -50,13 +50,62 @@ def _batches(loader: Iterable, max_batches: int, max_samples: int) -> tuple[list
     return batches, len(batches) >= max_batches or count >= max_samples
 
 
-def _chosen(units: Sequence[int] | None, count: int, max_units: int) -> tuple[list[int], bool]:
+def _ranges(indices: Sequence[int], limit: int = 1200) -> str:
+    ranges = []
+    for index in indices:
+        if ranges and index == ranges[-1][1] + 1:
+            ranges[-1][1] = index
+        else:
+            ranges.append([index, index])
+    result = ", ".join(str(a) if a == z else f"{a}–{z}" for a, z in ranges)
+    if len(result) > limit:
+        result = result[:limit].rsplit(", ", 1)[0] + ", …"
+    return result or "none"
+
+
+def _chosen(
+    units: Sequence[int] | None, activity: torch.Tensor, max_units: int, samples: int = 0
+) -> tuple[list[int], bool, str]:
+    """Units to analyse and a sentence saying how they were chosen.
+
+    Activity is measured on the examples at hand only, so the note says how
+    many; a unit idle on a few examples is not necessarily dead.
+    """
     if max_units < 1 or max_units > 200:
         raise ValueError("max_units must be between 1 and 200")
-    values = list(range(count)) if units is None else list(dict.fromkeys(units))
-    if not values or any(not isinstance(unit, int) or not 0 <= unit < count for unit in values):
-        raise ValueError("units must be nonempty and within the layer's unit dimension")
-    return values[:max_units], len(values) > max_units
+    dead = int((activity == 0).sum())
+    where = f" on these {samples} examples" if samples else " on the analysis inputs"
+    if units is None:
+        values = [
+            i for i in activity.argsort(descending=True, stable=True).tolist() if activity[i] > 0
+        ]
+        count = min(len(values), max_units)
+        picked = "the most active unit" if count == 1 else f"the {count} most active units"
+        note = f" Chose {picked}" + (
+            f"; skipped {dead} that were inactive{where}." if dead else "."
+        )
+        if not values:
+            note = ""
+    else:
+        values = list(dict.fromkeys(units))
+        if not values or any(not isinstance(i, int) or not 0 <= i < len(activity) for i in values):
+            raise ValueError("units must be nonempty and within the layer's unit dimension")
+        inactive = [i for i in values[:max_units] if activity[i] == 0]
+        note = f" Requested units inactive{where}: {_ranges(inactive)}." if inactive else ""
+    if dead == len(activity):
+        note += f" Every unit in this layer was inactive{where}."
+    return values[:max_units], len(values) > max_units, note
+
+
+def _inactive_report(sink, kind, layer, note):
+    return b.report(
+        sink,
+        _name(kind, layer, sink),
+        f"Inactive layer: {layer}",
+        note.strip(),
+        [b.text(note.strip())],
+        params={"layer": layer, "units": []},
+    )
 
 
 def _images(inputs: Any, render: Callable | None = None) -> torch.Tensor | None:
@@ -72,7 +121,7 @@ def _images(inputs: Any, render: Callable | None = None) -> torch.Tensor | None:
 
 
 def _collect(model, batches, layer, device, reduce="mean"):
-    chunks = []
+    chunks, activities = [], []
     with preserved(model), torch.no_grad(), capture(model, [layer], to_cpu=True) as seen:
         for batch in batches:
             seen.clear()
@@ -80,7 +129,12 @@ def _collect(model, batches, layer, device, reduce="mean"):
             if layer not in seen:
                 raise ValueError("the selected layer did not run")
             chunks.append(unit_activations(seen[layer], reduce).float())
-    return torch.cat(chunks)
+            activities.append(
+                unit_activations(seen[layer].float().abs()).mean(dim=0) * seen[layer].shape[0]
+            )
+    if not chunks or not sum(len(x) for x in chunks):
+        raise ValueError("the analysis inputs contain no examples")
+    return torch.cat(chunks), torch.stack(activities).sum(dim=0) / sum(len(x) for x in chunks)
 
 
 def _limit_note(hit: bool, max_batches: int, max_samples: int, max_units: int) -> str:
@@ -110,8 +164,10 @@ def top_examples(
         raise ValueError("top_k must be 1 to 50 and top_k * max_units at most 400")
     with timer() as clock:
         batches, capped = _batches(loader, max_batches, max_samples)
-        values = _collect(model, batches, layer, device, reduce)
-        selected, unit_cap = _chosen(units, values.shape[1], max_units)
+        values, activity = _collect(model, batches, layer, device, reduce)
+        selected, unit_cap, selection_note = _chosen(units, activity, max_units, values.shape[0])
+        if not activity.any():
+            return _inactive_report(sink, "top-examples", layer, selection_note)
         rendered = [_images(_inputs(batch), render) for batch in batches]
         view = torch.cat(rendered) if all(image is not None for image in rendered) else None
         rows, groups, images = [], [], {}
@@ -135,6 +191,7 @@ def top_examples(
         _name("top-examples", layer, sink),
         f"Top examples: {layer}",
         f"Ranked {values.shape[0]} examples for {len(selected)} units by {reduce} activation."
+        + selection_note
         + _limit_note(capped or unit_cap, max_batches, max_samples, max_units),
         blocks,
         params={
@@ -167,7 +224,7 @@ def dead_units(
         raise ValueError("threshold must be nonnegative")
     if max_units < 1:
         raise ValueError("max_units must be positive")
-    display_limit = min(max_units, 200)
+    display_limit = min(max_units, 50)
     with timer() as clock:
         batches, capped = _batches(loader, max_batches, max_samples)
         counts, samples = None, 0
@@ -184,18 +241,17 @@ def dead_units(
         frequencies = counts.float() / samples
         dead = int((counts == 0).sum())
         count = len(counts)
-        selected = (
-            frequencies.argsort(stable=True)[:display_limit].tolist()
-            if count > display_limit
-            else list(range(count))
-        )
+        selected = [i for i in frequencies.argsort(stable=True).tolist() if 0 < frequencies[i] < 1][
+            :display_limit
+        ]
+        dead_indices = (counts == 0).nonzero().flatten().tolist()
     return b.report(
         sink,
         _name("dead-units", layer, sink),
         f"Inactive units: {layer}",
         f"{dead} of {count} units never activated across {samples} examples."
         + (f" Data limited to {max_batches} batches and {max_samples} examples." if capped else "")
-        + (f" Showing the {len(selected)} least-active units." if count > len(selected) else ""),
+        + (f" Showing the {len(selected)} least-active living units." if selected else ""),
         [
             b.tiles(
                 [
@@ -204,12 +260,23 @@ def dead_units(
                     {"label": "Examples", "value": samples},
                 ]
             ),
-            b.bars(
+            b.text(f"{dead} dead units: {_ranges(dead_indices)}."),
+            *(
                 [
-                    {"label": f"unit {unit} of layer {layer}", "value": float(frequencies[unit])}
-                    for unit in selected
-                ],
-                value_label="Fraction of examples with nonzero activation",
+                    b.bars(
+                        [
+                            {
+                                "label": f"unit {unit} of layer {layer}",
+                                "value": float(frequencies[unit]),
+                            }
+                            for unit in selected
+                        ],
+                        value_label="Fraction of examples with nonzero activation",
+                        max=1.0,
+                    )
+                ]
+                if selected
+                else []
             ),
         ],
         params={
@@ -258,8 +325,10 @@ def ablation(
         raise ValueError("ablation needs loss_fn or metric")
     with timer() as clock:
         batches, capped = _batches(loader, max_batches, max_samples)
-        values = _collect(model, batches, layer, device)
-        selected, unit_cap = _chosen(units, values.shape[1], max_units)
+        values, activity = _collect(model, batches, layer, device)
+        selected, unit_cap, selection_note = _chosen(units, activity, max_units, values.shape[0])
+        if not activity.any():
+            return _inactive_report(sink, "ablation", layer, selection_note)
         replacement = values.mean(dim=0) if mode == "mean" else torch.zeros(values.shape[1])
         rows = []
         with preserved(model):
@@ -287,6 +356,7 @@ def ablation(
         f"Ablation: {layer}",
         f"Replacing {len(rows)} {'layers' if whole_layer else 'units'} with {mode} values changed "
         f"the {label} by up to {abs(rows[0][2]):.4g} from {baseline:.4g}."
+        + (selection_note if not whole_layer else "")
         + _limit_note(
             capped or (unit_cap and not whole_layer), max_batches, max_samples, max_units
         ),
@@ -331,11 +401,11 @@ def unit_attribution(
     model: torch.nn.Module,
     inputs: torch.Tensor,
     layer: str,
-    unit: int = 0,
+    unit: int | None = None,
     baseline: torch.Tensor | None = None,
     steps: int = 32,
     max_samples: int = 8,
-    max_features: int = 200,
+    max_features: int = 50,
 ) -> dict:
     """Input gradients, or integrated gradients along a straight path from a baseline."""
     if steps < 1 or steps > 512 or max_samples < 1 or not 1 <= max_features <= 200:
@@ -345,7 +415,13 @@ def unit_attribution(
     values = inputs[:max_samples].detach()
     base = None if baseline is None else torch.broadcast_to(baseline.to(values), inputs.shape)
     base = None if base is None else base[:max_samples]
-    note = ""
+    _, activity = _collect(model, [values], layer, values.device)
+    if unit is not None and not 0 <= unit < len(activity):
+        raise ValueError("unit is outside the layer's unit dimension")
+    selected, _, note = _chosen(None if unit is None else [unit], activity, 1, len(values))
+    if not activity.any():
+        return _inactive_report(sink, "unit-attribution", layer, note)
+    unit = selected[0]
 
     def compute(active_model, x, start):
         with preserved(active_model), torch.enable_grad():
@@ -367,24 +443,52 @@ def unit_attribution(
             attribution = compute(
                 copy.deepcopy(model).cpu(), values.cpu(), None if base is None else base.cpu()
             )
-            note = " Input gradients were computed on a CPU copy after a device operation failed."
-        flat = attribution.detach().float().flatten(1).mean(dim=0)
-        chosen = flat.abs().argsort(descending=True, stable=True)[:max_features]
+            note += " Input gradients were computed on a CPU copy after a device operation failed."
+        contribution = attribution.detach().float().mean(dim=0)
+        is_image = values.dim() == 3 or (values.dim() == 4 and values.shape[1] in (1, 3))
         method = "integrated gradients" if base is not None else "input gradients"
-        blocks = [
-            b.table(
-                ["Input feature", "Mean contribution"],
-                [[int(index), float(flat[index])] for index in chosen],
-            )
-        ]
-        capped = len(inputs) > max_samples or flat.numel() > max_features
+        if is_image:
+            pixels = contribution.mean(dim=0) if values.dim() == 4 else contribution
+            height, width = pixels.shape
+            chosen = pixels.abs().flatten().argsort(descending=True, stable=True)[:10]
+            display = pixels
+            if height > 200 or width > 200:
+                display = torch.nn.functional.adaptive_avg_pool2d(
+                    pixels[None, None], (min(height, 200), min(width, 200))
+                )[0, 0]
+                note += " Heatmap pixels were averaged into at most 200 × 200 bins."
+            blocks = [
+                b.heatmap(
+                    list(map(str, range(display.shape[0]))),
+                    list(map(str, range(display.shape[1]))),
+                    display.tolist(),
+                    row_label="Row",
+                    col_label="Column",
+                    signed=True,
+                ),
+                b.table(
+                    ["Row", "Column", "Mean contribution"],
+                    [[int(i) // width, int(i) % width, float(pixels.flatten()[i])] for i in chosen],
+                ),
+            ]
+        else:
+            flat = contribution.flatten()
+            chosen = flat.abs().argsort(descending=True, stable=True)[:max_features]
+            blocks = [
+                b.table(
+                    ["Input feature", "Mean contribution"],
+                    [[int(i), float(flat[i])] for i in chosen],
+                )
+            ]
+        capped = len(inputs) > max_samples or (not is_image and flat.numel() > max_features)
     return b.report(
         sink,
         _name("unit-attribution", layer, sink),
         f"Input attribution: {layer}",
         f"Measured {method} for unit {unit} of layer {layer} across {len(values)} examples."
         + (
-            f" Limited to {max_samples} examples and {max_features} displayed features."
+            f" Limited to {max_samples} examples and "
+            f"{10 if is_image else max_features} displayed {'pixels' if is_image else 'features'}."
             if capped
             else ""
         )
@@ -423,7 +527,7 @@ def feature_visualization(
     layer: str,
     input_shape: Sequence[int],
     device: Any = "cpu",
-    units: Sequence[int] = (0,),
+    units: Sequence[int] | None = None,
     max_units: int = 4,
     steps: int = 64,
     max_seconds: float = 30.0,
@@ -432,8 +536,14 @@ def feature_visualization(
     total_variation: float = 0.01,
     norm_penalty: float = 0.001,
     seed: int = 0,
+    inputs: torch.Tensor | None = None,
+    max_samples: int = 256,
 ) -> dict:
-    """Find bounded images that activate chosen units, using regularised input ascent."""
+    """Find bounded images that activate chosen units, using regularised input ascent.
+
+    Automatic selection requires analysis `inputs`. Explicit units can also be
+    used without them; activity is then checked on a random initial image.
+    """
     if len(input_shape) != 3 or input_shape[0] not in (1, 3) or min(input_shape) < 1:
         raise ValueError("input_shape must be (1 or 3 channels, height, width)")
     if (
@@ -447,11 +557,23 @@ def feature_visualization(
         or not 1 <= max_units <= 16
     ):
         raise ValueError("invalid optimization limits or regularization")
-    selected = list(dict.fromkeys(units))[:max_units]
-    if not selected:
-        raise ValueError("at least one unit is required")
     generator = torch.Generator(device="cpu").manual_seed(seed)
-    images, rows, groups, note = {}, [], [], ""
+    if max_samples < 1:
+        raise ValueError("max_samples must be positive")
+    if inputs is None:
+        if units is None:
+            raise ValueError("automatic unit selection needs analysis inputs")
+        probe = torch.rand((1, *input_shape), generator=generator)
+        source_note = " Activity was checked on a random initial input."
+    else:
+        probe = inputs[:max_samples]
+        source_note = ""
+    _, activity = _collect(model, [probe], layer, device)
+    selected, unit_cap, note = _chosen(units, activity, max_units, len(probe))
+    note += source_note
+    if not activity.any():
+        return _inactive_report(sink, "feature-visualization", layer, note)
+    images, rows, groups = {}, [], []
     active_model, active_device = model, device
     start_time = time.perf_counter()
     with timer() as clock:
@@ -475,7 +597,7 @@ def feature_visualization(
                         x = x.detach().cpu().requires_grad_(True)
                         shifted = _rolled(_rolled(x, offsets[0], -2), offsets[1], -1)
                         gradient, activation = _gradient(active_model, shifted, layer, unit)
-                        note = " Input ascent used a CPU copy after a device operation failed."
+                        note += " Input ascent used a CPU copy after a device operation failed."
                     # Statistics and image regularisers run on CPU, including their gradients.
                     cpu = x.cpu()
                     penalty = norm_penalty * cpu.square().mean()
@@ -504,9 +626,7 @@ def feature_visualization(
             groups.append({"title": rows[-1][0], "items": [{"image_key": key}]})
             if time.perf_counter() - start_time >= max_seconds:
                 break
-    limited = (
-        len(units) > max_units or len(rows) < len(selected) or any(row[2] < steps for row in rows)
-    )
+    limited = unit_cap or len(rows) < len(selected) or any(row[2] < steps for row in rows)
     return b.report(
         sink,
         _name("feature-visualization", layer, sink),
@@ -519,6 +639,7 @@ def feature_visualization(
             "layer": layer,
             "units": selected,
             "input_shape": list(input_shape),
+            "max_samples": max_samples,
             "steps": steps,
             "max_units": max_units,
             "max_seconds": max_seconds,
@@ -594,11 +715,11 @@ def _run(kind: str, ctx: Context, sink: Sink, options: dict) -> None:
                     ctx.model,
                     to_device(ctx.inputs, ctx.device),
                     layer,
-                    unit=int(options.get("unit", 0)),
+                    unit=int(options["unit"]) if options.get("unit") is not None else None,
                     baseline=ctx.baseline,
                     steps=int(options.get("steps", 32)),
                     max_samples=int(options.get("max_samples", 8)),
-                    max_features=int(options.get("max_features", 200)),
+                    max_features=int(options.get("max_features", 50)),
                 )
             else:
                 if ctx.inputs.dim() != 4 or ctx.inputs.shape[1] not in (1, 3):
@@ -609,7 +730,9 @@ def _run(kind: str, ctx: Context, sink: Sink, options: dict) -> None:
                     layer,
                     ctx.inputs.shape[1:],
                     ctx.device,
-                    units=options.get("units", [0]),
+                    units=options.get("units"),
+                    inputs=ctx.inputs,
+                    max_samples=common["max_samples"],
                     max_units=int(options.get("max_units", 4)),
                     steps=int(options.get("steps", 64)),
                     max_seconds=float(options.get("max_seconds", 30)),
