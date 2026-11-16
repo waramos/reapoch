@@ -133,7 +133,12 @@ def test_cpu_fallback_warnings_become_events(store):
 
 def test_capability_probe_in_process_on_cpu():
     backend = backends.get("cpu")
-    capabilities = probe_in_process(backend, backend.device(0))
+    # Only the checks asserted on. The mixed and low precision checks can end
+    # the interpreter with an illegal instruction on some CPUs, which is why
+    # `probe` runs them in a child. Run here, they took the whole test session
+    # with them on some Windows CI runners.
+    capabilities = probe_in_process(backend, backend.device(0), only=["fp32", "memory_api"])
+    assert set(capabilities) == {"fp32", "memory_api"}
     assert capabilities["fp32"] is True
     assert capabilities["memory_api"] is False, "the CPU backend has no memory counters"
 
