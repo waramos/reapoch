@@ -521,6 +521,12 @@ export function BarsBlock({
     });
   }
 
+  if (block.max !== undefined) {
+    if (typeof block.max !== "number" || !Number.isFinite(block.max) || block.max <= 0) {
+      return <MalformedBlock kind="bars" />;
+    }
+    peak = block.max;
+  }
   const signed = Boolean(block.signed);
 
   return (
@@ -534,8 +540,8 @@ export function BarsBlock({
       <div className="bars">
         {items.map((item, index) => {
           const numVal = item.value ?? 0;
-          const widthPct = Math.min(100, (100 * Math.abs(numVal)) / peak);
-          const bg = signed ? diverging(0.5 + 0.5 * (numVal / peak)) : seriesColor(0);
+          const widthPct = Math.min(100, (Math.abs(numVal) / peak) * 100);
+          const bg = signed ? diverging(Math.max(0, Math.min(1, 0.5 + 0.5 * (numVal / peak)))) : seriesColor(0);
           return (
             <div key={`${item.label}-${index}`} className="bar-row">
               <div className="bar-label" title={item.note ? `${item.label} (${item.note})` : item.label}>
@@ -610,7 +616,13 @@ export function GalleryBlock({
           <div className="artifacts">
             {group.items.map((item, iIndex) => (
               <figure key={`${item.key}-${iIndex}`} className="artifact">
-                <img src={item.url} alt={item.caption || item.key} loading="lazy" />
+                <img src={item.url} alt={item.caption || item.key} loading="lazy" onLoad={(event) => {
+                  const img = event.currentTarget;
+                  const factor = img.naturalWidth > 0 && img.naturalWidth < 96
+                    ? Math.max(2, Math.round(104 / img.naturalWidth)) : 1;
+                  img.style.width = factor > 1 ? `${img.naturalWidth * factor}px` : "";
+                  img.style.imageRendering = factor > 1 ? "pixelated" : "";
+                }} />
                 {item.caption && <figcaption className="small">{item.caption}</figcaption>}
               </figure>
             ))}
@@ -698,6 +710,7 @@ export function TokensBlock({
 }
 
 export function TableBlock({ block }: { block: Record<string, unknown> }) {
+  const [expanded, setExpanded] = useState(false);
   const rawColumns = block.columns;
   const rawRows = block.rows;
   if (!Array.isArray(rawColumns) || !Array.isArray(rawRows)) return <MalformedBlock kind="table" />;
@@ -741,7 +754,7 @@ export function TableBlock({ block }: { block: Record<string, unknown> }) {
             </tr>
           </thead>
           <tbody>
-            {rows.map((row, rIndex) => (
+            {(expanded ? rows : rows.slice(0, 25)).map((row, rIndex) => (
               <tr key={rIndex}>
                 {row.map((cell, cIndex) => (
                   <td key={cIndex} className={typeof cell === "number" ? "num" : undefined}>
@@ -753,6 +766,11 @@ export function TableBlock({ block }: { block: Record<string, unknown> }) {
           </tbody>
         </table>
       </div>
+      {rows.length > 25 && (
+        <button aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+          {expanded ? "Show first 25 rows" : `Show all ${rows.length} rows`}
+        </button>
+      )}
     </div>
   );
 }
