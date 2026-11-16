@@ -286,6 +286,12 @@ def cmd_stop(args: argparse.Namespace) -> int:
     else:
         request_stop(reader.paths.stop_file, args.at)
         print(f"{args.at} stop requested for {reader.id}")
+        if args.at == "epoch":
+            # A script that only calls `run.should_stop()` never sees this request.
+            print(
+                "  it takes effect when the script next asks at the end of an epoch: the "
+                'Trainer does, and a script does with run.should_stop(at="epoch")'
+            )
     return 0
 
 
