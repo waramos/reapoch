@@ -325,6 +325,31 @@ def test_step_timer_separates_data_phases_and_other():
     assert sync_calls, "profiled phases must synchronise the device"
 
 
+def test_a_profiled_step_is_not_charged_with_the_previous_steps_queued_work(monkeypatch):
+    """A device that runs asynchronously: `sync` waits for the work still queued."""
+    from training_tracker.sdk import timing
+
+    clock = [0.0]
+    queued = [0.0]
+    monkeypatch.setattr(timing.time, "perf_counter", lambda: clock[0])
+
+    def sync():
+        clock[0] += queued[0]
+        queued[0] = 0.0
+
+    records = []
+    timer = StepTimer(records.append, every=2, sync=sync)
+    for _ in timer.timed(range(3)):
+        with timer.phase("compute"):
+            clock[0] += 0.001  # launching the kernels
+            queued[0] += 0.25  # what the device still has to run
+    profiled = [r for r in records if r["step"] == 2][0]
+    # Step 1 is not profiled and leaves 0.25 s queued; step 2 must not inherit it.
+    assert profiled["phases"]["compute"] == pytest.approx(0.251)
+    assert profiled["other"] == pytest.approx(0.0)
+    assert profiled["total"] == pytest.approx(0.251)
+
+
 def test_step_timer_does_not_charge_time_between_epochs_to_a_step():
     records = []
     timer = StepTimer(records.append, every=1)

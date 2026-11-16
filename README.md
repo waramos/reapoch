@@ -128,6 +128,7 @@ Read the `backend` row and `backend differences`. Each status means:
 
 - No note (`confirmed`): a small check ran on the device and its result matched the CPU's.
 - `reported, not checked` (`reported`): the script registered the device, without that check.
+- `failed its device check` (`failed`): that check ran and failed, for example because the torch build has no GPU code for the card.
 - `fallback from X` (`fallback`): the requested backend `X` was unavailable and another was used.
 - `changed during the run` (`mixed`): a resumed run continued on another backend or framework.
 - `not verified` (`unverified`): the script never reported a device.
@@ -178,9 +179,9 @@ The `metrics (last value)` rows compare final logged metrics (`train/loss`) acro
 
 Reapoch was built and tested on one Windows 11 machine with a Radeon RX 5700 XT. The short list is below; [docs/limits.md](docs/limits.md) says what was and was not tested for each.
 
-- **Linux and CUDA are untested in real training runs.**
+- **Linux has run on one machine:** Ubuntu with kernel 7.0 and a Radeon RX 5700 XT. CPU training ran end to end. GPU training ran once, on AMD's TheRock nightly in a venv made by hand; `tt env create` cannot make it on Linux yet. CUDA remains untested in real training runs.
 - **`tt env create` has run one real install**: ROCm on Windows with uv, on one card. The other builds and tools are planned from their projects' documentation and have not been run.
-- **GPU sensors are tested on one card.** Temperature, power, fan and clocks are read on Windows for AMD cards and on Windows and Linux for NVIDIA cards; only the AMD path has run on real hardware.
+- **GPU sensors are tested on one card.** Temperature, power, fan and clocks are read on Windows for AMD cards and on Windows and Linux for NVIDIA cards; the Windows AMD path ran on one RX 5700 XT at idle. The Linux AMD sensor path read temperature, power, VRAM and utilisation on one RX 5700 XT on Ubuntu with kernel 7.0, with the GPU idle during CPU training.
 - **ONNX export and Trainer mixed precision are tested on CPU only.**
 - **Sweeps are grid or random only** (no Bayesian search).
 - **Model analyses are exercised on small models**, and cost scales with model and data size (`--option max_batches=N`, `--option points=N`).

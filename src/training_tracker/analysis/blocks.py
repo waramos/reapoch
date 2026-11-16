@@ -22,6 +22,7 @@ Block data is plain JSON. Text is always shown as text, never as markup.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from typing import Any
 
@@ -100,10 +101,15 @@ def bars(
     title: str = "",
     value_label: str = "",
     signed: bool = False,
+    max: float | None = None,
 ) -> dict[str, Any]:
-    """Horizontal bars. Each item: `{"label", "value", "note"?}`."""
+    """Horizontal bars. Each item: `{"label", "value", "note"?}`.
+
+    `max` fixes the positive bound (symmetric for signed bars). Renderers clamp
+    absolute value / max to 100%; without it they scale to the largest value.
+    """
     block = {"type": "bars", "items": [dict(item) for item in items], "signed": bool(signed)}
-    return _optional(block, title=title, value_label=value_label)
+    return _optional(block, title=title, value_label=value_label, max=max)
 
 
 def gallery(groups: Sequence[dict[str, Any]], title: str = "") -> dict[str, Any]:
@@ -167,6 +173,15 @@ def validate(data: dict[str, Any], image_keys: Sequence[str] = ()) -> dict[str, 
             if len(matrix) != len(rows) or any(len(row) != len(cols) for row in matrix):
                 _fail(index, "matrix shape must match rows x cols")
         elif kind in ("tiles", "bars"):
+            if kind == "bars" and "max" in block:
+                bound = block["max"]
+                if (
+                    isinstance(bound, bool)
+                    or not isinstance(bound, (int, float))
+                    or not math.isfinite(bound)
+                    or bound <= 0
+                ):
+                    _fail(index, "bars max must be finite and positive")
             items = block.get("items")
             if not isinstance(items, list) or len(items) > MAX_ITEMS:
                 _fail(index, f"{kind} need a list of at most {MAX_ITEMS} items")

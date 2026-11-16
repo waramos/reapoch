@@ -234,3 +234,33 @@ def test_graphics_process_memory_is_used_when_compute_memory_is_unavailable():
     )
     library.nvmlDeviceGetComputeRunningProcesses_v3 = lambda *args: 3
     assert nvml.NvmlGpuProbe(library).sample(42)["proc/vram_mb"] == 12.0
+
+
+class LibraryV2(Library):
+    """A driver with the v2 memory call, which leaves reserved memory out of `used`."""
+
+    def nvmlDeviceGetMemoryInfo_v2(self, handle, value):
+        assert value._obj.version == nvml._MEMORY_V2
+        value._obj.total, value._obj.reserved = 15360 * 1024**2, 447 * 1024**2
+        value._obj.used = 0
+        return 0
+
+    def nvmlDeviceGetName(self, handle, buffer, length):
+        buffer.value = b"Tesla T4"
+        return 0
+
+
+def test_memory_in_use_leaves_out_what_the_driver_reserves():
+    assert C.sizeof(nvml._MemoryV2) == 40 and nvml._MEMORY_V2 == 0x02000028
+    reading = nvml.NvmlGpuProbe(LibraryV2()).sample()
+    assert reading["gpu/vram_used_mb"] == 0.0 and reading["gpu/vram_total_mb"] == 15360.0
+    # A driver without the v2 call falls back to v1.
+    assert nvml.NvmlGpuProbe(Library()).sample()["gpu/vram_used_mb"] == 100.0
+
+
+def test_static_info_names_the_selected_card():
+    assert nvml.NvmlGpuProbe(LibraryV2()).static_info() == {
+        "name": "Tesla T4",
+        "vram_total_mb": 15360.0,
+    }
+    assert "name" not in nvml.NvmlGpuProbe(Library()).static_info()

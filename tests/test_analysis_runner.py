@@ -275,7 +275,8 @@ def test_runner_dead_units_counts_beyond_default_display_limit(trained, monkeypa
     (record,) = list_results(reader.paths.root)
     data = load_result(reader.paths.root, record["name"])["data"]
     assert "292 of 300 units" in data["summary"]
-    assert len(next(b for b in data["blocks"] if b["type"] == "bars")["items"]) == 200
+    assert not any(b["type"] == "bars" for b in data["blocks"])
+    assert "8–299" in next(b for b in data["blocks"] if b["type"] == "text")["text"]
 
 
 @pytest.mark.parametrize("token_ids", [False, True])

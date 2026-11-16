@@ -121,3 +121,8 @@ tt.local.toml
 *.ttrun.zip
 tt-report_*.html
 tt-report_*.md
+
+# Results that scripts/remote_check/colab.sh downloads into the checkout:
+# raw output from another machine, to read before passing on.
+remote-check-results-*.zip
+remote-check-results-*/

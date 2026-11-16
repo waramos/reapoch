@@ -577,3 +577,8 @@ svg.icon { width: 1.1em; height: 1.1em; stroke-width: 1.75; flex: none; vertical
     grid-template-columns: 1fr;
   }
 }
+
+.analysis-index { display: flex; flex-wrap: wrap; gap: 6px 16px; margin: 12px 0; font-size: 13px; }
+.analysis-report > summary { cursor: pointer; margin-bottom: 8px; }
+.analysis-report > summary h2 { display: inline; margin-right: 12px; }
+.analysis-report { scroll-margin-top: 16px; }

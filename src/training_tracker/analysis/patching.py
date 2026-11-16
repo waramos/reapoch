@@ -159,6 +159,26 @@ def _result(
             f" Limits applied: {params['max_samples']} examples, {params['max_layers']} layers,"
             f" {params['max_units']} units per layer and {params['max_patches']} patches."
         )
+    if (
+        name == "activation-patching"
+        and params.get("units") is None
+        and params.get("positions") is None
+    ):
+        if rows and len(recoveries) == len(rows) and all(value >= 0.999 for value in recoveries):
+            notes.append(
+                "Every whole-layer patch restored the output. In a sequential model, "
+                "whole-layer patching always restores the downstream output. Use per-unit "
+                "or per-position patching to localise the effect."
+            )
+    unreliable = [
+        row[0]
+        for block in extra or []
+        if block.get("type") == "table"
+        for row in block["rows"]
+        if row[3] > 0.25
+    ]
+    if unreliable:
+        summary += " Linear estimate unreliable here: " + ", ".join(unreliable) + "."
     contents = [
         blocks.tiles(
             [
@@ -344,14 +364,21 @@ def attribution_patching(
             ]:
                 actual.update({row[0]: row[2] for row in block["rows"]})
         matched = [
-            [label, estimate, actual[label], abs(estimate - actual[label])]
+            [
+                label,
+                estimate,
+                actual[label],
+                abs(estimate - actual[label]),
+                "linear estimate unreliable here" if abs(estimate - actual[label]) > 0.25 else "",
+            ]
             for label, _, estimate in rows
             if label in actual and actual[label] is not None and estimate is not None
         ]
         if matched:
             comparison = [
                 blocks.table(
-                    ["patch", "estimated recovery", "actual recovery", "absolute error"], matched
+                    ["patch", "estimated recovery", "actual recovery", "absolute error", "note"],
+                    matched,
                 ),
                 blocks.tiles(
                     [
@@ -423,6 +450,8 @@ def steering(
     max_images: int = 4,
     render: Callable | None = None,
     forward: Callable | None = None,
+    positive_label: str = "positive_inputs",
+    negative_label: str = "negative_inputs",
 ) -> dict:
     """Add a group difference in activation to each example, at several strengths.
 
@@ -489,7 +518,8 @@ def steering(
         or len(inputs) >= max_samples
     )
     summary = (
-        f"Added the difference between two groups to layer {layer} at {len(selected)} strengths. "
+        f"Added the mean activation of {positive_label} minus {negative_label} "
+        f"to layer {layer} at {len(selected)} strengths. "
         f"The metric ranged from {min(values):.4g} to {max(values):.4g}, "
         f"compared with {baseline:.4g} unchanged."
     )
@@ -527,6 +557,8 @@ def steering(
             "max_samples": max_samples,
             "max_strengths": max_strengths,
             "max_images": max_images,
+            "positive_label": positive_label,
+            "negative_label": negative_label,
             "positive_samples": len(positive),
             "negative_samples": len(negative),
         },
@@ -621,6 +653,9 @@ def _run_steering(ctx: Context, sink: Sink, opts: dict) -> None:
         for key in ("strengths", "max_samples", "max_strengths", "max_images")
         if key in opts
     }
+    for key in ("positive_label", "negative_label"):
+        if key in opts or key in ctx.extra:
+            options[key] = opts.get(key, ctx.extra.get(key))
     steering(
         sink,
         ctx.model,

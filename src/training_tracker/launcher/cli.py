@@ -26,10 +26,11 @@ from ..store.compare import (
     backend_label,
     compare,
     current_backend,
-    summarize,
     timing_breakdown,
 )
 from ..store.control import cancel_stop, request_stop
+from ..store.layout import TERMINAL_STATES
+from ..store.summary import summarize
 from . import envspec
 from .supervisor import LaunchRequest, _sdk_path, launch
 
@@ -383,8 +384,11 @@ def _show_text(reader: RunReader, info: dict[str, Any]) -> None:
     hardware = provenance.get("hardware") or {}
     code = provenance.get("code") or {}
     print(f"{info['id']}  {info['name']}  [{info['state']}]")
-    if info["stop_requested"]:
+    if info["stop_requested"] and info["state"] not in TERMINAL_STATES:
         print(f"  stop pending {info['stop_requested']}")
+    elif info["stop_requested"] and info["state"] == "stopped":
+        point = "an epoch" if info["stop_requested"] == "epoch" else "a step"
+        print(f"  stopped on request (after {point})")
     print(
         f"  project      {info['project']}" + (f"  group {info['group']}" if info["group"] else "")
     )
@@ -458,7 +462,16 @@ def _show_text(reader: RunReader, info: dict[str, Any]) -> None:
     notable = [e for e in reader.events() if e.get("type") not in ("run_start", "run_end")]
     if notable:
         print("\nevents")
-        for event in notable[-15:]:
+        from itertools import groupby
+
+        groups = [list(group) for _, group in groupby(notable, key=lambda e: e.get("type"))]
+        for group in groups[-15:]:
+            event = group[-1]
+            if len(group) > 1:
+                steps = [e["step"] for e in group if e.get("step") is not None]
+                span = f", steps {steps[0]}–{steps[-1]}" if steps else ""
+                print(f"  {_fmt_time(event.get('t'))}  {event.get('type')} ×{len(group)}{span}")
+                continue
             extra = {k: v for k, v in event.items() if k not in ("t", "type")}
             print(f"  {_fmt_time(event.get('t'))}  {event.get('type')}  {extra or ''}")
 
@@ -470,8 +483,13 @@ def _show_text(reader: RunReader, info: dict[str, Any]) -> None:
     artifacts = reader.artifacts()
     if artifacts:
         print("\nartifacts")
+        by_kind: dict[str, list[str]] = {}
         for entry in artifacts:
-            print(f"  {entry.get('kind', 'file'):<7} {entry['file']}")
+            by_kind.setdefault(entry.get("kind", "file"), []).append(entry["file"])
+        for kind, names in by_kind.items():
+            print(f"  {kind:<7} {len(names)} files, latest {names[-1]}")
+            for name in names[-5:]:
+                print(f"    {name}")
 
 
 def _print_comparison_cautions(result: dict) -> None:
@@ -703,7 +721,14 @@ def cmd_import(args: argparse.Namespace) -> int:
 # --- doctor ----------------------------------------------------------------
 
 
-def _smoke(backend: str, spec: envspec.EnvSpec, probe_compile: bool) -> dict[str, Any]:
+# Long enough for a slow backend to train the small smoke model; short enough
+# that a hung GPU ends as a FAIL rather than a stalled command.
+SMOKE_TIMEOUT_S = 180
+
+
+def _smoke(
+    backend: str, spec: envspec.EnvSpec, probe_compile: bool, timeout: float = SMOKE_TIMEOUT_S
+) -> dict[str, Any]:
     command = ["python", "-m", "training_tracker.torch.smoke", "--backend", backend]
     if probe_compile:
         command.append("--probe-compile")
@@ -719,7 +744,15 @@ def _smoke(backend: str, spec: envspec.EnvSpec, probe_compile: bool) -> dict[str
         argv[0] = executable
     started = time.perf_counter()
     try:
-        result = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=900)
+        result = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return {
+            "ok": False,
+            "error": f"timed out after {timeout:g} s; the device may have hung "
+            "(raise the limit with --smoke-timeout on a slow machine)",
+            "seconds": round(time.perf_counter() - started, 1),
+            "environment": spec.label(),
+        }
     except (OSError, subprocess.SubprocessError) as exc:
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
     for line in reversed(result.stdout.strip().splitlines()):
@@ -781,6 +814,13 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             print(f"  {name:<10} {_tilde(spec.label())}")
     else:
         print("  none configured; add [backends.environments] to the machine config")
+    override = os.environ.get("HSA_OVERRIDE_GFX_VERSION")
+    if override:
+        print(
+            f"  WARNING      HSA_OVERRIDE_GFX_VERSION={override} is set. It makes ROCm run code "
+            "built for another GPU;\n               on a card that code does not fit, the GPU "
+            "can hang, and a GPU that drives the\n               display freezes the desktop."
+        )
 
     if not args.smoke:
         return 0
@@ -795,7 +835,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     for backend in wanted:
         spec = envspec.from_flag(args.env) if args.env else configured.get(backend)
         spec = spec or envspec.EnvSpec("current")
-        result = _smoke(backend, spec, args.probe_compile)
+        result = _smoke(backend, spec, args.probe_compile, args.smoke_timeout)
         ok = bool(result.get("ok"))
         failed += not ok
         print(f"  {backend:<10} {'PASS' if ok else 'FAIL'}  {result.get('torch', '')}  "
@@ -803,6 +843,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
               f"{_tilde(result.get('environment'))})")  # fmt: skip
         if result.get("error"):
             print(f"             {_tilde(result['error'])}")
+        for message in result.get("warnings") or []:
+            if message != result.get("error"):
+                print(f"             WARNING {message}")
         for name, check in (result.get("checks") or {}).items():
             print(f"             {'ok  ' if check['ok'] else 'FAIL'} {name}: {check['detail']}")
         caps = result.get("capabilities") or {}
@@ -1018,6 +1061,13 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("doctor", help="show hardware, probes and backends; --smoke tests them")
     p.add_argument("--smoke", action="store_true", help="run a numerical parity test per backend")
     p.add_argument("--backend", help="backend(s) to smoke test; default is every configured one")
+    p.add_argument(
+        "--smoke-timeout",
+        type=float,
+        default=SMOKE_TIMEOUT_S,
+        metavar="SECONDS",
+        help=f"time limit per backend before it counts as hung (default {SMOKE_TIMEOUT_S})",
+    )
     p.add_argument("-e", "--env", help="environment to smoke test in, overriding the config")
     p.add_argument("--probe-compile", action="store_true", help="also test torch.compile")
     p.set_defaults(func=cmd_doctor)

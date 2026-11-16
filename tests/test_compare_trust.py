@@ -9,7 +9,13 @@ from training_tracker._util import atomic_write_json, new_run_id
 from training_tracker.report.page import build_html
 from training_tracker.report.text import build_markdown
 from training_tracker.store import JsonlWriter, RunReader
-from training_tracker.store.compare import compare, summarize, timing_breakdown
+from training_tracker.store.compare import (
+    _backend_cautions,
+    backend_label,
+    compare,
+    summarize,
+    timing_breakdown,
+)
 from training_tracker.store.layout import RunPaths
 
 
@@ -157,7 +163,9 @@ def test_no_timing_is_empty_and_warmup_only_has_no_profiled_mean(tmp_path):
             },
             "reported",
         ),
-        ({"backend": backend("cpu", capabilities={"fp32": False})}, "reported"),
+        ({"backend": backend("cpu", capabilities={"fp32": False})}, "failed"),
+        # A probe process that crashed records an error but no fp32 flag: no verdict.
+        ({"backend": backend("cpu", capabilities={"errors": {"fp32": "crashed"}})}, "reported"),
         ({"backend": backend("cpu", fallback_from="rocm")}, "fallback"),
         (
             {
@@ -170,6 +178,15 @@ def test_no_timing_is_empty_and_warmup_only_has_no_profiled_mean(tmp_path):
 )
 def test_backend_status_requires_device_execution_evidence(tmp_path, provenance, expected):
     assert summarize(make_reader(tmp_path, provenance=provenance))["backend_status"] == expected
+
+
+def test_failed_device_check_is_labelled_and_cautioned(tmp_path):
+    provenance = {"backend": backend("rocm", capabilities={"fp32": False})}
+    summary = summarize(make_reader(tmp_path, provenance=provenance))
+    assert backend_label(summary) == "rocm (failed its device check)"
+    cautions = _backend_cautions([summary])
+    assert [c["kind"] for c in cautions] == ["failed"]
+    assert "failed its device check" in cautions[0]["text"]
 
 
 def test_unregistered_session_does_not_inherit_previous_confirmation(tmp_path):
@@ -281,3 +298,54 @@ def test_server_preserves_timing_envelope_and_exposes_status_and_cautions(store)
         result = client.get("/api/compare", params={"runs": f"{mixed.id},{unknown.id}"}).json()
         assert [c["kind"] for c in result["cautions"]] == ["mixed", "unverified"]
         assert result["timing"][0] == timing["breakdown"]
+
+
+def test_rows_indexed_by_an_older_summary_are_built_again(store):
+    import json
+
+    from training_tracker.server.indexer import Indexer
+
+    reader = make_reader(
+        store / "runs", provenance={"backend": backend("rocm", capabilities={"fp32": False})}
+    )
+    indexer = Indexer(store)
+    indexer.poll(full=True)
+    assert indexer.row(reader.id)["backend_status"] == "failed"
+    # Simulate a row written by code from before the `failed` status.
+    stale = {**indexer.row(reader.id), "backend_status": "reported"}
+    stale.pop("summary_version")
+    indexer._db.execute(
+        "UPDATE runs SET signature=?, row_json=? WHERE id=?",
+        ("old-signature", json.dumps(stale), reader.id),
+    )
+    indexer.poll(full=True)
+    assert indexer.row(reader.id)["backend_status"] == "failed"
+
+
+def test_a_readable_gpu_name_is_not_a_hardware_change(tmp_path):
+    old = {
+        "gpu": "0x1002:0x731f",
+        "gpu_driver": "7.0.0-42-generic",
+        "cpu": "Ryzen",
+        "fingerprint": "same-machine",
+    }
+    new = {
+        "gpu": "Advanced Micro Devices, Inc. [AMD/ATI] Navi 10",
+        "gpu_pci_id": "0x1002:0x731f",
+        "gpu_driver": "amdgpu (kernel 7.0.0-42-generic)",
+        "gpu_driver_fingerprint": "7.0.0-42-generic",
+        "cpu": "Ryzen",
+        "fingerprint": "same-machine",
+    }
+    same = compare([make_reader(tmp_path, "a", {"hardware": old}),
+                    make_reader(tmp_path, "b", {"hardware": new})])  # fmt: skip
+    assert "hardware" not in same["what_changed"]
+    rows = {row["key"]: row for row in same["provenance"]["hardware"]}
+    assert rows["gpu"]["values"] == [old["gpu"], new["gpu"]]  # still shown as recorded
+    assert not rows["gpu"]["differs"] and not rows["gpu_driver"]["differs"]
+
+    other = {**new, "gpu_pci_id": "0x1002:0x73bf", "fingerprint": "other-machine"}
+    changed = compare([make_reader(tmp_path, "c", {"hardware": new}),
+                       make_reader(tmp_path, "d", {"hardware": other})])  # fmt: skip
+    assert "hardware" in changed["what_changed"]
+    assert {row["key"]: row for row in changed["provenance"]["hardware"]}["gpu"]["differs"]

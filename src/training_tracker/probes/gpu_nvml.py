@@ -13,6 +13,7 @@ from __future__ import annotations
 import ctypes as C
 import os
 import sys
+from typing import Any
 
 from ._dll import system_dll
 from .base import Probe
@@ -23,6 +24,22 @@ _NOT_AVAILABLE = 2**64 - 1
 
 class _Memory(C.Structure):
     _fields_ = [("total", C.c_ulonglong), ("free", C.c_ulonglong), ("used", C.c_ulonglong)]
+
+
+class _MemoryV2(C.Structure):
+    # nvmlMemory_v2_t. Its `used` leaves out what the driver reserves, as
+    # nvidia-smi does; v1 counts that as used (about 450 MB on an idle T4).
+    _fields_ = [
+        ("version", C.c_uint),
+        ("total", C.c_ulonglong),
+        ("reserved", C.c_ulonglong),
+        ("free", C.c_ulonglong),
+        ("used", C.c_ulonglong),
+    ]
+
+
+# NVML_STRUCT_VERSION(Memory, 2): the structure's size with the version in the top byte.
+_MEMORY_V2 = C.sizeof(_MemoryV2) | (2 << 24)
 
 
 class _Utilization(C.Structure):
@@ -64,6 +81,8 @@ def _load_library():
         "nvmlDeviceGetPciInfo_v3": [vp, C.POINTER(_Pci)],
         "nvmlDeviceGetUtilizationRates": [vp, C.POINTER(_Utilization)],
         "nvmlDeviceGetMemoryInfo": [vp, C.POINTER(_Memory)],
+        "nvmlDeviceGetMemoryInfo_v2": [vp, C.POINTER(_MemoryV2)],
+        "nvmlDeviceGetName": [vp, C.c_char_p, uint],
         "nvmlDeviceGetTemperature": [vp, C.c_int, C.POINTER(uint)],
         "nvmlDeviceGetPowerUsage": [vp, C.POINTER(uint)],
         "nvmlDeviceGetFanSpeed": [vp, C.POINTER(uint)],
@@ -201,6 +220,30 @@ class NvmlGpuProbe(Probe):
                     return process.usedGpuMemory / _MB
         return None
 
+    def _memory(self) -> tuple[int, int] | None:
+        """`(used, total)` in bytes, from the v2 call when the driver has it."""
+        if getattr(self._dll, "nvmlDeviceGetMemoryInfo_v2", None) is not None:
+            memory_v2 = _MemoryV2(version=_MEMORY_V2)
+            if self._call("nvmlDeviceGetMemoryInfo_v2", self._device, C.byref(memory_v2)) == 0:
+                return memory_v2.used, memory_v2.total
+        memory = _Memory()
+        if self._call("nvmlDeviceGetMemoryInfo", self._device, C.byref(memory)) == 0:
+            return memory.used, memory.total
+        return None
+
+    def static_info(self) -> dict[str, Any]:
+        """The selected card's name and total memory, for the hardware description."""
+        info: dict[str, Any] = {}
+        if not self.available():
+            return info
+        name = C.create_string_buffer(96)
+        if self._call("nvmlDeviceGetName", self._device, name, len(name)) == 0 and name.value:
+            info["name"] = name.value.decode("utf-8", "replace").strip()
+        memory = self._memory()
+        if memory is not None and memory[1] > 0:
+            info["vram_total_mb"] = round(memory[1] / _MB, 1)
+        return info
+
     def sample(self, pid: int | None = None) -> dict[str, float]:
         out: dict[str, float] = {}
         if not self.available():
@@ -209,10 +252,10 @@ class NvmlGpuProbe(Probe):
             util = _Utilization()
             if self._call("nvmlDeviceGetUtilizationRates", self._device, C.byref(util)) == 0:
                 out["gpu/util"] = float(util.gpu)
-            memory = _Memory()
-            if self._call("nvmlDeviceGetMemoryInfo", self._device, C.byref(memory)) == 0:
-                out["gpu/vram_used_mb"] = memory.used / _MB
-                out["gpu/vram_total_mb"] = memory.total / _MB
+            memory = self._memory()
+            if memory is not None:
+                out["gpu/vram_used_mb"] = memory[0] / _MB
+                out["gpu/vram_total_mb"] = memory[1] / _MB
             queries = [
                 ("gpu/temp_c", "nvmlDeviceGetTemperature", (0,), 1),  # NVML_TEMPERATURE_GPU
                 ("gpu/power_w", "nvmlDeviceGetPowerUsage", (), 1000),

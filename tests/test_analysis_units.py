@@ -52,8 +52,8 @@ def test_top_examples_known_units_and_stored_report(tmp_path):
     sink = Sink(tmp_path / "run", step=5)
     data = units.top_examples(sink, net, [inputs[:2], inputs[2:]], "0", top_k=2)
     rows = block(data, "table")["rows"]
-    assert [row[2] for row in rows] == [1, 2, 0, 2]
-    assert [row[3] for row in rows] == [4.0, 2.0, 9.0, 5.0]
+    assert [row[2] for row in rows] == [0, 2, 1, 2]
+    assert [row[3] for row in rows] == [9.0, 5.0, 4.0, 2.0]
     stored = load_result(sink.run_dir, "top-examples-0-step5")
     assert stored["kind"] == "report" and stored["data"] == data
     assert stored["params"]["max_samples"] == 256 and stored["seconds"] >= 0
@@ -109,7 +109,7 @@ def test_dead_units_counts_any_position_without_cancellation():
     inputs = torch.tensor([[[1.0, 0.0], [-1.0, 0.0]], [[0.0, 0.0], [0.0, 0.0]]])
     data = units.dead_units(None, net, [inputs], "0")
     assert block(data, "tiles")["items"][0]["value"] == 1
-    assert [item["value"] for item in block(data, "bars")["items"]] == [0.5, 0.0]
+    assert [item["value"] for item in block(data, "bars")["items"]] == [0.5]
 
 
 def test_feature_visualization_improves_activation_and_is_deterministic(tmp_path):
@@ -119,6 +119,7 @@ def test_feature_visualization_improves_activation_and_is_deterministic(tmp_path
     sink = Sink(tmp_path / "run", step=5)
     kwargs = dict(
         input_shape=(1, 4, 4),
+        inputs=torch.ones(2, 1, 4, 4),
         steps=12,
         learning_rate=0.1,
         seed=4,
@@ -144,7 +145,7 @@ def test_success_and_failure_leave_mixed_modes_flags_gradients_and_weights_uncha
     net[1].weight.requires_grad_(False)
     before = snapshot(net)
     inputs = torch.ones(3, 2)
-    units.unit_attribution(None, net, inputs, "0", baseline=torch.zeros_like(inputs))
+    units.unit_attribution(None, net, inputs, "0", unit=0, baseline=torch.zeros_like(inputs))
     units.top_examples(None, net, [inputs], "0")
     units.dead_units(None, net, [inputs], "0")
     units.ablation(None, net, [inputs], "0", metric=lambda output: output)
@@ -199,7 +200,7 @@ def test_capped_work_and_unequal_batch_weighting():
 def test_dead_units_entry_counts_the_whole_layer_and_only_caps_bars(tmp_path, width, max_units):
     net = torch.nn.Sequential(torch.nn.Identity())
     inputs = torch.zeros(3, width)
-    inputs[:, :8] = 1
+    inputs[0, :8] = 1
     ctx = Context(net, "cpu", loader=[inputs], layers=["0"])
     sink = Sink(tmp_path / "run", step=5)
     options = {} if max_units is None else {"max_units": max_units}
@@ -210,8 +211,8 @@ def test_dead_units_entry_counts_the_whole_layer_and_only_caps_bars(tmp_path, wi
     assert tiles["Total units"] == width
     assert f"{width - 8} of {width} units" in data["summary"]
     bars = block(data, "bars")["items"]
-    assert len(bars) == min(max_units or 200, 200)
-    assert all(item["value"] == 0 for item in bars)
+    assert len(bars) == 8
+    assert all(item["value"] == pytest.approx(1 / 3) for item in bars)
     assert "Showing" in data["summary"]
 
 
@@ -240,9 +241,11 @@ def test_units_measure_layer_before_inplace_relu():
     assert [row[3] for row in block(top, "table")["rows"]] == [-1, -2, -3]
     dead = units.dead_units(None, net, [inputs], "0")
     assert block(dead, "tiles")["items"][0]["value"] == 0
-    gradient = units.unit_attribution(None, net, inputs, "0")
+    gradient = units.unit_attribution(None, net, inputs, "0", unit=0)
     assert dict(block(gradient, "table")["rows"]) == {0: 1, 1: 0}
-    integral = units.unit_attribution(None, net, inputs, "0", baseline=torch.zeros_like(inputs))
+    integral = units.unit_attribution(
+        None, net, inputs, "0", unit=0, baseline=torch.zeros_like(inputs)
+    )
     assert dict(block(integral, "table")["rows"]) == {0: -2, 1: 0}
     mean = units.ablation(
         None,
@@ -267,6 +270,7 @@ def test_feature_visualization_optimizes_before_inplace_relu():
         net,
         "0",
         (1, 2, 2),
+        inputs=torch.ones(2, 1, 2, 2),
         steps=30,
         learning_rate=1,
         jitter=0,
@@ -282,10 +286,118 @@ def test_channel_reduction_has_known_top_examples_and_gradients():
     inputs = torch.tensor([[[[1.0, 2, 3]], [[9.0, 12, 15]]], [[[4.0, 5, 6]], [[1.0, 2, 3]]]])
     top = units.top_examples(None, net, [inputs], "0", top_k=1)
     assert block(top, "table")["rows"] == [
-        ["unit 0 of layer 0", 1, 1, 5],
         ["unit 1 of layer 0", 1, 0, 12],
+        ["unit 0 of layer 0", 1, 1, 5],
     ]
     gradient = units.unit_attribution(None, net, inputs, "0", unit=0)
     assert dict(block(gradient, "table")["rows"]) == pytest.approx(
         {0: 1 / 3, 1: 1 / 3, 2: 1 / 3, 3: 0, 4: 0, 5: 0}
     )
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_activity_selection_and_dead_requested_units(explicit):
+    net = torch.nn.Sequential(torch.nn.Identity())
+    inputs = torch.tensor([[0.0, -4.0, 2.0], [0.0, 4.0, 1.0]])
+    selected = [0, 2] if explicit else None
+    top = units.top_examples(None, net, [inputs], "0", units=selected, top_k=1)
+    assert [r[0] for r in block(top, "table")["rows"]] == (
+        ["unit 0 of layer 0", "unit 2 of layer 0"]
+        if explicit
+        else ["unit 1 of layer 0", "unit 2 of layer 0"]
+    )
+    ablation = units.ablation(None, net, [inputs], "0", units=selected, metric=lambda x: x)
+    attribution = units.unit_attribution(None, net, inputs, "0", unit=0 if explicit else None)
+    for report in (top, ablation, attribution):
+        assert ("Requested units inactive on these" if explicit else "skipped 1") in report[
+            "summary"
+        ]
+    if not explicit:
+        assert "unit 1" in attribution["summary"]
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_all_dead_layers_only_emit_text(explicit):
+    net = torch.nn.Sequential(torch.nn.ReLU())
+    inputs = -torch.ones(2, 1, 2, 2)
+    selection = [0] if explicit else None
+    reports = [
+        units.top_examples(None, net, [inputs], "0", units=selection),
+        units.ablation(None, net, [inputs], "0", units=selection, metric=lambda x: x),
+        units.unit_attribution(None, net, inputs, "0", unit=0 if explicit else None),
+        units.feature_visualization(None, net, "0", (1, 2, 2), inputs=inputs, units=selection),
+    ]
+    for report in reports:
+        assert "Every unit" in report["summary"]
+        assert [item["type"] for item in report["blocks"]] == ["text"]
+
+
+def test_spatial_activity_does_not_cancel_and_weights_examples():
+    net = torch.nn.Sequential(torch.nn.Identity())
+    inputs = torch.tensor([[[[4.0, -4.0]], [[1.0, 1.0]]], [[[0.0, 0.0]], [[1.0, 1.0]]]])
+    data = units.top_examples(None, net, [inputs[:1], inputs[1:]], "0", top_k=1)
+    assert block(data, "table")["rows"][0][0] == "unit 0 of layer 0"
+    assert "Chose the 2 most active units." in data["summary"] and "skipped" not in data["summary"]
+
+
+@pytest.mark.parametrize("shape", [(2, 3, 4), (2, 1, 3, 4), (2, 3, 3, 4), (1, 1, 201, 202)])
+def test_image_attribution_signed_heatmap_and_original_pixel_coordinates(shape):
+    class Weighted(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.output = torch.nn.Identity()
+
+        def forward(self, x):
+            weights = torch.arange(x.shape[-2] * x.shape[-1]).reshape(x.shape[-2:]) - 2
+            return self.output((x * weights).flatten(1).sum(1, keepdim=True))
+
+    inputs = torch.ones(shape)
+    report = units.unit_attribution(None, Weighted(), inputs, "output")
+    heatmap = block(report, "heatmap")
+    assert heatmap["signed"] is True
+    assert len(heatmap["rows"]) == min(shape[-2], 200)
+    assert len(heatmap["cols"]) == min(shape[-1], 200)
+    rows = block(report, "table")["rows"]
+    assert len(rows) == 10
+    assert rows[0] == [shape[-2] - 1, shape[-1] - 1, shape[-2] * shape[-1] - 3]
+    if shape[-1] < 200:
+        assert heatmap["matrix"][0][0] == -2
+
+
+def test_flat_attribution_default_cap():
+    report = units.unit_attribution(
+        None, torch.nn.Sequential(torch.nn.Identity()), torch.ones(2, 100), "0"
+    )
+    assert len(block(report, "table")["rows"]) == 50
+
+
+def test_dead_unit_ranges_and_rare_alive_limit():
+    net = torch.nn.Sequential(torch.nn.Identity())
+    inputs = torch.zeros(2, 100)
+    inputs[0, 10:90] = 1
+    inputs[:, 90:] = 1
+    report = units.dead_units(None, net, [inputs], "0")
+    assert "10 dead units: 0–9" in block(report, "text")["text"]
+    bars = block(report, "bars")
+    assert bars["max"] == 1
+    assert len(bars["items"]) == 50
+    assert bars["items"][0]["label"] == "unit 10 of layer 0"
+    assert all(item["value"] == 0.5 for item in bars["items"])
+
+
+def test_feature_selection_uses_analysis_inputs_and_explicit_override(tmp_path):
+    net = torch.nn.Sequential(torch.nn.Identity())
+    inputs = torch.ones(2, 3, 2, 2)
+    inputs[:, 0] = 0
+    inputs[:, 2] = 2
+    ctx = Context(net, "cpu", inputs=inputs, layers=["0"])
+    sink = Sink(tmp_path / "run", step=1)
+    units.ANALYSES["feature_visualization"](ctx, sink, {"steps": 1, "max_units": 1})
+    record = load_result(sink.run_dir, sink.recorded[-1])
+    assert record["params"]["units"] == [2]
+    assert "skipped 1" in record["data"]["summary"]
+    explicit = units.feature_visualization(
+        None, net, "0", (3, 2, 2), inputs=inputs, units=[0], steps=1
+    )
+    assert "Requested units inactive on these" in explicit["summary"]
+    assert block(explicit, "table")["rows"][0][0] == "unit 0 of layer 0"

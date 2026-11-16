@@ -10,7 +10,7 @@ import { memo, useEffect, useRef, useState } from "react";
 import { api, type AnalysisRecord, type Lineage, type LineageNode, type ReproResult, useFetch, type VerifyResult } from "./api";
 import { isSafeKey, ReportView } from "./Blocks";
 import { Chart, type Line } from "./Chart";
-import { gradientCss, textOn } from "./colors";
+import { categoricalPalette, gradientCss, textOn } from "./colors";
 import { fmtBytes, fmtNum, fmtTime, shortId, show } from "./format";
 import { useSettings } from "./settings";
 import { ErrorBoundary, KeyValues, Section, Status } from "./ui";
@@ -154,11 +154,13 @@ function SurfaceMap({ surface }: { surface: Surface }) {
 // --- scatter -------------------------------------------------------------------
 
 function Scatter({ points, labels }: { points: number[][]; labels: number[] | null }) {
-  const { seriesColor, palette } = useSettings();
+  const { palette } = useSettings();
   const canvas = useRef<HTMLCanvasElement>(null);
   const width = 440;
   const height = 380;
   const classes = labels ? [...new Set(labels)].sort((a, b) => a - b) : [];
+  const colors = categoricalPalette(palette, classes.length);
+  const seriesColor = (index: number) => colors[index % colors.length];
   useEffect(() => {
     const context = canvas.current?.getContext("2d");
     if (!context || points.length === 0) return;
@@ -199,6 +201,7 @@ function Scatter({ points, labels }: { points: number[][]; labels: number[] | nu
           ))}
         </div>
       )}
+      {classes.length > 20 && <p className="muted small">Colours repeat beyond 20 classes.</p>}
     </div>
   );
 }
@@ -541,6 +544,7 @@ const KIND_TITLES: Record<string, string> = {
 
 export const AnalysisTab = memo(function AnalysisTab({ id, theme }: { id: string; theme: string }) {
   const list = useFetch(() => api.analyses(id), [id]);
+  const reports = useRef<HTMLDivElement>(null);
   const [records, setRecords] = useState<AnalysisRecord[]>([]);
   useEffect(() => {
     let cancelled = false;
@@ -565,7 +569,28 @@ export const AnalysisTab = memo(function AnalysisTab({ id, theme }: { id: string
     );
   }
   return (
-    <>
+    <div ref={reports}>
+      <div className="controls">
+        <button onClick={() => reports.current?.querySelectorAll<HTMLDetailsElement>("details.analysis-report").forEach((el) => { el.open = true; })}>
+          Expand all
+        </button>
+        <button onClick={() => reports.current?.querySelectorAll<HTMLDetailsElement>("details.analysis-report").forEach((el) => { el.open = false; })}>
+          Collapse all
+        </button>
+      </div>
+      <nav className="analysis-index" aria-label="Analysis reports">
+        {records.map((record, index) => record && (
+          <a key={index} href={`#analysis-report-${index}`} onClick={(event) => {
+            event.preventDefault();
+            const target = reports.current?.querySelector<HTMLDetailsElement>(`#analysis-report-${index}`);
+            if (target) {
+              target.open = true;
+              target.scrollIntoView({ block: "start" });
+              target.querySelector("summary")?.focus();
+            }
+          }}>{record.title || KIND_TITLES[record.kind] || record.name}</a>
+        ))}
+      </nav>
       {records.map((record, index) => {
         if (!record || typeof record !== "object") return null;
         const kind = typeof record.kind === "string" ? record.kind : "unknown";
@@ -588,16 +613,14 @@ export const AnalysisTab = memo(function AnalysisTab({ id, theme }: { id: string
             ? title || "Report"
             : `${KIND_TITLES[kind] ?? kind}${method}`;
         return (
-          <Section
-            key={name}
-            title={heading}
-            aside={
+          <details key={name} id={`analysis-report-${index}`} className="section analysis-report" open>
+            <summary>
+              <h2>{heading}</h2>
               <span className="muted small">
                 {name} · step {step} · {backend}
                 {seconds !== null && ` · ${seconds.toFixed(1)} s`} · {fmtTime(created)}
               </span>
-            }
-          >
+            </summary>
             <ErrorBoundary
               fallback={
                 <div className="notice small muted">
@@ -607,10 +630,10 @@ export const AnalysisTab = memo(function AnalysisTab({ id, theme }: { id: string
             >
               <Result id={id} record={record} theme={theme} />
             </ErrorBoundary>
-          </Section>
+          </details>
         );
       })}
-    </>
+    </div>
   );
 });
 

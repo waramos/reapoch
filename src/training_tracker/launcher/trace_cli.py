@@ -195,8 +195,16 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     head, colon, tail = args.spec.rpartition(":")
     function = tail if colon and tail.isidentifier() and len(head) > 1 else None
     spec_path = Path(head if function else args.spec)
+    tried = [spec_path.resolve()]
+    if not spec_path.is_file() and not reader.is_imported():
+        cwd = reader.launch().get("cwd")
+        if cwd and not spec_path.is_absolute():
+            tried.append(Path(cwd) / spec_path)
+            if tried[-1].is_file():
+                spec_path = tried[-1]
     if not spec_path.is_file():
-        raise SystemExit(f"tt analyze: no spec file at {spec_path}")
+        raise SystemExit("tt analyze: no spec file at " + " or ".join(map(str, tried)))
+    print(f"[tt] using spec {_tilde(str(spec_path.resolve()))}", file=sys.stderr, flush=True)
     # What an imported run recorded was written by someone else. Its environment
     # names an interpreter to start, so it is never used: the analysis runs in
     # `--env`, in this machine's own environment for `--backend`, or in the

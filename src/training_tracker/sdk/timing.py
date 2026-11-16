@@ -81,6 +81,13 @@ class StepTimer:
         iterator = iter(iterable)
         try:
             while True:
+                # Unprofiled steps never synchronise, so the device may still be
+                # running the previous step's work. A profiled step starts with
+                # an idle device; otherwise its first phase's synchronise waits
+                # for that work, outside every phase, and "other" absorbs about
+                # a whole step on a GPU-bound model.
+                if (self.index + 1) % self.every == 0:
+                    self._synchronize()
                 start = time.perf_counter()
                 try:
                     item = next(iterator)

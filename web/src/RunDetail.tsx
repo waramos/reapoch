@@ -829,7 +829,7 @@ function LogsTab({ id, running, live }: { id: string; running: boolean; live: bo
           follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
         }}
       >
-        {text || "(empty)"}
+        {text || <span className="muted">Nothing written to {stream} yet.</span>}
       </pre>
     </>
   );
