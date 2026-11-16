@@ -296,8 +296,7 @@ def test_some_whole_commands_written_out():
 @pytest.mark.parametrize(
     "platform, preset, reason",
     [
-        ("win32", "rocm", "Linux only"),
-        ("darwin", "rocm", "Linux only"),
+        ("darwin", "rocm", "Linux and Windows only"),
         ("darwin", "cuda", "Linux and Windows only"),
         ("linux", "directml", "Windows only"),
         ("darwin", "directml", "Windows only"),
@@ -821,7 +820,15 @@ def test_every_preset_is_listed_on_every_platform_with_a_reason_when_it_does_not
         listed = presets_for(platform)
         assert [preset["name"] for preset in listed] == ["none", "cpu", "cuda", "rocm", "directml"]
         for preset in listed:
-            assert set(preset) == {"name", "label", "available", "reason", "note", "packages"}
+            assert set(preset) == {
+                "name",
+                "label",
+                "available",
+                "reason",
+                "note",
+                "packages",
+                "needs_gpu_target",
+            }
             assert preset["available"] is (preset["reason"] is None)
     by_name = {preset["name"]: preset for preset in presets_for("win32")}
     assert by_name["none"] == {
@@ -831,10 +838,16 @@ def test_every_preset_is_listed_on_every_platform_with_a_reason_when_it_does_not
         "reason": None,
         "note": "",
         "packages": [],
+        "needs_gpu_target": False,
     }
-    assert by_name["rocm"]["available"] is False and by_name["rocm"]["reason"] == "Linux only"
-    assert by_name["rocm"]["label"] == "PyTorch for AMD ROCm"
-    assert by_name["rocm"]["packages"] == ["torch", "torchvision"]
+    assert by_name["rocm"]["available"] is True and by_name["rocm"]["reason"] is None
+    assert by_name["rocm"]["label"] == "PyTorch for AMD ROCm (TheRock)"
+    assert by_name["rocm"]["needs_gpu_target"] is True
+    assert by_name["rocm"]["packages"] == [
+        "torch[device-{gpu_target}]",
+        "torchvision[device-{gpu_target}]",
+        "torchaudio",
+    ]
     assert by_name["cpu"]["label"] == "PyTorch, CPU only"
     assert by_name["directml"]["packages"] == ["torch-directml"]
     available = {
@@ -842,7 +855,7 @@ def test_every_preset_is_listed_on_every_platform_with_a_reason_when_it_does_not
         for platform in ("win32", "linux", "darwin")
     }
     assert available == {
-        "win32": ["none", "cpu", "cuda", "directml"],
+        "win32": ["none", "cpu", "cuda", "rocm", "directml"],
         "linux": ["none", "cpu", "cuda", "rocm"],
         "darwin": ["none", "cpu"],
     }
@@ -862,16 +875,93 @@ def test_a_preset_is_unavailable_for_a_python_version_it_has_no_build_for():
 
 
 def test_the_table_holds_only_install_lines_by_package_name():
+    from training_tracker.envs.validate import PACKAGE
+
     for preset in PRESETS:
         assert preset.platforms and preset.label
-        assert all(package.replace("-", "").isalnum() for package in preset.packages)
+        assert all(
+            PACKAGE.fullmatch(package.format(gpu_target="gfx1010")) for package in preset.packages
+        )
         if preset.index_url:
-            assert preset.index_url.startswith("https://download.pytorch.org/whl/")
+            assert (
+                preset.index_url.startswith("https://download.pytorch.org/whl/")
+                or preset.index_url == "https://stable.repo.amd.com/rocm/whl-next/"
+            )
         if preset.name != "none":
             assert preset.packages and preset.pythons and preset.note
-    # ROCm on Windows has no install line by package name, so it has no row.
-    assert not [p for p in PRESETS if p.name == "rocm" and "win32" in p.platforms]
-    assert "Windows" in next(p for p in PRESETS if p.name == "rocm").note
+    assert len([p for p in PRESETS if p.name == "rocm" and "win32" in p.platforms]) == 1
+
+
+@pytest.mark.parametrize("tool", ["uv", "venv", "pixi", "conda", "mamba"])
+def test_windows_rocm_commands_or_explicit_tool_refusal(tool):
+    request = make_request(tool, "rocm", "win32", gpu_target="gfx1010")
+    if tool in ("pixi", "conda", "mamba"):
+        with pytest.raises(
+            ValueError, match=f"Windows ROCm with {tool}.*use --tool uv or --tool venv"
+        ):
+            plan(request, tools_for("win32"))
+        return
+    expected = {
+        "uv": [
+            "C:\\tools\\uv.exe",
+            "pip",
+            "install",
+            "--python",
+            "D:\\ml\\envs\\demo\\Scripts\\python.exe",
+            "--default-index",
+            "https://stable.repo.amd.com/rocm/whl-next/",
+            "torch[device-gfx1010]",
+            "torchvision[device-gfx1010]",
+            "torchaudio",
+        ],
+        "venv": [
+            "D:\\ml\\envs\\demo\\Scripts\\python.exe",
+            "-P",
+            "-m",
+            "pip",
+            "install",
+            "--index-url",
+            "https://stable.repo.amd.com/rocm/whl-next/",
+            "torch[device-gfx1010]",
+            "torchvision[device-gfx1010]",
+            "torchaudio",
+        ],
+    }
+    assert commands(plan(request, tools_for("win32"))) == [*CREATE["win32", tool], expected[tool]]
+    command = equivalent_command(request)
+    assert command[command.index("--gpu-target") + 1] == "gfx1010"
+
+
+def test_windows_rocm_old_uv_and_override_keep_the_device_extras():
+    tools = tools_for("win32")
+    tools["uv"] = Tool("uv", tools["uv"].path, "0.4.22")
+    request = make_request(
+        "uv",
+        "rocm",
+        "win32",
+        gpu_target="gfx1100",
+        index_url="https://nightly.repo.amd.com/rocm/whl-next/",
+    )
+    assert commands(plan(request, tools))[-1] == [
+        *INSTALL["win32", "uv"],
+        "--index-url",
+        "https://nightly.repo.amd.com/rocm/whl-next/",
+        "torch[device-gfx1100]",
+        "torchvision[device-gfx1100]",
+        "torchaudio",
+    ]
+
+
+@pytest.mark.parametrize("target", [None, "gfx942", "gfx1010];bad", "gfx117x"])
+def test_windows_rocm_planner_requires_a_concrete_windows_target(target):
+    with pytest.raises(ValueError, match="--gpu-target"):
+        plan(make_request("uv", "rocm", "win32", gpu_target=target), tools_for("win32"))
+
+
+def test_windows_rocm_python_versions_are_from_the_torch_wheels():
+    assert find("rocm", "win32")[0].pythons == ("3.10", "3.11", "3.12", "3.13", "3.14")
+    for python in ("3.9", "3.15"):
+        assert find("rocm", "win32", python) == (None, "needs Python 3.10 to 3.14")
 
 
 def test_a_build_for_hardware_the_machine_lacks_gets_a_warning_not_a_refusal():

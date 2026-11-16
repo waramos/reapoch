@@ -37,6 +37,7 @@ class Preset:
     platforms: tuple[str, ...]
     pythons: tuple[str, ...]
     note: str
+    needs_gpu_target: bool = False
 
 
 PRESETS: tuple[Preset, ...] = (
@@ -97,13 +98,6 @@ PRESETS: tuple[Preset, ...] = (
     # Pip, Python, ROCm 10.0): "pip3 install torch torchvision --index-url
     # https://download.pytorch.org/whl/rocm10.0". For Windows the same page
     # says "ROCm is not available on Windows". Looked up 2026-11-14.
-    #
-    # ROCm on Windows has no row. AMD's own instructions, looked up 2026-11-14 at
-    # https://rocm.docs.amd.com/projects/radeon-ryzen/en/latest/docs/install/installrad/windows/install-pytorch.html
-    # install wheel files by their full address under
-    # https://repo.radeon.com/rocm/windows/, one set per ROCm release and for
-    # Python 3.12 only. That is not an install line by package name from an
-    # index, and it changes with every release, so it is not copied here.
     Preset(
         "rocm",
         "PyTorch for AMD ROCm",
@@ -114,6 +108,24 @@ PRESETS: tuple[Preset, ...] = (
         "The ROCm 10.0 build for AMD GPUs on 64-bit Linux; ROCm itself must be installed. "
         "For Windows, AMD publishes wheel files per ROCm release instead of a package "
         "index: create the environment with no PyTorch and follow AMD's instructions.",
+    ),
+    # Source: https://github.com/ROCm/TheRock/blob/main/RELEASES.md,
+    # "Installing multi-arch PyTorch Python packages" and the stable channel:
+    # pip install --index-url https://stable.repo.amd.com/rocm/whl-next/
+    # "torch[device-gfxNNNN]" "torchvision[device-gfxNNNN]" torchaudio.
+    # Looked up 2026-11-15. Python versions checked against torch's Windows
+    # wheels at https://stable.repo.amd.com/rocm/whl-next/torch/ on that date.
+    Preset(
+        "rocm",
+        "PyTorch for AMD ROCm (TheRock)",
+        ("torch[device-{gpu_target}]", "torchvision[device-{gpu_target}]", "torchaudio"),
+        "https://stable.repo.amd.com/rocm/whl-next/",
+        ("win32",),
+        ("3.10", "3.11", "3.12", "3.13", "3.14"),
+        "AMD's own build from its TheRock project, stable channel. Needs a recent Radeon "
+        "driver; the packages bring their ROCm libraries. Give --gpu-target gfxNNNN or "
+        "let the tracker recognise the GPU name.",
+        needs_gpu_target=True,
     ),
     # Source: https://learn.microsoft.com/en-us/windows/ai/directml/pytorch-windows
     # (page dated 2026-09-08): "pip install torch-directml". The Python
@@ -180,6 +192,7 @@ def presets_for(platform: str, python: str | None = None) -> list[dict[str, Any]
                 "reason": reason,
                 "note": shown.note,
                 "packages": list(shown.packages),
+                "needs_gpu_target": shown.needs_gpu_target,
             }
         )
     return out

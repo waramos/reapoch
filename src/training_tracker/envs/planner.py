@@ -28,7 +28,7 @@ from collections.abc import Mapping
 
 from .. import settings
 from .._tomledit import format_key, format_value
-from . import presets, registry, scaffold
+from . import gpu_targets, presets, registry, scaffold
 from .model import MARKER_FILE, Project, Request, Step, Tool
 from .tools import version_tuple
 
@@ -89,8 +89,20 @@ def _installs(request: Request) -> list[tuple[str, tuple[str, ...], str | None]]
         raise ValueError(f"the {request.torch} build of PyTorch cannot be used here: {reason}")
     installs = []
     if preset.packages:
+        packages = preset.packages
+        if preset.needs_gpu_target:
+            problem = gpu_targets.target_problem(request.gpu_target)
+            if problem:
+                raise ValueError(problem)
+            if request.tool not in ("uv", "venv"):
+                raise ValueError(
+                    f"Windows ROCm with {request.tool} is not supported by this planner; "
+                    "use --tool uv or --tool venv, which install AMD's extras and their "
+                    "dependencies from its aggregate index"
+                )
+            packages = tuple(package.format(gpu_target=request.gpu_target) for package in packages)
         index = request.index_url or preset.index_url
-        installs.append(("Install PyTorch", preset.packages, index))
+        installs.append(("Install PyTorch", packages, index))
     if request.packages:
         index = None if preset.packages else request.index_url
         installs.append(("Install the extra packages", request.packages, index))
@@ -377,6 +389,8 @@ def equivalent_command(request: Request) -> list[str]:
     else:
         command = ["tt", "env", "create", request.name]
     command += ["--tool", request.tool, "--python", request.python, "--torch", request.torch]
+    if request.gpu_target:
+        command += ["--gpu-target", request.gpu_target]
     if request.project is None:
         command += ["--in-store"] if request.root == "store" else ["--path", request.location]
     for package in request.packages:

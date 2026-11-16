@@ -51,6 +51,11 @@ def add_environment_arguments(parser: argparse.ArgumentParser, tool_required: bo
         help="a PyTorch build to install; `tt env tools` lists them. Default: none",
     )
     parser.add_argument(
+        "--gpu-target",
+        metavar="gfxNNNN",
+        help="GPU target for Windows ROCm; omitted: recognise the machine's GPU name",
+    )
+    parser.add_argument(
         "--with",
         dest="packages",
         action="extend",
@@ -99,6 +104,7 @@ def request_fields(args: argparse.Namespace) -> dict[str, Any]:
         "tool": args.tool,
         "python": args.python,
         "torch": args.torch,
+        "gpu_target": args.gpu_target,
         "packages": list(args.packages or []),
         "index_url": args.index_url,
         "register_as": args.register_as,
@@ -149,6 +155,19 @@ def create(data: dict[str, Any], dry_run: bool, command: str) -> int:
     from .cli import _tilde
 
     machine = envs.this_machine()
+    if (
+        machine.platform == "win32"
+        and data.get("torch") == "rocm"
+        and data.get("gpu_target") is None
+    ):
+        # CLI discovery is allowed to probe. Dashboard validation keeps its
+        # cached, read-only callback and never starts a hardware query.
+        from dataclasses import replace
+
+        from ..probes.hardware import system_info
+
+        gpu = system_info().get("gpu")
+        machine = replace(machine, find_gpu=lambda: gpu)
     request, problems = envs.validate_request(data, machine)
     if request is None:
         refuse(command, problems)
