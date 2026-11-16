@@ -179,7 +179,7 @@ The `metrics (last value)` rows compare final logged metrics (`train/loss`) acro
 Reapoch was built and tested on one Windows 11 machine with a Radeon RX 5700 XT. The short list is below; [docs/limits.md](docs/limits.md) says what was and was not tested for each.
 
 - **Linux and CUDA are untested in real training runs.**
-- **`tt env create` has not downloaded PyTorch in automated tests**; `conda` and `mamba` commands follow their documentation only.
+- **`tt env create` has run one real install**: ROCm on Windows with uv, on one card. The other builds and tools are planned from their projects' documentation and have not been run.
 - **GPU sensors are tested on one card.** Temperature, power, fan and clocks are read on Windows for AMD cards and on Windows and Linux for NVIDIA cards; only the AMD path has run on real hardware.
 - **ONNX export and Trainer mixed precision are tested on CPU only.**
 - **Sweeps are grid or random only** (no Bayesian search).
