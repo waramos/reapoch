@@ -166,6 +166,8 @@ def test_missing_ensurepip(monkeypatch):
 
 
 def test_ipv6_dashboard_url(tmp_path, monkeypatch, capsys):
+    # The server needs FastAPI, which an environment without the `server` extra lacks.
+    pytest.importorskip("fastapi")
     app = importlib.import_module("training_tracker.server.app")
     opened = []
     monkeypatch.setattr(app, "create_app", lambda **kwargs: object())
