@@ -1,6 +1,6 @@
 # Remote training: where this is going
 
-**Status: step 2 is built** (`tt remote`, `tt pull`). It has been run against a second store on the same machine, through the `local://` transport, which runs the same remote program without a shell. The `ssh://` and `colab://` transports have not yet been run against a real host. Steps 3 and 4 are still design, written down so that they can be built in order and argued with first.
+**Status: step 2 is built** (`tt remote`, `tt pull`). It has been run against a second store on the same machine, through the `local://` transport, which runs the same remote program without a shell, and through `colab ssh` against a Colab T4 session, following the remote check's runs while they trained. The `ssh://` transport has not yet been run against a real host. Steps 3 and 4 are still design, written down so that they can be built in order and argued with first.
 
 The tracker is local-first: a run is a directory of plain files, and the dashboard reads those files. That is also what makes remote training tractable. A run on another machine is still a directory of plain files; the only question is how they get to where you are looking.
 
