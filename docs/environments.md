@@ -249,6 +249,16 @@ What is not in the table:
 
 To update the table, open each source, change the rows and the dates, and update `tests/test_envs_plan.py`, which pins the commands.
 
+### What these builds bring with them
+
+The tracker installs a build by running the install line its publisher gives. The packages come from the publisher, under the publisher's terms, and none of them is part of Reapoch or redistributed by it. Three things are worth knowing before you choose one:
+
+- **CUDA** builds install NVIDIA's CUDA and cuDNN libraries, which are proprietary and governed by NVIDIA's licence agreements.
+- **ROCm** builds install AMD's ROCm libraries. Most are under MIT, NCSA or Apache-2.0 terms; the wheels on AMD's own index declare no licence in their metadata.
+- **DirectML** installs `torch-directml` (MIT), whose notice on PyPI says the software may collect information and send it to Microsoft, and that it collects "the GPU device info and operators that fall back to CPU". The notice names no switch for it. Reapoch sends nothing itself; this is the package's own behaviour. If that matters to you, use another backend.
+
+This was read from each publisher's pages on 2026-11-16 and is not legal advice.
+
 ### ROCm on Windows
 
 `--torch rocm` installs AMD's own build from its TheRock project, from the stable channel. It needs a recent Radeon driver. The torch packages bring the compatible ROCm libraries themselves.

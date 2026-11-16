@@ -187,7 +187,6 @@ Reapoch was built and tested on one Windows 11 machine with a Radeon RX 5700 XT.
 - **Model analyses are exercised on small models**, and cost scales with model and data size (`--option max_batches=N`, `--option points=N`).
 - **`tt repro` does not start the training environment** to inspect its installed packages.
 - **One GPU, one machine to start runs from**: no multi-GPU orchestration or remote authentication. Runs on other machines can be pulled in live with `tt pull` (SSH or Colab); starting them remotely is planned.
-- **No licence has been chosen yet**, so the code may not be reused until one is added; redistributed third-party material is in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## Documentation
 
@@ -200,3 +199,7 @@ Reapoch was built and tested on one Windows 11 machine with a Radeon RX 5700 XT.
 - [docs/remote.md](docs/remote.md): Pulling runs from other machines (`tt remote`, `tt pull`), and the plan for starting them there.
 - [docs/remote-check.md](docs/remote-check.md): Checking Reapoch on another machine: a rented Colab GPU or your own Linux machine, in one command, with the evidence brought back.
 - [ARCHITECTURE.md](ARCHITECTURE.md): System design, run directory format, backend interface, telemetry probes, and milestone status.
+
+## Licence
+
+Reapoch is copyright 2026 William Alexander Ramos and licensed under the Apache License, Version 2.0: see [LICENSE](LICENSE) and [NOTICE](NOTICE). The third-party material that it redistributes, and its terms, are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). The name and the symbol are not licensed with the code; [assets/brand/README.md](assets/brand/README.md) says how they may be used.

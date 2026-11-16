@@ -817,7 +817,9 @@ Linux CI is set up from the first milestone for everything that needs no GPU, so
 training-tracker/
   ARCHITECTURE.md
   README.md
-  THIRD_PARTY_NOTICES.md    what the bundled dashboard redistributes, and its terms
+  LICENSE                   Apache License 2.0
+  NOTICE                    the copyright holder; the name and symbol are not licensed with the code
+  THIRD_PARTY_NOTICES.md    what the package redistributes from others, and its terms
   pixi.toml                 envs: default (dev and server), torch, web, one per Python version
   pyproject.toml
   src/training_tracker/

@@ -5,10 +5,11 @@ file lists each item, its version, who holds the copyright and the terms it is
 used under.
 
 The Python package has no runtime dependencies, so nothing is bundled into the
-Python code itself. Two things are redistributed:
+Python code itself. Three things are redistributed:
 
-1. the JavaScript and CSS libraries compiled into the built dashboard, and
-2. colour maps and palettes whose colour values appear in the source.
+1. the JavaScript and CSS libraries compiled into the built dashboard,
+2. colour maps and palettes whose colour values appear in the source, and
+3. tables and interface definitions re-typed from what hardware vendors publish.
 
 ## 1. Software bundled in the dashboard
 
@@ -23,7 +24,7 @@ at the versions pinned in `web/package-lock.json`.
 | React DOM (`react-dom`) | 18.3.1 | MIT | Facebook, Inc. and its affiliates |
 | Scheduler (`scheduler`) | 0.23.2 | MIT | Facebook, Inc. and its affiliates |
 | uPlot (`uplot`) | 1.6.32 | MIT | Leon Sorokin |
-| Iconoir (`iconoir-react`), the icons the dashboard uses | 7.12.2 | MIT | Daniel Martin |
+| Iconoir (`iconoir-react`), the icons the dashboard uses | 7.12.2 | MIT | Luca Burgio (icon set); Daniel Martin (React package) |
 | Vite (`vite`), module-preload helper only | 5.4.21 | MIT | VoidZero Inc. and Vite contributors |
 
 Facebook, Inc. has since been renamed Meta Platforms, Inc.; the name above is
@@ -33,7 +34,10 @@ That licence is reproduced here.
 
 The development tools listed in `web/package.json` (TypeScript, the Vite React
 plugin and the type packages) are used to build the dashboard and are not
-redistributed.
+redistributed. The exception is a few lines of helper code that the build
+writes into the bundle: from esbuild 0.21.5 (MIT, Copyright (c) 2020 Evan
+Wallace) and from @rollup/plugin-commonjs as bundled in Vite (MIT, Copyright
+(c) 2019 RollupJS Plugin Contributors).
 
 ### React 18.3.1
 
@@ -152,11 +156,13 @@ THE SOFTWARE.
 ### Iconoir 7.12.2
 
 Source: <https://github.com/iconoir-icons/iconoir>. Only the icons the
-dashboard imports are in the bundle.
+dashboard imports are in the bundle. The icon set and its React package carry
+the same licence text under two copyright lines; both are given.
 
 ```text
 MIT License
 
+Copyright (c) 2021 Luca Burgio
 Copyright (c) 2021 Daniel Martin
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -222,15 +228,16 @@ These perceptually uniform colour maps were created for Matplotlib by Stéfan
 van der Walt and Nathaniel J. Smith, with Eric Firing for viridis. The authors
 released them under the CC0 1.0 public-domain dedication
 (<https://creativecommons.org/publicdomain/zero/1.0/>). The Python code
-interpolates between five colours sampled from `viridis` and `magma`; the
-dashboard interpolates between seven sampled from each of the four.
+interpolates between five colours sampled from `viridis` and `magma` and seven
+from `inferno` and `plasma`; the dashboard interpolates between seven sampled
+from each of the four.
 
 Source: <https://bids.github.io/colormap/>
 
 ### cividis
 
-The dashboard's `cividis` map interpolates between seven colours sampled from
-cividis, a variant of viridis adjusted for colour-vision deficiency by Jamie R.
+The `cividis` map, in the dashboard and in the Python code, interpolates
+between seven colours sampled from cividis, a variant of viridis adjusted for colour-vision deficiency by Jamie R.
 Nuñez, Christopher R. Anderton and Ryan S. Renslow, "Optimizing colormaps with
 consideration for color vision deficiency to enable accurate interpretation of
 scientific data", PLoS ONE 13(7), 2018.
@@ -293,6 +300,81 @@ CONDITIONS OF ANY KIND, either express or implied. See the License for the
 specific language governing permissions and limitations under the License.
 ```
 
+## 3. Tables and interface definitions from hardware vendors
+
+No vendor library is bundled: NVML, ADL and the Windows performance counters
+are loaded from the user's own driver. What the source holds is a small amount
+of published reference material, typed out again.
+
+### AMD TheRock GPU target table
+
+`src/training_tracker/envs/gpu_targets.py` holds the Windows GPU targets and
+product names from the tables in TheRock's `RELEASES.md` and
+`SUPPORTED_GPUS.md`, as they stood on the date given in that file.
+
+Source: <https://github.com/ROCm/TheRock>
+
+```text
+MIT License
+
+Copyright (c) 2023 - 2025 Advanced Micro Devices, Inc. All rights reserved.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### AMD Display Library (ADL) definitions
+
+`src/training_tracker/probes/gpu_adl.py` holds the sensor numbers of
+`ADL_PMLOG_SENSORS` and the layout of the adapter structure, from
+`adl_defines.h` and `adl_structures.h` of the ADL SDK.
+
+Source: <https://github.com/GPUOpen-LibrariesAndSDKs/display-library>
+
+```text
+Copyright (c) 2016 - 2022 Advanced Micro Devices, Inc. All rights reserved.
+
+MIT LICENSE:
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### NVIDIA Management Library (NVML) interface
+
+`src/training_tracker/probes/gpu_nvml.py` calls NVML by the function names,
+structure layouts and constants that NVIDIA publishes in `nvml.h`. No text of
+that header is in the source.
+
 ## Keeping this file current
 
 - When a dependency in `web/package.json` is added, removed or upgraded,
@@ -300,3 +382,5 @@ specific language governing permissions and limitations under the License.
   `web/node_modules/`.
 - When a colour map or palette is added, record its source and its terms in
   section 2, and name the source in a comment beside the colour values.
+- When a table or an interface definition is taken from a vendor's published
+  source, record the source and its terms in section 3.

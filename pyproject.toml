@@ -1,5 +1,7 @@
 [build-system]
-requires = ["hatchling"]
+# 1.27 is the first hatchling that reads `license` as an SPDX expression
+# together with `license-files` (PEP 639).
+requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [project]
@@ -9,10 +11,13 @@ description = "Local-first training tracker for consumer AMD hardware"
 readme = "README.md"
 requires-python = ">=3.11"
 authors = [{ name = "waramos" }]
-# No licence has been chosen for this project yet (see README.md). These are the
-# notices for the third-party code compiled into the bundled dashboard; they
-# must travel with every wheel and source distribution.
-license-files = ["THIRD_PARTY_NOTICES.md"]
+# The project's own code is under the Apache License 2.0 (LICENSE). NOTICE
+# names the copyright holder and says that the name and symbol are not licensed
+# with the code; section 4(d) of the licence has it passed on. The third file
+# holds the notices for the third-party material the package redistributes.
+# All three must travel with every wheel and source distribution.
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md"]
 # Deliberately empty. The SDK, store, probes and launcher are standard library
 # only so they install into any training environment. See ARCHITECTURE.md §4.
 dependencies = []
