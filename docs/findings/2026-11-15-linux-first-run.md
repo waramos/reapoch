@@ -210,7 +210,23 @@ The deferred preset work is now confirmed: `tt env create --torch rocm --gpu-tar
 - **NVIDIA hardware fields on Linux.** C5 got the driver right (`580.82.07` from `/sys/module/nvidia/version`). The name stayed a PCI ID, because the Colab image has no `pci.ids`, and VRAM was recorded as `0.0`, because NVIDIA publishes no size in sysfs. Both now come from NVML for NVIDIA cards. A size that cannot be read is recorded as unknown rather than 0, and the fingerprint is unchanged.
 - **Profiled step times were wrong on GPU-bound models.** On the T4, "other" was 49% of each profiled step, and the profiled total (541 ms) was twice the unprofiled wall time (262 ms). Unprofiled steps never synchronise, so a profiled step's first phase waited for the previous step's queued GPU work, outside every phase. A profiled step now synchronises before its clock starts. This changes step-time breakdowns recorded from now on, not earlier ones.
 
-After the fixes, `colab.sh --quick` on a T4 passed 10 of 10 steps. `tt doctor` gives `gpu Tesla T4`, `gpu_driver 580.82.07` and `gpu_vram_mb 15360.0`, with the fingerprint unchanged (`782e420eaad7`). The probe's VRAM in use now agrees with `nvidia-smi` (0 against 0), as do utilisation, total memory, temperature and power. The quick check's runs are too short to reach a profiled step (one every 50 steps), so the timing fix is covered by a unit test only, not yet by a run on hardware.
+After the fixes, `colab.sh --quick` on a T4 passed 10 of 10 steps. `tt doctor` gives `gpu Tesla T4`, `gpu_driver 580.82.07` and `gpu_vram_mb 15360.0`, with the fingerprint unchanged (`782e420eaad7`). The probe's VRAM in use now agrees with `nvidia-smi` (0 against 0), as do utilisation, total memory, temperature and power. The quick check's runs are too short to reach a profiled step (one every 50 steps).
+
+**The timing fix on the RX 5700 XT.** The nuclei U-Net was trained twice in the nightly environment, 10 epochs with seed 0 (group `timing-fix`). The first run used the SDK from `d6da3ae`, from before the fix (run `vtl4`); the second used the fixed SDK (run `grdg`). Each had 6 profiled steps.
+
+| | Before | After |
+|---|---|---|
+| "other" per profiled step | 540 ms | 0.3 ms |
+| Profiled step total | 1,073 ms | 541 ms |
+| Unprofiled wall time per step | 551 ms | 512 ms |
+
+Before the fix, "other" was one step's compute and the profiled total was twice the real step time. After it, the profiled total matches the wall time. Both runs reached a validation Dice of 0.89.
+
+The full Colab check was then run again, with every fix in place, on the same T4 and configuration as the morning's run (3 seeds × 20 epochs, 13 profiled steps each). It passed 10 of 10 steps. "Other" fell from 264–284 ms to 0.42 ms per profiled step, and the compute share rose from 50.7% to 99.0%. The profiled total, 300–304 ms, now sits just above the unprofiled wall time of 283–288 ms, the cost of the added synchronisation. The best validation Dice was 0.906, 0.909 and 0.906.
+
+Throughput on this card was about 30 images/s, against about 54 on the T4. TheRock ships no CK convolution library or tuning database for gfx1010, so MIOpen falls back to slower kernels.
+
+**TheRock's nightly torchvision cannot read PNG files.** It reports "torchvision not compiled with libPNG support", so `examples/nuclei_unet/prepare.py` fails in that environment. The data was prepared in a throwaway CPU-only environment with PyTorch's CPU wheels. `train.py` reads the prepared tensor file and is not affected.
 
 ## Status (branch `fix/linux-first-run`)
 
