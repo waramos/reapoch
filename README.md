@@ -186,7 +186,7 @@ Reapoch was built and tested on one Windows 11 machine with a Radeon RX 5700 XT.
 - **Sweeps are grid or random only** (no Bayesian search).
 - **Model analyses are exercised on small models**, and cost scales with model and data size (`--option max_batches=N`, `--option points=N`).
 - **`tt repro` does not start the training environment** to inspect its installed packages.
-- **One GPU, one machine**: no multi-GPU orchestration, remote authentication, or cloud sync.
+- **One GPU, one machine to start runs from**: no multi-GPU orchestration or remote authentication. Runs on other machines can be pulled in live with `tt pull` (SSH or Colab); starting them remotely is planned.
 - **No licence has been chosen yet**, so the code may not be reused until one is added; redistributed third-party material is in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## Documentation
@@ -197,6 +197,6 @@ Reapoch was built and tested on one Windows 11 machine with a Radeon RX 5700 XT.
 - [docs/privacy.md](docs/privacy.md): What runs record locally, what `tt export` and the API strip, credential redaction, and secret scanning.
 - [docs/limits.md](docs/limits.md): What has been tested and what has not, in full.
 - [docs/api.md](docs/api.md): Local HTTP API endpoints, schemas, and browser request guards for `tt serve`.
-- [docs/remote.md](docs/remote.md): Planned design for running jobs over SSH and pulling runs back to the local store.
+- [docs/remote.md](docs/remote.md): Pulling runs from other machines (`tt remote`, `tt pull`), and the plan for starting them there.
 - [docs/remote-check.md](docs/remote-check.md): Checking Reapoch on another machine: a rented Colab GPU or your own Linux machine, in one command, with the evidence brought back.
 - [ARCHITECTURE.md](ARCHITECTURE.md): System design, run directory format, backend interface, telemetry probes, and milestone status.
