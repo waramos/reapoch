@@ -715,6 +715,15 @@ def cmd_import(args: argparse.Namespace) -> int:
     except (ValueError, FileExistsError, OSError) as exc:
         raise SystemExit(f"tt import: {exc}") from None
     print(f"imported {reader.id}")
+    replaced = next(
+        (e.get("replaced") for e in reversed(reader.events()) if e.get("type") == "imported"),
+        None,
+    )
+    if replaced:
+        print(
+            f"the copy of {reader.id} that was in the store is in the trash as {replaced}; "
+            "`tt gc` deletes it once it has been there longer than `trash_days`"
+        )
     return 0
 
 
@@ -1073,7 +1082,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("import", help="add a bundle to the local store")
     p.add_argument("bundle")
-    p.add_argument("--force", action="store_true")
+    p.add_argument(
+        "--force",
+        action="store_true",
+        help="replace a run of the same id that is in the store already; "
+        "the replaced copy goes to the trash",
+    )
     p.set_defaults(func=cmd_import)
 
     p = sub.add_parser("doctor", help="show hardware, probes and backends; --smoke tests them")

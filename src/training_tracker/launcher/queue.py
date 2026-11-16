@@ -11,6 +11,7 @@ import json
 import os
 import random
 import socket
+import tempfile
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -18,8 +19,9 @@ from typing import Any
 
 from .. import settings
 from .._util import atomic_write_json, new_run_id, now, pid_alive, private_mkdir, read_json
-from ..paths import ensure_store, queue_dir
+from ..paths import ensure_store, queue_dir, runs_dir
 from ..sdk.config import redact, redact_argv
+from ..store.layout import TERMINAL_STATES as RUN_TERMINAL_STATES
 from ..store.shareable import shareable_argv, shareable_launch
 from .supervisor import LaunchRequest, launch
 
@@ -194,35 +196,77 @@ def _lock_path() -> Path:
     return queue_dir() / "worker.lock"
 
 
+# A lock file that cannot be read is treated as held while it is this new.
+_UNREADABLE_LOCK_GRACE_S = 60.0
+
+
 def _acquire_lock() -> Path:
     path = _lock_path()
     private_mkdir(path.parent)
     host = socket.gethostname()
     payload = json.dumps({"pid": os.getpid(), "host": host, "started": now()}) + "\n"
-    for _ in range(5):
-        try:
-            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError:
-            info = read_json(path, {}) or {}
-            pid = info.get("pid") if isinstance(info, dict) else None
-            if isinstance(info, dict) and info.get("host") == host and pid_alive(pid):
-                raise RuntimeError(f"a queue worker is already running (pid {pid})") from None
-            try:
-                path.unlink()  # stale: its worker is gone
-            except FileNotFoundError:
-                pass
-            except OSError as exc:
-                raise RuntimeError(f"cannot take over the stale worker lock {path}: {exc}") from exc
-            continue
+    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".worker-")
+    temporary = Path(temporary)
+    try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
             handle.write(payload)
-        return path
-    raise RuntimeError(f"could not acquire the worker lock {path}")
+        for _ in range(5):
+            try:
+                try:
+                    os.link(temporary, path)
+                except FileExistsError:
+                    raise
+                except OSError:
+                    # Exclusive creation still excludes peers on filesystems without links.
+                    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                        handle.write(payload)
+                return path
+            except FileExistsError:
+                info = read_json(path, {}) or {}
+                pid = info.get("pid") if isinstance(info, dict) else None
+                if isinstance(info, dict) and info.get("host") == host and pid_alive(pid):
+                    raise RuntimeError(f"a queue worker is already running (pid {pid})") from None
+                try:
+                    readable = isinstance(info, dict) and isinstance(pid, int)
+                    if not readable and now() - path.stat().st_mtime < _UNREADABLE_LOCK_GRACE_S:
+                        # Its owner may be between creating the file and writing
+                        # it. Empty is not the same as abandoned.
+                        raise RuntimeError(
+                            f"the worker lock {path} is new and cannot be read yet; "
+                            "another worker may be starting. Try again in a minute"
+                        ) from None
+                    path.unlink()  # stale: its worker is gone
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    raise RuntimeError(
+                        f"cannot take over the stale worker lock {path}: {exc}"
+                    ) from exc
+        raise RuntimeError(f"could not acquire the worker lock {path}")
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def _recover_crashed() -> None:
     """Jobs still `running` belong to a worker that died; this worker holds the lock."""
-    for job in list_jobs({"running"}):
+    running = list_jobs({"running"})
+    for job in running:
+        run_id = job.get("run_id")
+        if not isinstance(run_id, str) or Path(run_id).name != run_id:
+            continue
+        status = read_json(runs_dir() / run_id / "status.json", {})
+        # A run that reached a final state is over, whatever now has its pid.
+        if not isinstance(status, dict) or status.get("state") in RUN_TERMINAL_STATES:
+            continue
+        if status.get("host") in (None, socket.gethostname()):
+            if any(pid_alive(status.get(key)) for key in ("pid", "supervisor_pid")):
+                raise RuntimeError(
+                    f"run {run_id} was started by a worker that is gone, and its training "
+                    f"process is still alive. Stop it with `tt stop {run_id}` or wait for "
+                    "it to end, then start the worker again"
+                )
+    for job in running:
         job["state"] = "failed"
         job["note"] = "worker exited while this job was running"
         job["ended_at"] = job.get("ended_at") or now()
@@ -234,6 +278,7 @@ def _run_job(job: dict[str, Any], echo: bool) -> dict[str, Any]:
     # Taken before the file is rewritten: saving a running job replaces the
     # command in it with the redacted form, and this is the one to execute.
     recorded_request = job.get("request")
+    cwd = job["cwd"]
     job["state"] = "running"
     job["started_at"] = now()
     job["run_id"] = run_id
@@ -243,7 +288,7 @@ def _run_job(job: dict[str, Any], echo: bool) -> dict[str, Any]:
         request = LaunchRequest.from_dict(recorded_request)
         request.echo = echo
         request.run_id = run_id
-        os.chdir(job["cwd"])
+        os.chdir(cwd)
         result = launch(request)
         job["run_id"] = result.run_id
         job["run_state"] = result.state

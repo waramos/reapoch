@@ -176,7 +176,8 @@ $TT_HOME/                       or the `store` setting; default: ~/.training-tra
   queue/                        one file per job, and the worker's lock
   models/                       registered model versions (section 15)
   cache/                        hardware description, dataset fingerprints, smoke results
-  trash/                        runs removed with `tt rm`
+  trash/                        runs removed with `tt rm`, and runs that `tt import --force` replaced
+  staging/                      a bundle being imported, until it is checked and marked
   runs/
     <run_id>/
 ```
@@ -642,7 +643,7 @@ The file of a waiting job holds the real command, because the worker has to run 
 
 `tt export <run>` writes a zip of one run, made to be handed to someone else. By default it leaves out checkpoints, the logs and the uncommitted diff, replaces the list of installed packages by a count, drops or rewrites the fields that name this machine, and then replaces the user name, host name, home directory and store path wherever they still appear in a text file. `--checkpoints`, `--include-logs`, `--include-patch` and `--include-packages` add those back, and `--keep-local` turns the rewriting off. The field rules live in one module, `store/shareable.py`, which the dashboard API applies too, so a field is treated the same way in a bundle and in a response.
 
-`tt import <file>` adds a bundle to the local store. A bundle is someone else's zip file: every member name and the run id are checked before anything is written, the size is limited, and the run is marked as imported. Nothing an imported run recorded is executed afterwards (section 19).
+`tt import <file>` adds a bundle to the local store. A bundle is someone else's zip file: every member name and the run id are checked before anything is written, the size is limited, and the run is marked as imported. Nothing an imported run recorded is executed afterwards (section 19). A bundle whose run is in the store already is refused. With `--force` the bundle's copy takes its place whole: the copy that was there moves to the trash, where it stays as long as a run removed with `tt rm`, and the new copy's `imported` event names it under `replaced`. The two are never mixed, so a run directory always holds what one source wrote.
 
 Because the SDK has no dependencies, a hosted notebook can install it from the repository, train and export, and the run then appears locally beside local runs, with its own hardware fingerprint. README.md and `tt export --help` list exactly what a bundle holds.
 

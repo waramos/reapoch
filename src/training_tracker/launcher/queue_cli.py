@@ -86,10 +86,11 @@ def _queue_ls(args: argparse.Namespace) -> int:
             job.get("run_id") or "-",
             cli._fmt_time(job.get("created")),
             _shorten(" ".join((job.get("request") or {}).get("command") or [])),
+            _shorten(str(job.get("note") or "")) if job["state"] == "failed" else "",
         ]
         for job in shown
     ]
-    print(cli._table(["ID", "STATE", "BACKEND", "RUN", "CREATED", "COMMAND"], rows))
+    print(cli._table(["ID", "STATE", "BACKEND", "RUN", "CREATED", "COMMAND", "NOTE"], rows))
     return 0
 
 

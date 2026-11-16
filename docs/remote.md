@@ -20,7 +20,7 @@ Then open `http://127.0.0.1:8765` locally. The server on the remote machine stil
 
 **Pull runs home, live or finished.** `tt remote add` and `tt pull`, step 2 below. A Colab session is reached through `colab ssh`, so hosted Colab notebooks count as SSH remotes. [commands.md](commands.md#follow-runs-on-another-machine) has the commands.
 
-**Bring a finished run home by hand.** `tt export` on the remote machine, copy the bundle, `tt import` locally. An imported run is marked as such and nothing it recorded is ever executed here. This is also the path for machines no transport reaches, such as a Kaggle notebook.
+**Bring a finished run home by hand.** `tt export` on the remote machine, copy the bundle, `tt import` locally. An imported run is marked as such and nothing it recorded is ever executed here. To import a newer bundle of a run that is in the store already, add `--force`: the new copy replaces the old one, which moves to the store's `trash` folder and is deleted by `tt gc` after `trash_days` (30 by default). This is also the path for machines no transport reaches, such as a Kaggle notebook.
 
 ## The plan, in the order it should be built
 

@@ -21,7 +21,7 @@ from ..paths import ensure_store, index_path, runs_dir
 from ..sdk.config import flatten
 from ..store.compare import SUMMARY_VERSION
 from ..store.layout import TERMINAL_STATES
-from ..store.reader import RunReader, is_run_dir
+from ..store.reader import RunReader, drop_superseded, is_run_dir
 from ..store.summary import summarize
 
 _SCHEMA = """
@@ -50,6 +50,31 @@ def _number(raw: Any) -> float | None:
         return float(value)
     except OverflowError:  # an integer too large for a float, from a crafted record
         return None
+
+
+def _records_before(path: Path, end: int) -> list[Any]:
+    """The complete records in the first `end` bytes of a JSON-lines file.
+
+    `end` is an offset that `read_jsonl_from` returned, so it falls on a line
+    boundary. Lines that do not parse are skipped, as that function skips them.
+    """
+    if end <= 0:
+        return []
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read(end)
+    except OSError:
+        return []
+    records = []
+    for raw in data.split(b"\n"):
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            records.append(json.loads(raw))
+        except ValueError:
+            continue
+    return records
 
 
 def _json_safe(value: float | None) -> float | None:
@@ -174,21 +199,47 @@ class Indexer:
             return []
         messages: list[dict[str, Any]] = []
 
-        # Events first: a resume marker decides which earlier points still count.
+        truncated = set()
+        for name, path, table in (
+            ("events", reader.paths.events, None),
+            ("scalars", reader.paths.scalars, "points"),
+            ("system", reader.paths.system, "system_points"),
+        ):
+            try:
+                size = path.stat().st_size
+            except FileNotFoundError:
+                size = 0
+            if size < self._offset(run_id, name):
+                truncated.add(name)
+                self._set_offset(run_id, name, 0)
+                if table:
+                    self._db.execute(f"DELETE FROM {table} WHERE run_id=?", (run_id,))
+
         events, offset = read_jsonl_from(reader.paths.events, self._offset(run_id, "events"))
+        self._set_offset(run_id, "events", offset)
         if events:
-            self._set_offset(run_id, "events", offset)
-            for event in events:
-                if event.get("type") == "resume" and "from_step" in event:
-                    self._db.execute(
-                        "DELETE FROM points WHERE run_id=? AND step>=? AND t<?",
-                        (run_id, event["from_step"], event.get("t", 0.0)),
-                    )
             messages.append({"type": "events", "run": run_id, "records": events})
 
-        scalars, offset = read_jsonl_from(reader.paths.scalars, self._offset(run_id, "scalars"))
+        scalar_offset = self._offset(run_id, "scalars")
+        scalars, offset = read_jsonl_from(reader.paths.scalars, scalar_offset)
+        self._set_offset(run_id, "scalars", offset)
+        # Live clients are sent only what this ingest read for the first time.
+        fresh = {id(record) for record in scalars}
+        if truncated & {"events", "scalars"} or any(
+            event.get("type") == "resume" for event in events
+        ):
+            # A resume decides which earlier points still count, and that rule
+            # is the reader's (`drop_superseded`), not a second copy in SQL. The
+            # run's points are built again from the bytes up to the offset
+            # stored above: the index then holds what `RunReader.scalars()`
+            # returns, and a point that arrives meanwhile is not counted twice.
+            self._db.execute("DELETE FROM points WHERE run_id=?", (run_id,))
+            earlier = _records_before(reader.paths.scalars, scalar_offset)
+            scalars = drop_superseded(
+                [record for record in earlier + scalars if isinstance(record, dict)],
+                reader.events(),
+            )
         if scalars:
-            self._set_offset(run_id, "scalars", offset)
             rows, clean = [], []
             for record in scalars:
                 step, t = int(record.get("step", 0)), float(record.get("t", 0.0))
@@ -200,13 +251,15 @@ class Indexer:
                     stored = None if math.isnan(value) else value
                     rows.append((run_id, key, step, t, stored))
                     values[key] = _json_safe(value)
-                clean.append({"step": step, "t": t, "m": values})
+                if id(record) in fresh:
+                    clean.append({"step": step, "t": t, "m": values})
             self._db.executemany("INSERT INTO points VALUES(?,?,?,?,?)", rows)
-            messages.append({"type": "scalars", "run": run_id, "records": clean})
+            if clean:
+                messages.append({"type": "scalars", "run": run_id, "records": clean})
 
         system, offset = read_jsonl_from(reader.paths.system, self._offset(run_id, "system"))
+        self._set_offset(run_id, "system", offset)
         if system:
-            self._set_offset(run_id, "system", offset)
             rows, clean = [], []
             for record in system:
                 t = float(record.get("t", 0.0))
