@@ -52,7 +52,7 @@ from ..probes.hardware import system_info
 from ..probes.metrics import metric_metadata
 from ..store import analysis as analysis_store
 from ..store import lineage, registry
-from ..store.compare import compare, summarize, timing_breakdown
+from ..store.compare import compare, timing_breakdown
 from ..store.control import cancel_stop, request_stop
 from ..store.layout import valid_run_id
 from ..store.reader import RunReader, is_run_dir
@@ -65,6 +65,7 @@ from ..store.shareable import (
     shareable_provenance,
     shareable_status,
 )
+from ..store.summary import summarize
 from . import envs_api
 from .indexer import Indexer
 

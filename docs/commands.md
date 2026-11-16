@@ -95,6 +95,12 @@ tt analyze <run> --spec analysis_spec.py                       # everything that
 tt analyze <run> --spec analysis_spec.py --what sharpness,landscape_2d --checkpoint best
 ```
 
+The spec path is relative to the current directory. From the repository root, for example:
+`tt analyze <run> --spec examples/mnist_vae/analysis_spec.py`.
+If that path is missing, a local run also tries its recorded launch working directory.
+The command prints the file used and lists the attempted paths if none exists.
+Imported runs never use their recorded working directory to find executable specs.
+
 A checkpoint holds weights, not the model class or the data, so a small spec file rebuilds them once ([example](../examples/mnist_vae/analysis_spec.py)). Each analysis runs if the spec provides what it needs, and results appear on the run's Analysis tab.
 
 | Area | Analyses | Methods |

@@ -77,7 +77,29 @@ def _read_first(path: Path) -> str:
         return ""
 
 
-def _linux_info() -> dict[str, Any]:
+def _pci_name(vendor: str, device: str, paths: tuple[Path, ...]) -> str:
+    for path in paths:
+        vendor_name = ""
+        for line in _read_first(path).splitlines():
+            if not line or line.startswith("#"):
+                continue
+            if not line.startswith("\t"):
+                parts = line.split(None, 1)
+                vendor_name = parts[1] if len(parts) == 2 and parts[0] == vendor else ""
+            elif vendor_name and not line.startswith("\t\t"):
+                parts = line.split(None, 1)
+                if len(parts) == 2 and parts[0] == device:
+                    return f"{vendor_name} {parts[1]}"
+    return ""
+
+
+def _linux_info(
+    sys_root: Path = Path("/sys"),
+    pci_paths: tuple[Path, ...] = (
+        Path("/usr/share/hwdata/pci.ids"),
+        Path("/usr/share/misc/pci.ids"),
+    ),
+) -> dict[str, Any]:
     info: dict[str, Any] = {}
     cpuinfo = _read_first(Path("/proc/cpuinfo"))
     for line in cpuinfo.splitlines():
@@ -89,7 +111,7 @@ def _linux_info() -> dict[str, Any]:
         if line.startswith("MemTotal"):
             info["ram_gb"] = round(int(line.split()[1]) / 1024**2)
             break
-    drm = Path("/sys/class/drm")
+    drm = sys_root / "class/drm"
     best_total = -1
     if drm.is_dir():
         for device in drm.glob("card*/device"):
@@ -98,9 +120,22 @@ def _linux_info() -> dict[str, Any]:
             total_bytes = int(total) if total.isdigit() else 0
             if total_bytes > best_total:
                 best_total = total_bytes
-                info["gpu"] = f"{vendor}:{_read_first(device / 'device')}"
+                device_id = _read_first(device / "device")
+                info["gpu_pci_id"] = f"{vendor}:{device_id}"
+                info["gpu"] = (
+                    _read_first(device / "product_name")
+                    or _pci_name(vendor.removeprefix("0x"), device_id.removeprefix("0x"), pci_paths)
+                    or info["gpu_pci_id"]
+                )
                 info["gpu_vram_mb"] = round(total_bytes / 1024**2, 1)
-                info["gpu_driver"] = platform.release()  # amdgpu ships with the kernel
+                module = (device / "driver").resolve().name if (device / "driver").exists() else ""
+                release = platform.release()
+                info["gpu_driver"] = (
+                    _read_first(sys_root / "module" / module / "version")
+                    or f"{module or 'unknown'} (kernel {release})"
+                )
+                # Older Linux records hashed the PCI ID and kernel release.
+                info["gpu_driver_fingerprint"] = release
     return info
 
 
@@ -125,7 +160,12 @@ def _collect() -> dict[str, Any]:
 
 def hardware_fingerprint(info: dict[str, Any]) -> str:
     """Short hash of GPU, driver and OS family: 'the same machine state'."""
-    parts = [str(info.get(k) or "") for k in ("gpu", "gpu_driver", "os_family", "cpu")]
+    parts = [
+        str(info.get("gpu_pci_id") or info.get("gpu") or ""),
+        str(info.get("gpu_driver_fingerprint") or info.get("gpu_driver") or ""),
+        str(info.get("os_family") or ""),
+        str(info.get("cpu") or ""),
+    ]
     return sha256_text("|".join(parts))[:12]
 
 

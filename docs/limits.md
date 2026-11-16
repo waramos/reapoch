@@ -19,10 +19,10 @@ Working, with tests:
 
 Known limits:
 
-- **Linux is untested.** The code avoids Windows-only mechanisms, the Linux GPU probe is tested against a fake sysfs tree, and CI is set up to run the tests on Ubuntu, but no training run has been made on Linux.
+- **Linux CPU training has run end to end on one machine:** Ubuntu with kernel 7.0 and a Radeon RX 5700 XT. Linux GPU training has not succeeded.
 - **CUDA is untested.** It shares its implementation with ROCm, which is tested.
 - **`tt env create` has run one real install.** ROCm on Windows, with uv and Python 3.12, on a Radeon RX 5700 XT: AMD's stable build installed, `tt env check` passed and `tt doctor --smoke` passed on it. Every other build and tool is planned from the install line its project publishes and has not been run, and the automated tests never download packages. conda and mamba were not installed on the development machine, so their commands follow their documentation only.
-- **GPU sensors are tested on one card.** On Windows, an AMD card's temperature, power, fan speed and clocks are read through the driver's library; that ran on a Radeon RX 5700 XT at idle, not under load. The NVIDIA probe (Windows and Linux) and the Linux AMD readings are tested against fake libraries and a fake sysfs tree only. With two cards in one machine the sensors may come from a different card than the one training; the probe records which adapter it chose.
+- **GPU sensors are tested on one card.** On Windows, an AMD card's temperature, power, fan speed and clocks are read through the driver's library; that ran on a Radeon RX 5700 XT at idle, not under load. The Linux AMD sensor path read temperature, power, VRAM and utilisation on one Radeon RX 5700 XT, on Ubuntu with kernel 7.0, with the GPU idle during CPU training. The NVIDIA probe (Windows and Linux) is tested against fake libraries only. With two cards in one machine the sensors may come from a different card than the one training; the probe records which adapter it chose.
 - **ONNX export is tested on CPU only**, with ONNX Runtime's CPU provider. It needs the `onnx` and `onnxruntime` packages in the training environment.
 - **Mixed precision in the Trainer is untested on a GPU.** The code path is exercised on CPU only.
 - **Sweeps are grid or random.** There is no Bayesian search.

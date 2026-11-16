@@ -26,10 +26,11 @@ from ..store.compare import (
     backend_label,
     compare,
     current_backend,
-    summarize,
     timing_breakdown,
 )
 from ..store.control import cancel_stop, request_stop
+from ..store.layout import TERMINAL_STATES
+from ..store.summary import summarize
 from . import envspec
 from .supervisor import LaunchRequest, _sdk_path, launch
 
@@ -383,8 +384,11 @@ def _show_text(reader: RunReader, info: dict[str, Any]) -> None:
     hardware = provenance.get("hardware") or {}
     code = provenance.get("code") or {}
     print(f"{info['id']}  {info['name']}  [{info['state']}]")
-    if info["stop_requested"]:
+    if info["stop_requested"] and info["state"] not in TERMINAL_STATES:
         print(f"  stop pending {info['stop_requested']}")
+    elif info["stop_requested"] and info["state"] == "stopped":
+        point = "an epoch" if info["stop_requested"] == "epoch" else "a step"
+        print(f"  stopped on request (after {point})")
     print(
         f"  project      {info['project']}" + (f"  group {info['group']}" if info["group"] else "")
     )
@@ -458,7 +462,16 @@ def _show_text(reader: RunReader, info: dict[str, Any]) -> None:
     notable = [e for e in reader.events() if e.get("type") not in ("run_start", "run_end")]
     if notable:
         print("\nevents")
-        for event in notable[-15:]:
+        from itertools import groupby
+
+        groups = [list(group) for _, group in groupby(notable, key=lambda e: e.get("type"))]
+        for group in groups[-15:]:
+            event = group[-1]
+            if len(group) > 1:
+                steps = [e["step"] for e in group if e.get("step") is not None]
+                span = f", steps {steps[0]}–{steps[-1]}" if steps else ""
+                print(f"  {_fmt_time(event.get('t'))}  {event.get('type')} ×{len(group)}{span}")
+                continue
             extra = {k: v for k, v in event.items() if k not in ("t", "type")}
             print(f"  {_fmt_time(event.get('t'))}  {event.get('type')}  {extra or ''}")
 
@@ -470,8 +483,13 @@ def _show_text(reader: RunReader, info: dict[str, Any]) -> None:
     artifacts = reader.artifacts()
     if artifacts:
         print("\nartifacts")
+        by_kind: dict[str, list[str]] = {}
         for entry in artifacts:
-            print(f"  {entry.get('kind', 'file'):<7} {entry['file']}")
+            by_kind.setdefault(entry.get("kind", "file"), []).append(entry["file"])
+        for kind, names in by_kind.items():
+            print(f"  {kind:<7} {len(names)} files, latest {names[-1]}")
+            for name in names[-5:]:
+                print(f"    {name}")
 
 
 def _print_comparison_cautions(result: dict) -> None:

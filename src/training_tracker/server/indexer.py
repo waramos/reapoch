@@ -19,9 +19,9 @@ from typing import Any
 from .._util import decode_number, private_mkdir, read_jsonl_from
 from ..paths import ensure_store, index_path, runs_dir
 from ..sdk.config import flatten
-from ..store.compare import summarize
 from ..store.layout import TERMINAL_STATES
 from ..store.reader import RunReader, is_run_dir
+from ..store.summary import summarize
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
@@ -162,7 +162,10 @@ class Indexer:
         run_id = reader.id
         signature = self._signature(reader)
         state = reader.state()
-        if known is not None and known[0] == signature and known[1] == state:
+        if (
+            known is not None and known[0] == signature
+            and known[1] == state and state in TERMINAL_STATES
+        ):
             return []
         messages: list[dict[str, Any]] = []
 
