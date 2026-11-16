@@ -59,6 +59,7 @@ def body(**changes):
         "tool": "venv",
         "python": own_python(),
         "torch": "none",
+        "gpu_target": None,
         "packages": [],
         "root": "store",
         "path": "",
@@ -279,6 +280,36 @@ def test_a_plan_is_the_request_the_steps_and_the_command_to_copy(client, store):
     assert_private(plan, store, store.resolve())
     # Asking for a plan creates nothing: not the environment, not a job, not a log.
     assert not (store / "envs").exists()
+    assert client.get("/api/envs/jobs").json() == {"jobs": []}
+
+
+@pytest.mark.parametrize("target", [None, "gfx906"])
+def test_windows_rocm_api_resolves_the_target_and_keeps_it_in_the_command(
+    client, monkeypatch, target
+):
+    from dataclasses import replace
+
+    original = envs_api.this_machine
+    monkeypatch.setattr(
+        envs_api,
+        "this_machine",
+        lambda tools: replace(
+            original(tools), platform="win32", find_gpu=lambda: "AMD Radeon RX 5700 XT"
+        ),
+    )
+    response = client.post(
+        "/api/envs/plan", json=body(tool="uv", python="3.12", torch="rocm", gpu_target=target)
+    )
+    assert response.status_code == 200
+    plan = response.json()
+    expected = target or "gfx1010"
+    assert plan["request"]["gpu_target"] == expected
+    assert plan["command"][plan["command"].index("--gpu-target") + 1] == expected
+    assert f"torch[device-{expected}]" in plan["steps"][-1]["argv"]
+    if target:
+        assert any("Sanity Tested" in note for note in plan["warnings"])
+    else:
+        assert any("Recognised GPU" in note for note in plan["warnings"])
     assert client.get("/api/envs/jobs").json() == {"jobs": []}
 
 

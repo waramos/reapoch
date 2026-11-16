@@ -23,6 +23,7 @@ from . import env_cli
 _NEED_TOOL = {
     "python": "--python",
     "torch": "--torch",
+    "gpu_target": "--gpu-target",
     "packages": "--with",
     "index_url": "--index-url",
     "register_as": "--register-as",

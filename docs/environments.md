@@ -46,7 +46,7 @@ PyTorch builds on this platform (win32):
   none      available                    -
   cpu       available                    torch torchvision
   cuda      available                    torch torchvision
-  rocm      unavailable: Linux only      torch torchvision
+  rocm      available                    torch[device-{gpu_target}] torchvision[device-{gpu_target}] torchaudio
   directml  available                    torch-directml
 ```
 
@@ -58,7 +58,7 @@ A tool is looked for in the directories of `PATH` and nowhere else. It is asked 
 
 ```
 tt env create NAME --tool {uv,pixi,venv,conda,mamba} [--path DIR | --in-store] [--python VERSION]
-              [--torch {none,cpu,cuda,rocm,directml}] [--with PACKAGE ...]
+              [--torch {none,cpu,cuda,rocm,directml}] [--gpu-target gfxNNNN] [--with PACKAGE ...]
               [--index-url URL] [--register-as BACKEND] [--global | --local] [--dry-run]
 ```
 
@@ -66,6 +66,7 @@ tt env create NAME --tool {uv,pixi,venv,conda,mamba} [--path DIR | --in-store] [
 |---|---|
 | `NAME` | What the tracker calls the environment. It starts with a letter or a digit and holds at most 64 letters, digits, `.`, `_` or `-`. |
 | `--tool` | The tool that creates it. It must be installed. |
+| `--gpu-target` | With `--torch rocm` on Windows, the GPU target from AMD's lookup table, such as `gfx1010`. Without it the tracker recognises the GPU name. Other platforms and builds refuse this option. |
 | `--path DIR` | Where the environment goes. `~` is the home directory, and a relative path starts at the working directory. For pixi it is the directory that holds, or will hold, `pixi.toml`. For the other tools the directory must not exist yet. |
 | `--in-store` | Put the environment into the store, at `envs/NAME`, also when you are inside a project. Not together with `--path`. |
 | `--python VERSION` | The Python version, written like `3.12`. The default is `3.12`. For venv the default is the Python that runs `tt`, because venv builds on an interpreter that is already installed. For pixi in a directory that already has a `pixi.toml` there is no default: the Python that manifest asks for stays. |
@@ -96,11 +97,10 @@ D:\tools\uv.exe pip install --python D:\ml-runs\envs\demo\Scripts\python.exe ein
 **If something is wrong with the request**, every problem is listed at once and nothing is created:
 
 ```
-> tt env create demo --tool conda --torch rocm --python 3.8
-tt env create: 3 things need to change
+> tt env create demo --tool conda --torch directml --python 3.13
+tt env create: 2 things need to change
   - conda is not installed: it was not found on PATH (see https://docs.conda.io/)
-  - the Python version must be written like 3.12, from 3.9 to 3.19, not '3.8'
-  - the rocm build of PyTorch cannot be used here: Linux only
+  - the directml build of PyTorch cannot be used here: needs Python 3.9 to 3.12
 ```
 
 **If a step fails**, the command stops there and says which step. The environment is marked and recorded before anything is installed into it, so a half-made one is removed with `tt env remove NAME --delete`, not by hand. The same holds after Ctrl+C, which stops the tool that is running together with everything it started. The command line sets no time limit: a PyTorch build is a download of several gigabytes.
@@ -209,7 +209,7 @@ PyTorch is installed first and from its own index. The extra packages are instal
 
 ## PyTorch builds
 
-One table in the code, `src/training_tracker/envs/presets.py`. Each row is the install line of the project that publishes the build, with its source and the date it was looked up in a comment. All rows were looked up on 2026-11-14, when the stable release was PyTorch 2.15.0.
+One table in the code, `src/training_tracker/envs/presets.py`. Each row is the install line of the project that publishes the build, with its source and the date it was looked up in a comment. The PyTorch and DirectML rows were looked up on 2026-11-14, when PyTorch's stable release was 2.15.0. AMD's TheRock row was looked up on 2026-11-15; its stable index carried torch 2.14.0 with ROCm 10.1.0 for Windows.
 
 | Preset | Platform | Packages | Package index | Python |
 |---|---|---|---|---|
@@ -219,22 +219,41 @@ One table in the code, `src/training_tracker/envs/presets.py`. Each row is the i
 | `cuda` | Linux | `torch torchvision` | the default index (the CUDA 13.2 build) | 3.11 to 3.15 |
 | `cuda` | Windows | `torch torchvision` | `https://download.pytorch.org/whl/cu132` | 3.11 to 3.15 |
 | `rocm` | Linux | `torch torchvision` | `https://download.pytorch.org/whl/rocm10.0` | 3.11 to 3.15 |
+| `rocm` | Windows | `torch[device-gfxNNNN] torchvision[device-gfxNNNN] torchaudio` | `https://stable.repo.amd.com/rocm/whl-next/` | 3.10 to 3.14 |
 | `directml` | Windows | `torch-directml` | the default index | 3.9 to 3.12 |
 
 Sources:
 
-- `cpu`, `cuda`, `rocm`: the selector on [pytorch.org, Get Started](https://pytorch.org/get-started/locally/), which also says that the stable release requires Python 3.11 or later, that CUDA is not available on macOS and that ROCm is not available on Windows.
+- `cpu`, `cuda`, Linux `rocm`: the selector on [pytorch.org, Get Started](https://pytorch.org/get-started/locally/). The Linux ROCm install line is unchanged.
+- Windows `rocm`: [TheRock releases](https://github.com/ROCm/TheRock/blob/main/RELEASES.md#installing-multi-arch-pytorch-python-packages), using the stable channel listed there. Python versions were checked against Windows wheels of [torch itself in AMD's stable index](https://stable.repo.amd.com/rocm/whl-next/torch/).
 - `directml`: [Enable PyTorch with DirectML on Windows](https://learn.microsoft.com/en-us/windows/ai/directml/pytorch-windows) at Microsoft Learn. The Python versions are those of the published `torch-directml` wheels. The package is a public preview and installs the torch version it was built for, 2.4.1.
 
 A preset that does not apply is still listed by `tt env tools`, with the reason: the platform (`Linux only`) or the Python version (`needs Python 3.9 to 3.12`). Asking for it is refused with the same reason.
 
 What is not in the table:
 
-- **ROCm on Windows.** AMD publishes PyTorch for ROCm on Windows as wheel files, one set per ROCm release, to be installed by their full address ([AMD's instructions](https://rocm.docs.amd.com/projects/radeon-ryzen/en/latest/docs/install/installrad/windows/install-pytorch.html)). That is not an install line by package name from an index, and it changes with every release, so there is no preset for it. Create the environment with `--torch none`, install the wheels by AMD's instructions, and register it: `tt config set backends.environments.rocm venv:D:/venvs/example`.
 - **Other CUDA versions.** The page also offers CUDA 13.4. Use `--torch cuda --index-url https://download.pytorch.org/whl/cu134`.
 - **Nightly builds.** Use `--index-url` with the nightly index the PyTorch page names.
 
 To update the table, open each source, change the rows and the dates, and update `tests/test_envs_plan.py`, which pins the commands.
+
+### ROCm on Windows
+
+`--torch rocm` installs AMD's own build from its TheRock project, from the stable channel. It needs a recent Radeon driver. The torch packages bring the compatible ROCm libraries themselves.
+
+```
+tt env create amd-env --tool uv --python 3.12 --torch rocm --dry-run
+tt env create amd-env --tool uv --python 3.12 --torch rocm
+tt env check amd-env
+```
+
+Without `--gpu-target`, the command uses the GPU name reported by the hardware probe and prints the recognised name and chosen target in the plan's notes. For example, Radeon RX 5700 / XT selects `gfx1010`, RX 7900 XTX / XT selects `gfx1100`, and RX 9070 / XT selects `gfx1201`. The lookup is data in `envs/gpu_targets.py`, sourced and dated from [AMD's lookup table](https://github.com/ROCm/TheRock/blob/main/RELEASES.md#gfx-target-lookup-table) and [Windows support tables](https://github.com/ROCm/TheRock/blob/main/SUPPORTED_GPUS.md). GPU discovery may populate the hardware cache even for a dry run; it creates no training environment.
+
+An unknown name is refused, with the lookup link and instructions to give `--gpu-target gfxNNNN`. Explicit targets must appear in AMD's Windows tables. `gfx117x` is a family without a concrete target in the lookup table, so it is refused rather than turned into an invented extra. A listed target without AMD's **Sanity Tested** mark is allowed with AMD's warning: installation may succeed while device enumeration, kernel launch or library loads fail. A successful install is not proof that GPU computation works.
+
+This Windows preset supports **uv and venv**. uv uses `uv pip install --python ... --default-index ...` (older uv uses `--index-url`); venv uses its own interpreter's `-m pip install --index-url ...`. Both receive `torch[device-TARGET]`, `torchvision[device-TARGET]` and `torchaudio` as separate arguments. Pixi, conda and mamba refuse this combination and name `--tool uv` and `--tool venv` as alternatives. Pixi's package-specific `--index` does not establish the aggregate index for the ROCm dependency tree; conda and mamba are not enabled for this new row. Other presets keep their existing tool support.
+
+Python 3.10 has Windows wheels, but the tracker itself requires 3.11 or newer. Use 3.12 for an environment that also imports the tracker. To choose AMD's nightly channel explicitly, add `--index-url https://nightly.repo.amd.com/rocm/whl-next/`; the GPU extras are retained. Nightly packages may be unstable.
 
 ## What is recorded where
 
@@ -279,6 +298,8 @@ Creating an environment runs package managers, which download other people's cod
 ## From the dashboard
 
 The dashboard has an Environments page: the environments the tracker knows, a form for a new one, and a preview of the steps that would run. What it may do depends on how the dashboard was started.
+
+The API accepts an optional `gpu_target` for Windows ROCm and returns the resolved target in the plan's `request`. Presets expose `needs_gpu_target`. The form still needs a target input tied to that field, with blank meaning automatic recognition, and should display the plan's detection and sanity-test notes. The API's copied command already includes the resolved `--gpu-target`. Automatic recognition in API validation uses cached hardware; it starts no hardware probe in response to a plan request.
 
 ```
 > tt serve                    # the page shows the plan and the command to copy; it starts nothing

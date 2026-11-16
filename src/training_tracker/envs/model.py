@@ -119,6 +119,7 @@ class Request:
     root: str | None = None
     path: str = ""
     warnings: tuple[str, ...] = ()
+    gpu_target: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         """The request in the shape the dashboard sends and gets back."""
@@ -127,6 +128,7 @@ class Request:
             "tool": self.tool,
             "python": self.python,
             "torch": self.torch,
+            "gpu_target": self.gpu_target,
             "packages": list(self.packages),
             "root": self.root,
             "path": self.path,

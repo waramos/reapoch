@@ -57,6 +57,36 @@ def refusal(arguments: list[str]) -> str:
 # --- tt env tools -----------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("target", [None, "gfx1100"])
+def test_windows_rocm_cli_discovers_hardware_only_when_needed(work, monkeypatch, capsys, target):
+    from dataclasses import replace
+
+    from training_tracker.probes import hardware
+
+    machine = replace(envs.this_machine(), platform="win32", find_gpu=lambda: None)
+    monkeypatch.setattr(envs, "this_machine", lambda: machine)
+    probed = []
+
+    def system_info():
+        probed.append(True)
+        return {"gpu": "AMD Radeon RX 5700 XT"}
+
+    monkeypatch.setattr(hardware, "system_info", system_info)
+    arguments = ["env", "create", "demo", "--tool", "uv", "--torch", "rocm", "--dry-run"]
+    if target:
+        arguments += ["--gpu-target", target]
+    assert main(arguments) == 0
+    captured = capsys.readouterr()
+    assert f"torch[device-{target or 'gfx1010'}]" in captured.out
+    assert probed == ([] if target else [True])
+    if target is None:
+        assert "Recognised GPU AMD Radeon RX 5700 XT; selected target gfx1010" in captured.err
+
+
+def test_project_gpu_target_requires_a_tool(work):
+    assert "--gpu-target" in refusal(["project", "new", "demo", "--gpu-target", "gfx1010"])
+
+
 def test_tools_shows_what_is_installed_and_which_builds_apply(work, capsys):
     assert main(["env", "tools"]) == 0
     out = capsys.readouterr().out
@@ -68,7 +98,10 @@ def test_tools_shows_what_is_installed_and_which_builds_apply(work, capsys):
     assert lines[4].split()[1] == platform.python_version()
     for name in ("none", "cpu", "cuda", "rocm", "directml"):
         assert any(line.split()[:1] == [name] for line in lines[8:]), name
-    assert "unavailable: " in out, "a build that does not apply is listed with the reason"
+    if sys.platform == "win32":
+        assert "--gpu-target gfxNNNN" in out and "TheRock" in out
+    else:
+        assert "unavailable: " in out, "a build that does not apply is listed with the reason"
 
     assert main(["env", "tools", "--json"]) == 0
     data = json.loads(capsys.readouterr().out)

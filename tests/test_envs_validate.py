@@ -94,6 +94,143 @@ def one_problem(data, machine, **options) -> str:
 # --- a request that is fine -------------------------------------------------------------
 
 
+@pytest.mark.parametrize("dashboard_request", [False, True])
+def test_windows_rocm_explicit_target_and_round_trip(machine, dashboard_request):
+    from dataclasses import replace
+
+    there = replace(machine, platform="win32", find_gpu=lambda: None)
+    data = {"name": "demo", "tool": "uv", "torch": "rocm", "gpu_target": "gfx1010"}
+    if dashboard_request:
+        data.update(root="store", path="")
+    request = accepted(data, there, dashboard=dashboard_request)
+    assert request.gpu_target == "gfx1010"
+    assert "Windows ROCm GPU target: gfx1010." in request.warnings
+    assert any("stable channel" in note and "recent Radeon" in note for note in request.warnings)
+    assert request.as_dict()["gpu_target"] == "gfx1010"
+    if dashboard_request:
+        assert accepted(request.as_dict(), there, dashboard=True).gpu_target == "gfx1010"
+
+
+@pytest.mark.parametrize(
+    "gpu,target",
+    [
+        ("AMD Radeon RX 5700 XT", "gfx1010"),
+        ("AMD Radeon RX 5700", "gfx1010"),
+        ("AMD Radeon RX 7900 XTX", "gfx1100"),
+        ("AMD Radeon RX 7900 XT", "gfx1100"),
+        ("AMD Radeon RX 9070 XT", "gfx1201"),
+        ("AMD Radeon(TM) RX 5700 XT", "gfx1010"),
+        ("  amd   radeon rx 5700 xt  ", "gfx1010"),
+        ("AMD Instinct MI250X", "gfx90a"),
+    ],
+)
+def test_windows_rocm_recognises_published_names(machine, gpu, target):
+    from dataclasses import replace
+
+    there = replace(machine, platform="win32", find_gpu=lambda: gpu)
+    request = accepted({"name": "demo", "tool": "uv", "torch": "rocm"}, there)
+    assert request.gpu_target == target
+    assert f"Recognised GPU {gpu}; selected target {target}." in request.warnings
+
+
+@pytest.mark.parametrize(
+    "gpu", [None, "", "AMD Radeon Graphics", "AMD Radeon RX 5700 XTX", "NVIDIA GeForce RTX 4070"]
+)
+def test_windows_rocm_unknown_gpu_explains_override(machine, gpu):
+    from dataclasses import replace
+
+    there = replace(machine, platform="win32", find_gpu=lambda: gpu)
+    problem = one_problem({"name": "demo", "tool": "uv", "torch": "rocm"}, there)
+    assert "could not be recognised" in problem and "--gpu-target gfxNNNN" in problem
+    assert "RELEASES.md#gfx-target-lookup-table" in problem
+
+
+@pytest.mark.parametrize("target", [*HOSTILE, "gfx942", "gfx950", "GFX1010", 5, [], {}, True])
+def test_windows_rocm_rejects_targets_outside_the_allowlist(machine, target):
+    from dataclasses import replace
+
+    there = replace(machine, platform="win32")
+    problem = one_problem(
+        {"name": "demo", "tool": "uv", "torch": "rocm", "gpu_target": target}, there
+    )
+    assert "not listed by AMD for Windows" in problem and "--gpu-target" in problem
+
+
+def test_windows_rocm_unverified_target_warns_but_is_planned(machine):
+    from dataclasses import replace
+
+    there = replace(machine, platform="win32")
+    request = accepted(
+        {"name": "demo", "tool": "uv", "torch": "rocm", "gpu_target": "gfx906"}, there
+    )
+    assert any(
+        "not marked gfx906 Sanity Tested" in note and "may fail at runtime" in note
+        for note in request.warnings
+    )
+    assert "torch[device-gfx906]" in next(
+        step.argv for step in plan(request, there.tools) if step.label == "Install PyTorch"
+    )
+
+
+@pytest.mark.parametrize(
+    "platform,torch", [("linux", "rocm"), ("win32", "cpu"), ("darwin", "none")]
+)
+def test_gpu_target_has_no_meaning_for_other_builds(machine, platform, torch):
+    from dataclasses import replace
+
+    there = replace(machine, platform=platform)
+    problem = one_problem(
+        {"name": "demo", "tool": "uv", "torch": torch, "gpu_target": "gfx1010"}, there
+    )
+    assert problem == "--gpu-target is only used with --torch rocm on Windows"
+
+
+@pytest.mark.parametrize("tool", ["pixi", "conda", "mamba"])
+def test_windows_rocm_unsupported_tools_are_refused_before_running(machine, tool):
+    from dataclasses import replace
+
+    there = replace(machine, platform="win32")
+    problem = one_problem(
+        {"name": "demo", "tool": tool, "torch": "rocm", "gpu_target": "gfx1010"}, there
+    )
+    assert f"Windows ROCm with {tool}" in problem and "use --tool uv or --tool venv" in problem
+
+
+def test_windows_gpu_data_covers_the_documented_lookup_rows():
+    from training_tracker.envs.gpu_targets import WINDOWS_TARGETS, from_gpu_name
+
+    expected = {
+        "gfx1201",
+        "gfx1200",
+        "gfx1153",
+        "gfx1152",
+        "gfx1151",
+        "gfx1150",
+        "gfx1103",
+        "gfx1102",
+        "gfx1101",
+        "gfx1100",
+        "gfx1036",
+        "gfx1035",
+        "gfx1034",
+        "gfx1033",
+        "gfx1032",
+        "gfx1031",
+        "gfx1030",
+        "gfx1012",
+        "gfx1011",
+        "gfx1010",
+        "gfx906",
+        "gfx900",
+        "gfx90a",
+        "gfx908",
+    }
+    assert {target for target, _, names in WINDOWS_TARGETS if names} == expected
+    for target, _, names in WINDOWS_TARGETS:
+        for name in names:
+            assert from_gpu_name("AMD " + name) == target
+
+
 def test_the_smallest_request_gets_the_defaults(machine, tmp_path):
     request = accepted({"name": "demo", "tool": "venv"}, machine, created=5.0)
     assert request.name == "demo" and request.tool == "venv"
@@ -282,7 +419,7 @@ def test_the_build_is_one_of_the_presets_by_name(machine, torch):
 @pytest.mark.parametrize(
     "platform, torch, python, reason",
     [
-        ("win32", "rocm", "3.12", "Linux only"),
+        ("darwin", "rocm", "3.12", "Linux and Windows only"),
         ("darwin", "cuda", "3.12", "Linux and Windows only"),
         ("linux", "directml", "3.12", "Windows only"),
         ("win32", "directml", "3.13", "needs Python 3.9 to 3.12"),
@@ -731,6 +868,7 @@ def test_the_store_root_always_means_envs_and_the_name(rooted, tmp_path):
         "tool": "uv",
         "python": "3.12",
         "torch": "none",
+        "gpu_target": None,
         "packages": [],
         "root": "store",
         "path": "",

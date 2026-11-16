@@ -382,6 +382,7 @@ The five tools are always listed, found or not. They are looked for on `PATH` on
 | `tool` | `uv`, `pixi`, `venv`, `conda` or `mamba`, and only one that was found at start-up |
 | `python` | `3.9` to `3.19`, written like that. venv needs an interpreter of that version: the server's own, or a `pythonX.Y` that was on `PATH` at start-up |
 | `torch` | The name of a preset that is available here, or `none` |
+| `gpu_target` | Optional string or null. For Windows `rocm`, an AMD-listed concrete Windows target such as `gfx1010`; null or omitted recognises the cached GPU name. Refused for other builds or platforms. Windows ROCm supports uv and venv. |
 | `packages` | At most 40 plain requirements: a name, optional extras in brackets, optional version specifiers. No address, path, option, space or environment marker, and no name that ends like an archive or a wheel (`.zip`, `.whl`, `.tar.gz` and the like), which pip and uv would read as a file |
 | `root` | A root id from `/api/envs/tools` |
 | `path` | With `root: "store"` it must be empty, and the environment goes to `envs/<name>` in the store. With a workspace root it is a relative path below that root, written with `/` |
@@ -391,6 +392,8 @@ The five tools are always listed, found or not. They are looked for on `PATH` on
 Any other key is refused, so a request cannot bring its own steps, a path to a tool, an interpreter or a package index: the index of a PyTorch build comes from the preset table. A `path` is refused if it is absolute, has a drive letter or any other `:`, a backslash, an empty, `.` or `..` part, a part that Windows reads as a device or would rename, or if it passes through a symbolic link or a junction below the root. The directory must not exist yet, except for pixi, which may be given a directory that holds no environment, no `pixi.toml` and no `pixi.lock`, and in which `.gitignore` and `.gitattributes` are not links: pixi writes all four, and a manifest or lock file that is already there would decide what is installed and from where.
 
 A request that is not acceptable gets 400 with `{"detail": string[]}`: every problem at once, each a sentence.
+
+Preset objects from `GET /api/envs/tools` include `needs_gpu_target`, true for Windows ROCm. A plan or job's `request` includes the resolved `gpu_target` (null for other builds), and its copied command includes `--gpu-target` when applicable. The plan's `warnings` include the recognised GPU and selected target, the build's driver requirement, and AMD's warning for targets not marked Sanity Tested. Unknown GPU names are refused with the lookup URL and instructions to supply a target. The form should allow an explicit target or automatic recognition and display these notes.
 
 `POST /api/envs/plan` answers with what would happen, and does none of it:
 

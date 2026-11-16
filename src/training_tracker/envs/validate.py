@@ -21,7 +21,7 @@ from typing import Any
 from .. import settings
 from .._util import is_link, is_windows_device, now
 from ..launcher import config_cli
-from . import presets, registry, scaffold
+from . import gpu_targets, presets, registry, scaffold
 from .model import (
     BACKENDS,
     DEFAULT_PYTHON,
@@ -76,6 +76,7 @@ MAX_DIRECTORIES = 500
 _NEVER_IN_A_WINDOWS_NAME = frozenset('<>"|*?')
 
 _DASHBOARD_FIELDS = (
+    "gpu_target",
     "name",
     "tool",
     "python",
@@ -87,6 +88,7 @@ _DASHBOARD_FIELDS = (
     "project",
 )
 _COMMAND_FIELDS = (
+    "gpu_target",
     "name",
     "tool",
     "python",
@@ -618,6 +620,36 @@ def _warnings(
     return found
 
 
+def _gpu_target(
+    value: Any, torch: str, machine: Machine, problems: list[str], warnings: list[str]
+) -> str | None:
+    if torch != "rocm" or machine.platform != "win32":
+        if value is not None:
+            problems.append("--gpu-target is only used with --torch rocm on Windows")
+        return None
+    if value is None:
+        gpu = machine.find_gpu()
+        value = gpu_targets.from_gpu_name(gpu)
+        if value is None:
+            problems.append(
+                "the GPU name could not be recognised for Windows ROCm; give "
+                f"--gpu-target gfxNNNN using AMD's lookup table: {gpu_targets.LOOKUP_URL}"
+            )
+            return None
+        warnings.append(f"Recognised GPU {gpu}; selected target {value}.")
+    problem = gpu_targets.target_problem(value)
+    if problem:
+        problems.append(problem)
+        return None
+    warnings.append(f"Windows ROCm GPU target: {value}.")
+    preset = presets.find("rocm", "win32")[0]
+    warnings.append(preset.note)
+    warning = gpu_targets.target_warning(value)
+    if warning:
+        warnings.append(warning)
+    return value
+
+
 # --- the whole request -----------------------------------------------------------------
 
 
@@ -647,7 +679,7 @@ def validate_request(
     """Check a request to create an environment. Returns it validated, or every problem.
 
     `data` has the fields the dashboard sends: `name`, `tool`, `python`,
-    `torch`, `packages`, `root`, `path`, `register_as` and `project`. From the
+    `torch`, `gpu_target`, `packages`, `root`, `path`, `register_as` and `project`. From the
     command line (`dashboard=False`) there is no `root`: `path` is a path as
     typed, or missing for the default place, which `in_store` makes the store
     also inside a project. The command line may also give `index_url`,
@@ -673,6 +705,7 @@ def validate_request(
     python = _python(data.get("python"), tool, machine, problems)
     interpreter = _interpreter(tool, python, machine, problems)
     torch = _torch(data.get("torch"), machine, python, problems)
+    gpu_target = _gpu_target(data.get("gpu_target"), torch, machine, problems, warnings)
     packages = _packages(data.get("packages"), problems)
     index_url = _index_url(data.get("index_url"), dashboard, problems)
 
@@ -741,6 +774,7 @@ def validate_request(
         tool=tool,
         python=python,
         torch=torch,
+        gpu_target=gpu_target,
         packages=packages,
         location=str(location),
         platform=machine.platform,
