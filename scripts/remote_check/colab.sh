@@ -6,15 +6,20 @@ set -euo pipefail
 
 GPU="T4"
 QUICK="false"
+FOLLOW="true"
+IDENTITY="${REAPOCH_COLAB_KEY:-}"
 
 usage() {
     cat <<'EOF'
-Usage: colab.sh [--quick] [--gpu NAME]
+Usage: colab.sh [--quick] [--gpu NAME] [--no-follow] [--identity KEY]
 
 Options:
-  --quick       Pass quick=true in config (caps benchmark data with limit=96)
-  --gpu NAME    Colab GPU runtime type: T4, L4, G4, A100, or H100 (default: T4)
-  -h, --help    Show this help message and exit
+  --quick          Pass quick=true in config (caps benchmark data with limit=96)
+  --gpu NAME       Colab GPU runtime type: T4, L4, G4, A100, or H100 (default: T4)
+  --no-follow      Do not pull the runs into the local store while they train
+  --identity KEY   SSH key for `colab ssh`, which the live pull uses
+                   (default: $REAPOCH_COLAB_KEY, else colab's own default key)
+  -h, --help       Show this help message and exit
 EOF
 }
 
@@ -39,6 +44,18 @@ while [[ $# -gt 0 ]]; do
                 exit 2
             fi
             shift
+            ;;
+        --no-follow)
+            FOLLOW="false"
+            shift
+            ;;
+        --identity)
+            if [[ $# -lt 2 || -z "$2" ]]; then
+                echo "Error: --identity requires a key file" >&2
+                exit 2
+            fi
+            IDENTITY="$2"
+            shift 2
             ;;
         -h|--help)
             usage
@@ -95,10 +112,17 @@ OUT_DIR="./remote-check-results-${DATE_TAG}"
 TMP_DIR="$(mktemp -d)"
 SESSION_ACTIVE=0
 NEW_SUCCEEDED=0
+FOLLOW_PID=""
+FOLLOW_LOG="./remote-check-results-${DATE_TAG}-follow.log"
+PULLED=0
 
 cleanup() {
     local status=$?
     set +e
+    if [[ -n "$FOLLOW_PID" ]]; then
+        kill -TERM "$FOLLOW_PID" 2>/dev/null
+        wait "$FOLLOW_PID" 2>/dev/null
+    fi
     if [[ "$SESSION_ACTIVE" -eq 1 ]]; then
         echo "Stopping Colab session '$SESSION_NAME'..."
         if colab stop -s "$SESSION_NAME"; then
@@ -184,9 +208,41 @@ colab upload -s "$SESSION_NAME" "$WHEEL_PATH" "/content/reapoch_check/$WHEEL_NAM
 colab upload -s "$SESSION_NAME" "$TMP_DIR/examples.zip" "/content/reapoch_check/examples.zip"
 colab upload -s "$SESSION_NAME" "$TMP_DIR/config.json" "/content/reapoch_check/config.json"
 
+# While the job runs, `tt pull --follow` copies its runs into the local store
+# over `colab ssh`, so they show in the local dashboard as they train.
+TT_CMD=()
+if command -v tt >/dev/null 2>&1; then
+    TT_CMD=(tt)
+elif command -v pixi >/dev/null 2>&1 && [[ -f "$REPO_ROOT/pixi.toml" ]]; then
+    TT_CMD=(pixi run --manifest-path "$REPO_ROOT/pixi.toml" tt)
+fi
+FOLLOW_URL="colab://$SESSION_NAME/content/reapoch_check/work/tt_home"
+if [[ -n "$IDENTITY" ]]; then
+    FOLLOW_URL="$FOLLOW_URL?identity=$("$PYTHON_BIN" -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1]))' "$IDENTITY")"
+fi
+if [[ "$FOLLOW" == "true" && ${#TT_CMD[@]} -gt 0 ]]; then
+    echo "Following the runs into the local store as they train (log: $FOLLOW_LOG)..."
+    "${TT_CMD[@]}" pull "$FOLLOW_URL" --follow --interval 15 >"$FOLLOW_LOG" 2>&1 &
+    FOLLOW_PID=$!
+elif [[ "$FOLLOW" == "true" ]]; then
+    echo "No 'tt' found here, so the runs are not followed; import the bundles afterwards."
+fi
+
 echo "Running remote verification job..."
 JOB_RC=0
 colab exec -s "$SESSION_NAME" --timeout 0 -f "$SCRIPT_DIR/job.py" || JOB_RC=$?
+
+if [[ -n "$FOLLOW_PID" ]]; then
+    kill -TERM "$FOLLOW_PID" 2>/dev/null || true
+    wait "$FOLLOW_PID" 2>/dev/null || true
+    FOLLOW_PID=""
+    echo "Pulling the runs' final state..."
+    if "${TT_CMD[@]}" pull "$FOLLOW_URL" >>"$FOLLOW_LOG" 2>&1; then
+        PULLED=1
+    else
+        echo "Warning: the final pull failed; see $FOLLOW_LOG. Import the bundles instead." >&2
+    fi
+fi
 
 echo "Downloading results archive to $OUT_ZIP..."
 DL_RC=0
@@ -197,11 +253,21 @@ if [[ "$DL_RC" -eq 0 && -f "$OUT_ZIP" ]]; then
 
 Results saved to $OUT_ZIP
 
+EOF
+    if [[ "$PULLED" -eq 1 ]]; then
+        cat <<EOF
+The runs are already in your local store, pulled from the session ('tt ls' marks them
+@colab); importing the bundles is not needed. To compare them:
+  tt compare cuda-seed0 cuda-seed1 cuda-seed2    # with --quick there is only cuda-seed0
+EOF
+    else
+        cat <<EOF
 Next commands to unpack, import bundles, and compare locally:
   unzip $OUT_ZIP -d $OUT_DIR
   for b in $OUT_DIR/bundles/*.ttrun.zip; do tt import "\$b"; done
   tt compare cuda-seed0 cuda-seed1 cuda-seed2    # with --quick there is only cuda-seed0
 EOF
+    fi
 else
     echo "Warning: could not download /content/reapoch_check/results.zip (exit $DL_RC)." >&2
 fi
