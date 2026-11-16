@@ -201,6 +201,15 @@ With the owner's go-ahead, the nightly venv that had worked before (`~/venvs/roc
 
 The deferred preset work is now confirmed: `tt env create --torch rocm --gpu-target gfx1010` on Linux should install TheRock's packages with the device extra, the way the Windows preset does.
 
+## Follow-up: an NVIDIA T4 on Google Colab (2026-11-16)
+
+`scripts/remote_check/colab.sh` ran the full check on a Colab T4 (driver 580.82.07, torch 2.14.1+cu130), with a wheel built from this branch. 9 of 10 steps passed. The runtime was released afterwards, and the four run bundles were imported with `tt import`.
+
+- **Training:** the nuclei U-Net, 3 seeds of 20 epochs, reached validation Dice of 0.899, 0.903 and 0.905, at about 3.5 min per run. The smoke test passed, and mixed precision ran 1.77× faster than FP32. The earlier 2-epoch quick pass ended at Dice 0, which only says that 2 epochs on 96 images is too little.
+- **The failed step: the NVML probe counted reserved memory as in use.** It reported 447 MB on an idle card, while `nvidia-smi` reported 0. NVML's v1 memory call counts what the driver reserves as used. The probe now calls `nvmlDeviceGetMemoryInfo_v2` when the driver has it, and falls back to v1.
+- **NVIDIA hardware fields on Linux.** C5 got the driver right (`580.82.07` from `/sys/module/nvidia/version`). The name stayed a PCI ID, because the Colab image has no `pci.ids`, and VRAM was recorded as `0.0`, because NVIDIA publishes no size in sysfs. Both now come from NVML for NVIDIA cards. A size that cannot be read is recorded as unknown rather than 0, and the fingerprint is unchanged.
+- **Profiled step times were wrong on GPU-bound models.** On the T4, "other" was 49% of each profiled step, and the profiled total (541 ms) was twice the unprofiled wall time (262 ms). Unprofiled steps never synchronise, so a profiled step's first phase waited for the previous step's queued GPU work, outside every phase. A profiled step now synchronises before its clock starts. This changes step-time breakdowns recorded from now on, not earlier ones.
+
 ## Status (branch `fix/linux-first-run`)
 
 | Item | Status | Notes |
