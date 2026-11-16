@@ -69,6 +69,9 @@ class CheckpointManager:
         self.mode = mode
         self._entries: list[dict[str, Any]] = self._load()
         self._recorded_policy: dict[str, Any] | None = None
+        self._recency_warned = any(
+            r.get("recency_warning") for r in read_jsonl(self.manifest_path) if isinstance(r, dict)
+        )
 
     def configure(
         self,
@@ -218,5 +221,16 @@ class CheckpointManager:
             except OSError as exc:
                 warn(f"could not delete old checkpoint {entry['file']}: {exc}")
                 continue
+            if not self.best_metric and entry.get("metrics") and not self._recency_warned:
+                message = (
+                    "Checkpoints are being kept by recency only; set checkpoints.best_metric "
+                    "to keep the best checkpoint as well."
+                )
+                # Persist the notice so resuming the run cannot repeat it.
+                self._manifest.write({"recency_warning": True, "t": now()})
+                self._recency_warned = True
+                if self._on_event is not None:
+                    self._on_event("checkpoint_recency_only", message=message)
+                warn(message)
             self._entries.remove(entry)
             self._manifest.write({"deleted": entry["file"], "t": now()})

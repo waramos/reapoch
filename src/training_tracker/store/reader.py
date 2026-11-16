@@ -21,8 +21,16 @@ def drop_superseded(points: list[dict], events: list[dict]) -> list[dict]:
     """Remove points that a later resume has replaced.
 
     A checkpoint saved with `step=N` means N steps are complete and the next
-    step index is N. When a run resumes from it, anything logged earlier at
-    step N or later describes work that was thrown away.
+    step index is N. When a run resumes from it, anything logged earlier at a
+    step after N describes work that was thrown away, and so does anything
+    logged at step N once the checkpoint had been saved.
+
+    A point at step N that was logged before the checkpoint was saved is kept:
+    it is what was measured after those N steps, such as the evaluation the
+    Trainer logs just before it saves, and it is not computed again. Resume
+    events written before the checkpoint's time was recorded have no
+    `checkpoint_t`; for them every earlier point at step N or later is dropped,
+    as it always was.
     """
     resumes = [e for e in events if e.get("type") == "resume" and "from_step" in e]
     if not resumes:
@@ -31,7 +39,17 @@ def drop_superseded(points: list[dict], events: list[dict]) -> list[dict]:
     for resume in resumes:
         cut_time, cut_step = resume.get("t", 0.0), resume["from_step"]
         kept = [
-            p for p in kept if not (p.get("t", 0.0) < cut_time and p.get("step", 0) >= cut_step)
+            p
+            for p in kept
+            if not (
+                p.get("t", 0.0) < cut_time
+                and p.get("step", 0) >= cut_step
+                and not (
+                    "checkpoint_t" in resume
+                    and p.get("step", 0) == cut_step
+                    and p.get("t", 0.0) <= resume["checkpoint_t"]
+                )
+            )
         ]
     return kept
 

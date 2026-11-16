@@ -41,7 +41,7 @@ from ..store.reader import find_run
 from ..store.writer import JsonlWriter
 from .callbacks import Callback, CallbackList
 from .checkpoints import CheckpointManager
-from .config import Config, redact, resolve_config
+from .config import Config, flatten, redact, resolve_config
 from .datasets import dataset_fingerprint, resolve_alias
 from .timing import StepTimer
 
@@ -693,7 +693,10 @@ def init(
         run.resume_step = latest
         from_step = latest if latest is not None else 0
         run._step = from_step
-        run.event("resume", from_step=from_step, checkpoint=latest is not None)
+        checkpoint_fields = {}
+        if latest is not None:
+            checkpoint_fields["checkpoint_t"] = run.checkpoints.entries()[-1]["t"]
+        run.event("resume", from_step=from_step, checkpoint=latest is not None, **checkpoint_fields)
         stored = read_json(paths.provenance_json, {}) or {}
         original = stored.get("environment") or {}
         current = prov.environment_info()
@@ -705,8 +708,17 @@ def init(
             )
             run._amend_provenance("environment_history", history)
             run.event("environment_changed", previous=original.get("name"), current=current["name"])
-        if redact(resolved) != (read_json(paths.config_json, {}) or {}):
-            run.event("config_changed_on_resume")
+        original_config = flatten(read_json(paths.config_json, {}) or {})
+        current_config = flatten(redact(resolved))
+        changes = {
+            key: {"stored": original_config.get(key), "new": current_config.get(key)}
+            for key in sorted(original_config.keys() | current_config.keys())
+            if key not in original_config
+            or key not in current_config
+            or original_config[key] != current_config[key]
+        }
+        if changes:
+            run.event("config_changed_on_resume", changes=changes, from_step=from_step)
     else:
         run.event("run_start", name=meta["name"], project=meta["project"])
     if sources["unknown_keys"]:
