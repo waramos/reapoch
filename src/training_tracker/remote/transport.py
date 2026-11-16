@@ -22,6 +22,7 @@ Rules this module keeps (docs/remote.md):
 
 from __future__ import annotations
 
+import ipaddress
 import re
 import shlex
 import sys
@@ -44,7 +45,7 @@ BOOTSTRAP = (
 _HOST = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,252}")
 _USER = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,63}")
 _SESSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
-_PYTHON = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,127}")
+_PYTHON = re.compile(r"(?:[A-Za-z0-9]|/|~/)[A-Za-z0-9._/-]{0,127}")
 _MAX_PATH = 1024
 
 
@@ -64,7 +65,8 @@ class Remote:
 
     def label(self) -> str:
         if self.kind == "ssh":
-            target = f"{self.user}@{self.host}" if self.user else self.host
+            host = f"[{self.host}]" if ":" in self.host else self.host
+            target = f"{self.user}@{host}" if self.user else host
             return f"ssh://{target}{f':{self.port}' if self.port else ''}{self.store}"
         if self.kind == "colab":
             return f"colab://{self.session}{self.store}"
@@ -94,7 +96,12 @@ def remote_command(argv: list[str]) -> str:
     """
     if not argv:
         raise ValueError("an empty command")
-    return " ".join(shlex.quote(part) for part in argv)
+    return " ".join(
+        '"$HOME"/' + shlex.quote(part[2:])
+        if i == 0 and part.startswith("~/")
+        else shlex.quote(part)
+        for i, part in enumerate(argv)
+    )
 
 
 def _path(raw: str) -> str:
@@ -125,7 +132,14 @@ def parse_url(url: str, name: str = "") -> Remote:
         raise ValueError("?identity= must be the path of a key file")
     if parts.scheme == "ssh":
         host, user = parts.hostname or "", unquote(parts.username or "")
-        if not _HOST.fullmatch(host):
+        ipv6 = False
+        if ":" in host and "[" in parts.netloc:
+            try:
+                ipaddress.IPv6Address(host)
+                ipv6 = True
+            except ValueError:
+                pass
+        if not ipv6 and not _HOST.fullmatch(host):
             raise ValueError("an ssh remote needs a host name that does not start with '-'")
         if user and not _USER.fullmatch(user):
             raise ValueError("the ssh user name is unusable")

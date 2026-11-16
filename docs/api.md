@@ -482,6 +482,8 @@ Comment lines (starting with `:`) are sent every 15 seconds to keep the connecti
 |---|---|
 | `cpu/util` | System CPU utilisation, percent |
 | `ram/used_mb`, `ram/total_mb` | System memory |
+| `ram/limit_mb`, `ram/cgroup_used_mb` | The memory limit and use of the container the run is in. Linux; present only when a cgroup limits memory |
+| `cpu/usable_count` | CPUs the run may use. Linux; present only when an affinity mask or a cgroup allows fewer than the machine has |
 | `proc/rss_mb` | Resident memory of the training process |
 | `gpu/util` | GPU utilisation, percent |
 | `gpu/vram_used_mb`, `gpu/vram_total_mb`, `gpu/vram_shared_mb` | Adapter memory |

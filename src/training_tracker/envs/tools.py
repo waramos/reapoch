@@ -7,6 +7,7 @@ here is run.
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import platform
 import re
@@ -83,17 +84,34 @@ def read_version(program: str, timeout: float = VERSION_TIMEOUT_S) -> str | None
     return match.group(0) if match else None
 
 
+class _UnavailableVenv(Tool):
+    reason = (
+        "ensurepip is unavailable; install the distribution's venv package "
+        "(python3-venv on Debian and Ubuntu), or use uv"
+    )
+
+    def as_dict(self) -> dict:
+        return {**super().as_dict(), "reason": self.reason}
+
+
 def detect_tools(path: str | None = None) -> dict[str, Tool]:
     """Every tool, found or not, in the order they are offered.
 
     `path` is a search path in the form of the `PATH` variable; the default is
-    `PATH` itself. venv is part of Python, so it is always there: it is the
-    interpreter running this program.
+    `PATH` itself. venv needs ensurepip in the interpreter running this program.
     """
     found = {}
     for name in TOOLS:
         if name == "venv":
-            found[name] = Tool(name, sys.executable, platform.python_version(), SITES[name])
+            try:
+                ready = importlib.util.find_spec("ensurepip") is not None
+            except (ImportError, ValueError):
+                ready = False
+            found[name] = (
+                Tool(name, sys.executable, platform.python_version(), SITES[name])
+                if ready
+                else _UnavailableVenv(name, None, None, SITES[name])
+            )
             continue
         program = on_path(name, path)
         version = read_version(program) if program else None

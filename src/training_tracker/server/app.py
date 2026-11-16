@@ -851,7 +851,10 @@ def serve(
         # Looked for now, once: a request can never make the server look again.
         programs=envs_api.find_programs(),
     )
-    url = f"http://{'127.0.0.1' if host in ('0.0.0.0', '::') else host}:{port}"
+    url_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
+    if ":" in url_host and not url_host.startswith("["):
+        url_host = f"[{url_host}]"
+    url = f"http://{url_host}:{port}"
     print(f"[tt] dashboard at {url}  (store: {tt_home()})", flush=True)
     if allow_actions:
         # The request checks stop web pages, not programs: said here, so that the
