@@ -93,7 +93,7 @@ def write_run(store, run=RUN, steps=3):
     (root / "launch.json").write_text(
         json.dumps({"command": ["python", "evil.py"], "cwd": "/content", "environment": {}})
     )
-    with open(root / "metrics" / "scalars.jsonl", "a") as handle:
+    with open(root / "metrics" / "scalars.jsonl", "a", encoding="utf-8", newline="\n") as handle:
         for step in range(steps):
             handle.write(
                 json.dumps({"step": step, "t": 1.0, "m": {"loss": 1.0 / (step + 1)}}) + "\n"
@@ -138,7 +138,7 @@ def test_a_second_pull_sends_only_what_is_new(stores):
     pull_once(remote, home=here)
     assert pull_once(remote, home=here) == {}
     line = json.dumps({"step": 3, "t": 2.0, "m": {"loss": 0.2}}) + "\n"
-    with open(root / "metrics" / "scalars.jsonl", "a") as handle:
+    with open(root / "metrics" / "scalars.jsonl", "a", encoding="utf-8", newline="\n") as handle:
         handle.write(line)
     changed = pull_once(remote, home=here)
     assert changed == {RUN: {"files": 1, "bytes": len(line)}}  # the tail, not the file
@@ -179,7 +179,7 @@ def test_a_local_file_out_of_step_is_sent_whole_next_time(stores):
     pull_once(remote, home=here)
     local = here / "runs" / RUN / "metrics" / "scalars.jsonl"
     local.write_text("edited here\n")
-    with open(root / "metrics" / "scalars.jsonl", "a") as handle:
+    with open(root / "metrics" / "scalars.jsonl", "a", encoding="utf-8", newline="\n") as handle:
         handle.write('{"step": 9}\n')
     assert pull_once(remote, home=here) == {}  # the tail is refused
     assert local.read_text() == "edited here\n"
