@@ -179,7 +179,7 @@ The `metrics (last value)` rows compare final logged metrics (`train/loss`) acro
 
 Reapoch was built and tested on one Windows 11 machine with a Radeon RX 5700 XT. The short list is below; [docs/limits.md](docs/limits.md) says what was and was not tested for each.
 
-- **Linux CPU training has run end to end on one machine:** Ubuntu with kernel 7.0 and a Radeon RX 5700 XT. Linux GPU training has not succeeded; CUDA remains untested in real training runs.
+- **Linux has run on one machine:** Ubuntu with kernel 7.0 and a Radeon RX 5700 XT. CPU training ran end to end. GPU training ran once, on AMD's TheRock nightly in a venv made by hand; `tt env create` cannot make it on Linux yet. CUDA remains untested in real training runs.
 - **`tt env create` has run one real install**: ROCm on Windows with uv, on one card. The other builds and tools are planned from their projects' documentation and have not been run.
 - **GPU sensors are tested on one card.** Temperature, power, fan and clocks are read on Windows for AMD cards and on Windows and Linux for NVIDIA cards; the Windows AMD path ran on one RX 5700 XT at idle. The Linux AMD sensor path read temperature, power, VRAM and utilisation on one RX 5700 XT on Ubuntu with kernel 7.0, with the GPU idle during CPU training.
 - **ONNX export and Trainer mixed precision are tested on CPU only.**

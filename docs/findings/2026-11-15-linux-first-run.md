@@ -186,7 +186,20 @@ The Linux `rocm` preset (`envs/presets.py`, index `download.pytorch.org/whl/rocm
 
 Training on this card under Linux did work before, in an environment built from AMD's TheRock multi-arch nightly packages. Its package list (`pip freeze`) has `torch==2.14.0+rocm10.3.0a20261029`, `amd-torch-device-gfx1010`, `amd-torchvision-device-gfx1010` and `rocm-sdk-device-gfx1010`. These are the same `torch[device-TARGET]` extras that the Windows preset already installs. So the fix is to allow `--gpu-target` with `--torch rocm` on Linux and install TheRock's packages with the device extra, as on Windows, using the nightly channel until the stable channel carries gfx1010 for Linux.
 
-That needs an install test on this machine, so it is not part of this round, and it needs the owner's go-ahead because a failed test can freeze the desktop. **Until then, nothing on this machine should run code on the GPU.**
+That needs an install test on this machine, so it is not part of this round, and it needs the owner's go-ahead because a failed test can freeze the desktop. **Until then, GPU work on this machine uses only the tested nightly venv (see the follow-up below).**
+
+## Follow-up: GPU training on the TheRock nightly (2026-11-16)
+
+With the owner's go-ahead, the nightly venv that had worked before (`~/venvs/rocm-gfx1010`, `torch 2.14.0+rocm10.3.0a20261029`) was tested in steps, checking the kernel log after each. No new GPU errors appeared.
+
+1. Read-only query: `gcnArchName` is `gfx1010:xnack-`, and `get_arch_list()` includes `gfx1010`. TheRock's multi-architecture build lists the per-card packages that are installed, so the new check (`rocm_arch_support`) reports `arch_in_build: True` with no warnings.
+2. A small matmul, a linear layer and a convolution matched the CPU within 1e-5. MIOpen warned that there is no CK grouped-convolution library and no tuning database for gfx1010. That is expected and harmless.
+3. `tt doctor --smoke --backend rocm -e venv:~/venvs/rocm-gfx1010`: PASS in 28 s. Training parity: final loss 0.5220, the same as the CPU's. Mixed precision ran at 0.29× the speed of FP32.
+4. `tt run --backend rocm -e venv:~/venvs/rocm-gfx1010 -- python train.py epochs=2` (run `20261116-074153-83vu`): finished, backend confirmed, val/loss 33.115 against 33.109 for the CPU run `cu07`. Compute was 1.39 ms per step against 3.09 ms on the CPU, and throughput 74k samples/s against 36k. The GPU peaked at 99 W and 54 °C.
+
+`tt compare` of the two runs then reported a hardware difference that was not real. Older records hold the PCI ID in `gpu`, and C5 puts a readable name there. Comparison now decides by the fingerprinted fields (`gpu_pci_id`, `gpu_driver_fingerprint`).
+
+The deferred preset work is now confirmed: `tt env create --torch rocm --gpu-target gfx1010` on Linux should install TheRock's packages with the device extra, the way the Windows preset does.
 
 ## Status (branch `fix/linux-first-run`)
 
@@ -204,6 +217,6 @@ That needs an install test on this machine, so it is not part of this round, and
 
 ## Rules for anyone working on this machine
 
-- Do not run anything on the GPU: no `tt doctor --smoke`, no `--backend rocm`, no `HSA_OVERRIDE_GFX_VERSION`. The GPU also drives the display, and a hang freezes the desktop.
+- The GPU also drives the display, so a hang freezes the desktop. Never set `HSA_OVERRIDE_GFX_VERSION`, and never run GPU work in `~/.training-tracker/envs/env` (PyTorch's rocm10.0 build, which has no gfx1010 code). GPU work belongs only in `~/venvs/rocm-gfx1010`, and only with the owner's go-ahead.
 - The test environments use a CPU-only PyTorch (`pixi run -e torch ...`). That is the only torch to use.
 - Do not commit. Leave changes in the working tree for review.
