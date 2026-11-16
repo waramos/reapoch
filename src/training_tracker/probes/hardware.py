@@ -11,6 +11,7 @@ import os
 import platform
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -93,12 +94,27 @@ def _pci_name(vendor: str, device: str, paths: tuple[Path, ...]) -> str:
     return ""
 
 
+def _nvidia_static_info() -> dict[str, Any]:
+    """Name and total memory of the NVIDIA card NVML selects, or `{}`."""
+    try:
+        from .gpu_nvml import NvmlGpuProbe
+
+        probe = NvmlGpuProbe()
+    except Exception:  # noqa: BLE001 - no driver means no NVIDIA description
+        return {}
+    try:
+        return probe.static_info()
+    finally:
+        probe.close()
+
+
 def _linux_info(
     sys_root: Path = Path("/sys"),
     pci_paths: tuple[Path, ...] = (
         Path("/usr/share/hwdata/pci.ids"),
         Path("/usr/share/misc/pci.ids"),
     ),
+    nvidia: Callable[[], dict[str, Any]] = _nvidia_static_info,
 ) -> dict[str, Any]:
     info: dict[str, Any] = {}
     cpuinfo = _read_first(Path("/proc/cpuinfo"))
@@ -113,21 +129,32 @@ def _linux_info(
             break
     drm = sys_root / "class/drm"
     best_total = -1
+    nvidia_info: dict[str, Any] | None = None
     if drm.is_dir():
         for device in drm.glob("card*/device"):
             vendor = _read_first(device / "vendor")
             total = _read_first(device / "mem_info_vram_total")
             total_bytes = int(total) if total.isdigit() else 0
+            named = ""
+            # The NVIDIA driver publishes neither a VRAM size nor a product
+            # name in sysfs; NVML has both.
+            if vendor == "0x10de":
+                nvidia_info = nvidia() if nvidia_info is None else nvidia_info
+                named = nvidia_info.get("name", "")
+                if not total_bytes and nvidia_info.get("vram_total_mb"):
+                    total_bytes = int(nvidia_info["vram_total_mb"] * 1024**2)
             if total_bytes > best_total:
                 best_total = total_bytes
                 device_id = _read_first(device / "device")
                 info["gpu_pci_id"] = f"{vendor}:{device_id}"
                 info["gpu"] = (
-                    _read_first(device / "product_name")
+                    named
+                    or _read_first(device / "product_name")
                     or _pci_name(vendor.removeprefix("0x"), device_id.removeprefix("0x"), pci_paths)
                     or info["gpu_pci_id"]
                 )
-                info["gpu_vram_mb"] = round(total_bytes / 1024**2, 1)
+                # Unknown is not zero: a card that reports no size gets none.
+                info["gpu_vram_mb"] = round(total_bytes / 1024**2, 1) if total_bytes else None
                 module = (device / "driver").resolve().name if (device / "driver").exists() else ""
                 release = platform.release()
                 info["gpu_driver"] = (

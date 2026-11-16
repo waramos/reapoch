@@ -161,6 +161,37 @@ def test_linux_hardware_names_driver_and_fingerprint(tmp_path, monkeypatch):
     assert hardware._linux_info(tmp_path, ())["gpu"] == "0x1002:0x731f"
 
 
+def test_linux_nvidia_card_is_described_by_nvml(tmp_path, monkeypatch):
+    device = tmp_path / "class/drm/card0/device"
+    device.mkdir(parents=True)
+    (device / "vendor").write_text("0x10de")
+    (device / "device").write_text("0x1eb8")
+    driver = tmp_path / "bus/pci/drivers/nvidia"
+    driver.mkdir(parents=True)
+    (device / "driver").symlink_to(driver)
+    version = tmp_path / "module/nvidia/version"
+    version.parent.mkdir(parents=True)
+    version.write_text("580.82.07")
+    monkeypatch.setattr(hardware.platform, "release", lambda: "6.6")
+    calls = []
+
+    def nvidia():
+        calls.append(1)
+        return {"name": "Tesla T4", "vram_total_mb": 15360.0}
+
+    info = hardware._linux_info(tmp_path, (), nvidia)
+    assert info["gpu"] == "Tesla T4" and info["gpu_vram_mb"] == 15360.0
+    assert info["gpu_pci_id"] == "0x10de:0x1eb8" and info["gpu_driver"] == "580.82.07"
+    assert calls == [1]
+    # Without NVML the card keeps its PCI ID, and its unknown memory is not 0 MB.
+    bare = hardware._linux_info(tmp_path, (), lambda: {})
+    assert bare["gpu"] == "0x10de:0x1eb8" and bare["gpu_vram_mb"] is None
+    # The fingerprint does not depend on what NVML could say.
+    for record in (info, bare):
+        record["os_family"] = "Linux"
+    assert hardware.hardware_fingerprint(info) == hardware.hardware_fingerprint(bare)
+
+
 def test_api_run_header_has_live_progress(store, monkeypatch):
     pytest.importorskip("fastapi")
     from training_tracker.server.app import create_app
