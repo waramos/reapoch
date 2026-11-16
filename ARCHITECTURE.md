@@ -482,7 +482,7 @@ Training code can branch on these, and every run records the flags it ran with.
 |---|---|---|---|---|---|
 | Older AMD GPU, preferred path | RX 5700 XT (RDNA1) | Windows 11 | ROCm nightly, a torch 2.15 pre-release with the `gfx1010` device package | 3.12 | Tested. Unofficial for this card. Validate each new nightly with `tt doctor --smoke`. |
 | Older AMD GPU, fallback | RX 5700 XT (RDNA1) | Windows 11 | `torch-directml`, torch 2.3.1 pinned | 3.11 | Tested. Frozen but stable. CPU for small models. |
-| Hosted notebooks | NVIDIA, as provided by the service | Linux | CUDA | The service's | Untested. Runs come back as bundles (section 11). |
+| Hosted notebooks | NVIDIA, as provided by the service | Linux | CUDA | The service's | Tested on one Google Colab Tesla T4 (driver 580.82.07, torch 2.14.1+cu130; 3 seeds × 20 epochs of nuclei U-Net, 10 of 10 check steps passed) and imported as bundles (section 11). Other services and GPUs remain untested. |
 | Newer AMD GPUs on Windows | RDNA3 and RDNA4 cards on AMD's support list | Windows 11 | AMD's PyTorch on Windows | 3.12 | Planned, untested. When this was written, AMD's matrix for ROCm 7.2.1 listed PyTorch 2.9 and said the entire ROCm stack is not yet supported on Windows (section 22). |
 | Newer AMD GPUs on Linux | The same cards | Linux | PyTorch ROCm | Per ROCm release | Planned, untested. Full stack. Target of the Linux port. |
 
@@ -803,7 +803,7 @@ Reference points are Lightning Fabric and Keras callbacks: thin loop ownership, 
 |---|---|---|
 | SDK and store | Yes | Yes |
 | GPU telemetry | Performance counters | `amdgpu` sysfs and hwmon |
-| Temperature and power | Deferred (needs ADLX) | Yes, from hwmon |
+| Temperature and power | Yes for AMD via the driver's library (ADL `atiadlxx.dll`, tested at idle on one RX 5700 XT); NVIDIA untested on Windows hardware | Yes, from hwmon (AMD, tested on one RX 5700 XT) and NVML (NVIDIA, tested on one Colab T4) |
 | Torch backend | ROCm nightly or DirectML on the development GPU; AMD's PyTorch on Windows for GPUs on its support list | ROCm |
 | Dashboard | Yes | Yes |
 | CI | `windows-latest` | `ubuntu-latest` |

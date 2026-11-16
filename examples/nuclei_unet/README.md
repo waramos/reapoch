@@ -6,25 +6,25 @@ The data is image set BBBC038v1 (the 2018 Data Science Bowl nuclei set), licence
 
 ## Prepare the data
 
-Download the archive (83 MB) and pack it into one tensor file, then register the `bbbc038` alias. `prepare.py` needs `torch` and `torchvision`; it reads about 30,000 mask files, which takes a few minutes. `train.py` needs `torch` only.
+Download the archive (83 MB) and pack it into one tensor file, then register the `bbbc038` alias. `prepare.py` needs `torch` and `torchvision`; it reads about 30,000 mask files, which takes a few minutes. `train.py` needs `torch` only. On Ubuntu, run `python3` instead of `python` when running scripts directly outside an active virtual environment. On Windows, a path such as `D:/data/bbbc038` works the same way.
 
 ```bash
-python prepare.py D:/data/bbbc038 D:/data/bbbc038/bbbc038_256.pt --download
-tt config set datasets.bbbc038 D:/data/bbbc038/bbbc038_256.pt --global
+python prepare.py ~/data/bbbc038 ~/data/bbbc038/bbbc038_256.pt --download
+tt config set datasets.bbbc038 ~/data/bbbc038/bbbc038_256.pt --global
 ```
 
 ## Run on each backend
 
-Configure each backend's environment once before running benchmarks (see [docs/environments.md](../../docs/environments.md)). Then run three seeds per backend:
+Configure each backend's environment once before running benchmarks (see [docs/environments.md](../../docs/environments.md)). Then run three seeds per backend (`directml` is Windows only; on Linux, compare against `cuda`, `rocm` or `cpu`):
 
 ```bash
 tt run --backend rocm -- python train.py seed=0
 tt run --backend rocm -- python train.py seed=1
 tt run --backend rocm -- python train.py seed=2
 
-tt run --backend directml -- python train.py seed=0
-tt run --backend directml -- python train.py seed=1
-tt run --backend directml -- python train.py seed=2
+tt run --backend cpu -- python train.py seed=0      # or cuda on Linux, directml on Windows
+tt run --backend cpu -- python train.py seed=1
+tt run --backend cpu -- python train.py seed=2
 ```
 
 For a quick check that everything is wired up, `python train.py epochs=2 limit=96 base=8` runs in under a minute on a CPU.

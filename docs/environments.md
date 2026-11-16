@@ -8,9 +8,11 @@ Each backend needs its own build of PyTorch, and two builds cannot share an envi
 
 ```toml
 [backends.environments]
-rocm     = { venv = "D:/venvs/example" }
-directml = { pixi = "directml", manifest = "D:/projects/workspace/pixi.toml" }
+rocm = { venv = "~/venvs/example" }
+cpu  = { pixi = "cpu", manifest = "~/projects/workspace/pixi.toml" }
 ```
+
+On Windows, a path such as `D:/venvs/example` works the same way, and `directml` (`torch-directml`) is available as a Windows-only backend.
 
 `tt env create` creates an environment with the tool you choose (uv, pixi, venv, conda or mamba), installs the right PyTorch build from the right package index, and with `--register-as` writes the `[backends.environments]` entry. It never installs the tracker itself into the environment. The launcher makes the tracker importable in whatever environment it starts, so the environment only holds what your training script needs.
 
@@ -18,7 +20,7 @@ Everything `tt env create` is about to do is a list of steps, and `--dry-run` pr
 
 Before trusting a backend, and after every change to a nightly build, run:
 
-```powershell
+```bash
 tt doctor --smoke
 ```
 
@@ -37,12 +39,12 @@ It trains a small model on each configured backend, compares the numbers with th
 To start a project with an environment inside it:
 
 ```
-> tt project new D:/ml/vae --tool uv --torch cpu
+> tt project new ~/ml/vae --tool uv --torch cpu
 ```
 
 ## `tt env tools`
 
-Shows which of the five tools are installed, with their versions, and which PyTorch builds apply to this machine.
+Shows which of the five tools are installed, with their versions, and which PyTorch builds apply to this machine (sample output captured on Windows):
 
 ```
 > tt env tools
@@ -91,7 +93,7 @@ tt env create NAME --tool {uv,pixi,venv,conda,mamba} [--path DIR | --in-store] [
 
 **Where it goes without `--path`.** Inside a project, into the project: `.venv` for uv and venv, the project directory itself for pixi, `.conda` for conda and mamba. Outside a project, or with `--in-store`, to `envs/NAME` in the store.
 
-**What a dry run prints.** One line per step. A line that does not start with `#` is a command with the arguments it would be run with, quoted where a shell would need it. The other lines say which directory is created and which file is written. A dry run only looks: it finds the tools, asks each for its version and checks the request. It creates and changes nothing.
+**What a dry run prints.** One line per step. A line that does not start with `#` is a command with the arguments it would be run with, quoted where a shell would need it. The other lines say which directory is created and which file is written. A dry run only looks: it finds the tools, asks each for its version and checks the request. It creates and changes nothing (sample output captured on Windows):
 
 ```
 > tt env create demo --tool uv --torch cuda --with einops --register-as cuda --dry-run
@@ -106,7 +108,7 @@ D:\tools\uv.exe pip install --python D:\ml-runs\envs\demo\Scripts\python.exe ein
 
 **Registering for a backend.** `--register-as` writes one machine setting, by the rules of [`tt config set`](configuration.md#tt-config). Inside a project it goes to `tt.local.toml`, outside a project to the global file, and `--global` or `--local` choose. A `tt.local.toml` that this command creates is approved with it. One that was already there in a project you have not approved is never approved on the way: the command refuses before it creates anything, and tells you to read the file and run `tt config trust`.
 
-**If something is wrong with the request**, every problem is listed at once and nothing is created:
+**If something is wrong with the request**, every problem is listed at once and nothing is created (sample output captured on Windows):
 
 ```
 > tt env create demo --tool conda --torch directml --python 3.13
@@ -121,7 +123,7 @@ Two things are warned about and allowed. A build for a GPU the machine does not 
 
 ## `tt env list`
 
-Lists every environment the tracker created, and every environment the settings name under `[backends.environments]`.
+Lists every environment the tracker created, and every environment the settings name under `[backends.environments]` (sample output captured on Windows).
 
 ```
 > tt env list
@@ -158,7 +160,7 @@ tt env remove NAME [--delete]
 
 Without `--delete` it forgets the environment: it takes it off the tracker's list and removes every `backends.environments` entry that points at it, in the global file and in the `tt.local.toml` in effect. Nothing on disk is touched. `NAME` may be a backend, which means the environment that backend uses.
 
-With `--delete` it also deletes the directory, under the conditions in [How removal is guarded](#how-removal-is-guarded). If the delete is refused, nothing is forgotten either.
+With `--delete` it also deletes the directory, under the conditions in [How removal is guarded](#how-removal-is-guarded). If the delete is refused, nothing is forgotten either (sample output captured on Windows).
 
 ```
 > tt env remove demo --delete
@@ -190,7 +192,7 @@ With `--tool` an environment is created inside the directory exactly as `tt env 
 `--register-as` writes to the new project's own `tt.local.toml`, with or without `--local`, wherever you typed the command: the environment is that project's, so `tt run --backend NAME` finds it when you are in the new project, and no other project is changed. The command creates that file and approves the new project with it. If the directory already holds a `tt.local.toml` and has not been approved, the command refuses before it creates anything. `--global` writes to the global settings file instead.
 
 ```
-> tt project new D:/ml/vae --tool uv --torch cpu --git
+> tt project new ~/ml/vae --tool uv --torch cpu --git
 ```
 
 ## How each tool is driven
