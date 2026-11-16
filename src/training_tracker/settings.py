@@ -154,6 +154,10 @@ _SCHEMA: dict[str, Any] = {
         "environments": _Key("environments", {}, machine=True),
     },
     "datasets": _Key("datasets", {}, machine=True),
+    # Remote stores that `tt pull` copies runs from, by name: a URL each. A
+    # machine setting: a project that arrived from elsewhere must not choose
+    # which hosts this machine contacts.
+    "remotes": _Key("remotes", {}, machine=True),
     # Workspace roots: the directories in which the dashboard may create
     # environments and projects. A machine setting: a project that arrived from
     # elsewhere must not be able to widen where a browser can write.
@@ -245,7 +249,7 @@ def _spec(key: str) -> _Key | dict[str, Any] | None:
     for part in key.split("."):
         if isinstance(node, _Key):
             # `datasets.mnist` and `backends.environments.rocm` are entries of a table setting.
-            return node if node.kind in ("datasets", "environments") else None
+            return node if node.kind in ("datasets", "environments", "remotes") else None
         if not isinstance(node, dict) or part not in node:
             return None
         node = node[part]
@@ -323,6 +327,17 @@ def _number(value: Any, spec: _Key, whole: bool) -> tuple[Any, str | None]:
     if (spec.low is not None and value < spec.low) or (spec.high is not None and value > spec.high):
         return None, f"must be between {spec.low:g} and {spec.high:g}"
     return value, None
+
+
+def _remote(value: Any) -> tuple[str | None, str | None]:
+    """A remote store's URL, checked the way `tt pull` will read it."""
+    from .remote.transport import parse_url
+
+    try:
+        parse_url(value)
+    except ValueError as exc:
+        return None, f"must be a remote URL: {exc}"
+    return value.strip(), None
 
 
 def _environment(value: Any, base: Path | None) -> tuple[Any, str | None]:
@@ -410,7 +425,7 @@ def _check(spec: _Key, value: Any, key: str, report: _Report) -> tuple[Any, str 
             return None, problem
         paths = [_path(item, report.base) for item in value]
         return (paths, None) if all(paths) else (None, problem)
-    if kind in ("datasets", "environments"):
+    if kind in ("datasets", "environments", "remotes"):
         if not isinstance(value, dict):
             return None, "must be a table"
         out = {}
@@ -421,6 +436,8 @@ def _check(spec: _Key, value: Any, key: str, report: _Report) -> tuple[Any, str 
             if kind == "datasets":
                 cleaned = _path(entry, report.base)
                 problem = None if cleaned else "must be a path"
+            elif kind == "remotes":
+                cleaned, problem = _remote(entry)
             else:
                 cleaned, problem = _environment(entry, report.base)
             if problem:
@@ -524,7 +541,7 @@ def validate_value(key: str, value: Any) -> tuple[Any, str | None]:
     if not isinstance(spec, _Key):
         return None, f"unknown setting '{key}'"
     depth = len(key.split("."))
-    table_depth = {"datasets": 1, "environments": 2}.get(spec.kind)
+    table_depth = {"datasets": 1, "environments": 2, "remotes": 1}.get(spec.kind)
     if table_depth is not None and depth > table_depth + 1:
         return None, f"unknown setting '{key}'"
     if table_depth is not None and depth == table_depth + 1:
@@ -532,6 +549,8 @@ def validate_value(key: str, value: Any) -> tuple[Any, str | None]:
         if spec.kind == "datasets":
             cleaned = _path(value, None)
             problem = None if cleaned else "must be a path"
+        elif spec.kind == "remotes":
+            cleaned, problem = _remote(value)
         else:
             cleaned, problem = _environment(value, None)
     else:
@@ -788,7 +807,7 @@ def _merge(
         key = f"{prefix}{name}"
         if isinstance(spec, dict):
             _merge(target.setdefault(name, {}), sources, value, layer, spec, f"{key}.")
-        elif spec.kind in ("datasets", "environments"):
+        elif spec.kind in ("datasets", "environments", "remotes"):
             target[name] = {**(target.get(name) or {}), **copy.deepcopy(value)}
             for entry in value:
                 sources[f"{key}.{entry}"] = layer

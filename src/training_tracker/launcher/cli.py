@@ -319,7 +319,7 @@ def cmd_ls(args: argparse.Namespace) -> int:
         rows.append(
             [
                 info["id"],
-                info["name"] or "-",
+                (info["name"] or "-") + (f" @{info['remote']}" if info.get("remote") else ""),
                 info["project"] or "-",
                 info["state"],
                 backend_label(info, short=True),
@@ -1105,7 +1105,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     # `tt queue`, `tt sweep`, `tt promote`, `tt models`, `tt env` and `tt project` live in
     # their own modules.
-    from . import config_cli, env_cli, gc_cli, project_cli, queue_cli, registry_cli, trace_cli
+    from . import (
+        config_cli,
+        env_cli,
+        gc_cli,
+        project_cli,
+        queue_cli,
+        registry_cli,
+        remote_cli,
+        trace_cli,
+    )
 
     config_cli.register(sub)
     env_cli.register(sub)
@@ -1114,6 +1123,7 @@ def build_parser() -> argparse.ArgumentParser:
     queue_cli.register(sub)
     registry_cli.register(sub)
     trace_cli.register(sub)
+    remote_cli.register(sub)
     return parser
 
 

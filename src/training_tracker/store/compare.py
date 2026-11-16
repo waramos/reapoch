@@ -15,7 +15,8 @@ _MISSING = None
 # Raise this when `summarize` changes what it computes from files a finished
 # run will never rewrite, so rows cached in the index are computed again.
 # 2: the `failed` backend status and the backend hazard flags.
-SUMMARY_VERSION = 2
+# 3: `remote`, the remote a pulled run came from.
+SUMMARY_VERSION = 3
 
 
 def current_backend(provenance: dict[str, Any]) -> dict[str, Any]:
@@ -74,6 +75,15 @@ def backend_label(summary: dict[str, Any], short: bool = False) -> str:
     if status == "fallback" and summary.get("fallback_from"):
         note = f"fallback from {summary['fallback_from']}"
     return f"{name} ({note})" if note else name
+
+
+def _pulled_from(reader: RunReader) -> str | None:
+    """The remote a pulled run came from: its name in the settings, or `ssh` or `colab`."""
+    launch = reader.launch()
+    value = (
+        launch.get("pulled_from") if isinstance(launch, dict) and launch.get("imported") else None
+    )
+    return value if isinstance(value, str) and value else None
 
 
 def summarize(reader: RunReader) -> dict[str, Any]:
@@ -139,6 +149,7 @@ def summarize(reader: RunReader) -> dict[str, Any]:
         "prediction": meta.get("prediction"),
         "baseline": meta.get("baseline"),
         "instrumented": meta.get("instrumented", True),
+        "remote": _pulled_from(reader),
         "backend": backend.get("backend"),
         "backend_requested": backend.get("requested")
         or requested
