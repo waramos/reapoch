@@ -327,7 +327,7 @@ def test_a_readable_gpu_name_is_not_a_hardware_change(tmp_path):
         "gpu": "0x1002:0x731f",
         "gpu_driver": "7.0.0-42-generic",
         "cpu": "Ryzen",
-        "fingerprint": "0abf7138e17b",
+        "fingerprint": "same-machine",
     }
     new = {
         "gpu": "Advanced Micro Devices, Inc. [AMD/ATI] Navi 10",
@@ -335,7 +335,7 @@ def test_a_readable_gpu_name_is_not_a_hardware_change(tmp_path):
         "gpu_driver": "amdgpu (kernel 7.0.0-42-generic)",
         "gpu_driver_fingerprint": "7.0.0-42-generic",
         "cpu": "Ryzen",
-        "fingerprint": "0abf7138e17b",
+        "fingerprint": "same-machine",
     }
     same = compare([make_reader(tmp_path, "a", {"hardware": old}),
                     make_reader(tmp_path, "b", {"hardware": new})])  # fmt: skip
@@ -344,7 +344,7 @@ def test_a_readable_gpu_name_is_not_a_hardware_change(tmp_path):
     assert rows["gpu"]["values"] == [old["gpu"], new["gpu"]]  # still shown as recorded
     assert not rows["gpu"]["differs"] and not rows["gpu_driver"]["differs"]
 
-    other = {**new, "gpu_pci_id": "0x1002:0x73bf", "fingerprint": "ffffffffffff"}
+    other = {**new, "gpu_pci_id": "0x1002:0x73bf", "fingerprint": "other-machine"}
     changed = compare([make_reader(tmp_path, "c", {"hardware": new}),
                        make_reader(tmp_path, "d", {"hardware": other})])  # fmt: skip
     assert "hardware" in changed["what_changed"]
