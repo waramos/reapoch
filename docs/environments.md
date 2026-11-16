@@ -2,15 +2,27 @@
 
 `tt run --backend NAME` runs a training command in the environment your settings name for that backend. `tt env` creates such an environment, and `tt project new` creates a project directory to go with it.
 
-This page is the reference. The short version is in the [README](../README.md#create-an-environment).
-
 ## The idea
 
-Each backend needs its own build of PyTorch, and two builds cannot share an environment. So a machine that trains on more than one backend has more than one environment, and each is a few commands to set up: create it with a tool, install the right PyTorch build from the right package index, and tell the tracker where it is.
+Each backend needs its own build of PyTorch, and two builds cannot share an environment. So a machine that trains on more than one backend has more than one environment, and each backend maps to an environment in your machine settings (`[backends.environments]` in your global settings file or in the project's `tt.local.toml`, never in a committed file):
 
-`tt env create` does those steps with the tool you choose: uv, pixi, venv, conda or mamba. It never installs the tracker itself into the environment. The launcher makes the tracker importable in whatever environment it starts, so the environment only holds what your training script needs.
+```toml
+[backends.environments]
+rocm     = { venv = "D:/venvs/example" }
+directml = { pixi = "directml", manifest = "D:/projects/workspace/pixi.toml" }
+```
+
+`tt env create` creates an environment with the tool you choose (uv, pixi, venv, conda or mamba), installs the right PyTorch build from the right package index, and with `--register-as` writes the `[backends.environments]` entry. It never installs the tracker itself into the environment. The launcher makes the tracker importable in whatever environment it starts, so the environment only holds what your training script needs.
 
 Everything `tt env create` is about to do is a list of steps, and `--dry-run` prints that list instead of running it. Nothing happens that is not in the list.
+
+Before trusting a backend, and after every change to a nightly build, run:
+
+```powershell
+tt doctor --smoke
+```
+
+It trains a small model on each configured backend, compares the numbers with the CPU, and measures which features (mixed precision, half precision, memory statistics) work on this machine. It also times mixed precision against full precision, because working is not the same as helping. On one card (Radeon RX 5700 XT) and one build (ROCm nightly), `tt doctor --smoke` measured mixed precision as computing correctly and running at 0.23x the speed of full precision on a convolutional model, since that card has no half-precision matrix hardware; that figure is from `tt doctor --smoke` on that one card and build, not a general result. The Trainer warns if you enable mixed precision on a backend where it was measured as slower.
 
 ## Quick start
 

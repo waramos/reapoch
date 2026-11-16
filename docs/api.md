@@ -134,10 +134,11 @@ Returned by the run list and embedded in run detail and live `run` messages.
 | `created`, `started_at`, `ended_at` | number or null | |
 | `duration_s` | number or null | null while running |
 | `state` | string | `created`, `running`, `finished`, `failed`, `stopped`, `stale` |
+| `stop_requested` | string or null | Pending control-file request: `step`, `epoch`, or null. Updated when a request is replaced or cancelled. |
 | `exit_code` | number or null | |
 | `failure` | object or null | `{type, message, stderr?}` |
 | `last_step` | number or null | |
-| `peaks` | object | e.g. `{"proc/vram_mb": 35.5, "gpu/vram_used_mb": 1360.8, "proc/rss_mb": 618.3}` |
+| `peaks` | object | Maxima of observed `proc/vram_mb`, `gpu/vram_used_mb`, `proc/rss_mb`, `gpu/torch_peak_mb`, `gpu/temp_c`, `gpu/temp_hotspot_c`, `gpu/power_w`; absent keys were not read |
 | `question`, `prediction`, `baseline` | string or null | |
 | `instrumented` | boolean | false if the script never called `tt.init()` |
 | `backend` | string or null | `rocm`, `directml`, `cuda`, `cpu` |
@@ -149,7 +150,7 @@ Returned by the run list and embedded in run detail and live `run` messages.
 | `environment`, `environment_kind` | string or null | `environment` is a name, never a directory |
 | `commit` | string or null | |
 | `dirty` | boolean or null | |
-| `flags` | string[] | Any of `backend_fallback`, `op_cpu_fallback`, `oom`, `nonfinite_metric`, `stop_forced` |
+| `flags` | string[] | Any of `backend_fallback`, `op_cpu_fallback`, `oom`, `nonfinite_metric`, `stop_forced`, `backend_changed`, `onnx_fidelity_failed` |
 | `params` | object | Flattened config: `{"optim.lr": 0.001}` |
 | `metrics` | object | `{key: {last, last_step, count, min, max, mean}}` |
 
@@ -179,12 +180,17 @@ Arrays in one series have equal length. A `null` value is a gap; break the line 
 | `GET /api/runs` | `project`, `state`, `q` (substring search), `archived` (bool, default false), `limit` (default 200), `offset` | `{runs: RunRow[], total, metric_keys: string[], param_keys: string[]}`, newest first: ordered by `created`, and by `id` only between runs with the same `created`. A run with no `created` comes last. |
 | `GET /api/runs/{id}` | | Run detail, below |
 | `GET /api/runs/{id}/metrics` | `keys` (comma-separated; default all), `max_points` (default 2000) | `{series: {key: Series}}` |
-| `GET /api/runs/{id}/system` | `max_points` (default 1000) | `{series: {key: Series}}` |
+| `GET /api/runs/{id}/system` | `max_points` (default 1000) | `{series: {key: Series}, metadata: {key: {label, unit}}}` |
 | `GET /api/runs/{id}/timing` | | `{records: TimingRecord[], breakdown: Breakdown}` |
 | `GET /api/runs/{id}/logs` | `stream` (`stdout` or `stderr`), `tail` (bytes, default 65536) | `{text, size}` |
 | `GET /api/runs/{id}/artifacts/{path}` | | The file, shown inline or sent as a download: see [Artifacts](#artifacts). 404 for a path that is not inside the run's `artifacts/` directory: see [Names in URLs](#names-in-urls). |
 | `GET /api/compare` | `runs` (comma-separated ids, at least two) | Comparison, below |
-| `POST /api/runs/{id}/stop` | | `{ok: true}`. Requests a graceful stop. |
+| `POST /api/runs/{id}/stop` | Optional `{kind: "step" \| "epoch"}` or `{cancel: true}` | Empty body or `{}` requests `step`. Returns `{ok: true, stop_requested: "step" \| "epoch"}`. Cancel returns `{ok: true, stop_requested: null, cancelled: boolean}`; `cancelled` says whether a control file was removed, not whether the script had already acted. Kind and cancel are mutually exclusive. |
+
+Stop requests replace the previous kind. Unknown kinds, non-boolean `cancel`,
+unknown fields, and `kind` combined with `cancel: true` return 400. The existing
+host, origin and JSON content-type checks apply to all three forms. The run row's
+`stop_requested` reflects the control file, not an acknowledgement from the script.
 | `POST /api/runs/{id}/annotations` | JSON body: any of `{tags, add_tags, remove_tags, note, archived}` | `{tags, note, archived}`. 415 if the body is not sent as `application/json`. |
 | `GET /api/runs/{id}/analysis` | | `[{name, kind, title, step, created}]`, oldest first. Entries of the run's analysis manifest whose `name` is not a result name are left out. |
 | `GET /api/runs/{id}/analysis/{name}` | | The full analysis record. Its images are artifacts at `analysis/{name}/{key}.png`; entries of `images` that would lead outside `artifacts/` are left out. 404 if `name` is not a result name. |
@@ -249,7 +255,8 @@ The same checks apply to names read from files in a run directory, which may hav
   "artifacts": [{file, kind, step, size, sha256, t}],
   "events": [{t, type, ...}],
   "metric_keys": string[],
-  "system_keys": string[]
+  "system_keys": string[],
+  "system_metadata": {key: {label: string, unit: string}}
 }
 ```
 
@@ -480,4 +487,18 @@ Comment lines (starting with `:`) are sent every 15 seconds to keep the connecti
 | `gpu/vram_used_mb`, `gpu/vram_total_mb`, `gpu/vram_shared_mb` | Adapter memory |
 | `proc/vram_mb`, `proc/gpu_util` | The training process's share |
 | `gpu/torch_allocated_mb`, `gpu/torch_reserved_mb`, `gpu/torch_peak_mb` | PyTorch's own counters, where the backend has them |
-| `gpu/temp_c`, `gpu/power_w` | Linux only for now |
+| `gpu/temp_c` | GPU temperature, °C; edge temperature for AMD (Windows ADL or Linux sysfs), GPU sensor for NVIDIA (NVML, Windows/Linux) |
+| `gpu/power_w` | W; AMD ASIC power via ADL or Linux hwmon power; NVML GPU plus associated circuitry (instantaneous or averaged, depending on generation) |
+| `gpu/temp_hotspot_c`, `gpu/temp_mem_c` | Hotspot and memory temperature, °C (Windows AMD ADL) |
+| `gpu/temp_vrvddc_c`, `gpu/temp_vrmvdd_c`, `gpu/temp_vrsoc_c` | VDDC, MVDD and SoC regulator temperatures, °C (Windows AMD ADL) |
+| `gpu/temp_vrmvdd0_c`, `gpu/temp_vrmvdd1_c` | MVDD0 and MVDD1 regulator temperatures, °C (Windows AMD ADL) |
+| `gpu/fan_rpm` | Fan RPM (Windows AMD ADL only) |
+| `gpu/fan_pct` | Fan speed percentage (ADL or NVML) |
+| `gpu/clock_mhz`, `gpu/mem_clock_mhz` | Graphics and memory clocks, MHz (ADL or NVML) |
+| `gpu/gfx_voltage_mv`, `gpu/mem_voltage_mv`, `gpu/soc_voltage_mv` | Graphics, memory and SoC voltage, mV (Windows AMD ADL) |
+
+Memory keys use bytes / 1024², retaining the existing MB display label. NVML also supplies `gpu/util`, VRAM used/total, and `proc/vram_mb` when reported for that PID. It does not provide fan RPM or hotspot temperature here. All sensor keys are conditional on successful calls and support; missing values are omitted, never estimated.
+
+`GET /api/runs/{id}/system` returns `{series, metadata}`, where `metadata` maps each series key to `{label, unit}`. Run detail provides the same metadata for its `system_keys`. Unknown keys retain their key as label and an empty unit. The existing series layout is unchanged. The current frontend does not consume this metadata: its fixed chart groups omit the additional sensors, combine temperature and power without units, and label all peak tiles MB.
+
+Precedence: active NVML owns vendor GPU readings, with no AMD fallback for missing sensors on mixed-card systems. Windows performance counters override shared utilisation/memory keys. Otherwise AMD ADL (Windows) or sysfs (Linux) supplies its readings. Selection limits and CUDA mask handling are described in [architecture section 9](../ARCHITECTURE.md#9-telemetry-and-step-time-breakdown).

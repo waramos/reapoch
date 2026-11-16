@@ -1,6 +1,6 @@
 # Third-party notices
 
-training-tracker redistributes a small amount of third-party material. This
+Reapoch redistributes a small amount of third-party material. This
 file lists each item, its version, who holds the copyright and the terms it is
 used under.
 

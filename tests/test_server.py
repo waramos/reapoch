@@ -185,6 +185,51 @@ def test_removed_run_directory_leaves_the_index(store):
 # --- API -------------------------------------------------------------------
 
 
+def test_stop_api_replaces_cancels_and_exposes_pending_kind(client):
+    run_id = client.first.id
+    route = f"/api/runs/{run_id}/stop"
+    assert client.post(route, json={"cancel": True}).json() == {
+        "ok": True,
+        "stop_requested": None,
+        "cancelled": False,
+    }
+    for body, kind in [({}, "step"), ({"kind": "epoch"}, "epoch"), ({"kind": "step"}, "step")]:
+        assert client.post(route, json=body).json() == {"ok": True, "stop_requested": kind}
+        assert client.get(f"/api/runs/{run_id}").json()["run"]["stop_requested"] == kind
+    assert client.post(route, json={"cancel": True}).json() == {
+        "ok": True,
+        "stop_requested": None,
+        "cancelled": True,
+    }
+    assert client.get(f"/api/runs/{run_id}").json()["run"]["stop_requested"] is None
+
+
+@pytest.mark.parametrize(
+    "body", [{"kind": "batch"}, {"cancel": "yes"}, {"kind": "epoch", "cancel": True}]
+)
+def test_invalid_stop_bodies_do_not_create_a_request(client, body):
+    assert client.post(f"/api/runs/{client.first.id}/stop", json=body).status_code == 400
+    assert not client.first.paths.stop_file.exists()
+
+
+def test_index_notices_stop_file_changes_without_other_run_activity(store):
+    from training_tracker.store.control import cancel_stop, request_stop
+
+    reader = _make_run("stop", [1.0])
+    indexer = Indexer()
+    try:
+        indexer.poll()
+        for kind in ("epoch", "step"):
+            request_stop(reader.paths.stop_file, kind)
+            indexer.poll(full=True)
+            assert indexer.row(reader.id)["stop_requested"] == kind
+        cancel_stop(reader.paths.stop_file)
+        indexer.poll(full=True)
+        assert indexer.row(reader.id)["stop_requested"] is None
+    finally:
+        indexer.close()
+
+
 @pytest.fixture
 def client(store):
     first = _make_run("alpha", [1.0, 0.5], project="vision", question="q?")
@@ -245,7 +290,7 @@ def test_annotations_and_stop_write_to_the_run_directory(client):
     assert client.get("/api/runs?archived=true").json()["total"] == 2
     assert client.post(f"/api/runs/{run_id}/annotations", json={}).status_code == 400
 
-    assert client.post(f"/api/runs/{run_id}/stop").json() == {"ok": True}
+    assert client.post(f"/api/runs/{run_id}/stop").json() == {"ok": True, "stop_requested": "step"}
     assert client.first.paths.stop_file.exists()
 
 

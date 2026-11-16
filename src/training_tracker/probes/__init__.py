@@ -10,11 +10,11 @@ from typing import Any
 from .._util import now, warn
 from .base import Probe
 
-__all__ = ["Probe", "Sampler", "default_probes", "sample_once"]
+__all__ = ["Probe", "Sampler", "default_probes", "probe_candidates", "sample_once"]
 
 
-def default_probes() -> list[Probe]:
-    """Every probe that works on this machine. Never raises."""
+def probe_candidates() -> list[Probe]:
+    """Initialise platform probes, including unavailable ones for diagnostics."""
     candidates: list[Callable[[], Probe]] = []
     try:
         from .cpu import CpuProbe
@@ -24,16 +24,20 @@ def default_probes() -> list[Probe]:
         warn(f"cpu probe unavailable: {exc!r}")
     if sys.platform == "win32":
         try:
+            from .gpu_adl import AdlGpuProbe
+            from .gpu_nvml import NvmlGpuProbe
             from .gpu_windows import WindowsGpuProbe
 
-            candidates.append(WindowsGpuProbe)
+            # Later probes win shared keys: PDH owns utilisation and memory.
+            candidates.extend([AdlGpuProbe, NvmlGpuProbe, WindowsGpuProbe])
         except Exception as exc:  # noqa: BLE001
             warn(f"windows gpu probe unavailable: {exc!r}")
     elif sys.platform.startswith("linux"):
         try:
             from .gpu_linux import LinuxAmdGpuProbe
+            from .gpu_nvml import NvmlGpuProbe
 
-            candidates.append(LinuxAmdGpuProbe)
+            candidates.extend([LinuxAmdGpuProbe, NvmlGpuProbe])
         except Exception as exc:  # noqa: BLE001
             warn(f"linux gpu probe unavailable: {exc!r}")
 
@@ -41,18 +45,48 @@ def default_probes() -> list[Probe]:
     for factory in candidates:
         try:
             probe = factory()
-            if probe.available():
-                probes.append(probe)
+            probes.append(probe)
         except Exception as exc:  # noqa: BLE001
             warn(f"probe {getattr(factory, '__name__', factory)} failed to start: {exc!r}")
     return probes
 
 
+def default_probes() -> list[Probe]:
+    """Active probes in precedence order; later values win.
+
+    When NVML is active it owns vendor GPU sensors as a group: AMD readings
+    are omitted, even if an NVML call fails, to avoid mixing physical cards.
+    Windows PDH still wins utilisation/memory conflicts. Its process-selected
+    adapter can differ from the vendor probe's fixed selection.
+    """
+    active = []
+    for probe in probe_candidates():
+        try:
+            if probe.available():
+                active.append(probe)
+            else:
+                probe.close()
+        except Exception:
+            try:
+                probe.close()
+            except Exception:
+                pass
+    return active
+
+
 def sample_once(probes: list[Probe], pid: int | None = None) -> dict[str, float]:
-    """Merge one reading from every probe."""
+    """Merge readings using the source/precedence rules in `default_probes`."""
     merged: dict[str, float] = {}
+    nvml_active = False
     for probe in probes:
         try:
+            nvml_active |= probe.name == "gpu_nvml" and probe.available()
+        except Exception:
+            pass
+    for probe in probes:
+        try:
+            if nvml_active and probe.name in ("gpu_adl", "gpu_linux_amd"):
+                continue
             merged.update(probe.sample(pid))
         except Exception:  # noqa: BLE001 - probes promise not to raise; do not trust it
             continue
@@ -95,9 +129,17 @@ class Sampler:
                 reading.update(self._extra())
             except Exception:  # noqa: BLE001
                 self._extra = None
-        for key in ("proc/vram_mb", "gpu/vram_used_mb", "proc/rss_mb", "gpu/torch_peak_mb"):
+        for key in (
+            "proc/vram_mb",
+            "gpu/vram_used_mb",
+            "proc/rss_mb",
+            "gpu/torch_peak_mb",
+            "gpu/temp_c",
+            "gpu/temp_hotspot_c",
+            "gpu/power_w",
+        ):
             if key in reading:
-                self.peaks[key] = max(self.peaks.get(key, 0.0), reading[key])
+                self.peaks[key] = max(self.peaks.get(key, reading[key]), reading[key])
         return reading
 
     def _loop(self) -> None:

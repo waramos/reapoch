@@ -1,4 +1,4 @@
-"""A small VAE on MNIST, instrumented with training-tracker.
+"""A small VAE on MNIST, instrumented with Reapoch.
 
 Run it directly:
 

@@ -1,0 +1,63 @@
+# Nuclei U-Net backend benchmark
+
+This example trains a small 2D U-Net for cell nuclei segmentation using the same training script across multiple PyTorch backends on one machine. It reports validation Dice beside training throughput so a reader can verify that the faster backend also learned.
+
+The data is image set BBBC038v1 (the 2018 Data Science Bowl nuclei set), licence CC0: 670 images, split by image id into 533 for training and 137 for validation. Its recommended citation: "We used image set BBBC038v1, available from the Broad Bioimage Benchmark Collection [Caicedo et al., Nature Methods, 2019]."
+
+## Prepare the data
+
+Download the archive (83 MB) and pack it into one tensor file, then register the `bbbc038` alias. `prepare.py` needs `torch` and `torchvision`; it reads about 30,000 mask files, which takes a few minutes. `train.py` needs `torch` only.
+
+```bash
+python prepare.py D:/data/bbbc038 D:/data/bbbc038/bbbc038_256.pt --download
+tt config set datasets.bbbc038 D:/data/bbbc038/bbbc038_256.pt --global
+```
+
+## Run on each backend
+
+Configure each backend's environment once before running benchmarks (see [docs/environments.md](../../docs/environments.md)). Then run three seeds per backend:
+
+```bash
+tt run --backend rocm -- python train.py seed=0
+tt run --backend rocm -- python train.py seed=1
+tt run --backend rocm -- python train.py seed=2
+
+tt run --backend directml -- python train.py seed=0
+tt run --backend directml -- python train.py seed=1
+tt run --backend directml -- python train.py seed=2
+```
+
+For a quick check that everything is wired up, `python train.py epochs=2 limit=96 base=8` runs in under a minute on a CPU.
+
+## Read the result
+
+Print the Markdown summary and inspect the full provenance comparison:
+
+```bash
+python summarize.py RUN1 RUN2 ...
+tt compare RUN1 RUN2 ...
+```
+
+## The protocol
+
+1. Hold fixed the prepared data file and its content fingerprint, the deterministic id-hash split, all training configuration values, the per-run seed, and a single git commit with a clean working tree.
+2. Run three seeds per backend (`0`, `1`, and `2`).
+3. Exclude the first epoch from throughput; report the median `train/images_per_s` over epochs after the first.
+4. Require `summarize.py` and `tt compare` to show no cautions other than ones the reader explicitly names and accepts.
+5. State the GPU card, driver version, framework build, and operating system beside any reported number.
+6. When the two environments hold different PyTorch versions, state that the comparison is between two whole setups, not two backends alone.
+
+## Results
+
+Card: `...` | Driver: `...` | Framework build: `...` | OS: `...`
+
+| Run | Backend | Framework | Device | Epochs | Final val/dice | Best val/dice | Median train/images_per_s | Profiled step (ms) | Compute share | Wall step (ms) | Peak GPU memory | Flags |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| | | | | | | | | | | | | |
+| | | | | | | | | | | | | |
+
+No result is published until it has been reproduced on a second machine.
+
+## What this does not show
+
+This benchmark covers one model, one dataset, and one image size. Throughput on other workloads will differ.

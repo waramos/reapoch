@@ -78,7 +78,14 @@ const SYSTEM_CHARTS: { title: string; keys: string[]; unit: string }[] = [
   },
   { title: "CPU utilisation", keys: ["cpu/util"], unit: "%" },
   { title: "Process memory", keys: ["proc/rss_mb"], unit: "MB" },
-  { title: "GPU temperature and power", keys: ["gpu/temp_c", "gpu/power_w"], unit: "" },
+  {
+    title: "GPU temperature",
+    keys: ["gpu/temp_c", "gpu/temp_hotspot_c", "gpu/temp_mem_c"],
+    unit: "°C",
+  },
+  { title: "GPU power", keys: ["gpu/power_w"], unit: "W" },
+  { title: "GPU clocks", keys: ["gpu/clock_mhz", "gpu/mem_clock_mhz"], unit: "MHz" },
+  { title: "GPU fan", keys: ["gpu/fan_pct"], unit: "%" },
 ];
 
 const fmtElapsed = (seconds: number) => fmtDuration(seconds);
@@ -526,7 +533,18 @@ const PEAK_LABELS: Record<string, string> = {
   "gpu/vram_used_mb": "Peak adapter VRAM",
   "proc/rss_mb": "Peak process RAM",
   "gpu/torch_peak_mb": "Peak PyTorch allocation",
+  "gpu/temp_c": "Peak GPU temperature",
+  "gpu/temp_hotspot_c": "Peak hotspot temperature",
+  "gpu/power_w": "Peak GPU power",
 };
+
+/** The unit of a peak, from the suffix every telemetry key carries. */
+function peakUnit(key: string): string {
+  if (key.endsWith("_mb")) return "MB";
+  if (key.endsWith("_c")) return "°C";
+  if (key.endsWith("_w")) return "W";
+  return "";
+}
 
 function SystemTab({ system, run, theme }: { system: Record<string, SystemSeries>; run: RunRow; theme: string }) {
   const { seriesColor } = useSettings();
@@ -540,7 +558,9 @@ function SystemTab({ system, run, theme }: { system: Record<string, SystemSeries
           {Object.entries(run.peaks).map(([key, value]) => (
             <div key={key} className="tile">
               <div className="tile-label">{PEAK_LABELS[key] ?? key}</div>
-              <div className="tile-value num">{fmtNum(value)} MB</div>
+              <div className="tile-value num">
+                {fmtNum(value)} {peakUnit(key)}
+              </div>
             </div>
           ))}
         </div>

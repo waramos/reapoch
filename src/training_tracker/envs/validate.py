@@ -604,7 +604,7 @@ def _warnings(
     found = []
     if tuple(int(part) for part in python.split(".")) < OLDEST_TRACKER_PYTHON:
         found.append(
-            f"Python {python} is older than training-tracker supports (3.11): a script in "
+            f"Python {python} is older than Reapoch supports (3.11): a script in "
             "this environment will not be able to import it."
         )
     if torch in ("cuda", "rocm"):
