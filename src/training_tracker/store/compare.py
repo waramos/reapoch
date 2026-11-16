@@ -12,6 +12,11 @@ from .shareable import shareable_name
 
 _MISSING = None
 
+# Raise this when `summarize` changes what it computes from files a finished
+# run will never rewrite, so rows cached in the index are computed again.
+# 2: the `failed` backend status and the backend hazard flags.
+SUMMARY_VERSION = 2
+
 
 def current_backend(provenance: dict[str, Any]) -> dict[str, Any]:
     """The backend the run's latest session registered, or `{}` if it registered none.
@@ -31,6 +36,10 @@ def _backend_status(provenance: dict[str, Any], backend: dict[str, Any]) -> str:
     if backend.get("fallback_from"):
         return "fallback"
     caps = backend.get("capabilities") or {}
+    # The probe ran and its FP32 check did not pass: the operation raised, or
+    # its result did not match the CPU. A missing flag means no probe ran.
+    if caps.get("fp32") is False:
+        return "failed"
     checked = caps.get("device_checked")
     if caps.get("fp32") is True and checked is not None and checked == backend.get("device"):
         return "confirmed"
@@ -38,6 +47,7 @@ def _backend_status(provenance: dict[str, Any], backend: dict[str, Any]) -> str:
 
 
 _STATUS_NOTES = {
+    "failed": "failed its device check",
     "reported": "reported, not checked",
     "fallback": "fallback",
     "mixed": "changed during the run",
@@ -74,6 +84,7 @@ def summarize(reader: RunReader) -> dict[str, Any]:
     0.999 (possibly cached for that device, driver and torch build). It does
     not verify the training workload or exclude framework CPU fallbacks.
     Older capability flags without device execution evidence are reported.
+    Failed means that probe ran and its FP32 check raised or did not match.
     """
     meta = reader.meta()
     status = reader.status()
@@ -100,10 +111,13 @@ def summarize(reader: RunReader) -> dict[str, Any]:
                 "stop_forced",
                 "backend_changed",
                 "onnx_fidelity_failed",
+                "backend_arch_unsupported",
+                "hsa_override",
             )
         }
     )
     return {
+        "summary_version": SUMMARY_VERSION,
         "id": reader.id,
         "name": meta.get("name"),
         "project": meta.get("project"),
@@ -251,6 +265,11 @@ def _backend_cautions(summaries: list[dict[str, Any]]) -> list[dict[str, str]]:
             text = (
                 f"The requested backend {summary['fallback_from']} was unavailable; "
                 f"{summary['backend']} was used."
+            )
+        elif status == "failed":
+            text = (
+                f"Backend {summary['backend']} failed its device check: a small FP32 "
+                "computation on the device raised an error or did not match the CPU."
             )
         else:
             continue

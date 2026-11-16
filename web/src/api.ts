@@ -89,7 +89,7 @@ export interface SettingsResponse {
 
 export type RunState = "created" | "running" | "finished" | "failed" | "stopped" | "stale";
 
-export type BackendStatus = "confirmed" | "reported" | "fallback" | "mixed" | "unverified";
+export type BackendStatus = "confirmed" | "reported" | "failed" | "fallback" | "mixed" | "unverified";
 
 export interface MetricSummary {
   last?: number | null;

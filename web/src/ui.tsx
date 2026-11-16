@@ -131,6 +131,17 @@ export function BackendChip({
       </span>
     );
   }
+  if (status === "failed") {
+    return (
+      <span
+        className="chip warn"
+        title="A small FP32 computation on the device raised an error or did not match the CPU"
+      >
+        <WarningTriangle className="icon" aria-hidden="true" />
+        {run.backend} (failed its device check)
+      </span>
+    );
+  }
   if (status === "reported") {
     return (
       <span
@@ -152,6 +163,8 @@ const FLAG_LABELS: Record<string, string> = {
   stop_forced: "killed",
   backend_changed: "backend changed",
   onnx_fidelity_failed: "ONNX mismatch",
+  backend_arch_unsupported: "no GPU code for this card",
+  hsa_override: "arch override set",
 };
 
 export function Flags({ flags }: { flags: string[] }) {

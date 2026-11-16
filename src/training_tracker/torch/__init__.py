@@ -26,6 +26,7 @@ from .. import backends as _backends
 from .. import settings
 from .._util import warn
 from ..backends import Backend, BackendUnavailable
+from ..backends.cuda import rocm_warnings
 from ..paths import load_machine_config
 from ..probes.hardware import system_info
 from ..sdk.run import active_run
@@ -181,7 +182,16 @@ def select_device(
 
     framework = f"torch {torch.__version__}"
     capabilities: dict[str, Any] = {}
-    if probe:
+    if description.get("arch_in_build") is False:
+        # Every kernel would fail with an invalid-image error, so the probe is
+        # not started: its result is already known.
+        reason = f"this torch build has no GPU code for {description.get('gpu_arch')}"
+        capabilities = {
+            **{name: False for name in ("fp32", "amp", "fp16", "bf16")},
+            "errors": {"fp32": reason},
+            "device_checked": None,
+        }
+    elif probe:
         try:
             capabilities = get_capabilities(chosen, device, description, framework)
         except Exception as exc:  # noqa: BLE001 - probing must not stop a run
@@ -207,6 +217,9 @@ def select_device(
 
     if fallback_from:
         warn(f"backend {fallback_from!r} is not available here; using {chosen.name!r} instead")
+    hazards = rocm_warnings(description) if chosen.name == "rocm" else []
+    for _, message in hazards:
+        warn(message)
     if run is not None and hasattr(run, "register_backend"):
         memory = info.memory_stats if capabilities.get("memory_api", True) else None
         if memory is not None and info.memory_stats() is None:
@@ -216,6 +229,8 @@ def select_device(
             _watch_cpu_fallback(run)
         if fallback_from:
             run.event("backend_fallback", requested=fallback_from, used=chosen.name)
+        for kind, message in hazards:
+            run.event(kind, message=message)
     return info
 
 

@@ -128,6 +128,7 @@ Read the `backend` row and `backend differences`. Each status means:
 
 - No note (`confirmed`): a small check ran on the device and its result matched the CPU's.
 - `reported, not checked` (`reported`): the script registered the device, without that check.
+- `failed its device check` (`failed`): that check ran and failed, for example because the torch build has no GPU code for the card.
 - `fallback from X` (`fallback`): the requested backend `X` was unavailable and another was used.
 - `changed during the run` (`mixed`): a resumed run continued on another backend or framework.
 - `not verified` (`unverified`): the script never reported a device.

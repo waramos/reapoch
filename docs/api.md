@@ -143,18 +143,18 @@ Returned by the run list and embedded in run detail and live `run` messages.
 | `instrumented` | boolean | false if the script never called `tt.init()` |
 | `backend` | string or null | `rocm`, `directml`, `cuda`, `cpu` |
 | `backend_requested` | string or null | Registered request, current session request, or launch request, even if uninstrumented |
-| `backend_status` | string | `confirmed`, `reported`, `fallback`, `mixed`, or `unverified`; see below |
+| `backend_status` | string | `confirmed`, `reported`, `failed`, `fallback`, `mixed`, or `unverified`; see below |
 | `fallback_from` | string or null | Set when the requested backend was unavailable |
 | `device_name`, `framework`, `gpu` | string or null | |
 | `hardware_fingerprint`, `environment_fingerprint` | string or null | |
 | `environment`, `environment_kind` | string or null | `environment` is a name, never a directory |
 | `commit` | string or null | |
 | `dirty` | boolean or null | |
-| `flags` | string[] | Any of `backend_fallback`, `op_cpu_fallback`, `oom`, `nonfinite_metric`, `stop_forced`, `backend_changed`, `onnx_fidelity_failed` |
+| `flags` | string[] | Any of `backend_fallback`, `op_cpu_fallback`, `oom`, `nonfinite_metric`, `stop_forced`, `backend_changed`, `onnx_fidelity_failed`, `backend_arch_unsupported`, `hsa_override` |
 | `params` | object | Flattened config: `{"optim.lr": 0.001}` |
 | `metrics` | object | `{key: {last, last_step, count, min, max, mean}}` |
 
-`confirmed` requires recorded evidence that the FP32 capability probe ran on the selected device: a 64-by-64 linear forward pass with CPU-reference cosine above 0.999, possibly cached for that device, driver and torch build. It does not verify the training workload. `reported` means registered without that evidence (including older records, skipped probes and failed probes); `fallback` means an unavailable request was replaced; `mixed` takes precedence when backend history exists; `unverified` means the current session never registered a device. Display the last state as plain words, for example "backend not verified: the script never reported which device it used (requested: rocm)". `op_cpu_fallback` names **reported fallbacks** read from framework warning text, not proof that no other operators fell back.
+`confirmed` requires recorded evidence that the FP32 capability probe ran on the selected device: a 64-by-64 linear forward pass with CPU-reference cosine above 0.999, possibly cached for that device, driver and torch build. It does not verify the training workload. `reported` means registered without that evidence (including older records, skipped probes and probe processes that crashed before reporting); `failed` means the probe ran and its FP32 check raised an error or did not match the CPU, as when a torch build has no GPU code for the card; `fallback` means an unavailable request was replaced; `mixed` takes precedence when backend history exists; `unverified` means the current session never registered a device. Display the last state as plain words, for example "backend not verified: the script never reported which device it used (requested: rocm)". `op_cpu_fallback` names **reported fallbacks** read from framework warning text, not proof that no other operators fell back.
 
 ### Series
 

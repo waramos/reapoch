@@ -52,7 +52,7 @@ from ..probes.hardware import system_info
 from ..probes.metrics import metric_metadata
 from ..store import analysis as analysis_store
 from ..store import lineage, registry
-from ..store.compare import compare, timing_breakdown
+from ..store.compare import SUMMARY_VERSION, compare, timing_breakdown
 from ..store.control import cancel_stop, request_stop
 from ..store.layout import valid_run_id
 from ..store.reader import RunReader, is_run_dir
@@ -557,11 +557,14 @@ def create_app(
         offset: int = Query(0, ge=0),
     ) -> dict[str, Any]:
         rows, total = indexer.rows(project, state, q, archived, limit, offset)
-        # A row indexed before `backend_status` existed is read again from its
-        # directory. Rows that have it are served from the index as before.
+        # A row indexed by an older summary (before `backend_status` existed,
+        # or before the `failed` status) is read again from its directory.
+        # Current rows are served from the index as before.
         rows = [
             _public_row(
-                row if "backend_status" in row else {**row, **summarize(reader_for(row["id"]))}
+                row
+                if row.get("summary_version", 0) >= SUMMARY_VERSION
+                else {**row, **summarize(reader_for(row["id"]))}
             )
             for row in rows
         ]

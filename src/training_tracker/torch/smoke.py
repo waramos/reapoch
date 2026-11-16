@@ -19,6 +19,7 @@ import time
 import torch
 
 from .. import backends as _backends
+from ..backends.cuda import rocm_warnings
 from . import select_device
 from .capabilities import probe, probe_compile
 
@@ -132,6 +133,14 @@ def run_smoke(backend: str | None, compile_probe: bool = False) -> dict:
         vram_total_mb=info.vram_total_mb,
         details=info.details,
     )
+    hazards = rocm_warnings(info.details) if info.name == "rocm" else []
+    if hazards:
+        result["warnings"] = [message for _, message in hazards]
+    if info.details.get("arch_in_build") is False:
+        # Launching anything would only fail with an invalid-image error.
+        result["error"] = hazards[0][1]
+        result["ok"] = False
+        return result
     checks = result["checks"]
 
     def check(name: str, fn) -> None:  # noqa: ANN001

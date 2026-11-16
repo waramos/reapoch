@@ -19,6 +19,7 @@ from typing import Any
 from .._util import decode_number, private_mkdir, read_jsonl_from
 from ..paths import ensure_store, index_path, runs_dir
 from ..sdk.config import flatten
+from ..store.compare import SUMMARY_VERSION
 from ..store.layout import TERMINAL_STATES
 from ..store.reader import RunReader, is_run_dir
 from ..store.summary import summarize
@@ -142,7 +143,9 @@ class Indexer:
                 parts.append(f"{stat.st_size}:{stat.st_mtime_ns}")
             except OSError:
                 parts.append("-")
-        return "|".join(parts)
+        # The summary version is part of the signature, so a row summarised by
+        # older code is built again even though the run's files are unchanged.
+        return f"v{SUMMARY_VERSION}|" + "|".join(parts)
 
     def _offset(self, run_id: str, name: str) -> int:
         row = self._db.execute(
@@ -163,8 +166,10 @@ class Indexer:
         signature = self._signature(reader)
         state = reader.state()
         if (
-            known is not None and known[0] == signature
-            and known[1] == state and state in TERMINAL_STATES
+            known is not None
+            and known[0] == signature
+            and known[1] == state
+            and state in TERMINAL_STATES
         ):
             return []
         messages: list[dict[str, Any]] = []
