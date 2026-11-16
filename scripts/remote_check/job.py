@@ -70,6 +70,7 @@ class StepRecord:
     exit_code: int | None = None
     failure: str | None = None
     tail: list[str] = field(default_factory=list)
+    detail: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -80,6 +81,7 @@ class StepRecord:
             "exit_code": self.exit_code,
             "failure": self.failure,
             "tail": self.tail,
+            "detail": self.detail,
         }
 
 
@@ -362,14 +364,18 @@ def _step_machine_info(results_dir: Path, env: dict[str, str]) -> tuple[str, boo
         f"cpu_count: {os.cpu_count()}",
     ]
 
-    smi = shutil.which("nvidia-smi")
+    smi = None if sys.platform == "darwin" else shutil.which("nvidia-smi")
     chunks.append("\n--- nvidia-smi ---")
     if smi:
         rc, lines = _stream_command([smi], env=env, label="nvidia-smi")
         chunks.append(f"exit_code: {rc}")
         chunks.extend(lines)
     else:
-        chunks.append("nvidia-smi not found on PATH")
+        chunks.append(
+            "nvidia-smi skipped: not applicable on macOS"
+            if sys.platform == "darwin"
+            else "nvidia-smi not found on PATH"
+        )
 
     torch_probe = (
         "import json\n"
@@ -381,6 +387,9 @@ def _step_machine_info(results_dir: Path, env: dict[str, str]) -> tuple[str, boo
         "        'version': torch.__version__,\n"
         "        'cuda_version': torch.version.cuda,\n"
         "        'cuda_available': avail,\n"
+        "        'mps_built': bool(torch.backends.mps.is_built()),\n"
+        "        'mps_available': bool(torch.backends.mps.is_available()),\n"
+        "        'mps_fallback_env': __import__('os').environ.get('PYTORCH_ENABLE_MPS_FALLBACK'),\n"
         "        'device_name': torch.cuda.get_device_name(0) if avail else None,\n"
         "    }\n"
         "except Exception as exc:\n"
@@ -448,7 +457,7 @@ def _step_probes(results_dir: Path, env: dict[str, str]) -> tuple[str, bool]:
     )
     nvml_sample: dict[str, float] = json.loads(sample_lines[-1]) if sample_lines else {}
 
-    smi = shutil.which("nvidia-smi")
+    smi = None if sys.platform == "darwin" else shutil.which("nvidia-smi")
     payload: dict[str, Any] = {
         "nvml_sample": nvml_sample,
         "skipped": False,
@@ -461,7 +470,11 @@ def _step_probes(results_dir: Path, env: dict[str, str]) -> tuple[str, bool]:
 
     if not smi:
         payload["skipped"] = True
-        payload["skip_reason"] = "nvidia-smi not found on PATH"
+        payload["skip_reason"] = (
+            "NVML is not applicable on macOS"
+            if sys.platform == "darwin"
+            else "nvidia-smi not found on PATH"
+        )
         crosscheck_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
         _log("nvidia-smi absent; skipped NVML cross-check cleanly")
         return "doctor ok; nvml cross-check skipped (no nvidia-smi)", False
@@ -537,12 +550,16 @@ def _step_probes(results_dir: Path, env: dict[str, str]) -> tuple[str, bool]:
 
 
 def _step_smoke(cfg: CheckConfig, results_dir: Path, env: dict[str, str]) -> tuple[str, bool]:
-    lines = _run_checked(
+    rc, lines = _stream_command(
         _tt_cmd("doctor", "--smoke", "--backend", cfg.backend),
         env=env,
         label="tt doctor --smoke",
     )
     (results_dir / "smoke.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    if rc:
+        raise StepFailure(
+            f"smoke test failed ({cfg.backend})", exit_code=rc, tail=lines[-TAIL_LINE_LIMIT:]
+        )
     return f"smoke test passed ({cfg.backend})", False
 
 
@@ -929,7 +946,9 @@ def _run_step(steps: list[StepRecord], name: str, fn: Any) -> None:
     try:
         detail, skipped = fn()
         duration = time.monotonic() - t0
-        steps.append(StepRecord(name=name, passed=True, skipped=skipped, duration_s=duration))
+        steps.append(
+            StepRecord(name=name, passed=True, skipped=skipped, duration_s=duration, detail=detail)
+        )
         _log(f"PASS {name} ({duration:.1f}s): {detail}")
     except StepFailure as exc:
         duration = time.monotonic() - t0
@@ -984,6 +1003,7 @@ def main() -> int:
     env["TT_CONFIG_DIR"] = str(tt_config)
     env["TT_PROJECT_DIR"] = ""
     env["PYTHONUNBUFFERED"] = "1"
+    env["TT_STRICT_DEVICE"] = "1"
     os.environ["TT_HOME"] = str(tt_home)
     os.environ["TT_CONFIG_DIR"] = str(tt_config)
     os.environ["TT_PROJECT_DIR"] = ""
@@ -1004,8 +1024,15 @@ def main() -> int:
     _run_step(steps, "3_probes_and_nvml", lambda: _step_probes(results_dir, env))
     _run_step(steps, "4_smoke_test", lambda: _step_smoke(cfg, results_dir, env))
 
+    def _mps_unavailable() -> bool:
+        return cfg.backend == "mps" and not next(
+            rec.passed for rec in steps if rec.name == "4_smoke_test"
+        )
+
     def _prepare_and_locate() -> tuple[str, bool]:
         nonlocal nuclei_dir
+        if _mps_unavailable():
+            return "skipped: MPS smoke test failed; see smoke step failure", True
         nuclei_dir = _locate_nuclei_dir(cfg)
         return _step_prepare_data(cfg, nuclei_dir, env)
 
@@ -1013,6 +1040,8 @@ def main() -> int:
 
     def _run_benchmarks() -> tuple[str, bool]:
         nonlocal nuclei_dir
+        if _mps_unavailable():
+            return "skipped: MPS smoke test failed; see smoke step failure", True
         if nuclei_dir is None:
             nuclei_dir = _locate_nuclei_dir(cfg)
         return _step_benchmark_runs(cfg, nuclei_dir, env, created_runs, benchmark_runs)
@@ -1021,6 +1050,8 @@ def main() -> int:
 
     def _run_stop_check() -> tuple[str, bool]:
         nonlocal nuclei_dir
+        if _mps_unavailable():
+            return "skipped: MPS smoke test failed; see smoke step failure", True
         if nuclei_dir is None:
             nuclei_dir = _locate_nuclei_dir(cfg)
         return _step_stop_epoch(cfg, nuclei_dir, results_dir, env, created_runs)
@@ -1036,6 +1067,8 @@ def main() -> int:
 
     def _read_back() -> tuple[str, bool]:
         nonlocal nuclei_dir
+        if _mps_unavailable():
+            return "skipped: MPS smoke test failed; see smoke step failure", True
         if nuclei_dir is None:
             nuclei_dir = _locate_nuclei_dir(cfg)
         expected = [f"{cfg.backend}-seed{s}" for s in cfg.seeds]

@@ -387,9 +387,10 @@ Built-in backends:
 | `rocm` | `torch.cuda.is_available()` and `torch.version.hip` is set | Covers the nightly build now and official builds later, on Windows and Linux |
 | `cuda` | `torch.cuda.is_available()` and `torch.version.hip` is not set | Kaggle |
 | `directml` | `torch_directml` imports and reports a device | No synchronise primitive and no memory API |
+| `mps` | `torch.backends.mps` is built and available | Apple Silicon. Memory is shared with the system. Written against fakes and not yet run on a Mac ([docs/limits.md](docs/limits.md)) |
 | `cpu` | Always | Baseline and reference for numerical checks |
 
-PyTorch ROCm builds report as CUDA, so `rocm` and `cuda` share one module and differ only in detection and description. Adding a backend, for example a future Vulkan or MPS path, is one new class and one registry entry. Nothing else changes.
+PyTorch ROCm builds report as CUDA, so `rocm` and `cuda` share one module and differ only in detection and description. Adding a backend, for example a future Vulkan or XPU path, is one new class and one registry entry. Nothing else changes.
 
 ### Selecting a backend
 
@@ -397,7 +398,7 @@ Resolution order, first match wins:
 
 1. Explicit request for the run: `tt run --backend rocm`, the `TT_BACKEND` variable, or `backend` in the config.
 2. The preference list in the settings, `[backends] preference` (section 7).
-3. The built-in default order: `rocm`, `cuda`, `directml`, `cpu`.
+3. The built-in default order: `rocm`, `cuda`, `directml`, `mps`, `cpu`.
 
 ```toml
 [backends]
@@ -483,6 +484,7 @@ Training code can branch on these, and every run records the flags it ran with.
 | Older AMD GPU, preferred path | RX 5700 XT (RDNA1) | Windows 11 | ROCm nightly, a torch 2.15 pre-release with the `gfx1010` device package | 3.12 | Tested. Unofficial for this card. Validate each new nightly with `tt doctor --smoke`. |
 | Older AMD GPU, fallback | RX 5700 XT (RDNA1) | Windows 11 | `torch-directml`, torch 2.3.1 pinned | 3.11 | Tested. Frozen but stable. CPU for small models. |
 | Hosted notebooks | NVIDIA, as provided by the service | Linux | CUDA | The service's | Tested on one Google Colab Tesla T4 (driver 580.82.07, torch 2.14.1+cu130; 3 seeds × 20 epochs of nuclei U-Net, 10 of 10 check steps passed) and imported as bundles (section 11). Other services and GPUs remain untested. |
+| Apple Silicon | The chip's integrated GPU | macOS | MPS | 3.12 in the check kit | Written, untested. The backend and the macOS probes have run against fakes only; `scripts/remote_check/mac.sh` is the kit that checks them on a Mac. |
 | Newer AMD GPUs on Windows | RDNA3 and RDNA4 cards on AMD's support list | Windows 11 | AMD's PyTorch on Windows | 3.12 | Planned, untested. When this was written, AMD's matrix for ROCm 7.2.1 listed PyTorch 2.9 and said the entire ROCm stack is not yet supported on Windows (section 22). |
 | Newer AMD GPUs on Linux | The same cards | Linux | PyTorch ROCm | Per ROCm release | Planned, untested. Full stack. Target of the Linux port. |
 

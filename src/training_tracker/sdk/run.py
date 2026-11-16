@@ -749,6 +749,13 @@ def seed_everything(seed: int) -> list[str]:
         if torch.cuda.is_available():
             torch.cuda.manual_seed_all(seed)
             seeded.append("torch.cuda")
+        try:
+            backends_mps = getattr(getattr(torch, "backends", None), "mps", None)
+            if backends_mps is not None and backends_mps.is_available():
+                torch.mps.manual_seed(seed)
+                seeded.append("torch.mps")
+        except Exception:  # noqa: BLE001 - seeding the rest must not be lost to this
+            warn("could not seed torch.mps random generator")
     if _active is not None:
         _active.record_seed(seed, seeded)
     return seeded

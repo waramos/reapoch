@@ -30,3 +30,23 @@ Known limits:
 - **Analysis cost scales with model and data size.** A 21 x 21 loss surface is 441 evaluations; the Hessian estimates need double backward passes. Use `--option max_batches=N` and `--option points=N` on larger models.
 - **`tt repro` does not check the training environment.** It would have to start it to list its packages. The environment is reported as not inspected, with a note on how to compare the package list by hand.
 - **One GPU, one machine to start runs from.** No multi-GPU orchestration, no remote access to the dashboard, no authentication. The dashboard binds to 127.0.0.1. Runs on another machine can be pulled home, live, with `tt pull` over SSH or `colab ssh`. Starting them there from here is planned: see [docs/remote.md](remote.md). `tt pull` has followed live runs from a second store on the same machine and from a Colab T4 session; its `ssh://` transport has not yet reached a real host.
+
+- **MPS and macOS have not run on a Mac.** The MPS backend, macOS CPU/RAM/process
+  probe, hardware description and remote-check failure paths are tested on Linux
+  against fakes only. No real MPS computation, AMP, RNG round trip, native macOS
+  call or Mac kit installation has been verified. The default order tries MPS
+  after the existing accelerators and before CPU, preserving their precedence
+  while selecting MPS automatically on a Mac.
+- **macOS telemetry is limited.** There are no GPU sensors: Apple Silicon power
+  readings require root, and the probe never requests privileges. RAM used is
+  physical memory minus free and inactive pages, not Activity Monitor's memory
+  pressure or application-memory measure. Process RSS uses `PROC_PIDTASKINFO`;
+  inaccessible processes and failed readings omit the affected keys. Native
+  assumptions awaiting a Mac test are libSystem's sysctl encodings, host CPU
+  tick ordering, the 38-word VM statistics layout, the 96-byte process task-info
+  layout and host-port ownership. MPS assumptions awaiting that test are the
+  chip's integrated-GPU name, macOS version as driver identity, shared-memory
+  counter meanings, float32 parity tolerances, warning wording and version-specific
+  autocast/GradScaler support. The kit assumes native arm64 PyPI wheels, Python's
+  venv support, and POSIX process-group stop behaviour; its installation and
+  end-to-end training have not run here.

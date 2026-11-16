@@ -198,7 +198,7 @@ A store may sit inside a project directory, for example `store = ".tt"` in `tt.l
 
 | Setting | Type | Default | Limits | What it does |
 |---|---|---|---|---|
-| `preference` | list of names | `[]` | At most 64 names | The order in which backends are tried when a run does not ask for one. The built-in order `rocm`, `cuda`, `directml`, `cpu` is used when the list is empty, and for backends the list leaves out. A request for one backend (`tt run --backend`, the `TT_BACKEND` variable, or `backend` in the run's config) comes before this list. |
+| `preference` | list of names | `[]` | At most 64 names | The order in which backends are tried when a run does not ask for one. The built-in order `rocm`, `cuda`, `directml`, `mps`, `cpu` is used when the list is empty, and for backends the list leaves out. A request for one backend (`tt run --backend`, the `TT_BACKEND` variable, or `backend` in the run's config) comes before this list. |
 
 ### `[backends.environments]`
 

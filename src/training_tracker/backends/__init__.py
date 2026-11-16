@@ -9,6 +9,7 @@ from .base import Backend
 from .cpu import CpuBackend
 from .cuda import CudaBackend, RocmBackend
 from .directml import DirectMLBackend
+from .mps import MpsBackend
 
 __all__ = [
     "DEFAULT_ORDER",
@@ -23,7 +24,7 @@ __all__ = [
 _REGISTRY: dict[str, Backend] = {}
 
 # Built-in preference when neither the run nor the machine config says otherwise.
-DEFAULT_ORDER = ["rocm", "cuda", "directml", "cpu"]
+DEFAULT_ORDER = ["rocm", "cuda", "directml", "mps", "cpu"]
 
 
 class BackendUnavailable(RuntimeError):
@@ -91,5 +92,5 @@ def resolve(
     raise BackendUnavailable("no backend is available, not even cpu")
 
 
-for _backend in (RocmBackend(), CudaBackend(), DirectMLBackend(), CpuBackend()):
+for _backend in (RocmBackend(), CudaBackend(), DirectMLBackend(), MpsBackend(), CpuBackend()):
     register(_backend)

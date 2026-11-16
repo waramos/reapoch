@@ -51,7 +51,7 @@ def _train(device: torch.device, steps: int = 40) -> list[float]:
     return losses
 
 
-def amp_benchmark(info, steps: int = 20, warmup: int = 5) -> dict:  # noqa: ANN001
+def _amp_benchmark(info, steps: int = 20, warmup: int = 5) -> dict:  # noqa: ANN001
     """Is mixed precision faster than full precision on this backend?
 
     A capability probe only shows that autocast computes the right numbers.
@@ -82,10 +82,17 @@ def amp_benchmark(info, steps: int = 20, warmup: int = 5) -> dict:  # noqa: ANN0
     x = torch.randn(64, 3, 64, 64, generator=generator).to(device)
     y = torch.randint(0, 10, (64,), generator=generator).to(device)
 
+    scaler_used = False
+    scaler_reason = None
+
     def run(enabled: bool) -> float:
+        nonlocal scaler_used, scaler_reason
         model = build()
         optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
-        scaler = torch.amp.GradScaler("cuda") if enabled and device_type == "cuda" else None
+        scaler = None
+        if enabled and device_type in ("cuda", "mps"):
+            scaler, scaler_reason = _make_scaler(device_type)
+            scaler_used = scaler is not None
         for index in range(warmup + steps):
             if index == warmup:
                 info.synchronize()
@@ -110,10 +117,30 @@ def amp_benchmark(info, steps: int = 20, warmup: int = 5) -> dict:  # noqa: ANN0
         return {"supported": False, "reason": f"{type(exc).__name__}: {str(exc)[:200]}"}
     return {
         "supported": True,
+        "grad_scaler": scaler_used,
+        "grad_scaler_reason": scaler_reason,
         "fp32_ms": round(full * 1000, 3),
         "amp_ms": round(mixed * 1000, 3),
         "speedup": round(full / mixed, 3) if mixed > 0 else None,
     }
+
+
+def _make_scaler(device_type):
+    try:
+        scaler = torch.amp.GradScaler(device_type)
+        if not scaler.is_enabled():
+            return None, "GradScaler is disabled by this torch build"
+        return scaler, None
+    except Exception as exc:
+        return None, f"{type(exc).__name__}: {str(exc)[:200]}"
+
+
+def amp_benchmark(info, steps: int = 20, warmup: int = 5) -> dict:
+    """Record unsupported autocast, allocation and synchronisation failures."""
+    try:
+        return _amp_benchmark(info, steps, warmup)
+    except Exception as exc:
+        return {"supported": False, "reason": f"{type(exc).__name__}: {str(exc)[:200]}"}
 
 
 def run_smoke(backend: str | None, compile_probe: bool = False) -> dict:
@@ -156,17 +183,17 @@ def run_smoke(backend: str | None, compile_probe: bool = False) -> dict:
         }
 
     generator = torch.Generator().manual_seed(1)
-    a = torch.randn(256, 256, generator=generator)
-    image = torch.randn(4, 3, 32, 32, generator=generator)
-    conv = torch.nn.Conv2d(3, 8, 3, padding=1)
 
     def matmul():
+        a = torch.randn(256, 256, generator=generator, dtype=torch.float32)
         with torch.no_grad():
             out = a.to(device) @ a.to(device)
         cosine = _cosine(out, a @ a)
         return cosine > 0.9999, f"cosine {cosine:.6f}"
 
     def conv2d():
+        image = torch.randn(4, 3, 32, 32, generator=generator, dtype=torch.float32)
+        conv = torch.nn.Conv2d(3, 8, 3, padding=1)
         with torch.no_grad():
             reference = conv(image)
             out = conv.to(device)(image.to(device))
@@ -195,14 +222,19 @@ def run_smoke(backend: str | None, compile_probe: bool = False) -> dict:
     if compile_probe:
         result["capabilities"]["compile"] = probe_compile(device)
     result["amp"] = amp_benchmark(info)
-    result["memory_stats"] = info.memory_stats()
+
+    def memory():
+        result["memory_stats"] = info.memory_stats()
+        return True, result["memory_stats"]
+
+    check("memory_stats", memory)
     result["ok"] = all(c["ok"] for c in checks.values())
     return result
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Smoke-test a compute backend")
-    parser.add_argument("--backend", default=None, help="rocm, cuda, directml or cpu")
+    parser.add_argument("--backend", default=None, help="rocm, cuda, directml, mps or cpu")
     parser.add_argument("--probe-compile", action="store_true")
     args = parser.parse_args(argv)
     result = run_smoke(args.backend, args.probe_compile)

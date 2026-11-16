@@ -199,6 +199,10 @@ def _collect() -> dict[str, Any]:
     try:
         if sys.platform == "win32":
             info.update(_windows_info())
+        elif sys.platform == "darwin":
+            from .hardware_darwin import darwin_info
+
+            info.update(darwin_info())
         elif sys.platform.startswith("linux"):
             info.update(_linux_info())
     except Exception:  # noqa: BLE001 - description is best effort

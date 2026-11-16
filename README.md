@@ -184,6 +184,7 @@ Reapoch was built and tested on one Windows 11 machine with a Radeon RX 5700 XT.
 - **Linux has run on one local machine and one rented GPU:** Ubuntu with kernel 7.0 and a Radeon RX 5700 XT (CPU training, and GPU training on AMD's TheRock nightly in a venv made by hand; `tt env create` cannot make that environment on Linux yet), and a Google Colab T4 under CUDA. CUDA on Windows and on other NVIDIA cards is untested.
 - **`tt env create` has run one real install**: ROCm on Windows with uv, on one card. The other builds and tools are planned from their projects' documentation and have not been run.
 - **GPU sensors are tested on one AMD card and one NVIDIA card.** Temperature, power, fan and clocks are read on Windows for AMD cards and on Windows and Linux for NVIDIA cards. The Windows AMD path ran on one RX 5700 XT at idle. The Linux AMD path read temperature, power, VRAM and utilisation on the same card, idle and under load. The NVIDIA probe's readings agreed with `nvidia-smi` on one Colab T4; on Windows it is tested against fake libraries only.
+- **Apple Silicon (MPS) is written and not yet run on a Mac.** The backend and the macOS probes are tested against fakes only.
 - **ONNX export and Trainer mixed precision are tested on CPU only.**
 - **Sweeps are grid or random only** (no Bayesian search).
 - **Model analyses are exercised on small models**, and cost scales with model and data size (`--option max_batches=N`, `--option points=N`).

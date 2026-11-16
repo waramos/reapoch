@@ -17,9 +17,14 @@ def probe_candidates() -> list[Probe]:
     """Initialise platform probes, including unavailable ones for diagnostics."""
     candidates: list[Callable[[], Probe]] = []
     try:
-        from .cpu import CpuProbe
+        if sys.platform == "darwin":
+            from .darwin import DarwinProbe
 
-        candidates.append(CpuProbe)
+            candidates.append(DarwinProbe)
+        else:
+            from .cpu import CpuProbe
+
+            candidates.append(CpuProbe)
     except Exception as exc:  # noqa: BLE001
         warn(f"cpu probe unavailable: {exc!r}")
     if sys.platform == "win32":
