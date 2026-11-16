@@ -360,7 +360,7 @@ These routes are the dashboard's side of `tt env` and `tt project new`, which [e
   "python_versions": ["3.11", "3.12", "3.13", "3.14"],
   "default_python": "3.12",
   "roots": [{"id": "store", "label": "<store>/envs"}, {"id": "0", "label": "D:/ml"}],
-  "backends": ["rocm", "cuda", "directml", "cpu"],
+  "backends": ["rocm", "cuda", "directml", "mps", "cpu"],
   "limits": {"max_packages": 40, "timeout_seconds": 1800}
 }
 ```
@@ -393,7 +393,7 @@ The five tools are always listed, found or not. They are looked for on `PATH` on
 | `packages` | At most 40 plain requirements: a name, optional extras in brackets, optional version specifiers. No address, path, option, space or environment marker, and no name that ends like an archive or a wheel (`.zip`, `.whl`, `.tar.gz` and the like), which pip and uv would read as a file |
 | `root` | A root id from `/api/envs/tools` |
 | `path` | With `root: "store"` it must be empty, and the environment goes to `envs/<name>` in the store. With a workspace root it is a relative path below that root, written with `/` |
-| `register_as` | `rocm`, `cuda`, `directml`, `cpu` or null |
+| `register_as` | `rocm`, `cuda`, `directml`, `mps`, `cpu` or null |
 | `project` | null, or `{"name": ...}` to start a project in the directory `path` names, with the environment at its default place inside it. Needs a workspace root |
 
 Any other key is refused, so a request cannot bring its own steps, a path to a tool, an interpreter or a package index: the index of a PyTorch build comes from the preset table. A `path` is refused if it is absolute, has a drive letter or any other `:`, a backslash, an empty, `.` or `..` part, a part that Windows reads as a device or would rename, or if it passes through a symbolic link or a junction below the root. The directory must not exist yet, except for pixi, which may be given a directory that holds no environment, no `pixi.toml` and no `pixi.lock`, and in which `.gitignore` and `.gitattributes` are not links: pixi writes all four, and a manifest or lock file that is already there would decide what is installed and from where.
@@ -482,6 +482,8 @@ Comment lines (starting with `:`) are sent every 15 seconds to keep the connecti
 |---|---|
 | `cpu/util` | System CPU utilisation, percent |
 | `ram/used_mb`, `ram/total_mb` | System memory |
+| `ram/limit_mb`, `ram/cgroup_used_mb` | The memory limit and use of the container the run is in. Linux; present only when a cgroup limits memory |
+| `cpu/usable_count` | CPUs the run may use. Linux; present only when an affinity mask or a cgroup allows fewer than the machine has |
 | `proc/rss_mb` | Resident memory of the training process |
 | `gpu/util` | GPU utilisation, percent |
 | `gpu/vram_used_mb`, `gpu/vram_total_mb`, `gpu/vram_shared_mb` | Adapter memory |

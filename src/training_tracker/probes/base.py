@@ -10,6 +10,9 @@ platform-specific code:
     cpu/util            system CPU utilisation, percent, since the previous sample
     ram/used_mb         system memory in use
     ram/total_mb        system memory installed
+    ram/limit_mb        memory limit of the cgroup the process is in (Linux, only if limited)
+    ram/cgroup_used_mb  memory that cgroup is using (Linux, only if limited)
+    cpu/usable_count    CPUs the process may use (Linux, only if fewer than the machine has)
     proc/rss_mb         resident memory of the tracked process
     gpu/util            GPU utilisation, percent
     gpu/vram_used_mb    dedicated GPU memory in use, whole adapter

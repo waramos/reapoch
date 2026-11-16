@@ -131,7 +131,7 @@ def test_tools_shows_what_is_installed_and_which_builds_apply(work, capsys):
         "directml",
     ]
     assert data["default_python"] == "3.12" and "3.12" in data["python_versions"]
-    assert data["backends"] == ["rocm", "cuda", "directml", "cpu"]
+    assert data["backends"] == ["rocm", "cuda", "directml", "mps", "cpu"]
     assert data["limits"] == {"max_packages": 40, "timeout_seconds": 1800}
 
 

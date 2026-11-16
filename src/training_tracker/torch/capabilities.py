@@ -40,9 +40,9 @@ def _fixture() -> tuple[Any, Any, Any]:
     import torch
 
     generator = torch.Generator().manual_seed(0)
-    x = torch.randn(64, 64, generator=generator)
+    x = torch.randn(64, 64, generator=generator, dtype=torch.float32)
     torch.manual_seed(0)
-    layer = torch.nn.Linear(64, 64)
+    layer = torch.nn.Linear(64, 64, dtype=torch.float32)
     with torch.no_grad():
         reference = layer(x)
     return x, layer, reference
@@ -192,6 +192,10 @@ def cache_key(backend_name: str, description: dict[str, Any], framework: str) ->
         str(description.get("driver")),
         framework,
     ]
+    # Only when set, so that the keys of every other backend stay what they were
+    # and nothing is probed again for no reason.
+    if description.get("mps_fallback_env") is not None:
+        parts.append(f"mps_fallback={description['mps_fallback_env']}")
     return sha256_text("|".join(parts))[:16]
 
 

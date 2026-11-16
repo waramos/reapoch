@@ -176,7 +176,8 @@ $TT_HOME/                       or the `store` setting; default: ~/.training-tra
   queue/                        one file per job, and the worker's lock
   models/                       registered model versions (section 15)
   cache/                        hardware description, dataset fingerprints, smoke results
-  trash/                        runs removed with `tt rm`
+  trash/                        runs removed with `tt rm`, and runs that `tt import --force` replaced
+  staging/                      a bundle being imported, until it is checked and marked
   runs/
     <run_id>/
 ```
@@ -386,9 +387,10 @@ Built-in backends:
 | `rocm` | `torch.cuda.is_available()` and `torch.version.hip` is set | Covers the nightly build now and official builds later, on Windows and Linux |
 | `cuda` | `torch.cuda.is_available()` and `torch.version.hip` is not set | Kaggle |
 | `directml` | `torch_directml` imports and reports a device | No synchronise primitive and no memory API |
+| `mps` | `torch.backends.mps` is built and available | Apple Silicon. Memory is shared with the system. Written against fakes and not yet run on a Mac ([docs/limits.md](docs/limits.md)) |
 | `cpu` | Always | Baseline and reference for numerical checks |
 
-PyTorch ROCm builds report as CUDA, so `rocm` and `cuda` share one module and differ only in detection and description. Adding a backend, for example a future Vulkan or MPS path, is one new class and one registry entry. Nothing else changes.
+PyTorch ROCm builds report as CUDA, so `rocm` and `cuda` share one module and differ only in detection and description. Adding a backend, for example a future Vulkan or XPU path, is one new class and one registry entry. Nothing else changes.
 
 ### Selecting a backend
 
@@ -396,7 +398,7 @@ Resolution order, first match wins:
 
 1. Explicit request for the run: `tt run --backend rocm`, the `TT_BACKEND` variable, or `backend` in the config.
 2. The preference list in the settings, `[backends] preference` (section 7).
-3. The built-in default order: `rocm`, `cuda`, `directml`, `cpu`.
+3. The built-in default order: `rocm`, `cuda`, `directml`, `mps`, `cpu`.
 
 ```toml
 [backends]
@@ -481,7 +483,8 @@ Training code can branch on these, and every run records the flags it ran with.
 |---|---|---|---|---|---|
 | Older AMD GPU, preferred path | RX 5700 XT (RDNA1) | Windows 11 | ROCm nightly, a torch 2.15 pre-release with the `gfx1010` device package | 3.12 | Tested. Unofficial for this card. Validate each new nightly with `tt doctor --smoke`. |
 | Older AMD GPU, fallback | RX 5700 XT (RDNA1) | Windows 11 | `torch-directml`, torch 2.3.1 pinned | 3.11 | Tested. Frozen but stable. CPU for small models. |
-| Hosted notebooks | NVIDIA, as provided by the service | Linux | CUDA | The service's | Untested. Runs come back as bundles (section 11). |
+| Hosted notebooks | NVIDIA, as provided by the service | Linux | CUDA | The service's | Tested on one Google Colab Tesla T4 (driver 580.82.07, torch 2.14.1+cu130; 3 seeds × 20 epochs of nuclei U-Net, 10 of 10 check steps passed) and imported as bundles (section 11). Other services and GPUs remain untested. |
+| Apple Silicon | The chip's integrated GPU | macOS | MPS | 3.12 in the check kit | Written, untested. The backend and the macOS probes have run against fakes only; `scripts/remote_check/mac.sh` is the kit that checks them on a Mac. |
 | Newer AMD GPUs on Windows | RDNA3 and RDNA4 cards on AMD's support list | Windows 11 | AMD's PyTorch on Windows | 3.12 | Planned, untested. When this was written, AMD's matrix for ROCm 7.2.1 listed PyTorch 2.9 and said the entire ROCm stack is not yet supported on Windows (section 22). |
 | Newer AMD GPUs on Linux | The same cards | Linux | PyTorch ROCm | Per ROCm release | Planned, untested. Full stack. Target of the Linux port. |
 
@@ -642,7 +645,7 @@ The file of a waiting job holds the real command, because the worker has to run 
 
 `tt export <run>` writes a zip of one run, made to be handed to someone else. By default it leaves out checkpoints, the logs and the uncommitted diff, replaces the list of installed packages by a count, drops or rewrites the fields that name this machine, and then replaces the user name, host name, home directory and store path wherever they still appear in a text file. `--checkpoints`, `--include-logs`, `--include-patch` and `--include-packages` add those back, and `--keep-local` turns the rewriting off. The field rules live in one module, `store/shareable.py`, which the dashboard API applies too, so a field is treated the same way in a bundle and in a response.
 
-`tt import <file>` adds a bundle to the local store. A bundle is someone else's zip file: every member name and the run id are checked before anything is written, the size is limited, and the run is marked as imported. Nothing an imported run recorded is executed afterwards (section 19).
+`tt import <file>` adds a bundle to the local store. A bundle is someone else's zip file: every member name and the run id are checked before anything is written, the size is limited, and the run is marked as imported. Nothing an imported run recorded is executed afterwards (section 19). A bundle whose run is in the store already is refused. With `--force` the bundle's copy takes its place whole: the copy that was there moves to the trash, where it stays as long as a run removed with `tt rm`, and the new copy's `imported` event names it under `replaced`. The two are never mixed, so a run directory always holds what one source wrote.
 
 Because the SDK has no dependencies, a hosted notebook can install it from the repository, train and export, and the run then appears locally beside local runs, with its own hardware fingerprint. README.md and `tt export --help` list exactly what a bundle holds.
 
@@ -802,7 +805,7 @@ Reference points are Lightning Fabric and Keras callbacks: thin loop ownership, 
 |---|---|---|
 | SDK and store | Yes | Yes |
 | GPU telemetry | Performance counters | `amdgpu` sysfs and hwmon |
-| Temperature and power | Deferred (needs ADLX) | Yes, from hwmon |
+| Temperature and power | Yes for AMD via the driver's library (ADL `atiadlxx.dll`, tested at idle on one RX 5700 XT); NVIDIA untested on Windows hardware | Yes, from hwmon (AMD, tested on one RX 5700 XT) and NVML (NVIDIA, tested on one Colab T4) |
 | Torch backend | ROCm nightly or DirectML on the development GPU; AMD's PyTorch on Windows for GPUs on its support list | ROCm |
 | Dashboard | Yes | Yes |
 | CI | `windows-latest` | `ubuntu-latest` |
@@ -817,7 +820,9 @@ Linux CI is set up from the first milestone for everything that needs no GPU, so
 training-tracker/
   ARCHITECTURE.md
   README.md
-  THIRD_PARTY_NOTICES.md    what the bundled dashboard redistributes, and its terms
+  LICENSE                   Apache License 2.0
+  NOTICE                    the copyright holder; the name and symbol are not licensed with the code
+  THIRD_PARTY_NOTICES.md    what the package redistributes from others, and its terms
   pixi.toml                 envs: default (dev and server), torch, web, one per Python version
   pyproject.toml
   src/training_tracker/

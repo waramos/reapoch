@@ -151,7 +151,7 @@ def select_device(
     The request comes from, in order: the `backend` argument, the `TT_BACKEND`
     variable (set by `tt run --backend`), then `backend` in the run config.
     With no request, the machine's preference list is used, then the built-in
-    order `rocm, cuda, directml, cpu`.
+    order `rocm, cuda, directml, mps, cpu`.
 
     If the requested backend is unavailable, another is used and the run
     records a `backend_fallback` event. With `strict` it raises instead.
@@ -177,7 +177,7 @@ def select_device(
         description.setdefault("driver", None)
         if description.get("driver") is None:
             description["driver"] = hardware.get("gpu_driver")
-        if description.get("vram_total_mb") is None:
+        if chosen.name != "mps" and description.get("vram_total_mb") is None:
             description["vram_total_mb"] = hardware.get("gpu_vram_mb")
 
     framework = f"torch {torch.__version__}"
@@ -284,16 +284,16 @@ def save_checkpoint(
         rng: dict[str, Any] = {"python": random.getstate(), "torch_cpu": torch.get_rng_state()}
         for name in ("cuda", "xpu", "mps"):
             backend = getattr(torch, name, None)
-            if backend is None or not backend.is_available():
-                continue
-            if hasattr(backend, "is_initialized") and not backend.is_initialized():
-                continue
             try:
+                if backend is None or not backend.is_available():
+                    continue
+                if hasattr(backend, "is_initialized") and not backend.is_initialized():
+                    continue
                 if hasattr(backend, "get_rng_state_all"):
                     rng[name] = _to_cpu(backend.get_rng_state_all())
                 elif hasattr(backend, "get_rng_state"):
                     rng[name] = _to_cpu(backend.get_rng_state())
-            except (RuntimeError, NotImplementedError):
+            except Exception:
                 warn(f"could not capture {name} random generator state")
         numpy = sys.modules.get("numpy")
         if numpy is not None:
@@ -356,10 +356,10 @@ def load_checkpoint(
             if name not in rng:
                 continue
             backend = getattr(torch, name, None)
-            if backend is None or not backend.is_available():
-                warn(f"could not restore {name} random generator state: backend unavailable")
-                continue
             try:
+                if backend is None or not backend.is_available():
+                    warn(f"could not restore {name} random generator state: backend unavailable")
+                    continue
                 if isinstance(rng[name], list):
                     count = backend.device_count()
                     for index, value in enumerate(rng[name][:count]):
@@ -368,7 +368,7 @@ def load_checkpoint(
                         warn(f"{name} device count changed; random generator restore is partial")
                 else:
                     backend.set_rng_state(rng[name].cpu())
-            except (RuntimeError, NotImplementedError):
+            except Exception:
                 warn(f"could not restore {name} random generator state")
         numpy = sys.modules.get("numpy")
         if numpy is not None and "numpy" in rng:

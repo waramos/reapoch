@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -35,7 +36,7 @@ def _command(entry: Any) -> tuple[list[str], dict[str, str]]:
     Raises FileNotFoundError or ValueError if the environment cannot be started.
     """
     spec = envspec.from_config(entry, Path.cwd())
-    argv, env = envspec.build(spec, ["python", str(PROBE)], dict(os.environ))
+    argv, env = envspec.build(spec, [sys.executable, str(PROBE)], dict(os.environ))
     env["PYTHONPATH"] = os.pathsep.join(p for p in (_sdk_path(), env.get("PYTHONPATH", "")) if p)
     if not os.path.isabs(argv[0]):
         # A pixi environment is started through pixi, which is looked for on

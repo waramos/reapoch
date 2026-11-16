@@ -199,7 +199,7 @@ def test_tools_says_what_was_found_and_whether_actions_are_on(start, tmp_path, a
     assert pixi["available"] is False and pixi["version"] is None
     assert venv["available"] is True and venv["version"] == platform.python_version()
     assert payload["roots"] == [{"id": "store", "label": "<store>/envs"}]
-    assert payload["backends"] == ["rocm", "cuda", "directml", "cpu"]
+    assert payload["backends"] == ["rocm", "cuda", "directml", "mps", "cpu"]
     assert payload["limits"] == {"max_packages": 40, "timeout_seconds": 1800}
     assert payload["default_python"] in payload["python_versions"]
     assert {"none", "cpu", "cuda", "rocm", "directml"} <= {p["name"] for p in payload["presets"]}

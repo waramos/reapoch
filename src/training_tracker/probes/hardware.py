@@ -17,6 +17,7 @@ from typing import Any
 
 from .._util import atomic_write_json, now, read_json, sha256_text
 from ..paths import cache_dir
+from .cpu import linux_limits
 
 _CACHE_TTL_S = 24 * 3600
 
@@ -115,18 +116,23 @@ def _linux_info(
         Path("/usr/share/misc/pci.ids"),
     ),
     nvidia: Callable[[], dict[str, Any]] = _nvidia_static_info,
+    proc_root: Path = Path("/proc"),
+    cgroup_root: Path = Path("/sys/fs/cgroup"),
 ) -> dict[str, Any]:
     info: dict[str, Any] = {}
-    cpuinfo = _read_first(Path("/proc/cpuinfo"))
+    cpuinfo = _read_first(proc_root / "cpuinfo")
     for line in cpuinfo.splitlines():
         if line.startswith("model name"):
             info["cpu"] = line.split(":", 1)[1].strip()
             break
     info["cpu_threads"] = os.cpu_count()
-    for line in _read_first(Path("/proc/meminfo")).splitlines():
+    for line in _read_first(proc_root / "meminfo").splitlines():
         if line.startswith("MemTotal"):
             info["ram_gb"] = round(int(line.split()[1]) / 1024**2)
             break
+    limits = linux_limits(proc_root, cgroup_root)
+    if "cpu/usable_count" in limits:
+        info["cpu_usable_threads"] = limits["cpu/usable_count"]
     drm = sys_root / "class/drm"
     best_total = -1
     nvidia_info: dict[str, Any] | None = None
@@ -163,6 +169,22 @@ def _linux_info(
                 )
                 # Older Linux records hashed the PCI ID and kernel release.
                 info["gpu_driver_fingerprint"] = release
+                version = _read_first(sys_root / "module/nvidia/version")
+                if vendor == "0x10de" and version:
+                    info["gpu_driver"] = version
+                    info["gpu_driver_fingerprint"] = f"nvidia {version}"
+    if "gpu" not in info:
+        try:
+            fallback = nvidia()
+        except Exception:
+            fallback = {}
+        if fallback.get("name"):
+            info["gpu"] = fallback["name"]
+            if fallback.get("vram_total_mb") is not None:
+                info["gpu_vram_mb"] = fallback["vram_total_mb"]
+            version = _read_first(sys_root / "module/nvidia/version")
+            info["gpu_driver"] = version or f"unknown (kernel {platform.release()})"
+            info["gpu_driver_fingerprint"] = f"nvidia {version}" if version else platform.release()
     return info
 
 
@@ -177,6 +199,10 @@ def _collect() -> dict[str, Any]:
     try:
         if sys.platform == "win32":
             info.update(_windows_info())
+        elif sys.platform == "darwin":
+            from .hardware_darwin import darwin_info
+
+            info.update(darwin_info())
         elif sys.platform.startswith("linux"):
             info.update(_linux_info())
     except Exception:  # noqa: BLE001 - description is best effort

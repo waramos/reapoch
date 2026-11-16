@@ -1,0 +1,262 @@
+"""Regressions for queue recovery and transactional store updates."""
+
+import argparse
+import json
+import os
+import zipfile
+from types import SimpleNamespace
+
+import pytest
+
+from training_tracker._util import atomic_write_json, read_json, read_jsonl
+from training_tracker.launcher import queue, queue_cli
+from training_tracker.launcher.supervisor import LaunchRequest
+from training_tracker.paths import queue_dir, runs_dir
+from training_tracker.server.indexer import Indexer
+from training_tracker.store import bundle as bundle_module
+from training_tracker.store.bundle import import_run
+from training_tracker.store.reader import RunReader, list_runs
+from training_tracker.store.writer import JsonlWriter
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    monkeypatch.setenv("TT_HOME", str(tmp_path / "store"))
+    return tmp_path / "store"
+
+
+def test_private_queue_executes_original_request(home, tmp_path, monkeypatch):
+    monkeypatch.setattr(queue.settings, "load", lambda: {"capture.host_details": False})
+    request = LaunchRequest(command=["python", "quick.py"])
+    job = queue.add(request, cwd=tmp_path)
+
+    def launch(request):
+        assert os.getcwd() == str(tmp_path)
+        assert request.command == ["python", "quick.py"]
+        return SimpleNamespace(run_id=request.run_id, state="finished", exit_code=0)
+
+    monkeypatch.setattr(queue, "launch", launch)
+    assert queue.run_worker()[0]["state"] == "done"
+    assert "cwd" not in queue.get(job["id"])
+
+
+def test_failed_queue_note(home, capsys):
+    job = queue.add(LaunchRequest(command=["python"]))
+    job.update(state="failed", note="failure " * 30)
+    queue._save(job)
+    queue_cli._queue_ls(argparse.Namespace(all=True, json=False))
+    output = capsys.readouterr().out
+    assert "failure" in output and "..." in output
+    assert job["note"] not in output
+    queue_cli._queue_ls(argparse.Namespace(all=True, json=True))
+    assert json.loads(capsys.readouterr().out)[0]["note"] == job["note"]
+
+
+def test_fresh_empty_lock_is_held(home):
+    queue_dir().mkdir(parents=True)
+    queue._lock_path().touch()
+    with pytest.raises(RuntimeError, match="held"):
+        queue._acquire_lock()
+    assert queue._lock_path().read_bytes() == b""
+
+
+@pytest.mark.parametrize("key", ["pid", "supervisor_pid"])
+def test_recovery_refuses_surviving_process(home, key, monkeypatch):
+    job = queue.add(LaunchRequest(command=["python"]))
+    run_id = "20260101-000000-abcd"
+    job.update(state="running", run_id=run_id)
+    queue._save(job)
+    atomic_write_json(runs_dir() / run_id / "status.json", {key: os.getpid()})
+    with pytest.raises(RuntimeError, match=f"tt stop {run_id}"):
+        queue.run_worker()
+    assert queue.get(job["id"])["state"] == "running"
+    monkeypatch.setattr(queue, "pid_alive", lambda pid: False)
+    assert queue.run_worker() == []
+    assert queue.get(job["id"])["state"] == "failed"
+
+
+def test_writer_separates_crash_fragment(tmp_path):
+    path = tmp_path / "scalars.jsonl"
+    path.write_bytes(b'{"broken":')
+    JsonlWriter(path).write({"step": 1})
+    assert read_jsonl(path) == [{"step": 1}]
+
+
+def make_run(home):
+    root = runs_dir(home) / "20260101-000000-abcd"
+    atomic_write_json(root / "run.json", {"id": root.name, "created": 0})
+    atomic_write_json(root / "status.json", {"state": "running"})
+    writer = JsonlWriter(RunReader(root).paths.scalars)
+    for step in range(5):
+        writer.write({"step": step, "t": step + 1, "m": {"loss": step}})
+    return RunReader(root)
+
+
+@pytest.mark.parametrize("incremental", [False, True, "first_poll"])
+def test_index_resume_matches_reader(home, incremental):
+    index = Indexer(home)
+    if incremental == "first_poll":
+        index.poll()
+    reader = make_run(home)
+    if incremental is True:
+        index.poll()
+    JsonlWriter(reader.paths.events).write({"type": "resume", "from_step": 3, "t": 10})
+    for step in (3, 4):
+        JsonlWriter(reader.paths.scalars).write({"step": step, "t": 11 + step, "m": {"loss": 9}})
+    if incremental:
+        messages = index.poll()
+        if incremental is True:
+            points = [r for m in messages if m["type"] == "scalars" for r in m["records"]]
+            assert [r["step"] for r in points] == [3, 4]
+    else:
+        index.rebuild()
+    assert len(reader.scalars()) == 5
+    assert index.series(reader.id)["loss"]["step"] == [0, 1, 2, 3, 4]
+    index.close()
+
+
+def test_index_rereads_shorter_file(home):
+    reader = make_run(home)
+    index = Indexer(home)
+    index.poll()
+    reader.paths.scalars.write_text('{"step":9,"t":20,"m":{"loss":7}}\n', encoding="utf-8")
+    index.poll()
+    assert index.series(reader.id)["loss"]["step"] == [9]
+    index.close()
+
+
+def bundle(path, run_id):
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_STORED) as archive:
+        archive.writestr("run/run.json", json.dumps({"id": run_id}))
+        archive.writestr("run/launch.json", '{"command":["untrusted"]}')
+        archive.writestr("run/payload.txt", "unique-payload")
+    return path
+
+
+def _imported_events(reader):
+    return [event for event in reader.events() if event.get("type") == "imported"]
+
+
+def test_bad_crc_preserves_existing_run(home, tmp_path):
+    reader = make_run(home)
+    atomic_write_json(reader.paths.launch_json, {"command": ["original"]})
+    before = {
+        p.relative_to(reader.paths.root): p.read_bytes()
+        for p in reader.paths.root.rglob("*")
+        if p.is_file()
+    }
+    path = bundle(tmp_path / "bad.zip", reader.id)
+    path.write_bytes(path.read_bytes().replace(b"unique-payload", b"broken-payload"))
+    with pytest.raises(ValueError, match="CRC"):
+        import_run(path, home, force=True)
+    after = {
+        p.relative_to(reader.paths.root): p.read_bytes()
+        for p in reader.paths.root.rglob("*")
+        if p.is_file()
+    }
+    assert after == before
+    assert sorted(p.name for p in runs_dir(home).iterdir()) == [reader.id]
+
+
+def test_forced_import_does_not_follow_existing_symlink(home, tmp_path):
+    reader = make_run(home)
+    outside = tmp_path / "outside.txt"
+    outside.write_text("untouched", encoding="utf-8")
+    try:
+        (reader.paths.root / "payload.txt").symlink_to(outside)
+    except OSError:
+        pytest.skip("symbolic links are unavailable")
+    import_run(bundle(tmp_path / "good.zip", reader.id), home, force=True)
+    assert outside.read_text(encoding="utf-8") == "untouched"
+    assert not (reader.paths.root / "payload.txt").is_symlink()
+
+
+def test_failed_swap_restores_old_run(home, tmp_path, monkeypatch):
+    reader = make_run(home)
+    path = bundle(tmp_path / "good.zip", reader.id)
+    original = type(path).rename
+
+    def rename(source, target):
+        if source.parent.name == "staging":
+            raise OSError("swap failed")
+        return original(source, target)
+
+    monkeypatch.setattr(type(path), "rename", rename)
+    before = reader.paths.run_json.read_bytes()
+    with pytest.raises(OSError, match="swap failed"):
+        import_run(path, home, force=True)
+    assert reader.paths.run_json.read_bytes() == before
+    assert sorted(p.name for p in runs_dir(home).iterdir()) == [reader.id]
+
+
+def test_a_bundle_is_never_unpacked_where_runs_are_listed(home, tmp_path, monkeypatch):
+    """While a bundle is being unpacked it still holds its recorded command.
+
+    A directory under `runs/` that has a launch.json is listed as a run, so the
+    unpacking happens elsewhere, and nothing is left there afterwards.
+    """
+    reader = make_run(home)
+    seen = []
+    original = bundle_module._mark_imported
+
+    def spy(paths):
+        seen.append(paths.root)
+        assert all(run.paths.root != paths.root for run in list_runs(home))
+        return original(paths)
+
+    monkeypatch.setattr(bundle_module, "_mark_imported", spy)
+    import_run(bundle(tmp_path / "good.zip", reader.id), home, force=True)
+    assert seen and all(runs_dir(home) not in root.parents for root in seen)
+    assert sorted(p.name for p in runs_dir(home).iterdir()) == [reader.id]
+    assert list((home / "staging").iterdir()) == []
+
+
+def test_a_forced_import_sends_the_replaced_run_to_the_trash(home, tmp_path):
+    reader = make_run(home)
+    atomic_write_json(reader.paths.launch_json, {"command": ["original"]})
+    (reader.paths.root / "mine.txt").write_text("local only", encoding="utf-8")
+    import_run(bundle(tmp_path / "good.zip", reader.id), home, force=True)
+    # The bundle's files are not mixed with the old run's.
+    assert not (reader.paths.root / "mine.txt").exists()
+    trashed = home / "trash" / reader.id
+    assert (trashed / "mine.txt").read_text(encoding="utf-8") == "local only"
+    assert read_json(trashed / "launch.json") == {"command": ["original"]}
+    # The new copy says which entry of the trash it took the place of.
+    assert _imported_events(RunReader(reader.paths.root))[-1]["replaced"] == reader.id
+    # A second forced import does not overwrite what is already in the trash.
+    import_run(bundle(tmp_path / "again.zip", reader.id), home, force=True)
+    assert sorted(p.name for p in (home / "trash").iterdir()) == [reader.id, f"{reader.id}.2"]
+    assert _imported_events(RunReader(reader.paths.root))[-1]["replaced"] == f"{reader.id}.2"
+
+
+def test_a_first_import_replaces_nothing(home, tmp_path):
+    reader = import_run(bundle(tmp_path / "good.zip", "20260101-000000-abcd"), home)
+    assert "replaced" not in _imported_events(reader)[-1]
+    assert not (home / "trash").exists() or not list((home / "trash").iterdir())
+
+
+def test_tt_import_says_where_the_replaced_copy_went(home, tmp_path, capsys):
+    from training_tracker.launcher import cli
+
+    reader = make_run(home)
+    packed = str(bundle(tmp_path / "good.zip", reader.id))
+    with pytest.raises(SystemExit, match="already in the store"):
+        cli.main(["import", packed])
+    assert cli.main(["import", packed, "--force"]) == 0
+    out = capsys.readouterr().out
+    assert f"imported {reader.id}" in out
+    assert f"is in the trash as {reader.id}" in out
+
+
+def test_a_finished_run_does_not_hold_the_queue(home):
+    """A job left `running` whose run reached a final state is recovered,
+    even if some process now has the pid that the run recorded."""
+    job = queue.add(LaunchRequest(command=["python"]))
+    run_id = "20260101-000000-abcd"
+    job.update(state="running", run_id=run_id)
+    queue._save(job)
+    atomic_write_json(
+        runs_dir() / run_id / "status.json", {"state": "finished", "pid": os.getpid()}
+    )
+    assert queue.run_worker() == []
+    assert queue.get(job["id"])["state"] == "failed"

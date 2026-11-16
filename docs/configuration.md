@@ -46,7 +46,7 @@ Two environment variables override the locations:
 | `TT_CONFIG_DIR` | The config directory. `config.toml`, `ui.json`, `trusted.json` and `envs.json` are read from and written to this directory. |
 | `TT_PROJECT_DIR` | The project directory, with no search. Set to an empty value, it turns project settings off: neither `tt.toml` nor `tt.local.toml` is read. |
 
-`tt config path` prints what was found:
+`tt config path` prints what was found (sample output captured on Windows):
 
 ```
 global: ~\AppData\Roaming\training-tracker\config.toml (exists=True)
@@ -113,7 +113,7 @@ An unapproved or tracked `tt.local.toml` is not ignored as a whole. Its portable
 
 Run these in the project directory. A directory becomes a project when it holds a `tt.toml` or a `tt.local.toml`. Before that, `tt config set` without a flag writes to the global file, so start with `init`.
 
-`tt config init --local` writes a commented `tt.local.toml`. In a git repository it first adds the file to the project's `.gitignore`, unless git ignores it already.
+`tt config init --local` writes a commented `tt.local.toml`. In a git repository it first adds the file to the project's `.gitignore`, unless git ignores it already (the sample output below was captured on Windows; on Linux, paths such as `~/ml-runs`, `~/venvs/example` and `~/data/mnist` work the same way):
 
 ```
 > tt config init --local
@@ -122,7 +122,7 @@ Approved this project's local machine settings.
 local: D:\projects\my-project\tt.local.toml
 ```
 
-`tt config set` picks the file from the setting: machine settings go to `tt.local.toml`, everything else to `tt.toml`. It prints the file it wrote.
+`tt config set` picks the file from the setting: machine settings go to `tt.local.toml`, everything else to `tt.toml`. It prints the file it wrote (sample output captured on Windows).
 
 ```
 > tt config set store D:/ml-runs
@@ -135,7 +135,7 @@ local: D:\projects\my-project\tt.local.toml
 project: D:\projects\my-project\tt.toml
 ```
 
-`tt config show --origin` lists every setting with the layer its value came from. Values are printed as JSON, which is why a Windows path has doubled backslashes. The home directory is printed as `~`.
+`tt config show --origin` lists every setting with the layer its value came from (sample output captured on Windows). Values are printed as JSON, which is why a Windows path has doubled backslashes. The home directory is printed as `~`.
 
 ```
 > tt config show --origin
@@ -198,7 +198,7 @@ A store may sit inside a project directory, for example `store = ".tt"` in `tt.l
 
 | Setting | Type | Default | Limits | What it does |
 |---|---|---|---|---|
-| `preference` | list of names | `[]` | At most 64 names | The order in which backends are tried when a run does not ask for one. The built-in order `rocm`, `cuda`, `directml`, `cpu` is used when the list is empty, and for backends the list leaves out. A request for one backend (`tt run --backend`, the `TT_BACKEND` variable, or `backend` in the run's config) comes before this list. |
+| `preference` | list of names | `[]` | At most 64 names | The order in which backends are tried when a run does not ask for one. The built-in order `rocm`, `cuda`, `directml`, `mps`, `cpu` is used when the list is empty, and for backends the list leaves out. A request for one backend (`tt run --backend`, the `TT_BACKEND` variable, or `backend` in the run's config) comes before this list. |
 
 ### `[backends.environments]`
 
@@ -206,11 +206,13 @@ Machine setting. Each entry names the environment that provides one backend. `tt
 
 ```toml
 [backends.environments]
-rocm     = { venv = "D:/venvs/example" }                 # a virtual environment directory
-cpu      = { python = "/usr/bin/python3" }               # an interpreter
-directml = { pixi = "directml", manifest = "D:/projects/workspace/pixi.toml" }
-torch    = "torch"                                       # a pixi environment of the project the command is run from
+rocm  = { venv = "~/venvs/example" }                 # a virtual environment directory
+cpu   = { python = "/usr/bin/python3" }              # an interpreter
+cuda  = { pixi = "cuda", manifest = "~/projects/workspace/pixi.toml" }
+torch = "torch"                                      # a pixi environment of the project the command is run from
 ```
+
+On Windows, a path such as `D:/venvs/example` works the same way, and `directml = { pixi = "directml", manifest = "D:/projects/workspace/pixi.toml" }` configures the Windows-only DirectML backend.
 
 Names are at most 100 characters. With `tt config set`, write the value as `venv:PATH`, `python:PATH`, `pixi:NAME` or `pixi:NAME@MANIFEST`.
 
@@ -224,7 +226,7 @@ The fingerprint is one of two kinds. `stat`, the default, hashes file names, siz
 
 ```toml
 [datasets]
-mnist = "D:/data/mnist"
+mnist = "~/data/mnist"
 ```
 
 ### `[projects]`
@@ -235,12 +237,12 @@ mnist = "D:/data/mnist"
 
 ```toml
 [projects]
-roots = ["D:/ml", "~/experiments"]
+roots = ["~/ml", "~/experiments"]
 ```
 
 A request from the dashboard names a root and a path below it. The path is refused if it leaves the root or passes through a symbolic link or a junction. The command line is not bound by this setting: `tt env create --path` and `tt project new` take the directory you type.
 
-A list replaces the list of the layer below it, like every list. With `tt config set`, write the value as JSON: `tt config set projects.roots '["D:/ml"]'`.
+A list replaces the list of the layer below it, like every list. With `tt config set`, write the value as JSON: `tt config set projects.roots '["~/ml"]'`.
 
 ### `[run]`
 
@@ -274,7 +276,7 @@ Three things to know before turning switches off:
 
 - **A file that came with a project can turn a switch off, never back on.** A `tt.toml` you cloned, or a `tt.local.toml` that is committed or not approved, may switch recording off. It cannot switch on what your own settings turned off: that line is ignored, with a warning. Your global file and an approved `tt.local.toml` are your own and can set a switch either way.
 - **`host_details = false` takes away what `tt resume` needs.** The record then has no working directory and no environment path, and paths in the command are cut to their last part, so `tt resume` refuses such a run and says why. Continue it by starting the script yourself, in the same directory and environment, with `TT_RESUME_FROM=<run>` set. `tt analyze` runs in the current environment, or in the one given with `--env` or `--backend`.
-- **`host_details = false` also cuts paths you typed or printed.** In `config.json`, an absolute path in a config value is cut to its last component (`"D:/data/mnist"` is stored as `"mnist"`), while in the recorded command line `data=D:/data/mnist` is stored as `data=mnist` and a standalone path argument is cut to its last component. Absolute paths in the message of the error that ended the run and in the captured output files are also cut to their last component. Your terminal still shows the output as the script wrote it.
+- **`host_details = false` also cuts paths you typed or printed.** In `config.json`, an absolute path in a config value is cut to its last component (`"/data/mnist"` is stored as `"mnist"`), while in the recorded command line `data=/data/mnist` is stored as `data=mnist` and a standalone path argument is cut to its last component. Absolute paths in the message of the error that ended the run and in the captured output files are also cut to their last component. Your terminal still shows the output as the script wrote it.
 - **The queue.** The file of a waiting job holds the working directory and the command, because the queue has to run them. Once the job has run they are cut down in the same way. The lock file of a running queue worker holds the host name.
 
 ### `[checkpoints]`

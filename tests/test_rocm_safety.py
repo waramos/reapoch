@@ -132,10 +132,19 @@ def test_smoke_does_not_launch_anything_on_an_unsupported_arch(store, monkeypatc
 
 
 def test_doctor_smoke_times_out_as_a_failure(monkeypatch):
-    def hang(*args, **kwargs):
-        raise subprocess.TimeoutExpired(cmd=args[0], timeout=kwargs.get("timeout"))
+    class HangingProcess:
+        pid = 12345
 
-    monkeypatch.setattr(cli.subprocess, "run", hang)
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def communicate(self, timeout=None):
+            if timeout is not None:
+                raise subprocess.TimeoutExpired(cmd="fake", timeout=timeout)
+            return "", ""
+
+    monkeypatch.setattr(cli.subprocess, "Popen", HangingProcess)
+    monkeypatch.setattr("training_tracker._util.kill_process_tree", lambda proc: None)
     result = cli._smoke("rocm", envspec.EnvSpec("current"), False, timeout=5)
     assert result["ok"] is False
     assert "timed out after 5 s" in result["error"] and "may have hung" in result["error"]

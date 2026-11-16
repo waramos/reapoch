@@ -641,7 +641,7 @@ def test_an_imported_run_is_marked_and_keeps_nothing_that_could_be_executed(stor
     assert again.is_imported() and "command" not in again.launch()
 
 
-def test_a_forced_import_that_fails_half_way_still_leaves_the_run_marked(store, tmp_path):
+def test_a_forced_import_that_fails_half_way_preserves_the_run(store, tmp_path):
     local = _sdk_run()
     recorded = {"command": ["python", "train.py"], "cwd": str(tmp_path), "project": "p"}
     atomic_write_json(local.paths.launch_json, recorded)
@@ -650,9 +650,9 @@ def test_a_forced_import_that_fails_half_way_still_leaves_the_run_marked(store, 
     path = _bundle(tmp_path / "half.ttrun.zip", members)
     with pytest.raises(OSError):
         import_run(path, force=True)
-    # Some of the run's files are now someone else's, so its command must be gone.
-    assert (local.paths.artifacts_dir / "theirs.txt").is_file()
-    assert local.is_imported() and not {"command", "cwd"} & set(local.launch())
+    assert not (local.paths.artifacts_dir / "theirs.txt").exists()
+    assert local.launch() == recorded
+    assert not list(local.paths.root.parent.glob(".import-*"))
 
 
 def _trace_cli(*argv: str) -> int:

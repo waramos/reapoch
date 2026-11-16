@@ -109,3 +109,56 @@ One card model, one session, and a PyTorch build the machine came with. A pass s
 ## Privacy
 
 The wheel holds this project's code and goes to the machine you chose. Nothing from your own run store or settings is sent. The bundles that come back are the shareable form described in [privacy.md](privacy.md). `machine.txt` and `doctor.txt` are raw output from the remote machine; read them before passing the zip on.
+
+## On a Mac
+
+This kit needs an Apple Silicon Mac (M1 or newer) and a terminal that is not
+running under Rosetta. It installs the default macOS PyTorch build from PyPI,
+which includes MPS, into a folder of its own. Installing and preparing the
+data need internet access on that Mac. It uses no administrator rights and
+writes only inside the folder it is run from.
+
+It needs Python 3.11 or newer, and the Python that comes with macOS is older.
+If [uv](https://docs.astral.sh/uv/) is installed, the script lets uv fetch its
+own Python into the kit's folder. Otherwise it uses `python3` if that is new
+enough, and if it is not, it prints the one line that installs uv.
+
+The person building the kit, from the repository root:
+
+```sh
+uv build --wheel -o dist
+python3 -c "import subprocess, zipfile; z = zipfile.ZipFile('dist/examples.zip', 'w', zipfile.ZIP_DEFLATED); [z.write(f) for f in subprocess.run(['git', 'ls-files', 'examples'], capture_output=True, text=True, check=True).stdout.split()]; z.close()"
+cp scripts/remote_check/job.py scripts/remote_check/mac.sh dist/
+```
+
+Send the wheel, `examples.zip`, `job.py` and `mac.sh` from `dist/` together.
+The person running the kit puts exactly one wheel and those three files in a
+new folder, opens a terminal in that folder, and runs:
+
+```sh
+sh mac.sh
+```
+
+The script creates `.venv`, local package caches, `config.json`, `work/`,
+`job.log` and `results.zip` inside that folder. It uses uv if installed, otherwise
+`python3 -m venv`. The quick check uses MPS, one seed and two epochs. The job
+requires the requested device: it must not silently substitute CPU training.
+A failed MPS smoke test skips data preparation, training and result comparison;
+other failures are recorded and collection continues. NVIDIA queries are skipped
+on macOS, with the reason in `nvml_crosscheck.json`. Skipped step reasons are in
+`summary.json`'s `detail` fields.
+
+Before passing results on, read `job.log` and unzip `results.zip`. Start with
+`summary.json`, then `machine.txt`, `doctor.txt`, `smoke.txt` and
+`stop_check.json` if present. Check that MPS was available and selected, that the
+parity and synchronisation checks passed, and whether AMP used a gradient scaler.
+Check the backend's `mps_fallback_env` field and any `op_cpu_fallback` events:
+`PYTORCH_ENABLE_MPS_FALLBACK=1` permits some operators to run on CPU. An absence of
+warnings does not prove every operator ran on MPS. Review the raw machine and
+doctor output for identifying details before sharing. If setup fails before the
+job starts, send its terminal output; no results archive is guaranteed then.
+
+MPS memory is shared with the CPU. `mps_recommended_max_memory_mb` is PyTorch's
+recommended working-set limit, not dedicated VRAM. The allocated tensor and driver
+memory readings are separate counters; there is no MPS peak counter. The current
+dashboard leaves dedicated VRAM blank for MPS.

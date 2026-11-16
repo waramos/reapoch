@@ -24,6 +24,7 @@ class JsonlWriter:
         self._buffer: list[str] = []
         self._lock = threading.Lock()
         self._failed = False
+        self._first_append = True
 
     def append(self, obj: Any) -> None:
         try:
@@ -42,6 +43,17 @@ class JsonlWriter:
             self._buffer.clear()
         try:
             private_mkdir(self.path.parent)
+            if self._first_append:
+                try:
+                    with open(self.path, "rb") as existing:
+                        existing.seek(0, 2)
+                        if existing.tell():
+                            existing.seek(-1, 2)
+                            if existing.read(1) != b"\n":
+                                payload = "\n" + payload
+                except FileNotFoundError:
+                    pass
+                self._first_append = False
             with open(self.path, "a", encoding="utf-8", newline="\n") as handle:
                 handle.write(payload)
         except OSError as exc:

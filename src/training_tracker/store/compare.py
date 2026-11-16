@@ -363,6 +363,42 @@ def _provenance_cautions(readers: list[RunReader], provenances: list[dict]) -> l
     return cautions
 
 
+def _history_cautions(readers: list[RunReader]) -> list[dict[str, str]]:
+    cautions = []
+    for reader in readers:
+        changed = set()
+        config_changed = False
+        nonfinite = {}
+        for event in reader.events():
+            if event.get("type") == "config_changed_on_resume":
+                config_changed = True
+                changed.update(event.get("changes") or {})
+            elif event.get("type") == "nonfinite_metric":
+                key = event.get("key", "unknown")
+                nonfinite.setdefault(key, event.get("step"))
+        if config_changed:
+            keys = ", ".join(sorted(changed)) or "keys not recorded"
+            cautions.append(
+                {
+                    "run": reader.id,
+                    "section": "config",
+                    "kind": "config_changed_on_resume",
+                    "text": f"Config changed on resume ({keys}); config.json keeps initial values.",
+                }
+            )
+        if nonfinite:
+            metrics = ", ".join(f"{key} at step {step}" for key, step in sorted(nonfinite.items()))
+            cautions.append(
+                {
+                    "run": reader.id,
+                    "section": "metrics",
+                    "kind": "nonfinite_metric",
+                    "text": f"Non-finite metrics first recorded: {metrics}.",
+                }
+            )
+    return cautions
+
+
 def compare(readers: list[RunReader]) -> dict[str, Any]:
     """Side-by-side comparison of two or more runs.
 
@@ -460,7 +496,11 @@ def compare(readers: list[RunReader]) -> dict[str, Any]:
         "config": config_rows,
         "provenance": provenance_rows,
         "what_changed": what_changed,
-        "cautions": _backend_cautions(summaries) + _provenance_cautions(readers, provenances),
+        "cautions": (
+            _backend_cautions(summaries)
+            + _provenance_cautions(readers, provenances)
+            + _history_cautions(readers)
+        ),
         "metrics": metrics,
         "timing": [timing_breakdown(r) for r in readers],
     }

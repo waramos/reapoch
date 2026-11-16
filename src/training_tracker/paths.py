@@ -54,6 +54,15 @@ def trash_dir(home: Path | None = None) -> Path:
     return (home or tt_home()) / "trash"
 
 
+def staging_dir(home: Path | None = None) -> Path:
+    """Where a bundle is unpacked before it becomes a run.
+
+    It is not under `runs/`: any directory there that holds a `launch.json`
+    is listed as a run, and a half-unpacked bundle must never be one.
+    """
+    return (home or tt_home()) / "staging"
+
+
 def load_machine_config(home: Path | None = None) -> dict[str, Any]:
     """Effective backend and dataset settings. The legacy store file is never read."""
     effective = settings.load()

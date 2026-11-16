@@ -2,18 +2,20 @@
 
 ## Run it
 
-```powershell
+```bash
 tt run --backend rocm -- python train.py lr=3e-4      # in the environment that provides ROCm
-tt run --backend rocm,directml,cpu -- python train.py # the same config on each backend
+tt run --backend rocm,cuda,cpu -- python train.py     # the same config on each backend (directml on Windows)
 tt ls                                                 # recent runs
 tt show latest                                        # config, backend, metrics, step time
 tt compare <run> <run>                                # what differs, side by side
 tt stop <run>                                         # ask a run to stop after its current step
 tt stop <run> --at epoch                              # ask it to finish its epoch, checkpoint, then stop
 tt stop <run> --cancel                                # withdraw a stop request not yet acted on
-tt resume <run> --backend directml                    # continue from the last checkpoint
+tt resume <run> --backend cpu                         # continue from the last checkpoint (or cuda, rocm; directml on Windows)
 tt serve                                              # dashboard at http://127.0.0.1:8765
 ```
+
+`directml` (`--backend directml`) is Windows only; on Linux, use `cuda`, `rocm` or `cpu`.
 
 `key=value` arguments after the script override its config. `tt run` captures output, samples GPU and CPU telemetry from outside the training process, and records the final state even if the script crashes.
 
@@ -29,7 +31,7 @@ Other commands: `tt config` (settings, [configuration.md](configuration.md)), `t
 
 One GPU means one job at a time. Jobs wait in a queue and a worker runs them in order.
 
-```powershell
+```bash
 tt queue add --backend rocm -- python train.py epochs=10
 tt sweep --backend rocm --grid lr=1e-3,3e-4 --grid latent_dim=8,16,32 -- python train.py
 tt queue ls
@@ -41,7 +43,7 @@ tt queue stop           # ask the worker to exit after its current job
 
 ## Keep a model
 
-```powershell
+```bash
 tt promote <run> --as mnist-vae --metric val/loss    # copy the best checkpoint into the registry
 tt models mnist-vae                                  # versions, with the run, commit and backend behind each
 ```
@@ -52,7 +54,7 @@ A registered version is a copy of the checkpoint plus a record of where it came 
 
 Checkpoints are what fills a disk. `tt gc` removes the ones that finished runs no longer need.
 
-```powershell
+```bash
 tt gc              # report what a cleanup would remove; nothing is deleted
 tt gc --apply      # delete it
 ```
@@ -90,7 +92,7 @@ The export is stored as a run artifact. The same input is then run through PyTor
 
 ## Analyse a trained model
 
-```powershell
+```bash
 tt analyze <run> --spec analysis_spec.py                       # everything that applies
 tt analyze <run> --spec analysis_spec.py --what sharpness,landscape_2d --checkpoint best
 ```
@@ -117,10 +119,10 @@ The Hessian-based figures need a backend that can differentiate twice. Where it 
 
 ## Trace, verify, reproduce
 
-```powershell
+```bash
 tt trace <run>                 # what it was built from, what it produced, what used it
 tt trace model:mnist-vae:v3    # back from a registered model to its runs and data
-tt trace path\to\weights.pt    # which run produced this file, found by content hash
+tt trace path/to/weights.pt    # which run produced this file, found by content hash
 tt verify <run>                # do checkpoints and artifacts still match their recorded hashes?
 tt repro <run>                 # what would differ if this run were repeated now?
 ```
@@ -149,7 +151,7 @@ The `reapoch` package is not on PyPI yet. Install it from a checkout of this rep
 
 Requires [pixi](https://pixi.sh).
 
-```powershell
+```bash
 pixi install
 pixi run hooks              # once per clone: enable the pre-push hook
 pixi run check              # lint, tests, secret scan

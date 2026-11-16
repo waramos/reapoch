@@ -149,8 +149,11 @@ def test_indexer_tails_a_live_run_incrementally(store):
 def test_indexer_drops_points_superseded_by_a_resume(store, monkeypatch):
     run = tt.init(project="proj", argv=[])
     for step in range(6):
+        if step == 3:
+            # Three steps are complete: this is when a checkpoint says so.
+            run.checkpoints.save({}, step=3)
+            time.sleep(0.01)
         run.log({"train/loss": float(step)}, step=step)
-    run.checkpoints.save({}, step=3)
     run.finish(status="failed")
     indexer = Indexer()
     indexer.poll(full=True)

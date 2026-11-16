@@ -11,7 +11,9 @@ and the launcher supports three kinds so that it does not depend on pixi:
 
 from __future__ import annotations
 
+import importlib.util
 import os
+import shutil
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -107,27 +109,53 @@ def venv_python(venv: str) -> Path:
     return root / "bin" / "python"
 
 
+def default_python() -> str:
+    """The interpreter for a command the tool builds itself, when no environment is named.
+
+    These commands (the smoke test, the analyses) need PyTorch. If the
+    interpreter running this program has it, that is the one: `tt` was
+    installed into the training environment, and it may have been started by
+    its path without that environment being activated. Otherwise `tt` lives
+    apart from the training environment, so the command runs where the person
+    is working, as `tt run -- python train.py` would: `python` as the shell
+    finds it, then `python3` (stock Ubuntu has no `python`). `build` recognises
+    all of these and puts a named environment's interpreter in their place.
+    """
+    try:
+        here = importlib.util.find_spec("torch") is not None
+    except (ImportError, ValueError):
+        here = False
+    if here:
+        return sys.executable
+    return shutil.which("python") or shutil.which("python3") or sys.executable
+
+
 def _clean_env(env: dict[str, str]) -> dict[str, str]:
-    """Drop the launcher's own environment markers and its PATH entries."""
+    """Drop environment markers and paths inside the launcher's isolated environment.
+
+    System Python paths are retained. Values containing `os.pathsep` are
+    filtered entry by entry, preserving unrelated paths and empty entries.
+    """
+    isolated = sys.prefix != sys.base_prefix or (Path(sys.prefix) / "conda-meta").is_dir()
     prefix = os.path.normcase(os.path.abspath(sys.prefix))
-    cleaned = {
-        k: v
-        for k, v in env.items()
-        if not k.upper().startswith(_STRIP_PREFIXES)
-        and k.upper() not in _STRIP_EXACT
-        # Anything else pointing into the launcher's environment, such as
-        # SSL_CERT_DIR, is wrong for the target environment too.
-        and not (k.upper() != "PATH" and os.path.normcase(v).startswith(prefix))
-    }
-    path_key = next((k for k in cleaned if k.upper() == "PATH"), "PATH")
-    kept = []
-    for entry in cleaned.get(path_key, "").split(os.pathsep):
-        if not entry:
+
+    def inside(value: str) -> bool:
+        if not isolated or not os.path.isabs(value):
+            return False
+        try:
+            return os.path.commonpath([prefix, os.path.normcase(os.path.abspath(value))]) == prefix
+        except ValueError:
+            return False  # different drives on Windows
+
+    cleaned = {}
+    for key, value in env.items():
+        if key.upper().startswith(_STRIP_PREFIXES) or key.upper() in _STRIP_EXACT:
             continue
-        if os.path.normcase(os.path.abspath(entry)).startswith(prefix):
-            continue  # the launcher's environment must not shadow the target's
-        kept.append(entry)
-    cleaned[path_key] = os.pathsep.join(kept)
+        # Filter path lists entry by entry so unrelated library and data paths survive.
+        if key.upper() == "PATH" or os.pathsep in value:
+            cleaned[key] = os.pathsep.join(p for p in value.split(os.pathsep) if not inside(p))
+        elif not inside(value):
+            cleaned[key] = value
     return cleaned
 
 
@@ -142,13 +170,14 @@ def build(
 
     env = _clean_env(env)
     path_key = next((k for k in env if k.upper() == "PATH"), "PATH")
-    is_python = Path(command[0]).name.lower() in _PYTHON_NAMES
+    is_python = Path(command[0]).name.lower() in _PYTHON_NAMES or command[0] == sys.executable
 
     if spec.kind == "pixi":
         prefix = ["pixi", "run", "-e", spec.name]
         if spec.manifest:
             prefix += ["--manifest-path", spec.manifest]
-        return prefix + list(command), env
+        argv = ["python", *command[1:]] if is_python else list(command)
+        return prefix + argv, env
 
     if spec.kind == "venv":
         interpreter = venv_python(spec.path)

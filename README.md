@@ -17,7 +17,7 @@ The `reapoch` package is not on PyPI yet. Install it from a checkout of this rep
 
 Inside your local checkout, install with [pixi](https://pixi.sh) or `pip`. The `default` pixi environment includes FastAPI and uvicorn, which `tt serve` needs; with `pip`, install the `server` extra before running `tt serve`:
 
-```powershell
+```bash
 # With pixi (includes the SDK, tt, and the server dependencies for tt serve):
 pixi install
 pixi run tt doctor
@@ -76,18 +76,20 @@ Tell Reapoch once which environment holds which backend. This is a machine setti
 
 ```toml
 [backends.environments]
-rocm     = { venv = "D:/venvs/example" }
-directml = { pixi = "directml", manifest = "D:/projects/workspace/pixi.toml" }
+rocm = { venv = "~/venvs/example" }
+cpu  = { pixi = "cpu", manifest = "~/projects/workspace/pixi.toml" }
 ```
+
+On Windows, a path such as `D:/venvs/example` works the same way, and `directml` (`torch-directml`) is available as a Windows-only backend.
 
 Then run the same script on each. `--` separates the launcher's flags from the command:
 
-```powershell
+```bash
 tt run --backend rocm -- python train.py lr=1e-3
-tt run --backend directml -- python train.py lr=1e-3
+tt run --backend cpu -- python train.py lr=1e-3   # or --backend cuda; --backend directml is Windows only
 ```
 
-`-e` names an environment for one run instead, for example `tt run -e venv:D:/venvs/example -- python train.py`.
+`-e` names an environment for one run instead, for example `tt run -e venv:~/venvs/example -- python train.py`.
 
 ## The three questions, answered
 
@@ -179,15 +181,15 @@ The `metrics (last value)` rows compare final logged metrics (`train/loss`) acro
 
 Reapoch was built and tested on one Windows 11 machine with a Radeon RX 5700 XT. The short list is below; [docs/limits.md](docs/limits.md) says what was and was not tested for each.
 
-- **Linux has run on one machine:** Ubuntu with kernel 7.0 and a Radeon RX 5700 XT. CPU training ran end to end. GPU training ran once, on AMD's TheRock nightly in a venv made by hand; `tt env create` cannot make it on Linux yet. CUDA remains untested in real training runs.
+- **Linux has run on one local machine and one rented GPU:** Ubuntu with kernel 7.0 and a Radeon RX 5700 XT (CPU training, and GPU training on AMD's TheRock nightly in a venv made by hand; `tt env create` cannot make that environment on Linux yet), and a Google Colab T4 under CUDA. CUDA on Windows and on other NVIDIA cards is untested.
 - **`tt env create` has run one real install**: ROCm on Windows with uv, on one card. The other builds and tools are planned from their projects' documentation and have not been run.
-- **GPU sensors are tested on one card.** Temperature, power, fan and clocks are read on Windows for AMD cards and on Windows and Linux for NVIDIA cards; the Windows AMD path ran on one RX 5700 XT at idle. The Linux AMD sensor path read temperature, power, VRAM and utilisation on one RX 5700 XT on Ubuntu with kernel 7.0, with the GPU idle during CPU training.
+- **GPU sensors are tested on one AMD card and one NVIDIA card.** Temperature, power, fan and clocks are read on Windows for AMD cards and on Windows and Linux for NVIDIA cards. The Windows AMD path ran on one RX 5700 XT at idle. The Linux AMD path read temperature, power, VRAM and utilisation on the same card, idle and under load. The NVIDIA probe's readings agreed with `nvidia-smi` on one Colab T4; on Windows it is tested against fake libraries only.
+- **Apple Silicon (MPS) is written and not yet run on a Mac.** The backend and the macOS probes are tested against fakes only.
 - **ONNX export and Trainer mixed precision are tested on CPU only.**
 - **Sweeps are grid or random only** (no Bayesian search).
 - **Model analyses are exercised on small models**, and cost scales with model and data size (`--option max_batches=N`, `--option points=N`).
 - **`tt repro` does not start the training environment** to inspect its installed packages.
 - **One GPU, one machine to start runs from**: no multi-GPU orchestration or remote authentication. Runs on other machines can be pulled in live with `tt pull` (SSH or Colab); starting them remotely is planned.
-- **No licence has been chosen yet**, so the code may not be reused until one is added; redistributed third-party material is in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## Documentation
 
@@ -200,3 +202,7 @@ Reapoch was built and tested on one Windows 11 machine with a Radeon RX 5700 XT.
 - [docs/remote.md](docs/remote.md): Pulling runs from other machines (`tt remote`, `tt pull`), and the plan for starting them there.
 - [docs/remote-check.md](docs/remote-check.md): Checking Reapoch on another machine: a rented Colab GPU or your own Linux machine, in one command, with the evidence brought back.
 - [ARCHITECTURE.md](ARCHITECTURE.md): System design, run directory format, backend interface, telemetry probes, and milestone status.
+
+## Licence
+
+Reapoch is copyright 2026 William Alexander Ramos and licensed under the Apache License, Version 2.0: see [LICENSE](LICENSE) and [NOTICE](NOTICE). The third-party material that it redistributes, and its terms, are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). The name and the symbol are not licensed with the code; [assets/brand/README.md](assets/brand/README.md) says how they may be used.

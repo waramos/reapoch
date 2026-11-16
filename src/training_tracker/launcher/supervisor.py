@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -42,6 +43,9 @@ from .envspec import EnvSpec, build
 
 # Seconds a run gets to exit by itself after a stop request before it is killed.
 STOP_GRACE_S = 60.0
+
+# Seconds between asking a run's processes to end (SIGTERM) and killing them.
+KILL_GRACE_S = 10.0
 
 # A credential given on the command line is also taken out of the output the
 # run prints, because scripts commonly print their arguments. Values shorter
@@ -168,6 +172,25 @@ def _pump(  # noqa: ANN001
 
 def launch(request: LaunchRequest) -> LaunchResult:
     """Run the command to completion and return the final state."""
+    pending: list[int] = []
+    previous = {}
+
+    def received(signum, frame):
+        pending.append(signum)
+
+    try:
+        if sys.platform != "win32" and threading.current_thread() is threading.main_thread():
+            for signum in (signal.SIGTERM, signal.SIGHUP):
+                previous[signum] = signal.signal(signum, received)
+        return _launch(request, pending)
+    finally:
+        for signum, handler in previous.items():
+            # None means a handler that was not installed from Python; it
+            # cannot be put back from here, so the default is.
+            signal.signal(signum, handler if handler is not None else signal.SIG_DFL)
+
+
+def _launch(request: LaunchRequest, pending: list[int]) -> LaunchResult:
     effective = settings.load()
     capture_settings = effective.section("capture")
     if request.telemetry_interval is not None:
@@ -347,25 +370,32 @@ def launch(request: LaunchRequest) -> LaunchResult:
     while True:
         try:
             proc.wait(timeout=0.5)
-            break
+            if not pending:
+                break
         except subprocess.TimeoutExpired:
             pass
         except KeyboardInterrupt:
+            pending.append(signal.SIGINT)
+        while pending:
+            signum = pending.pop(0)
+            events.write({"t": now(), "type": "stop_signal", "signal": signal.Signals(signum).name})
             interrupts += 1
             if interrupts == 1:
                 request_stop(paths.stop_file, "step")
                 if step_stop_seen_at is None:
                     step_stop_seen_at = time.monotonic()
-                print(
-                    "\n[tt] stop requested; waiting for the run to finish its step "
-                    "(Ctrl+C again to kill it)",
-                    file=sys.stderr,
-                    flush=True,
-                )
+                try:
+                    print(
+                        "\n[tt] stop requested; waiting for the run to finish its step "
+                        "(Ctrl+C again to kill it)",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                except (OSError, ValueError):
+                    pass  # the terminal that sent a hang-up is gone; carry on stopping
             else:
                 forced = True
-                kill_process_tree(proc)
-            continue
+                kill_process_tree(proc, grace=KILL_GRACE_S)
         # Only step stops start the force-kill timer; epoch stops wait indefinitely.
         if read_stop(paths.stop_file) == "step":
             if step_stop_seen_at is None:
@@ -376,7 +406,7 @@ def launch(request: LaunchRequest) -> LaunchResult:
             if time.monotonic() - step_stop_seen_at > request.stop_grace:
                 forced = True
                 events.write({"t": now(), "type": "stop_forced", "after_s": request.stop_grace})
-                kill_process_tree(proc)
+                kill_process_tree(proc, grace=KILL_GRACE_S)
 
     for pump in pumps:
         pump.join(timeout=5.0)

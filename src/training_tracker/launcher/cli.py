@@ -715,6 +715,15 @@ def cmd_import(args: argparse.Namespace) -> int:
     except (ValueError, FileExistsError, OSError) as exc:
         raise SystemExit(f"tt import: {exc}") from None
     print(f"imported {reader.id}")
+    replaced = next(
+        (e.get("replaced") for e in reversed(reader.events()) if e.get("type") == "imported"),
+        None,
+    )
+    if replaced:
+        print(
+            f"the copy of {reader.id} that was in the store is in the trash as {replaced}; "
+            "`tt gc` deletes it once it has been there longer than `trash_days`"
+        )
     return 0
 
 
@@ -729,7 +738,9 @@ SMOKE_TIMEOUT_S = 180
 def _smoke(
     backend: str, spec: envspec.EnvSpec, probe_compile: bool, timeout: float = SMOKE_TIMEOUT_S
 ) -> dict[str, Any]:
-    command = ["python", "-m", "training_tracker.torch.smoke", "--backend", backend]
+    from .._util import kill_process_tree, own_process_group
+
+    command = [envspec.default_python(), "-m", "training_tracker.torch.smoke", "--backend", backend]
     if probe_compile:
         command.append("--probe-compile")
     env = dict(os.environ)
@@ -744,7 +755,23 @@ def _smoke(
         argv[0] = executable
     started = time.perf_counter()
     try:
-        result = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=timeout)
+        proc = subprocess.Popen(
+            argv,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            **own_process_group(),
+        )
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except BaseException:
+            # A time limit, or Ctrl+C: the child has a group of its own, so it
+            # hears neither. Nothing it started may be left holding the device.
+            kill_process_tree(proc)
+            proc.communicate()
+            raise
+        result = subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
     except subprocess.TimeoutExpired:
         return {
             "ok": False,
@@ -1055,7 +1082,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("import", help="add a bundle to the local store")
     p.add_argument("bundle")
-    p.add_argument("--force", action="store_true")
+    p.add_argument(
+        "--force",
+        action="store_true",
+        help="replace a run of the same id that is in the store already; "
+        "the replaced copy goes to the trash",
+    )
     p.set_defaults(func=cmd_import)
 
     p = sub.add_parser("doctor", help="show hardware, probes and backends; --smoke tests them")

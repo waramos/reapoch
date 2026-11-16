@@ -1196,7 +1196,7 @@ def test_the_dashboard_registers_built_in_backends_in_the_global_file_only(
     assert request.register.layer == "global"
     assert Path(request.register.file) == rooted.config_dir / "config.toml"
     problem = one_problem(dashboard(register_as="custom"), rooted, dashboard=True)
-    assert problem == "the backend to register for must be one of rocm, cuda, directml, cpu"
+    assert problem == "the backend to register for must be one of rocm, cuda, directml, mps, cpu"
 
 
 def test_registering_over_a_backend_that_has_an_environment_is_said(machine):

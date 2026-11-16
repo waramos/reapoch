@@ -17,6 +17,7 @@ import os
 import re
 import shutil
 import socket
+import tempfile
 import zipfile
 import zlib
 from collections.abc import Callable, Iterable
@@ -34,7 +35,7 @@ from .._util import (
     safe_join,
     warn,
 )
-from ..paths import ensure_store, runs_dir, tt_home
+from ..paths import ensure_store, runs_dir, staging_dir, trash_dir, tt_home
 from .layout import RunPaths, valid_run_id
 from .reader import RunReader
 from .shareable import (
@@ -465,12 +466,35 @@ def _mark_imported(paths: RunPaths) -> None:
         )
 
 
-def _record_import(paths: RunPaths, bundle_name: str) -> None:
+def _record_import(paths: RunPaths, bundle_name: str, replaced: str | None = None) -> None:
+    """Write down that the run came from a bundle, and what it took the place of.
+
+    `replaced` is the name, in the trash, of the copy that was in the store
+    before a forced import. The event is the only place that links the two.
+    """
     paths.ensure()
+    event: dict[str, Any] = {"t": now(), "type": "imported", "bundle": bundle_name}
+    if replaced is not None:
+        event["replaced"] = replaced
     with open(paths.annotations, "a", encoding="utf-8", newline="\n") as handle:
         handle.write(json_line({"t": now(), "add_tags": ["imported"]}) + "\n")
     with open(paths.events, "a", encoding="utf-8", newline="\n") as handle:
-        handle.write(json_line({"t": now(), "type": "imported", "bundle": bundle_name}) + "\n")
+        handle.write(json_line(event) + "\n")
+
+
+def _present(path: Path) -> bool:
+    return path.exists() or path.is_symlink()
+
+
+def _trash_slot(home: Path | None, run_id: str) -> Path:
+    """A free place in the trash for the run that a forced import replaces."""
+    trash = trash_dir(home)
+    private_mkdir(trash)
+    slot, count = trash / run_id, 1
+    while slot.exists() or slot.is_symlink():
+        count += 1
+        slot = trash / f"{run_id}.{count}"
+    return slot
 
 
 def import_run(bundle: Path, home: Path | None = None, force: bool = False) -> RunReader:
@@ -486,6 +510,10 @@ def import_run(bundle: Path, home: Path | None = None, force: bool = False) -> R
     `environment` and `cwd`, and its `command` moves to `recorded_command`.
     `RunReader.is_imported()` reports the mark. Checkpoints in a bundle are
     still someone else's files: load them with `weights_only=True` only.
+
+    With `force`, a run of the same id that is in the store already is moved
+    to the trash whole, and the `imported` event of the new copy names it
+    under `replaced`.
     """
     bundle = Path(bundle)
     label = bundle.name
@@ -505,26 +533,46 @@ def import_run(bundle: Path, home: Path | None = None, force: bool = False) -> R
             members = _checked_members(infos)
 
             ensure_store(home)
-            paths = RunPaths(target)
-            created = not target.exists()
+            private_mkdir(target.parent)
+            # The bundle is unpacked into a new, private directory outside
+            # `runs/`, marked there, and only then moved into place. Until the
+            # mark is written the directory holds the command the bundle
+            # recorded, so it must never be somewhere a run is looked for, and
+            # nothing of a bundle that fails part of the way in may stay.
+            staging_root = staging_dir(home)
+            private_mkdir(staging_root)
+            staging = Path(tempfile.mkdtemp(prefix="import-", dir=staging_root))
+            # --force over a run that is here already. That run leaves whole,
+            # for the trash, where `tt rm` would have put it: nothing of it is
+            # mixed with the bundle's files, and it can still be taken back.
+            replaced = _trash_slot(home, run_id) if _present(target) else None
+            moved = False
             try:
-                if not created:
-                    # --force over a run that is here already. From the first file
-                    # on it is partly someone else's, so it is marked before
-                    # anything is written, in case the import stops half way.
-                    _mark_imported(paths)
+                paths = RunPaths(staging)
                 for info, parts in members:
-                    out = target.joinpath(*parts)
+                    out = staging.joinpath(*parts)
                     private_mkdir(out.parent)
                     with archive.open(info) as source, open(out, "wb") as sink:
                         shutil.copyfileobj(source, sink)
                 _mark_imported(paths)
-                _record_import(paths, label)
-            except BaseException:
-                # A bundle that fails part of the way in must not leave a new run behind.
-                if created:
-                    shutil.rmtree(target, ignore_errors=True)
-                raise
+                _record_import(paths, label, replaced.name if replaced else None)
+                try:
+                    if replaced is not None:
+                        target.rename(replaced)
+                        moved = True
+                    staging.rename(target)
+                except BaseException:
+                    if moved and not _present(target):
+                        replaced.rename(target)
+                    raise
+                if replaced is not None:
+                    try:
+                        os.utime(replaced)  # `tt gc` counts the days in the trash from now
+                    except OSError:
+                        pass
+            finally:
+                shutil.rmtree(staging, ignore_errors=True)
+
     except (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError, RuntimeError) as exc:
         # Not a zip, a damaged one, or one that is encrypted or oddly compressed.
         raise ValueError(f"{label} cannot be read as a run bundle: {exc}") from None
