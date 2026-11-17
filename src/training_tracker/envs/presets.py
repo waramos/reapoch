@@ -105,9 +105,10 @@ PRESETS: tuple[Preset, ...] = (
         "https://download.pytorch.org/whl/rocm10.0",
         ("linux",),
         _TORCH_PYTHONS,
-        "The ROCm 10.0 build for AMD GPUs on 64-bit Linux; ROCm itself must be installed. "
-        "For Windows, AMD publishes wheel files per ROCm release instead of a package "
-        "index: create the environment with no PyTorch and follow AMD's instructions.",
+        "PyTorch's own ROCm 10.0 build for AMD GPUs on 64-bit Linux; ROCm itself must be "
+        "installed. It has GPU code for a fixed list of cards, which leaves out the Radeon "
+        "RX 5000 series and most of the RX 6000 series: for those, add --gpu-target "
+        "gfxNNNN to install AMD's own build.",
     ),
     # Source: https://github.com/ROCm/TheRock/blob/main/RELEASES.md,
     # "Installing multi-arch PyTorch Python packages" and the stable channel:
@@ -115,16 +116,21 @@ PRESETS: tuple[Preset, ...] = (
     # "torch[device-gfxNNNN]" "torchvision[device-gfxNNNN]" torchaudio.
     # Looked up 2026-11-15. Python versions checked against torch's Windows
     # wheels at https://stable.repo.amd.com/rocm/whl-next/torch/ on that date.
+    # The document gives one install line for both systems, and that index
+    # lists `linux_x86_64` wheels of torch 2.14.0+rocm10.1.0 and of the
+    # device packages for the same Python versions. Looked up 2026-11-16.
+    # On Linux this row is used when a GPU target is given; PyTorch's own
+    # build above stays the default.
     Preset(
         "rocm",
         "PyTorch for AMD ROCm (TheRock)",
         ("torch[device-{gpu_target}]", "torchvision[device-{gpu_target}]", "torchaudio"),
         "https://stable.repo.amd.com/rocm/whl-next/",
-        ("win32",),
+        ("win32", "linux"),
         ("3.10", "3.11", "3.12", "3.13", "3.14"),
         "AMD's own build from its TheRock project, stable channel. Needs a recent Radeon "
-        "driver; the packages bring their ROCm libraries. Give --gpu-target gfxNNNN or "
-        "let the tracker recognise the GPU name.",
+        "driver; the packages bring their ROCm libraries. Give --gpu-target gfxNNNN or, "
+        "on Windows, let the tracker recognise the GPU name.",
         needs_gpu_target=True,
     ),
     # Source: https://learn.microsoft.com/en-us/windows/ai/directml/pytorch-windows
@@ -157,21 +163,26 @@ def _only(platforms: tuple[str, ...]) -> str:
     return " and ".join(names) + " only"
 
 
-def find(name: str, platform: str, python: str | None = None) -> tuple[Preset | None, str | None]:
+def find(
+    name: str, platform: str, python: str | None = None, with_target: bool = False
+) -> tuple[Preset | None, str | None]:
     """The row of a preset for this platform, or the reason there is none.
 
     With `python`, a row that is not published for that Python version is
-    unavailable too.
+    unavailable too. Linux has two ROCm rows: PyTorch's own build, and AMD's,
+    which is the one meant when a GPU target is given (`with_target`).
     """
     rows = _rows(name)
     if not rows:
         return None, "unknown PyTorch preset; choose one of " + ", ".join(NAMES)
-    for row in rows:
-        if platform in row.platforms:
-            if python is not None and row.pythons and python not in row.pythons:
-                return None, f"needs Python {row.pythons[0]} to {row.pythons[-1]}"
-            return row, None
-    return None, _only(tuple(p for row in rows for p in row.platforms))
+    here = [row for row in rows if platform in row.platforms]
+    if len(here) > 1:
+        here = [row for row in here if row.needs_gpu_target == with_target]
+    for row in here:
+        if python is not None and row.pythons and python not in row.pythons:
+            return None, f"needs Python {row.pythons[0]} to {row.pythons[-1]}"
+        return row, None
+    return None, _only(tuple(dict.fromkeys(p for row in rows for p in row.platforms)))
 
 
 def presets_for(platform: str, python: str | None = None) -> list[dict[str, Any]]:

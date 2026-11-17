@@ -192,14 +192,20 @@ def _interpreter(
     return found
 
 
-def _torch(value: Any, machine: Machine, python: str | None, problems: list[str]) -> str:
+def _torch(
+    value: Any,
+    machine: Machine,
+    python: str | None,
+    problems: list[str],
+    with_target: bool = False,
+) -> str:
     value = "none" if value is None else value
     if not isinstance(value, str) or value not in presets.NAMES:
         problems.append(
             f"the PyTorch build must be one of {', '.join(presets.NAMES)}, not {_show(value)}"
         )
         return "none"
-    reason = presets.find(value, machine.platform, python)[1]
+    reason = presets.find(value, machine.platform, python, with_target)[1]
     if reason:
         problems.append(f"the {value} build of PyTorch cannot be used here: {reason}")
     return value
@@ -623,9 +629,22 @@ def _warnings(
 def _gpu_target(
     value: Any, torch: str, machine: Machine, problems: list[str], warnings: list[str]
 ) -> str | None:
-    if torch != "rocm" or machine.platform != "win32":
+    platform = machine.platform
+    if torch != "rocm" or platform not in ("win32", "linux"):
         if value is not None:
-            problems.append("--gpu-target is only used with --torch rocm on Windows")
+            problems.append("--gpu-target is only used with --torch rocm, on Windows and Linux")
+        return None
+    if value is None and platform == "linux":
+        # PyTorch's own build is the default on Linux. It has no GPU code for
+        # some cards, and with it every operation on such a card fails.
+        gpu = machine.find_gpu()
+        looks_like = gpu_targets.from_gpu_name(gpu, platform) or gpu_targets.from_pci_name(gpu)
+        if looks_like and looks_like not in gpu_targets.PYTORCH_ROCM_TARGETS:
+            warnings.append(
+                f"This GPU ({gpu}) looks like {looks_like}, and PyTorch's own ROCm build has "
+                f"no GPU code for {looks_like}: every operation on the GPU would fail. Add "
+                f"--gpu-target {looks_like} to install AMD's build, which has."
+            )
         return None
     if value is None:
         gpu = machine.find_gpu()
@@ -637,14 +656,14 @@ def _gpu_target(
             )
             return None
         warnings.append(f"Recognised GPU {gpu}; selected target {value}.")
-    problem = gpu_targets.target_problem(value)
+    problem = gpu_targets.target_problem(value, platform)
     if problem:
         problems.append(problem)
         return None
-    warnings.append(f"Windows ROCm GPU target: {value}.")
-    preset = presets.find("rocm", "win32")[0]
+    warnings.append(f"{'Windows' if platform == 'win32' else 'Linux'} ROCm GPU target: {value}.")
+    preset = presets.find("rocm", platform, with_target=True)[0]
     warnings.append(preset.note)
-    warning = gpu_targets.target_warning(value)
+    warning = gpu_targets.target_warning(value, platform)
     if warning:
         warnings.append(warning)
     return value
@@ -704,10 +723,18 @@ def validate_request(
     tool = _tool(data.get("tool"), machine, problems)
     python = _python(data.get("python"), tool, machine, problems)
     interpreter = _interpreter(tool, python, machine, problems)
-    torch = _torch(data.get("torch"), machine, python, problems)
+    torch = _torch(data.get("torch"), machine, python, problems, data.get("gpu_target") is not None)
     gpu_target = _gpu_target(data.get("gpu_target"), torch, machine, problems, warnings)
     packages = _packages(data.get("packages"), problems)
     index_url = _index_url(data.get("index_url"), dashboard, problems)
+    failure = gpu_targets.stable_failure(gpu_target, machine.platform)
+    if failure and not index_url:
+        warnings.append(
+            f"{failure}. This environment is made from AMD's nightly channel instead "
+            f"({gpu_targets.NIGHTLY_INDEX}). A nightly build changes from day to day: run "
+            "`tt doctor --smoke` in the new environment before training in it, and keep an "
+            "environment that passed. --index-url chooses another channel."
+        )
 
     # Where it goes: the directory the request names, and the environment in it.
     root, path = data.get("root"), data.get("path")
@@ -743,7 +770,7 @@ def validate_request(
         )
 
     # What only shows when the fields are put together.
-    preset = presets.find(torch, machine.platform, python)[0]
+    preset = presets.find(torch, machine.platform, python, gpu_target is not None)[0]
     has_torch = bool(preset and preset.packages)
     if index_url and not has_torch and not packages:
         problems.append("a package index was given, but there is nothing to install from it")

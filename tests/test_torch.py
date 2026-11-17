@@ -131,6 +131,35 @@ def test_cpu_fallback_warnings_become_events(store):
     assert [e["op"] for e in events] == ["aten::_foreach_lerp_.Scalar"], "recorded once per op"
 
 
+@pytest.mark.parametrize("fails", [False, True])
+def test_smoke_trains_a_small_cnn_and_fails_when_the_device_cannot(store, monkeypatch, fails):
+    """AMD's ROCm 10.1.0 passed every other check on a Radeon RX 5700 XT, and then could
+    not run batch normalisation in the first real model."""
+    from training_tracker.torch import smoke
+
+    # The mixed precision checks stay out of the test process: see the test below.
+    monkeypatch.setattr(smoke, "probe", lambda *args, **kwargs: {})
+    monkeypatch.setattr(smoke, "amp_benchmark", lambda info: {})
+    real, calls = smoke._train_convnet, []
+
+    def train_convnet(device, steps=20):
+        calls.append(device)
+        if fails and len(calls) > 1:  # the reference on the CPU ran; the device cannot
+            raise RuntimeError("miopenStatusUnknownError")
+        return real(device, steps)
+
+    monkeypatch.setattr(smoke, "_train_convnet", train_convnet)
+    result = smoke.run_smoke("cpu")
+    check = result["checks"]["convnet_parity"]
+    assert result["checks"]["training_parity"]["ok"] is True
+    assert result["ok"] is not fails and check["ok"] is not fails
+    if fails:
+        assert check["detail"] == "RuntimeError: miopenStatusUnknownError"
+    else:
+        losses = real(torch.device("cpu"))
+        assert losses[-1] < losses[0], "the model learns, so a device that does not is seen"
+
+
 def test_capability_probe_in_process_on_cpu():
     backend = backends.get("cpu")
     # Only the checks asserted on. The mixed and low precision checks can end
