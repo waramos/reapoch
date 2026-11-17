@@ -125,6 +125,27 @@ def test_sensor_peaks_persist_and_have_units_in_show_and_both_reports(sensor_run
     assert "| gpu/power_w | W | 75 |" in markdown
 
 
+@pytest.mark.parametrize(("backend", "shown"), [("cpu", False), ("rocm", True)])
+def test_a_cpu_run_does_not_list_the_gpu_readings_as_its_peaks(
+    store, monkeypatch, capsys, backend, shown
+):
+    """On a desktop the card is busy drawing the screen while a run trains on the CPU."""
+    fake = FakeProbe("gpu_adl", {"gpu/temp_c": 50.0, "proc/rss_mb": 300.0})
+    monkeypatch.setattr(probes, "default_probes", lambda: [fake])
+    run = tt.init(project="demo", argv=[])
+    run.register_backend({"backend": backend, "framework": "torch 2.0", "device_name": "x"})
+    run._sampler._tick()
+    run.finish()
+    reader = RunReader(run.dir)
+    recorded = reader.status()["peaks"]
+    assert recorded == {"gpu/temp_c": 50.0, "proc/rss_mb": 300.0}, "the record keeps every reading"
+    assert main(["show", run.id]) == 0
+    show = capsys.readouterr().out
+    for output in (show, build_html([reader], "test"), build_markdown([reader], "test")):
+        assert "proc/rss_mb" in output
+        assert ("gpu/temp_c" in output.split("peaks")[-1]) is shown
+
+
 def test_missing_sensor_samples_do_not_invent_or_reset_peaks():
     sampler = probes.Sampler(lambda reading: None)
     probe = FakeProbe("gpu_adl", {"gpu/temp_c": -5.0})

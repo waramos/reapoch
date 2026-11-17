@@ -16,7 +16,7 @@ _MISSING = None
 # run will never rewrite, so rows cached in the index are computed again.
 # 2: the `failed` backend status and the backend hazard flags.
 # 3: `remote`, the remote a pulled run came from.
-SUMMARY_VERSION = 3
+SUMMARY_VERSION = 4
 
 
 def current_backend(provenance: dict[str, Any]) -> dict[str, Any]:
@@ -108,6 +108,11 @@ def summarize(reader: RunReader) -> dict[str, Any]:
     annotations = reader.annotations()
     started, ended = status.get("started_at"), status.get("ended_at")
     events = reader.events()
+    peaks = status.get("peaks") or {}
+    if backend.get("backend") == "cpu" and not provenance.get("backend_history"):
+        # The GPU's readings are the machine's, such as a desktop drawing on the
+        # card. Listed as this run's peaks they read as its own use.
+        peaks = {key: value for key, value in peaks.items() if not key.startswith("gpu/")}
     flags = sorted(
         {
             e["type"]
@@ -144,7 +149,7 @@ def summarize(reader: RunReader) -> dict[str, Any]:
         "exit_code": status.get("exit_code"),
         "failure": status.get("failure"),
         "last_step": status.get("last_step"),
-        "peaks": status.get("peaks") or {},
+        "peaks": peaks,
         "question": meta.get("question"),
         "prediction": meta.get("prediction"),
         "baseline": meta.get("baseline"),

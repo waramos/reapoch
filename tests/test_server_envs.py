@@ -978,6 +978,18 @@ def test_serve_refuses_actions_on_an_address_other_machines_can_reach(monkeypatc
     assert "--allow-actions is refused" in captured.err and captured.out == ""
 
 
+def test_serve_does_not_wait_for_open_event_streams_when_it_is_stopped(
+    monkeypatch, store, programs
+):
+    """A dashboard tab keeps `/api/stream` open, and uvicorn waits for open connections."""
+    uvicorn = pytest.importorskip("uvicorn")
+    options = {}
+    monkeypatch.setattr(uvicorn, "run", lambda app, **given: options.update(given))
+    monkeypatch.setattr(envs_api, "find_programs", lambda: programs)
+    assert server.serve(open_browser=False) == 0
+    assert 0 < options["timeout_graceful_shutdown"] <= 5
+
+
 @pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "::1"])
 def test_serve_says_in_one_line_that_actions_are_on(monkeypatch, capsys, store, programs, host):
     uvicorn = pytest.importorskip("uvicorn")

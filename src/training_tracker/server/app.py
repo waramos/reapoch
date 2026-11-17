@@ -867,5 +867,8 @@ def serve(
         )
     if open_browser:
         threading.Timer(1.0, lambda: webbrowser.open(url)).start()
-    uvicorn.run(app, host=host, port=port, log_level="warning")
+    # A dashboard tab holds the event stream open for as long as it lives, and
+    # uvicorn waits for open connections when it is asked to stop: without a
+    # limit, Ctrl+C leaves the server running until every tab is closed.
+    uvicorn.run(app, host=host, port=port, log_level="warning", timeout_graceful_shutdown=3)
     return 0

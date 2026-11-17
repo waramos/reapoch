@@ -215,6 +215,48 @@ def test_analysis_results_round_trip_and_never_overwrite(store, tmp_path):
     assert [r["name"] for r in list_results(run_dir)] == ["sharp-2"], "deleted results drop out"
 
 
+def test_tt_analyses_prints_the_numbers_of_the_results_it_is_given(store, capsys):
+    from training_tracker.launcher.cli import main
+
+    run = tt.init(project="p", argv=[])
+    run.finish()
+    save_result(run.dir, "sharpness", "sharpness-step2", {"loss": float("inf"), "trace": 2.5})
+    report = {
+        "summary": "Removing 1 unit changed the metric.",
+        "blocks": [
+            {"type": "tiles", "items": [{"label": "Original metric", "value": 0.5}]},
+            {"type": "table", "columns": ["Removed", "Change"], "rows": [["unit 4", -0.25]]},
+        ],
+    }
+    save_result(run.dir, "report", "ablation-enc1-step2", report)
+
+    assert main(["analyses", run.id]) == 0
+    assert "Original metric" not in capsys.readouterr().out, "with no name it is the list"
+    assert main(["analyses", run.id, "ablation", "sharpness-step2"]) == 0
+    text = capsys.readouterr().out
+    assert "Removing 1 unit changed the metric." in text and "Original metric = 0.5" in text
+    assert "unit 4" in text and "-0.25" in text and "trace = 2.5" in text
+
+    assert main(["analyses", run.id, "ablation", "--json"]) == 0
+    (record,) = json.loads(capsys.readouterr().out)
+    assert record["name"] == "ablation-enc1-step2" and record["data"] == report
+    with pytest.raises(SystemExit, match="has no analysis named landscape"):
+        main(["analyses", run.id, "landscape"])
+
+    # The names `tt analyze --what` takes find their results, and so does a kind.
+    save_result(run.dir, "report", "dead-units-enc1-step2", {"summary": "None is dead."})
+    save_result(run.dir, "attribution", "attr-saliency-step2", {"method": "saliency"})
+    assert main(["analyses", run.id, "dead_units", "attribution", "--json"]) == 0
+    found = [record["name"] for record in json.loads(capsys.readouterr().out)]
+    assert found == ["dead-units-enc1-step2", "attr-saliency-step2"]
+    # An attribution result is named after its method, which for SHAP is the `--what` name.
+    save_result(run.dir, "attribution", "attr-kernel-shap-step2", {"method": "kernel_shap"})
+    save_result(run.dir, "embedding_2d", "m-phate-time-step2", {"method": "m_phate"})
+    assert main(["analyses", run.id, "kernel_shap", "m_phate", "--json"]) == 0
+    found = [record["name"] for record in json.loads(capsys.readouterr().out)]
+    assert found == ["attr-kernel-shap-step2", "m-phate-time-step2"]
+
+
 def test_analysis_images_are_written_as_png(store, tmp_path):
     from training_tracker.store.analysis import encode_png
 

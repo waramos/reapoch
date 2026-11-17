@@ -65,6 +65,17 @@ def decode_number(value: Any) -> Any:
     return value
 
 
+def json_safe(value: Any) -> Any:
+    """A copy a strict JSON parser accepts: non-finite floats become None, tuples become lists."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {str(k): json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [json_safe(v) for v in value]
+    return value
+
+
 def json_line(obj: Any) -> str:
     """One compact JSON line, without the trailing newline."""
     return json.dumps(obj, separators=(",", ":"), allow_nan=False, default=str)

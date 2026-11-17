@@ -11,9 +11,10 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from .._util import json_safe
 from ..paths import tt_home
 from ..store import lineage
-from ..store.analysis import list_results
+from ..store.analysis import list_results, load_result
 from ..store.reader import RunReader
 from . import envspec
 
@@ -264,11 +265,61 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     return code
 
 
+def _analysis_text(record: dict[str, Any]) -> str:
+    """One analysis in words: its summary sentence, its numbers and its tables."""
+    from .cli import _fmt_number, _table
+
+    def table(columns: list[str], rows: list[list[Any]]) -> str:
+        cells = [[_fmt_number(cell) for cell in row] for row in rows]
+        return "  " + _table(columns, cells).replace("\n", "\n  ")
+
+    data = record.get("data") or {}
+    lines = [f"{record.get('name')}  ({record.get('title')}, step {record.get('step')})"]
+    for key, value in data.items():
+        if key == "blocks":
+            continue
+        if isinstance(value, (bool, int, float, str)):
+            lines.append(f"  {value}" if key == "summary" else f"  {key} = {_fmt_number(value)}")
+        elif isinstance(value, list) and value and all(isinstance(row, dict) for row in value):
+            columns = [k for k, v in value[0].items() if not isinstance(v, (list, dict))]
+            lines.append(table(columns, [[row.get(c) for c in columns] for row in value]))
+    for block in data.get("blocks") or []:
+        if block.get("type") == "tiles":
+            lines += [
+                f"  {item.get('label')} = {_fmt_number(item.get('value'))}"
+                for item in block.get("items") or []
+            ]
+        elif block.get("type") == "table":
+            lines.append(table(block.get("columns") or [], block.get("rows") or []))
+    return "\n".join(lines)
+
+
 def cmd_analyses(args: argparse.Namespace) -> int:
     from .cli import _fmt_time, _resolve, _table
 
     reader = _resolve(args.run)
     results = list_results(reader.paths.root)
+    if args.names:
+
+        def wanted(result: dict[str, Any], name: str) -> bool:
+            # `tt analyze --what` spells with underscores what a result's name has hyphens for,
+            # and an attribution result is named after its method: `attr-gradient-shap`.
+            start = name.replace("_", "-")
+            return result["name"].startswith((start, f"attr-{start}")) or result["kind"] == name
+
+        missing = [n for n in args.names if not any(wanted(r, n) for r in results)]
+        if missing:
+            raise SystemExit(
+                f"tt analyses: {reader.id} has no analysis named {', '.join(missing)}; "
+                f"`tt analyses {reader.id}` lists them"
+            )
+        chosen = [r["name"] for r in results if any(wanted(r, n) for n in args.names)]
+        records = [r for r in (load_result(reader.paths.root, name) for name in chosen) if r]
+        if args.json:
+            print(json.dumps(json_safe(records)))
+        else:
+            print("\n\n".join(_analysis_text(record) for record in records))
+        return 0
     if args.json:
         print(json.dumps(results))
         return 0
@@ -317,7 +368,16 @@ def register(sub: Any) -> None:
     )
     p.set_defaults(func=cmd_analyze)
 
-    p = sub.add_parser("analyses", help="list a run's analysis results")
+    p = sub.add_parser(
+        "analyses", help="list a run's analysis results, or print the numbers of some"
+    )
     p.add_argument("run", nargs="?", default="latest")
+    p.add_argument(
+        "names",
+        nargs="*",
+        metavar="NAME",
+        help="results to print in full: a name, the start of one, a kind, or a name as "
+        "`tt analyze --what` takes it (`ablation`, `dead_units`). With none, the list",
+    )
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_analyses)

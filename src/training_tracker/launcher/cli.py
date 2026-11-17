@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import __version__, settings
-from .._util import atomic_write_json, json_line, now, warn
+from .._util import atomic_write_json, json_line, json_safe, now, warn
 from ..paths import cache_dir, tt_home
 from ..report.common import timing_ms, timing_rows
 from ..sdk.config import REDACTED
@@ -155,7 +155,12 @@ def _spec_for(args: argparse.Namespace, backend: str | None) -> envspec.EnvSpec:
 def add_run_arguments(parser: argparse.ArgumentParser) -> None:
     """The options shared by `tt run`, `tt queue add` and `tt sweep`."""
     parser.add_argument("--backend", help="rocm, directml, cuda or cpu; comma-separate to run each")
-    parser.add_argument("-e", "--env", help="NAME | pixi:NAME[@MANIFEST] | venv:PATH | python:PATH")
+    parser.add_argument(
+        "-e",
+        "--env",
+        help="NAME (of `tt env list`, else a pixi environment) | pixi:NAME[@MANIFEST] | "
+        "venv:PATH | python:PATH",
+    )
     parser.add_argument("--project")
     parser.add_argument("--name")
     parser.add_argument("--group")
@@ -336,34 +341,34 @@ def _headline_metric(reader: RunReader) -> str:
 
 
 def cmd_ls(args: argparse.Namespace) -> int:
-    runs = list_runs(project=args.project)
-    rows = []
-    for reader in reversed(runs):
+    shown = []
+    for reader in reversed(list_runs(project=args.project)):
         info = summarize(reader)
         if info["archived"] and not args.all:
             continue
-        flags = ",".join(f.replace("_", "-") for f in info["flags"])
-        rows.append(
-            [
-                info["id"],
-                (info["name"] or "-") + (f" @{info['remote']}" if info.get("remote") else ""),
-                info["project"] or "-",
-                info["state"],
-                backend_label(info, short=True),
-                info["last_step"] if info["last_step"] is not None else "-",
-                _headline_metric(reader),
-                _fmt_duration(info["duration_s"]),
-                flags,
-            ]
-        )
-        if len(rows) >= args.limit:
+        shown.append((reader, info))
+        if len(shown) >= args.limit:
             break
     if args.json:
-        print(json.dumps([summarize(r) for r in reversed(runs)][: args.limit], default=str))
+        print(json.dumps([info for _, info in shown], default=str))
         return 0
-    if not rows:
+    if not shown:
         print(f"no runs in {_tilde(tt_home())}")
         return 0
+    rows = [
+        [
+            info["id"],
+            (info["name"] or "-") + (f" @{info['remote']}" if info.get("remote") else ""),
+            info["project"] or "-",
+            info["state"],
+            backend_label(info, short=True),
+            info["last_step"] if info["last_step"] is not None else "-",
+            _headline_metric(reader),
+            _fmt_duration(info["duration_s"]),
+            ",".join(f.replace("_", "-") for f in info["flags"]),
+        ]
+        for reader, info in shown
+    ]
     headers = ["ID", "NAME", "PROJECT", "STATE", "BACKEND", "STEPS", "METRIC", "TIME", "FLAGS"]
     print(_table(headers, rows))
     return 0
@@ -391,7 +396,7 @@ def cmd_show(args: argparse.Namespace) -> int:
             if isinstance(payload["provenance"], dict):
                 payload["provenance"].pop("local", None)
             payload = _without_home(payload)
-        print(json.dumps(payload, default=str))
+        print(json.dumps(json_safe(payload), default=str))
         return 0
 
     # The text form never prints the `local` block, and writes the home
@@ -570,7 +575,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
     if matched:
         result["matched"] = matched
     if args.json:
-        print(json.dumps(result, default=str))
+        print(json.dumps(json_safe(result), default=str))
         return 0
     if matched:
         fields, found, shown = ", ".join(matched["same"]), matched["found"], matched["shown"]
@@ -1065,7 +1070,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
 
 def cmd_home(args: argparse.Namespace) -> int:
-    print(f"{_tilde(tt_home())} (source: {settings.load().store_source()})")
+    if args.path:
+        print(tt_home())
+    else:
+        print(f"{_tilde(tt_home())} (source: {settings.load().store_source()})")
     return 0
 
 
@@ -1292,7 +1300,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_import)
 
     p = sub.add_parser("doctor", help="show hardware, probes and backends; --smoke tests them")
-    p.add_argument("--smoke", action="store_true", help="run a numerical parity test per backend")
+    p.add_argument(
+        "--smoke",
+        action="store_true",
+        help="train a small model on each backend's device, the GPU included, and compare "
+        "the numbers with the CPU",
+    )
     p.add_argument("--backend", help="backend(s) to smoke test; default is every configured one")
     p.add_argument(
         "--smoke-timeout",
@@ -1306,6 +1319,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_doctor)
 
     p = sub.add_parser("home", help="print the store location")
+    p.add_argument(
+        "--path", action="store_true", help="print the full path and nothing else, for scripts"
+    )
     p.set_defaults(func=cmd_home)
 
     p = sub.add_parser("serve", help="start the local dashboard")
@@ -1330,10 +1346,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-o", "--output")
     p.set_defaults(func=cmd_report)
 
-    p = sub.add_parser("log-entry", help="draft an experiment-log entry for a run")
-    p.add_argument("run", nargs="?", default="latest")
-    p.add_argument("--baseline")
-    p.add_argument("-o", "--output")
+    p = sub.add_parser(
+        "log-entry",
+        help="draft an experiment-log entry for a run",
+        description="Write a draft of an experiment-log entry for a run as a Markdown file, "
+        "and print the file's path. A file that is there already is never replaced.",
+    )
+    p.add_argument("run", nargs="?", default="latest", help="default: the latest run")
+    p.add_argument("--baseline", metavar="RUN", help="a run to set the entry's numbers against")
+    p.add_argument(
+        "-o",
+        "--output",
+        help="a file ending in .md, or a directory; default: docs/log/ in the working directory",
+    )
     p.set_defaults(func=cmd_log_entry)
 
     # `tt queue`, `tt sweep`, `tt promote`, `tt models`, `tt env` and `tt project` live in

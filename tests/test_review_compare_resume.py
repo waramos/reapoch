@@ -1,8 +1,11 @@
 """Regression coverage for resume history and checkpoint cautions."""
 
+import json
+
 import pytest
 
 import training_tracker as tt
+from training_tracker.launcher.cli import main
 from training_tracker.sdk import run as run_module
 from training_tracker.sdk.checkpoints import CheckpointManager
 from training_tracker.store import RunReader
@@ -92,6 +95,24 @@ def test_nonfinite_caution(fake_store):
     assert "loss" in caution["text"] and "7" in caution["text"]
     assert "accuracy" in caution["text"] and "9" in caution["text"]
     assert sum(c["kind"] == "nonfinite_metric" for c in cautions) == 1
+
+
+def test_show_and_compare_json_stay_strict_json_with_nonfinite_metrics(fake_store, capsys):
+    run = tt.init(project="p", argv=[])
+    run.log({"loss": float("nan"), "accuracy": float("inf")}, step=1)
+    run.finish()
+    healthy = tt.init(project="p", argv=[])
+    healthy.log({"loss": 1.0}, step=1)
+    healthy.finish()
+
+    def refuse(constant):
+        raise AssertionError(f"bare {constant} in the output")
+
+    for command in (["show", run.id, "--json"], ["compare", run.id, healthy.id, "--json"]):
+        assert main(command) == 0
+        text = capsys.readouterr().out
+        json.loads(text, parse_constant=refuse)  # a strict parser has no NaN or Infinity
+        assert '"last": null' in text
 
 
 @pytest.mark.parametrize("best_metric", [None, "val/loss"])

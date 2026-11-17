@@ -222,7 +222,9 @@ def cmd_config(args: argparse.Namespace) -> int:
             key = getattr(args, "key", "")
             kind, path = _target(args, key)
             if action == "set":
-                write_setting(kind, path, key, _value(key, args.value))
+                value = _value(key, args.value)
+                write_setting(kind, path, key, value)
+                print(f"{key} = {_display(value)}")
             elif action == "unset":
                 if not settings.unset_value(path, key):
                     print(f"{key} was not set in the {kind} settings file.")
