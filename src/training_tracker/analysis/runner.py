@@ -14,13 +14,15 @@ supplies a small spec file with one function that rebuilds them:
         return Context(model=model, device=request.device, loss_fn=..., loader=...)
 
 Each analysis uses the context fields it needs and is skipped when they are
-missing, so a spec can start small and grow.
+missing, so a spec can start small and grow. `NEEDS` lists those fields, and
+`tt analyze --check` prints, for a spec, which analyses it provides for.
 """
 
 from __future__ import annotations
 
 import argparse
 import importlib.util
+import json
 import pickle
 import sys
 import traceback
@@ -88,6 +90,115 @@ ANALYSES = {
     **sae.ANALYSES,
     **m_phate.ANALYSES,
 }
+
+
+# What each analysis needs from the spec before it can start. A name is a field of the
+# `Context`; `a|b` is either; and three stand for more than a field:
+#   judge          a number to judge an intervention by: metric, forward with targets, or loss_fn
+#   checkpoints:N  N checkpoints still in the run (or as many states in `trajectory`)
+#   history        activations recorded during training, or 3 checkpoints with inputs and layers
+# An analysis can still be skipped for what the data turns out to be (inputs that are not
+# images, a layer with no active unit); this is only what the spec has to provide.
+_LOSS = ("loss_fn", "loader")
+_SHAP = ("forward", "inputs", "background")
+_PATCH = ("layers", "clean_inputs", "corrupted_inputs", "judge")
+NEEDS: dict[str, tuple[str, ...]] = {
+    "sharpness": _LOSS,
+    "landscape_1d": _LOSS,
+    "landscape_2d": _LOSS,
+    "interpolation": (*_LOSS, "checkpoints:2"),
+    "trajectory": (*_LOSS, "checkpoints:3"),
+    "attribution": ("forward", "inputs"),
+    "token_attribution": ("forward", "embedding_layer", "token_ids"),
+    "gradient_shap": _SHAP,
+    "kernel_shap": _SHAP,
+    "deep_shap": _SHAP,
+    "representation": ("loader", "layers"),
+    "cka": ("loader", "layers"),
+    "probe": ("labelled_loader", "layers"),
+    "embedding": ("layers", "labelled_loader|loader"),
+    "ssl": ("encode", "extra.pairs"),
+    "latent": ("posterior", "loader"),
+    "top_examples": ("layers", "loader"),
+    "unit_attribution": ("layers", "inputs"),
+    "ablation": ("layers", "loader", "metric|loss_fn"),
+    "feature_visualization": ("layers", "inputs"),
+    "dead_units": ("layers", "loader"),
+    "activation_patching": _PATCH,
+    "attribution_patching": _PATCH,
+    "steering": ("layers", "inputs", "positive_inputs", "negative_inputs", "judge"),
+    "timeline": ("checkpoints:1", "loader|inputs", "judge"),
+    "sparse_autoencoder": ("layers", "loader", "metric|loss_fn"),
+    "m_phate": ("history",),
+}
+
+
+def _has(context: Context, name: str) -> bool:
+    if name.startswith("extra."):
+        return context.extra.get(name[len("extra.") :]) is not None
+    value = getattr(context, name, None)
+    # A tensor has no truth value, so emptiness is asked of the plain containers only.
+    return value is not None and not (isinstance(value, (list, dict, tuple)) and not value)
+
+
+def missing(context: Context, name: str, checkpoints: int = 0, recorded_steps: int = 0) -> list:
+    """What the analysis `name` still needs from the spec, in words. Empty when it can start.
+
+    `checkpoints` is how many the run still has, and `recorded_steps` how many times its
+    activations were recorded during training.
+    """
+    lacking = []
+    states = max(checkpoints, len(context.trajectory))
+    for need in NEEDS[name]:
+        if need == "judge":
+            judged = (
+                _has(context, "metric")
+                or (_has(context, "forward") and _has(context, "targets"))
+                or _has(context, "loss_fn")
+            )
+            if not judged:
+                lacking.append("metric, forward with targets, or loss_fn")
+        elif need.startswith("checkpoints:"):
+            wanted = int(need.partition(":")[2])
+            if states < wanted:
+                lacking.append(
+                    f"{wanted} checkpoint{'s' if wanted > 1 else ''} (the run has {states})"
+                )
+        elif need == "history":
+            from_checkpoints = states >= 3 and _has(context, "inputs") and _has(context, "layers")
+            if recorded_steps < 3 and not from_checkpoints:
+                lacking.append(
+                    "activations recorded during training (ActivationRecorder), or 3 "
+                    "checkpoints with inputs and layers"
+                )
+        elif not any(_has(context, option) for option in need.split("|")):
+            lacking.append(need.replace("|", " or "))
+    return lacking
+
+
+def check(context: Context, checkpoints: int = 0, recorded_steps: int = 0) -> dict[str, list]:
+    """For every analysis, in the order they run, what it still needs from the spec."""
+    return {name: missing(context, name, checkpoints, recorded_steps) for name in ORDER}
+
+
+def _print_check(context: Context, plan: dict[str, list], as_json: bool) -> None:
+    if as_json:
+        print(json.dumps({"about": context.about, "analyses": plan}))
+        return
+    ready = [name for name, lacking in plan.items() if not lacking]
+    print(f"{len(ready)} of {len(plan)} analyses have what they need from this spec:")
+    print("  " + ", ".join(ready) if ready else "  none")
+    lacking = {name: needs for name, needs in plan.items() if needs}
+    if lacking:
+        print("the others need:")
+        width = max(map(len, lacking))
+        for name, needs in lacking.items():
+            print(f"  {name.ljust(width)}  {'; '.join(needs)}")
+    if context.about:
+        print("the spec says:")
+        width = max(map(len, context.about))
+        for key, value in context.about.items():
+            print(f"  {key.ljust(width)}  {value}")
 
 
 @dataclass
@@ -170,6 +281,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--checkpoint", default="latest")
     parser.add_argument("--what", default=None)
     parser.add_argument("--option", action="append", default=[])
+    parser.add_argument("--check", action="store_true")
+    parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
 
     options: dict[str, Any] = settings.load().section("analysis")
@@ -208,7 +321,8 @@ def main(argv: list[str] | None = None) -> int:
         checkpoint=entry["file"] if entry else None,
         step=int(entry["step"]) if entry else None,
     )
-    print(f"backend: {backend.name} on {backend.device_name}; checkpoint: {request.checkpoint}")
+    if not (args.check and args.json):
+        print(f"backend: {backend.name} on {backend.device_name}; checkpoint: {request.checkpoint}")
     context = _load_spec(args.spec)(request)
     if not isinstance(context, Context):
         raise SystemExit("the spec function must return a training_tracker.analysis.Context")
@@ -217,6 +331,11 @@ def main(argv: list[str] | None = None) -> int:
     unknown = [w for w in wanted if w not in ANALYSES]
     if unknown:
         raise SystemExit(f"unknown analysis: {', '.join(unknown)}. Known: {', '.join(ORDER)}")
+    if args.check:
+        # The spec is built, which loads its model and data, and nothing is analysed.
+        plan = check(context, len(reader.checkpoints()), len(read_history(reader.paths.root)[1]))
+        _print_check(context, {name: plan[name] for name in wanted}, args.json)
+        return 0
     from_checkpoints = {"trajectory", "interpolation", "timeline"}
     if "m_phate" in wanted and len(read_history(reader.paths.root)[1]) < 3:
         # Without a recorded history of activations, M-PHATE reads them from the checkpoints.
@@ -224,7 +343,9 @@ def main(argv: list[str] | None = None) -> int:
     if not context.trajectory and from_checkpoints & set(wanted):
         context.trajectory = _trajectory(reader)
 
-    sink = Sink(reader.paths.root, request.step, request.checkpoint, backend.name)
+    sink = Sink(
+        reader.paths.root, request.step, request.checkpoint, backend.name, context.about or None
+    )
     failed = 0
     for name in wanted:
         before = len(sink.recorded)

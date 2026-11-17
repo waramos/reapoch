@@ -1,0 +1,363 @@
+"""The ready-made analysis specs, and the table that says what each analysis needs.
+
+Needs PyTorch. Run with `pixi run -e torch test-torch`.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import textwrap
+from types import SimpleNamespace
+
+import pytest
+
+torch = pytest.importorskip("torch")
+
+import training_tracker as tt  # noqa: E402
+from training_tracker.analysis import Context, Sink, Skip, runner, spec  # noqa: E402
+from training_tracker.store import RunReader  # noqa: E402
+from training_tracker.store.analysis import list_results, load_result  # noqa: E402
+from training_tracker.torch import save_checkpoint  # noqa: E402
+
+
+def request(state=None, step=None):
+    return SimpleNamespace(
+        device=torch.device("cpu"),
+        state=state,
+        step=step,
+        checkpoint="step-000000007.pt" if state is not None else None,
+    )
+
+
+def classifier():
+    torch.manual_seed(0)
+    return torch.nn.Sequential(
+        torch.nn.Conv2d(1, 4, 3, padding=1),
+        torch.nn.ReLU(),
+        torch.nn.Flatten(),
+        torch.nn.Linear(4 * 6 * 6, 3),
+    )
+
+
+def class_data(count=30):
+    generator = torch.Generator().manual_seed(1)
+    images = torch.rand(count, 1, 6, 6, generator=generator)
+    labels = torch.arange(count) % 3
+    return images, labels
+
+
+def segmenter():
+    torch.manual_seed(0)
+    return torch.nn.Sequential(
+        torch.nn.Conv2d(1, 4, 3, padding=1), torch.nn.ReLU(), torch.nn.Conv2d(4, 1, 1)
+    )
+
+
+def mask_data(count=20):
+    generator = torch.Generator().manual_seed(2)
+    images = torch.rand(count, 1, 6, 6, generator=generator)
+    return images, (images > 0.5).float()
+
+
+def dice_loss(outputs, masks):
+    predicted = torch.sigmoid(outputs)
+    return 1 - 2 * (predicted * masks).sum() / (predicted.sum() + masks.sum() + 1e-6)
+
+
+# --- the factories ------
+
+
+def test_default_layers_are_the_blocks_with_weights():
+    assert spec.default_layers(classifier()) == ["0", "3"]
+    wrapped = torch.nn.Sequential(classifier())
+    assert spec.default_layers(wrapped) == ["0.0", "0.3"]
+    many = torch.nn.Sequential(*[torch.nn.Linear(2, 2) for _ in range(20)])
+    assert spec.default_layers(many, limit=3) == ["0", "10", "19"]
+
+
+def test_classification_fills_the_context_from_a_model_data_and_labels():
+    images, labels = class_data()
+    trained = classifier()
+    with torch.no_grad():
+        trained[3].bias.fill_(0.5)
+    model = classifier()
+    ctx = spec.classification(
+        request({"model": trained.state_dict()}, step=7),
+        model,
+        images,
+        labels,
+        class_names=["a", "b", "c"],
+        examples=6,
+        background=5,
+        batch_size=8,
+    )
+    assert isinstance(ctx, Context) and ctx.model is model
+    assert torch.equal(model[3].bias, torch.full((3,), 0.5)), "the checkpoint was loaded"
+    assert not model.training
+    # Two examples of each class, and the background is other examples.
+    assert sorted(ctx.targets.tolist()) == [0, 0, 1, 1, 2, 2]
+    assert ctx.inputs.shape == (6, 1, 6, 6) and ctx.background.shape == (5, 1, 6, 6)
+    shown = {tuple(image.flatten().tolist()) for image in ctx.inputs}
+    assert not shown & {tuple(image.flatten().tolist()) for image in ctx.background}
+    assert [len(batch[0]) for batch in ctx.loader] == [8, 8, 8, 6]
+    assert torch.equal(ctx.labelled_loader[0][1], labels[:8])
+    assert ctx.layers == ["0", "3"] and ctx.cam_layer == "0"
+    assert ctx.metric is None, "the class score and the loss judge interventions"
+    assert ctx.forward(images[:2]).shape == (2, 3)
+    loss = ctx.loss_fn(model, ctx.loader[0])
+    assert loss.dim() == 0 and float(loss) > 0
+    assert ctx.extra["class_names"] == ["a", "b", "c"]
+    assert ctx.about["task"] == "classification"
+    assert ctx.about["weights"] == "checkpoint step-000000007.pt (step 7)"
+    assert ctx.about["examples"] == "6 examples, taken from each group in turn"
+    assert ctx.about["loss"] == "cross_entropy"
+    assert ctx.about["probes tell apart"] == "a, b, c"
+
+
+def test_what_the_caller_gives_wins_and_a_wrong_name_is_refused():
+    images, labels = class_data()
+    judge = lambda output: output.sum(dim=1)  # noqa: E731
+    ctx = spec.classification(
+        request(),
+        classifier(),
+        images,
+        labels,
+        layers=["3"],
+        metric=judge,
+        cam_layer=None,
+        about={"note": "mine"},
+        extra={"pairs": 1},
+    )
+    assert ctx.layers == ["3"] and ctx.metric is judge and ctx.cam_layer is None
+    assert ctx.about["weights"] == "as constructed: the run has no checkpoint"
+    assert ctx.about["note"] == "mine" and ctx.extra == {"pairs": 1}
+    with pytest.raises(TypeError, match="not fields of an analysis Context: layres"):
+        spec.classification(request(), classifier(), images, labels, layres=["3"])
+
+
+def test_a_factory_says_when_it_cannot_load_or_the_data_does_not_match():
+    images, labels = class_data()
+    with pytest.raises(ValueError, match="no 'model' entry"):
+        spec.classification(request({"weights": {}}), classifier(), images, labels)
+    kept = classifier()
+    before = {key: value.clone() for key, value in kept.state_dict().items()}
+    ctx = spec.classification(request({"weights": {}}), kept, images, labels, load=False)
+    assert ctx.about["weights"] == "loaded by the spec"
+    assert all(torch.equal(before[key], value) for key, value in kept.state_dict().items())
+    with pytest.raises(ValueError, match="30 inputs but 29 targets"):
+        spec.classification(request(), classifier(), images, labels[:29])
+    with pytest.raises(ValueError, match="contrast names two groups"):
+        spec.regression(request(), classifier(), images, labels.float(), contrast=(0, 1))
+
+
+def test_segmentation_judges_by_the_predicted_share_and_renders_masks():
+    images, masks = mask_data()
+    kinds = (torch.arange(len(images)) % 4 == 0).long()
+
+    def invert(examples):
+        return 1 - examples
+
+    ctx = spec.segmentation(
+        request(),
+        segmenter(),
+        images,
+        masks,
+        loss=dice_loss,
+        groups=kinds,
+        group_names=["plain", "rare"],
+        corrupt=invert,
+        contrast=(1, 0),
+        examples=4,
+    )
+    assert ctx.forward(images[:3]).shape == (3,)
+    share = ctx.metric(ctx.model(images[:3]))
+    assert share.shape == (3,) and bool(((share >= 0) & (share <= 1)).all())
+    assert ctx.targets is None
+    assert ctx.render(ctx.model(images[:3])).shape == (3, 6, 6)
+    assert ctx.render(torch.rand(2, 3, 6, 6)).shape == (2, 6, 6, 3)
+    assert torch.equal(ctx.corrupted_inputs, 1 - ctx.clean_inputs)
+    assert len(ctx.positive_inputs) == 5 and len(ctx.negative_inputs) == 15
+    assert ctx.about["interventions are judged by"].startswith("the share of each image")
+    assert ctx.about["patching undoes"] == "invert of the examples"
+    assert ctx.about["steering direction"] == "from plain towards rare"
+    assert ctx.about["loss"] == "dice_loss"
+
+
+def test_regression_explains_and_judges_by_the_prediction():
+    torch.manual_seed(0)
+    model = torch.nn.Sequential(torch.nn.Linear(4, 8), torch.nn.Tanh(), torch.nn.Linear(8, 2))
+    inputs = torch.randn(12, 4)
+    ctx = spec.regression(request(), model, inputs, torch.randn(12, 2))
+    expected = model(inputs[:3]).mean(dim=1)
+    assert torch.allclose(ctx.forward(inputs[:3]), expected)
+    assert torch.allclose(ctx.metric(model(inputs[:3])), expected)
+    assert ctx.about["loss"] == "mse_loss" and ctx.labelled_loader is None
+
+
+# --- what each analysis needs ------
+
+# Small enough to run every analysis in a few seconds.
+QUICK = {
+    "points": 3,
+    "max_batches": 1,
+    "max_samples": 8,
+    "max_units": 2,
+    "max_layers": 1,
+    "steps": 4,
+    "max_seconds": 5,
+    "samples": 8,
+    "power_iterations": 2,
+    "trace_samples": 1,
+    "top_k": 2,
+    "epochs": 2,
+    "max_timepoints": 3,
+    "kernel_shap.grid": 2,
+    "kernel_shap.samples": 16,
+}
+
+
+def _trajectory(model, count=3):
+    states = []
+    for index in range(count):
+        state = {key: value.clone() for key, value in model.state_dict().items()}
+        for key in state:
+            if state[key].is_floating_point():
+                state[key] = state[key] + 0.01 * index
+        states.append((index * 10, state))
+    return states
+
+
+def _contexts():
+    images, labels = class_data()
+    masks_x, masks_y = mask_data()
+    kinds = (torch.arange(len(masks_x)) % 2).long()
+    full = spec.classification(
+        request(), classifier(), images, labels, corrupt=lambda x: 1 - x, contrast=(0, 1)
+    )
+    full.trajectory = _trajectory(full.model)
+    segmentation = spec.segmentation(
+        request(), segmenter(), masks_x, masks_y, loss=dice_loss, groups=kinds
+    )
+    return {
+        "bare": Context(model=classifier(), device="cpu"),
+        "classification": spec.classification(request(), classifier(), images, labels),
+        "classification with patching, steering and checkpoints": full,
+        "segmentation": segmentation,
+    }
+
+
+def test_every_analysis_has_its_needs_listed():
+    assert set(runner.NEEDS) == set(runner.ANALYSES) == set(runner.ORDER)
+    for name, needs in runner.NEEDS.items():
+        assert needs, name
+        for need in needs:
+            if need in ("judge", "history") or need.startswith(("checkpoints:", "extra.")):
+                continue
+            for field in need.split("|"):
+                assert field in Context.__dataclass_fields__, (name, field)
+
+
+@pytest.mark.parametrize("which", list(_contexts()))
+def test_the_check_agrees_with_what_the_analyses_do(tmp_path, which):
+    """An analysis the check calls ready runs; one it says lacks something is skipped."""
+    ctx = _contexts()[which]
+    plan = runner.check(ctx)
+    sink = Sink(tmp_path / "run", step=1)
+    have_captum = importlib.util.find_spec("captum") is not None
+    for name, lacking in plan.items():
+        options = runner._analysis_options(QUICK, name)
+        if lacking or (name == "deep_shap" and not have_captum):
+            with pytest.raises(Skip):
+                runner.ANALYSES[name](ctx, sink, options)
+        else:
+            runner.ANALYSES[name](ctx, sink, options)  # raising Skip here fails the test
+    ready = {name for name, lacking in plan.items() if not lacking}
+    if which == "bare":
+        assert not ready
+    if which == "classification":
+        assert {"sharpness", "attribution", "gradient_shap", "probe", "ablation"} <= ready
+        assert plan["activation_patching"] == ["corrupted_inputs"]
+        assert plan["steering"] == ["positive_inputs", "negative_inputs"]
+        assert plan["trajectory"] == ["3 checkpoints (the run has 0)"]
+        assert plan["m_phate"][0].startswith("activations recorded during training")
+    if which.endswith("checkpoints"):
+        assert {"activation_patching", "steering", "trajectory", "timeline", "m_phate"} <= ready
+
+
+def test_the_check_counts_the_runs_checkpoints_and_recorded_activations():
+    images, labels = class_data()
+    ctx = spec.classification(request(), classifier(), images, labels)
+    assert runner.missing(ctx, "trajectory", checkpoints=3) == []
+    assert runner.missing(ctx, "interpolation", checkpoints=1) == ["2 checkpoints (the run has 1)"]
+    assert runner.missing(ctx, "m_phate", recorded_steps=3) == []
+    assert runner.missing(ctx, "m_phate", checkpoints=3) == []
+    assert runner.missing(Context(model=ctx.model, device="cpu"), "m_phate", checkpoints=3)
+    assert runner.missing(Context(model=ctx.model, device="cpu"), "embedding") == [
+        "layers",
+        "labelled_loader or loader",
+    ]
+
+
+# --- through the runner ------
+
+SPEC = """
+    import torch
+    from training_tracker.analysis import spec
+
+    def make_model():
+        torch.manual_seed(0)
+        return torch.nn.Sequential(torch.nn.Linear(6, 12), torch.nn.ReLU(), torch.nn.Linear(12, 3))
+
+    def build(request):
+        generator = torch.Generator().manual_seed(1)
+        x = torch.randn(96, 6, generator=generator)
+        return spec.classification(request, make_model(), x, x[:, :3].argmax(dim=1))
+"""
+
+
+@pytest.fixture
+def trained(store, tmp_path, monkeypatch):
+    monkeypatch.setenv("TT_BACKEND", "cpu")
+    path = tmp_path / "analysis_spec.py"
+    path.write_text(textwrap.dedent(SPEC), encoding="utf-8")
+    namespace: dict = {}
+    exec(textwrap.dedent(SPEC), namespace)  # noqa: S102 - the test's own source
+    run = tt.init(project="p", config={}, argv=[])
+    save_checkpoint(run, 5, namespace["make_model"](), metrics={"val/loss": 1.0})
+    run.finish()
+    return RunReader(run.dir), path
+
+
+def _analyze(reader, path, *extra):
+    return runner.main(["--run-dir", str(reader.paths.root), "--spec", str(path), *extra])
+
+
+def test_check_prints_what_the_spec_provides_for_and_analyses_nothing(trained, capsys):
+    reader, path = trained
+    assert _analyze(reader, path, "--check") == 0
+    output = capsys.readouterr().out
+    assert "analyses have what they need from this spec" in output
+    assert "interpolation" in output and "2 checkpoints (the run has 1)" in output
+    assert "task" in output and "classification" in output
+    assert list_results(reader.paths.root) == []
+
+    assert _analyze(reader, path, "--check", "--json", "--what", "sharpness,probe,steering") == 0
+    answer = json.loads(capsys.readouterr().out)
+    assert answer["analyses"] == {
+        "sharpness": [],
+        "probe": [],
+        "steering": ["positive_inputs", "negative_inputs"],
+    }
+    assert answer["about"]["weights"] == "checkpoint step-000000005.pt (step 5)"
+
+
+def test_each_result_stores_what_the_spec_chose(trained):
+    reader, path = trained
+    assert _analyze(reader, path, "--what", "sharpness", "--option", "max_batches=1") == 0
+    stored = load_result(reader.paths.root, "sharpness-step5")["params"]["spec"]
+    assert stored["task"] == "classification"
+    assert stored["interventions are judged by"] == "the explained score of each example's target"
+    # A spec written by hand says nothing about itself, and nothing is added for it.
+    sink = Sink(reader.paths.root, step=5)
+    assert "spec" not in sink.record("report", "plain", {}, params={"a": 1})["params"]

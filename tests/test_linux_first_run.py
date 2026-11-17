@@ -81,8 +81,11 @@ def test_show_groups_artifacts_events_and_stop(store, capsys):
     assert "stop pending" not in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("given", ["analysis_spec.py:build", None])
 @pytest.mark.parametrize("imported", [False, True])
-def test_spec_resolution(store, tmp_path, monkeypatch, capsys, imported):
+def test_spec_resolution(store, tmp_path, monkeypatch, capsys, imported, given):
+    """A spec is looked for where the run was started, except for an imported run. Without
+    `--spec` it is the file named `analysis_spec.py`."""
     reader = make_reader(store)
     recorded = tmp_path / "recorded"
     recorded.mkdir()
@@ -99,22 +102,33 @@ def test_spec_resolution(store, tmp_path, monkeypatch, capsys, imported):
     )
     args = Namespace(
         run=reader.id,
-        spec="analysis_spec.py:build",
+        spec=given,
         backend=None,
         env=None,
         checkpoint="best",
         what=None,
         option=None,
+        check=False,
+        json=False,
     )
     if imported:
         with pytest.raises(SystemExit) as error:
             trace_cli.cmd_analyze(args)
         assert str(recorded) not in str(error.value)
+        assert ("Name one with --spec" in str(error.value)) == (given is None)
         assert not calls
     else:
+        suffix = ":build" if given else ""
         assert trace_cli.cmd_analyze(args) == 0
-        assert str(spec) + ":build" in calls[-1][0]
+        assert str(spec) + suffix in calls[-1][0]
+        assert "--check" not in calls[-1][0]
         assert cli._tilde(str(spec)) in capsys.readouterr().err
+        # With --check the runner is asked to check, and nothing is counted as recorded.
+        args.check = args.json = True
+        assert trace_cli.cmd_analyze(args) == 0
+        assert calls[-1][0][-2:] == ["--check", "--json"]
+        assert "result(s) recorded" not in capsys.readouterr().err
+        args.check = args.json = False
         spec.unlink()
         with pytest.raises(SystemExit) as error:
             trace_cli.cmd_analyze(args)
@@ -123,7 +137,7 @@ def test_spec_resolution(store, tmp_path, monkeypatch, capsys, imported):
     local = tmp_path / "analysis_spec.py"
     local.write_text("# local takes precedence\n")
     assert trace_cli.cmd_analyze(args) == 0
-    assert str(local) + ":build" in calls[-1][0]
+    assert str(local) + (":build" if given else "") in calls[-1][0]
 
 
 def test_linux_hardware_names_driver_and_fingerprint(tmp_path, monkeypatch):

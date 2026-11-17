@@ -330,6 +330,8 @@ def test_analysis_uses_current_interpreter(private_home, tmp_path, monkeypatch):
         checkpoint="latest",
         what=None,
         option=[],
+        check=False,
+        json=False,
     )
     assert trace_cli.cmd_analyze(args) == 0
     assert seen[0][0] == sys.executable
