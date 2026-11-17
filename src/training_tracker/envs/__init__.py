@@ -51,7 +51,7 @@ from .planner import (
     project_steps,
     step_dict,
 )
-from .presets import PRESETS, Preset, presets_for
+from .presets import PACKAGE_SETS, PRESETS, Preset, presets_for
 from .registry import (
     Found,
     Refused,
@@ -131,4 +131,8 @@ def describe_tools(machine: Machine) -> dict:
         "default_python": DEFAULT_PYTHON,
         "backends": list(BACKENDS),
         "limits": {"max_packages": MAX_PACKAGES, "timeout_seconds": TIMEOUT_S},
+        "package_sets": {
+            name: {"packages": list(packages), "note": note}
+            for name, (packages, note) in PACKAGE_SETS.items()
+        },
     }

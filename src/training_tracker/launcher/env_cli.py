@@ -65,6 +65,14 @@ def add_environment_arguments(parser: argparse.ArgumentParser, tool_required: bo
         help="extra packages by name, such as numpy or numpy>=2",
     )
     parser.add_argument(
+        "--set",
+        dest="sets",
+        action="append",
+        choices=sorted(presets.PACKAGE_SETS),
+        help="a named set of extra packages, installed like --with; `tt env tools` lists "
+        "what is in each. Repeatable",
+    )
+    parser.add_argument(
         "--index-url",
         metavar="URL",
         help="a package index to take the PyTorch build from in place of the preset's own; "
@@ -106,7 +114,7 @@ def request_fields(args: argparse.Namespace) -> dict[str, Any]:
         "python": args.python,
         "torch": args.torch,
         "gpu_target": args.gpu_target,
-        "packages": list(args.packages or []),
+        "packages": presets.packages_of(args.sets or [], args.packages or []),
         "index_url": args.index_url,
         "register_as": args.register_as,
         "target": args.target,
@@ -208,8 +216,9 @@ def cmd_tools(args: argparse.Namespace) -> int:
     from .cli import _table, _tilde, _without_home
 
     machine = envs.this_machine()
+    described = envs.describe_tools(machine)
     if args.json:
-        print(json.dumps(_without_home(envs.describe_tools(machine)), indent=2))
+        print(json.dumps(_without_home(described), indent=2))
         return 0
     rows = []
     for name in envs.TOOLS:
@@ -226,6 +235,11 @@ def cmd_tools(args: argparse.Namespace) -> int:
         print(f"  {preset['name']:<9} {state:<28} {packages}")
         if preset["note"]:
             print(f"            {preset['note']}")
+    print()
+    print("Sets of extra packages (--set):")
+    for name, about in described["package_sets"].items():
+        print(f"  {name:<9} {' '.join(about['packages'])}")
+        print(f"            {about['note']}")
     return 0
 
 
@@ -287,9 +301,22 @@ def cmd_check(args: argparse.Namespace) -> int:
     return 0 if report["ok"] else 1
 
 
+# How each tool empties the cache it installs from. An environment's files are often links
+# into that cache, so deleting the environment alone can free nothing: on the machine this
+# was found on, a deleted 5.5 GB environment came off the disk only with `uv cache clean`.
+_CACHE_CLEANERS = {
+    "uv": "uv cache clean",
+    "venv": "pip cache purge",
+    "pixi": "pixi clean cache",
+    "conda": "conda clean --all",
+    "mamba": "mamba clean --all",
+}
+
+
 def cmd_remove(args: argparse.Namespace) -> int:
     from .cli import _tilde
 
+    recorded = registry.read()
     try:
         removal = envs.remove(args.name, delete=args.delete)
     except (LookupError, ValueError) as exc:
@@ -314,6 +341,12 @@ def cmd_remove(args: argparse.Namespace) -> int:
         print(f"Removed the setting {key}.")
     for path in removal.deleted:
         print(_tilde(f"Deleted {path}"))
+    cleaner = _CACHE_CLEANERS.get((recorded.get(removal.name) or {}).get("tool"))
+    if removal.deleted and cleaner:
+        print(
+            "Its packages may still take space in the cache they were installed from; "
+            f"`{cleaner}` empties that cache."
+        )
     for note in removal.left:
         print(_tilde(f"Left {note}"))
     if removal.missing:
