@@ -173,7 +173,7 @@ def test_windows_rocm_unverified_target_warns_but_is_planned(machine):
 
 
 @pytest.mark.parametrize(
-    "platform,torch", [("linux", "rocm"), ("win32", "cpu"), ("darwin", "none")]
+    "platform,torch", [("linux", "cuda"), ("win32", "cpu"), ("darwin", "none")]
 )
 def test_gpu_target_has_no_meaning_for_other_builds(machine, platform, torch):
     from dataclasses import replace
@@ -182,7 +182,136 @@ def test_gpu_target_has_no_meaning_for_other_builds(machine, platform, torch):
     problem = one_problem(
         {"name": "demo", "tool": "uv", "torch": torch, "gpu_target": "gfx1010"}, there
     )
-    assert problem == "--gpu-target is only used with --torch rocm on Windows"
+    assert problem == "--gpu-target is only used with --torch rocm, on Windows and Linux"
+
+
+# --- ROCm on Linux: PyTorch's own build, or AMD's when a GPU target is given -------------
+
+# What `lspci` calls the cards: the chip, then the cards built on it.
+NAVI_10 = (
+    "Advanced Micro Devices, Inc. [AMD/ATI] Navi 10 [Radeon RX 5600 OEM/5600 XT / 5700/5700 XT]"
+)
+NAVI_31 = (
+    "Advanced Micro Devices, Inc. [AMD/ATI] Navi 31 [Radeon RX 7900 XT/7900 XTX/7900 GRE/7900M]"
+)
+
+
+def test_linux_rocm_with_a_target_is_amds_build(machine):
+    from dataclasses import replace
+
+    there = replace(machine, platform="linux", find_gpu=lambda: None)
+    request = accepted(
+        {"name": "demo", "tool": "uv", "torch": "rocm", "gpu_target": "gfx1030"}, there
+    )
+    assert request.gpu_target == "gfx1030"
+    assert "Linux ROCm GPU target: gfx1030." in request.warnings
+    assert any("stable channel" in note for note in request.warnings)
+    assert not any("nightly" in note for note in request.warnings)
+    install = next(s.argv for s in plan(request, there.tools) if s.label == "Install PyTorch")
+    assert "torch[device-gfx1030]" in install
+    assert "https://stable.repo.amd.com/rocm/whl-next/" in install
+
+
+STABLE = "https://stable.repo.amd.com/rocm/whl-next/"
+NIGHTLY = "https://nightly.repo.amd.com/rocm/whl-next/"
+
+
+def test_navi_10_on_linux_takes_amds_nightly_build_and_says_why(machine):
+    """AMD's stable release installs for gfx1010 and cannot train there."""
+    from dataclasses import replace
+
+    def install_of(platform, **extra):
+        there = replace(machine, platform=platform, find_gpu=lambda: None)
+        data = {"name": "demo", "tool": "uv", "torch": "rocm", "gpu_target": "gfx1010", **extra}
+        request = accepted(data, there)
+        argv = next(s.argv for s in plan(request, there.tools) if s.label == "Install PyTorch")
+        return argv, [note for note in request.warnings if "nightly channel" in note]
+
+    argv, said = install_of("linux")
+    assert NIGHTLY in argv and STABLE not in argv and "torch[device-gfx1010]" in argv
+    assert len(said) == 1
+    assert "Navi 10" in said[0] and "batch normalisation" in said[0]
+    assert "tt doctor --smoke" in said[0] and "--index-url" in said[0]
+    # A channel that is named is the one used, and nothing is said.
+    argv, said = install_of("linux", index_url=STABLE)
+    assert STABLE in argv and NIGHTLY not in argv and said == []
+    # Nothing is known against the stable release for this card on Windows.
+    argv, said = install_of("win32")
+    assert STABLE in argv and NIGHTLY not in argv and said == []
+
+
+@pytest.mark.parametrize(
+    "gpu,warned",
+    [
+        (NAVI_10, "gfx1010"),  # no code for it in PyTorch's own build
+        ("AMD Radeon RX 5700 XT", "gfx1010"),
+        (NAVI_31, None),  # gfx1100: PyTorch's own build has it
+        ("AMD Radeon RX 7900 XTX", None),
+        ("NVIDIA Corporation GA104 [GeForce RTX 3070]", None),
+        ("AMD Radeon Graphics", None),
+        ("", None),
+        (None, None),
+    ],
+)
+def test_linux_rocm_without_a_target_says_when_pytorchs_build_cannot_run_the_card(
+    machine, gpu, warned
+):
+    from dataclasses import replace
+
+    there = replace(machine, platform="linux", find_gpu=lambda: gpu)
+    request = accepted({"name": "demo", "tool": "uv", "torch": "rocm"}, there)
+    assert request.gpu_target is None, "the default on Linux stays PyTorch's own build"
+    install = next(s.argv for s in plan(request, there.tools) if s.label == "Install PyTorch")
+    assert "https://download.pytorch.org/whl/rocm10.0" in install
+    said = [note for note in request.warnings if "has no GPU code for" in note]
+    if warned is None:
+        assert said == []
+    else:
+        assert len(said) == 1 and f"Add --gpu-target {warned}" in said[0] and gpu in said[0]
+
+
+def test_a_gpu_target_is_only_suggested_when_the_listed_cards_agree():
+    from training_tracker.envs.gpu_targets import from_pci_name
+
+    assert from_pci_name(NAVI_10) == "gfx1010"
+    assert from_pci_name(NAVI_31) == "gfx1100"
+    assert from_pci_name("Navi 23 [Radeon RX 6600/6600 XT/6600M]") == "gfx1032"
+    # Two published cards on one list with different targets: no suggestion.
+    assert from_pci_name("Made up [Radeon RX 5700 XT/7600]") is None
+    for unknown in (None, "", "AMD Radeon RX 5700 XT", "Navi 10", "Chip [Something else]"):
+        assert from_pci_name(unknown) is None
+
+
+def test_linux_lists_the_targets_amd_publishes_for_linux(machine):
+    from dataclasses import replace
+
+    linux = replace(machine, platform="linux", find_gpu=lambda: None)
+    windows = replace(machine, platform="win32", find_gpu=lambda: None)
+    for target in ("gfx942", "gfx950"):  # Instinct cards, listed for Linux only
+        data = {"name": "demo", "tool": "uv", "torch": "rocm", "gpu_target": target}
+        assert accepted(data, linux).gpu_target == target
+        assert "not listed by AMD for Windows" in one_problem(data, windows)
+    # Sanity Tested on Linux, not on Windows.
+    data = {"name": "demo", "tool": "uv", "torch": "rocm", "gpu_target": "gfx90a"}
+    assert not any("Sanity Tested" in note for note in accepted(data, linux).warnings)
+    assert any("Sanity Tested on Windows" in note for note in accepted(data, windows).warnings)
+    data["gpu_target"] = "gfx906"
+    assert any("Sanity Tested on Linux" in note for note in accepted(data, linux).warnings)
+    for target in ("gfx1250", "gfx117x", "gfx9999", "GFX1010", 5):
+        data["gpu_target"] = target
+        assert "--gpu-target" in one_problem(data, linux)
+
+
+def test_the_python_versions_of_linux_rocm_follow_the_build_that_is_chosen(machine):
+    from dataclasses import replace
+
+    there = replace(machine, platform="linux", find_gpu=lambda: None)
+    amd = {"name": "demo", "tool": "uv", "torch": "rocm", "gpu_target": "gfx1010"}
+    own = {"name": "demo", "tool": "uv", "torch": "rocm"}
+    assert accepted({**amd, "python": "3.10"}, there).python == "3.10"
+    assert "needs Python 3.10 to 3.14" in one_problem({**amd, "python": "3.15"}, there)
+    assert accepted({**own, "python": "3.15"}, there).python == "3.15"
+    assert "needs Python 3.11 to 3.15" in one_problem({**own, "python": "3.10"}, there)
 
 
 @pytest.mark.parametrize("tool", ["pixi", "conda", "mamba"])
@@ -443,7 +572,11 @@ def test_a_build_for_a_gpu_the_machine_lacks_is_allowed_with_a_warning(machine, 
         "The GPU the tracker recorded for this machine (AMD Radeon RX 5700 XT) is not an "
         "NVIDIA GPU. If the machine has no other, the CUDA build will install but not use one.",
     )
-    assert accepted({"name": "demo", "tool": "uv", "torch": "rocm"}, amd).warnings == ()
+    # An AMD card that PyTorch's own ROCm build has code for: nothing to say.
+    newer = make_machine(
+        tmp_path, machine.tools, platform="linux", find_gpu=lambda: "AMD Radeon RX 7900 XTX"
+    )
+    assert accepted({"name": "demo", "tool": "uv", "torch": "rocm"}, newer).warnings == ()
     # The GPU is only looked for when the build needs one.
     never = make_machine(tmp_path, machine.tools, platform="linux", find_gpu=lambda: 1 / 0)
     assert accepted({"name": "demo", "tool": "uv", "torch": "cpu"}, never).warnings == ()

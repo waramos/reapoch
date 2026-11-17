@@ -64,6 +64,7 @@ The word after the store is the layer that chose it. Outside a project the `proj
 These are the machine settings:
 
 - `store`
+- every entry of `[remotes]`
 - every entry of `[backends.environments]`
 - every entry of `[datasets]`
 - `roots` under `[projects]`
@@ -122,16 +123,20 @@ Approved this project's local machine settings.
 local: D:\projects\my-project\tt.local.toml
 ```
 
-`tt config set` picks the file from the setting: machine settings go to `tt.local.toml`, everything else to `tt.toml`. It prints the file it wrote (sample output captured on Windows).
+`tt config set` picks the file from the setting: machine settings go to `tt.local.toml`, everything else to `tt.toml`. It prints what it set, as JSON, and the file it wrote (paths as on Windows).
 
 ```
 > tt config set store D:/ml-runs
+store = "D:/ml-runs"
 local: D:\projects\my-project\tt.local.toml
 > tt config set backends.environments.rocm venv:D:/venvs/example
+backends.environments.rocm = {"venv": "D:/venvs/example"}
 local: D:\projects\my-project\tt.local.toml
 > tt config set datasets.mnist D:/data/mnist
+datasets.mnist = "D:/data/mnist"
 local: D:\projects\my-project\tt.local.toml
 > tt config set checkpoints.keep_last 5
+checkpoints.keep_last = 5
 project: D:\projects\my-project\tt.toml
 ```
 
@@ -227,6 +232,10 @@ The fingerprint is one of two kinds. `stat`, the default, hashes file names, siz
 ```toml
 [datasets]
 mnist = "~/data/mnist"
+### `[remotes]`
+
+Machine setting. Each entry maps a short name to a remote store URL (`ssh://...` or `colab://...`) for `tt pull`. Manage them with `tt remote add` and `tt remote rm`; see [remote.md](remote.md) and [commands.md](commands.md#follow-runs-on-another-machine).
+
 ```
 
 ### `[projects]`
@@ -288,8 +297,23 @@ Which checkpoints (saved model states) a run keeps while it trains.
 | `keep_last` | whole number | `3` | 0 to 1,000,000 | The newest checkpoints kept. `0` keeps every checkpoint. |
 | `best_metric` | text | `""` | | The metric that decides which checkpoint is best, such as `val/loss`. When it is set, the best checkpoint is kept as well as the newest ones. |
 | `mode` | `min` or `max` | `min` | | Whether a lower or a higher value of the metric is better. |
+| `keep_every` | whole number | `0` | 0 to 1,000,000 | Also keep every Nth checkpoint saved, counted from the first. `10` with a checkpoint each epoch keeps epochs 10, 20, 30 and so on. `0` keeps none for this reason. |
+| `keep_improved` | true or false | `false` | | Also keep each checkpoint that was the best so far when it was saved. It needs `best_metric`. |
 
 A script can override these with `run.checkpoints.configure(...)`. The Trainer sets `best_metric` and `mode` from its own `monitor` and `mode` arguments.
+
+A checkpoint is kept when any of the rules keeps it. Some common choices:
+
+| To keep | Set |
+|---|---|
+| the newest three and the best (the default, with a metric named) | `keep_last = 3`, `best_metric = "val/loss"` |
+| only the checkpoints that improved, and the newest one to resume from | `keep_last = 1`, `keep_improved = true`, `best_metric = "val/loss"` |
+| every tenth epoch as a history, and the newest to resume from | `keep_last = 1`, `keep_every = 10` |
+| everything | `keep_last = 0` |
+
+The newest checkpoint is always kept unless `keep_last = 0` keeps them all, because `tt resume` continues from it. `tt gc` leaves the checkpoints kept by `keep_every` and `keep_improved` alone. `tt storage <run> --saves N` works out what a policy would take on disk before a long run starts ([commands.md](commands.md#how-much-a-run-takes-and-how-much-it-would)).
+
+Which save was the Nth, and which improved, is counted over the whole run, a resumed one included. A setting changed half-way applies from the next save and does not bring back what was already deleted.
 
 ### `[analysis]`
 
@@ -475,7 +499,8 @@ Registered models are copies outside the run and are never touched.
 ```json
 "settings": {
   "capture": {"telemetry": true, "telemetry_interval": 2.0, "step_timing": true, "timing_every": 50,
-              "stdout": true, "git_patch": true, "packages": true, "env_vars": true, "host_details": true},
+              "stdout": true, "git_patch": true, "dataset_fingerprint": "stat",
+              "packages": true, "env_vars": true, "host_details": true},
   "checkpoints": {"keep_last": 2, "best_metric": "val/loss", "mode": "min"},
   "run": {"config": "", "require_question": false, "require_prediction": false, "strict_device": false},
   "layers": ["global", "project"]

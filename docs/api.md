@@ -132,16 +132,16 @@ Returned by the run list and embedded in run detail and live `run` messages.
 | `note` | string | |
 | `archived` | boolean | |
 | `created`, `started_at`, `ended_at` | number or null | |
-| `duration_s` | number or null | null while running |
+| `duration_s` | number or null | Elapsed seconds while running (when `started_at` is set), or final duration once ended |
 | `state` | string | `created`, `running`, `finished`, `failed`, `stopped`, `stale` |
 | `stop_requested` | string or null | Pending control-file request: `step`, `epoch`, or null. Updated when a request is replaced or cancelled. |
 | `exit_code` | number or null | |
 | `failure` | object or null | `{type, message, stderr?}` |
 | `last_step` | number or null | |
-| `peaks` | object | Maxima of observed `proc/vram_mb`, `gpu/vram_used_mb`, `proc/rss_mb`, `gpu/torch_peak_mb`, `gpu/temp_c`, `gpu/temp_hotspot_c`, `gpu/power_w`; absent keys were not read |
+| `peaks` | object | Maxima of observed `proc/vram_mb`, `gpu/vram_used_mb`, `proc/rss_mb`, `gpu/torch_peak_mb`, `gpu/temp_c`, `gpu/temp_hotspot_c`, `gpu/power_w`; absent keys were not read. A run that used the CPU only has no `gpu/` key here: those readings are the machine's, such as a desktop drawing on the card, and stay in the system series |
 | `question`, `prediction`, `baseline` | string or null | |
 | `instrumented` | boolean | false if the script never called `tt.init()` |
-| `backend` | string or null | `rocm`, `directml`, `cuda`, `cpu` |
+| `backend` | string or null | `rocm`, `directml`, `cuda`, `mps`, `cpu` |
 | `backend_requested` | string or null | Registered request, current session request, or launch request, even if uninstrumented |
 | `backend_status` | string | `confirmed`, `reported`, `failed`, `fallback`, `mixed`, or `unverified`; see below |
 | `fallback_from` | string or null | Set when the requested backend was unavailable |
@@ -489,6 +489,7 @@ Comment lines (starting with `:`) are sent every 15 seconds to keep the connecti
 | `gpu/vram_used_mb`, `gpu/vram_total_mb`, `gpu/vram_shared_mb` | Adapter memory |
 | `proc/vram_mb`, `proc/gpu_util` | The training process's share |
 | `gpu/torch_allocated_mb`, `gpu/torch_reserved_mb`, `gpu/torch_peak_mb` | PyTorch's own counters, where the backend has them |
+| `gpu/mps_driver_allocated_mb` | MPS driver allocated memory, MB (Apple Silicon) |
 | `gpu/temp_c` | GPU temperature, °C; edge temperature for AMD (Windows ADL or Linux sysfs), GPU sensor for NVIDIA (NVML, Windows/Linux) |
 | `gpu/power_w` | W; AMD ASIC power via ADL or Linux hwmon power; NVML GPU plus associated circuitry (instantaneous or averaged, depending on generation) |
 | `gpu/temp_hotspot_c`, `gpu/temp_mem_c` | Hotspot and memory temperature, °C (Windows AMD ADL) |
@@ -501,6 +502,6 @@ Comment lines (starting with `:`) are sent every 15 seconds to keep the connecti
 
 Memory keys use bytes / 1024², retaining the existing MB display label. NVML also supplies `gpu/util`, VRAM used/total, and `proc/vram_mb` when reported for that PID. It does not provide fan RPM or hotspot temperature here. All sensor keys are conditional on successful calls and support; missing values are omitted, never estimated.
 
-`GET /api/runs/{id}/system` returns `{series, metadata}`, where `metadata` maps each series key to `{label, unit}`. Run detail provides the same metadata for its `system_keys`. Unknown keys retain their key as label and an empty unit. The existing series layout is unchanged. The current frontend does not consume this metadata: its fixed chart groups omit the additional sensors, combine temperature and power without units, and label all peak tiles MB.
+`GET /api/runs/{id}/system` returns `{series, metadata}`, where `metadata` maps each series key to `{label, unit}`. Run detail provides the same metadata for its `system_keys`. Unknown keys retain their key as label and an empty unit. The existing series layout is unchanged. The current frontend still uses fixed chart groups and suffix-based peak units rather than reading `system_metadata`, and omits less common keys such as voltages, fan RPM and regulator temperatures.
 
-Precedence: active NVML owns vendor GPU readings, with no AMD fallback for missing sensors on mixed-card systems. Windows performance counters override shared utilisation/memory keys. Otherwise AMD ADL (Windows) or sysfs (Linux) supplies its readings. Selection limits and CUDA mask handling are described in [architecture section 9](../ARCHITECTURE.md#9-telemetry-and-step-time-breakdown).
+Source precedence, selection limits and CUDA mask handling are described in [architecture section 9](../ARCHITECTURE.md#9-telemetry-and-step-time-breakdown).

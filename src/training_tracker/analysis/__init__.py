@@ -321,6 +321,9 @@ class Context:
     inputs: torch.Tensor | None = None
     targets: torch.Tensor | None = None
     baseline: torch.Tensor | None = None
+    # SHAP: a batch of typical inputs, shaped like `inputs`. The values explain how far an
+    # input's score is from the mean score of these.
+    background: torch.Tensor | None = None
     cam_layer: str | None = None  # name of a conv layer, for Grad-CAM
     # Token attribution (NLP).
     embedding_layer: str | None = None

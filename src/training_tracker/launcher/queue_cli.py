@@ -61,6 +61,13 @@ def _shorten(text: str, width: int = _COMMAND_WIDTH) -> str:
     return text if len(text) <= width else text[: width - 3] + "..."
 
 
+def _why_failed(job: dict[str, Any]) -> str:
+    """A failed job's note, or its run's exit code where the launch itself went well."""
+    if job.get("note"):
+        return str(job["note"])
+    return f"exit code {job['exit_code']}" if job.get("exit_code") is not None else ""
+
+
 def _queue_ls(args: argparse.Namespace) -> int:
     # A waiting job's file holds the command as it will be run. What is printed
     # here, as a table or as JSON, never includes a credential given in it.
@@ -86,7 +93,7 @@ def _queue_ls(args: argparse.Namespace) -> int:
             job.get("run_id") or "-",
             cli._fmt_time(job.get("created")),
             _shorten(" ".join((job.get("request") or {}).get("command") or [])),
-            _shorten(str(job.get("note") or "")) if job["state"] == "failed" else "",
+            _shorten(_why_failed(job)) if job["state"] == "failed" else "",
         ]
         for job in shown
     ]

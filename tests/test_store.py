@@ -136,6 +136,16 @@ def test_finished_run_validates_and_lists(store):
         find_run("no-such-run")
 
 
+def test_a_short_name_is_not_taken_for_the_end_of_another_runs_id(store):
+    """An id ends in four random characters: a run named `a` is the end of one soon enough."""
+    other = _make_run()
+    short = other.id[-2:]
+    named = tt.init(project="p", name=short, argv=[])
+    named.finish()
+    assert find_run(short).id == named.id
+    assert find_run(other.id[-4:]).id == other.id, "four characters of an id still find it"
+
+
 def test_validation_reports_problems(store):
     reader = _make_run()
     reader.paths.status_json.write_text('{"state": "exploded"}', encoding="utf-8")

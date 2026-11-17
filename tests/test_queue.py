@@ -145,7 +145,7 @@ def test_worker_runs_jobs_in_order_one_at_a_time(store, tmp_path):
     assert not (queue_dir() / "worker.lock").exists()
 
 
-def test_failing_job_is_recorded_and_the_worker_continues(store, tmp_path):
+def test_failing_job_is_recorded_and_the_worker_continues(store, tmp_path, capsys):
     bad = _script(tmp_path, "import sys; sys.exit(3)", "bad.py")
     good = _script(tmp_path, APPEND_ARG, "good.py")
     shared = tmp_path / "ran.txt"
@@ -157,6 +157,9 @@ def test_failing_job_is_recorded_and_the_worker_continues(store, tmp_path):
     assert jobs.get(first["id"])["run_state"] == "failed"
     assert jobs.get(second["id"])["state"] == "done"
     assert shared.read_text(encoding="utf-8").split() == ["after"]
+    capsys.readouterr()
+    assert _run_cli(["queue", "ls"]) == 0
+    assert "exit code 3" in capsys.readouterr().out, "the listing says why the job failed"
 
 
 def test_launch_exception_marks_the_job_failed_and_continues(store, tmp_path, monkeypatch):

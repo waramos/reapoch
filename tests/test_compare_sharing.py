@@ -112,3 +112,15 @@ def test_a_copy_in_the_trash_is_compared_where_it_lies(runs, capsys):
             main(command)
     with pytest.raises(SystemExit, match="nothing in the trash matches"):
         main(["compare", b.id, "trash:nope"])
+
+
+def test_tt_ls_json_lists_the_runs_tt_ls_lists(runs, capsys):
+    assert main(["tag", runs["b"].id, "--archive"]) == 0
+    capsys.readouterr()
+    assert main(["ls", "--json"]) == 0
+    listed = json.loads(capsys.readouterr().out)
+    assert {row["name"] for row in listed} == {"a", "c", "d"}, "an archived run needs --all"
+    assert main(["ls", "--all", "--json"]) == 0
+    assert len(json.loads(capsys.readouterr().out)) == 4
+    assert main(["ls", "--all", "--json", "-n", "2"]) == 0
+    assert len(json.loads(capsys.readouterr().out)) == 2

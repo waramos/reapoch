@@ -26,21 +26,14 @@ Then open `http://127.0.0.1:8765` locally. The server on the remote machine stil
 
 ### Step 2: pull runs from a remote store (built)
 
-```
-tt remote add lab ssh://you@remote-host/home/you/.training-tracker
-tt remote add colab colab://SESSION/content/reapoch_check/work/tt_home
-tt remote ls
-tt pull lab [--follow] [--interval 10] [--run ID] [--checkpoints]
-```
+Command usage and remote URL options are in [commands.md](commands.md#follow-runs-on-another-machine). Internally:
 
-- A remote is a name for an SSH destination and the path of a store on it. Remotes are **machine settings** (`[remotes]` in your own settings file), so a project's committed file cannot add one.
-- `tt pull` copies run directories into the local store. The run format makes this cheap: metric and event files are append-only, so a second pull copies only the bytes after what is already here. Checkpoints are large and are left behind unless asked for (`--checkpoints`), or fetched one at a time when something needs them.
-- `--follow` keeps pulling while a run is live, so the local dashboard shows a remote run a few seconds behind.
-- A pulled run is recorded with the name of the remote it came from. Like an imported run it is never executed here, and its files are checked on arrival the same way a bundle's are.
-- Transport is the user's own `ssh` client, or `colab ssh -s SESSION` for a Colab session. Neither needs `tar` or `rsync` on the far side, since Windows ships neither reliably. A pull sends a small standard-library program (`remote/agent.py`) on the connection's standard input, behind a fixed one-line bootstrap. It walks the remote store and answers with a tar stream of what changed: append-only files from the offset already copied, other files whole when their size or modification time changed. `control/`, links, and checkpoints unless asked for, are never sent. The remote needs Python 3.8 or newer.
-- What has been copied, file by file, is kept in `remotes/<name>.json` in the local store. Nothing is appended to a pulled run's own files locally, because the remote copies keep growing.
-- As built, `--since` and `--project` filters are not there yet; `--run` picks single runs.
-- `remote-check/colab.sh` follows the session while its job runs, so the check's runs appear in the local dashboard as they train ([remote-check.md](remote-check.md)).
+- Transport is the user's own `ssh` client, or `colab ssh -s SESSION` for Colab (neither needs `tar` or `rsync` on the far side). `tt pull` sends a small standard-library program (`remote/agent.py`) on standard input behind a fixed one-line bootstrap (requiring Python 3.8+ on the remote).
+- The agent walks the remote store and returns a tar stream of changes: append-only files from the byte offset already copied, other files whole when size or modification time changed. `control/`, links, and checkpoints (unless `--checkpoints` is passed) are never sent.
+- Per-remote copy state lives in `remotes/<name>.json` in the local store. Nothing is appended locally to a pulled run's files, because the remote copies keep growing.
+- A pulled run records its remote name and is treated like an imported run (untrusted, never executed locally, validated on arrival).
+- `--since` and `--project` filters are not built yet; `--run` selects single runs.
+- `remote-check/colab.sh` follows the session while its job runs ([remote-check.md](remote-check.md)).
 
 ### Step 3: start a run on a remote machine
 

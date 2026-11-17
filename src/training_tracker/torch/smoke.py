@@ -51,6 +51,40 @@ def _train(device: torch.device, steps: int = 40) -> list[float]:
     return losses
 
 
+def _train_convnet(device: torch.device, steps: int = 20) -> list[float]:
+    """Train a small CNN with batch normalisation and return the loss curve.
+
+    A GPU library compiles the kernels of batch normalisation and of the
+    backward pass of a convolution when a model first uses them. A build can
+    fail there for one card while everything without them passes: AMD's
+    ROCm 10.1.0 does on a Radeon RX 5700 XT, for batch normalisation of
+    images of 64 by 64 pixels and more. Smaller ones take another kernel and
+    work, so the images here are that size.
+    """
+    generator = torch.Generator().manual_seed(0)
+    x = torch.randn(8, 3, 64, 64, generator=generator)
+    y = (x.mean(dim=(1, 2, 3)) > 0).float().unsqueeze(1)
+    torch.manual_seed(0)
+    model = torch.nn.Sequential(
+        torch.nn.Conv2d(3, 8, 3, padding=1),
+        torch.nn.BatchNorm2d(8),
+        torch.nn.ReLU(),
+        torch.nn.AdaptiveAvgPool2d(1),
+        torch.nn.Flatten(),
+        torch.nn.Linear(8, 1),
+    ).to(device)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.5)
+    x, y = x.to(device), y.to(device)
+    losses = []
+    for _ in range(steps):
+        loss = torch.nn.functional.binary_cross_entropy_with_logits(model(x), y)
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+        losses.append(float(loss.item()))
+    return losses
+
+
 def _amp_benchmark(info, steps: int = 20, warmup: int = 5) -> dict:  # noqa: ANN001
     """Is mixed precision faster than full precision on this backend?
 
@@ -209,6 +243,13 @@ def run_smoke(backend: str | None, compile_probe: bool = False) -> dict:
         detail = f"loss {losses[0]:.4f} -> {losses[-1]:.4f}, cpu final {reference[-1]:.4f}"
         return decreased and gap < 0.05, detail
 
+    def convnet():
+        reference = _train_convnet(torch.device("cpu"))
+        losses = _train_convnet(device)
+        gap = abs(losses[-1] - reference[-1])
+        detail = f"loss {losses[0]:.4f} -> {losses[-1]:.4f}, cpu final {reference[-1]:.4f}"
+        return losses[-1] < losses[0] and gap < 0.05, detail
+
     def synchronize():
         info.synchronize()
         return True, "real primitive" if info._backend.has_sync else "device-to-host copy"
@@ -216,6 +257,7 @@ def run_smoke(backend: str | None, compile_probe: bool = False) -> dict:
     check("matmul_parity", matmul)
     check("conv2d_parity", conv2d)
     check("training_parity", training)
+    check("convnet_parity", convnet)
     check("synchronize", synchronize)
 
     result["capabilities"] = probe(info._backend, device)

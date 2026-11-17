@@ -156,13 +156,18 @@ def test_unsafe_hosts(host):
         parse_url(f"ssh://{host}/store")
 
 
-def test_missing_ensurepip(monkeypatch):
+def test_missing_ensurepip(monkeypatch, capsys):
     monkeypatch.setattr(importlib.util, "find_spec", lambda _: None)
     monkeypatch.setattr(tools, "on_path", lambda *args: None)
     tool = tools.detect_tools()["venv"]
     assert not tool.available
     assert "python3-venv" in tool.as_dict()["reason"]
     assert "uv" in tool.as_dict()["reason"]
+    # The table gives the reason too: Python is installed, so "not installed" would mislead.
+    from training_tracker.launcher.cli import main
+
+    assert main(["env", "tools"]) == 0
+    assert "python3-venv" in capsys.readouterr().out
 
 
 def test_ipv6_dashboard_url(tmp_path, monkeypatch, capsys):

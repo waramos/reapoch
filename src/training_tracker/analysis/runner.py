@@ -42,6 +42,7 @@ from . import (
     Skip,
     attribution,
     landscape,
+    m_phate,
     patching,
     representation,
     sae,
@@ -50,6 +51,7 @@ from . import (
     timer,
     units,
 )
+from .activations import read_history
 
 # The order analyses run in when none are named: cheap and most informative first.
 ORDER = [
@@ -60,6 +62,9 @@ ORDER = [
     "trajectory",
     "attribution",
     "token_attribution",
+    "gradient_shap",
+    "kernel_shap",
+    "deep_shap",
     "representation",
     "cka",
     "probe",
@@ -70,6 +75,7 @@ ORDER = [
     *patching.ANALYSES,
     *timeline.ANALYSES,
     *sae.ANALYSES,
+    *m_phate.ANALYSES,
 ]
 ANALYSES = {
     **landscape.ANALYSES,
@@ -80,6 +86,7 @@ ANALYSES = {
     **patching.ANALYSES,
     **timeline.ANALYSES,
     **sae.ANALYSES,
+    **m_phate.ANALYSES,
 }
 
 
@@ -210,7 +217,11 @@ def main(argv: list[str] | None = None) -> int:
     unknown = [w for w in wanted if w not in ANALYSES]
     if unknown:
         raise SystemExit(f"unknown analysis: {', '.join(unknown)}. Known: {', '.join(ORDER)}")
-    if not context.trajectory and {"trajectory", "interpolation", "timeline"} & set(wanted):
+    from_checkpoints = {"trajectory", "interpolation", "timeline"}
+    if "m_phate" in wanted and len(read_history(reader.paths.root)[1]) < 3:
+        # Without a recorded history of activations, M-PHATE reads them from the checkpoints.
+        from_checkpoints.add("m_phate")
+    if not context.trajectory and from_checkpoints & set(wanted):
         context.trajectory = _trajectory(reader)
 
     sink = Sink(reader.paths.root, request.step, request.checkpoint, backend.name)

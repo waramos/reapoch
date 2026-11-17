@@ -45,6 +45,7 @@ from typing import Any
 from .._util import (
     atomic_write_json,
     json_line,
+    json_safe,
     now,
     private_mkdir,
     read_json,
@@ -72,17 +73,6 @@ def _result_path(run_dir: Path, name: Any) -> Path | None:
     if not isinstance(name, str) or not _NAME.fullmatch(name):
         return None
     return safe_join(Path(run_dir), f"analysis/{name}.json")
-
-
-def _clean(value: Any) -> Any:
-    """JSON-safe copy: non-finite floats become None, tuples become lists."""
-    if isinstance(value, float):
-        return value if math.isfinite(value) else None
-    if isinstance(value, dict):
-        return {str(k): _clean(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_clean(v) for v in value]
-    return value
 
 
 def encode_png(width: int, height: int, pixels: bytes) -> bytes:
@@ -168,8 +158,8 @@ def save_result(
         "created": now(),
         "step": step,
         "checkpoint": checkpoint,
-        "params": _clean(params or {}),
-        "data": _clean(data),
+        "params": json_safe(params or {}),
+        "data": json_safe(data),
         "images": stored_images,
         "seconds": seconds,
         "backend": backend,

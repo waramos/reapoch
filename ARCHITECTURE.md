@@ -180,6 +180,8 @@ $TT_HOME/                       or the `store` setting; default: ~/.training-tra
   journal.jsonl                 one line for each run moved to the trash, restored or deleted for good; appended only
   journal.lock                  held while a run is moved in or out of the trash
   staging/                      a bundle being imported, until it is checked and marked
+  envs/                         environments created with `tt env create --in-store`, `.work/`, `.jobs/`
+  remotes/                      per-remote pull state (`<name>.json`)
   runs/
     <run_id>/
 ```
@@ -214,6 +216,7 @@ The store holds command lines, uncommitted diffs, logs and checkpoints. On Linux
 | `stdout.log`, `stderr.log` | Appended | Captured by the launcher |
 | `checkpoints/` | Managed | Checkpoint files and `manifest.jsonl` |
 | `artifacts/` | Managed | Images, audio, plots, exported models, the uncommitted diff `dirty.patch`, and `manifest.jsonl` |
+| `artifacts/activations/` | By an `ActivationRecorder`, when a script uses one | What a fixed batch of inputs does to chosen layers at points in training: `step-NNNNNNNNN.pt` (a float16 tensor, samples by units, for each layer) and `index.jsonl`, appended to and never rewritten. Each index line has `schema` (1), `step`, `t`, `file`, `probe` (a checksum of the batch), `samples`, `layers`, `widths` and `max_units`; a step recorded twice is read as its later line |
 | `analysis/` | By `tt analyze` | One JSON record per analysis result and `manifest.jsonl`; images go under `artifacts/analysis/` |
 | `control/stop` | Atomically replaced to request stop; removed to cancel | JSON `{"kind":"step"}` or `{"kind":"epoch"}`; an empty legacy file means `step` |
 
@@ -275,7 +278,7 @@ One process writes to a run. Calling `tt.init()` in a spawned child process (`mu
 
 | Call | Purpose |
 |---|---|
-| `tt.init(project, config, name=None, tags=(), question=None, prediction=None, baseline=None)` | Create or resume a run. Returns `Run`. |
+| `tt.init(project=None, config=None, *, name=None, tags=(), group=None, question=None, prediction=None, baseline=None, ...)` | Create or resume a run. Returns `Run`. |
 | `run.config` | Frozen, attribute-accessible resolved config |
 | `run.log(metrics, step=None)` | Append scalars |
 | `run.log_artifact(path, kind=None, step=None)` | Copy a file into `artifacts/`; kinds include image, audio, plot, model |
@@ -371,7 +374,7 @@ Each backend is a class implementing a small interface and registered by name:
 
 | Member | Purpose |
 |---|---|
-| `name` | `rocm`, `directml`, `cuda`, `cpu` |
+| `name` | `rocm`, `directml`, `cuda`, `mps`, `cpu` |
 | `available()` | True if this backend can run in the current environment. Must not raise, and its module must not import torch at load. |
 | `device(index=0)` | The object to pass to `.to()` |
 | `describe(device)` | Device name, driver, VRAM, and anything specific to the backend |
@@ -444,7 +447,7 @@ Because nightly builds move, the exact torch build string and a hash of the envi
 | Field | Example |
 |---|---|
 | `framework` | `torch 2.3.1`, including the full build string for nightlies |
-| `backend` | `rocm`, `directml`, `cuda`, `cpu` |
+| `backend` | `rocm`, `directml`, `cuda`, `mps`, `cpu` |
 | `selected_by` | `explicit`, `machine_preference`, `default`, or `fallback` |
 | `device` | The object to pass to `.to()` |
 | `device_name` | `AMD Radeon RX 5700 XT` |
@@ -454,15 +457,13 @@ Because nightly builds move, the exact torch build string and a hash of the envi
 | `fallback_from` | The requested backend, when it was unavailable and another was used |
 | `capabilities` | See below |
 
-The default order is a CUDA-reporting device first, then DirectML, then CPU.
-
 ### Fallback detection
 
 - If `requested` names a backend and a different one is selected because the requested one is unavailable, the run records a `backend_fallback` event and the dashboard marks the run. With `strict_device=true` it raises instead.
 - **Reported fallbacks** are operators the framework announced as falling back to CPU, read from warning text. One process-wide warning hook records one `op_cpu_fallback` event per operator on the active, unfinished run and calls the previous warning handler once. Each new run starts with no operators seen. Missing warnings do not prove that no other operators fell back.
 - A resumed run that continues on a different backend records a `backend_changed` event, and the earlier backend is kept under `backend_history`.
 
-Summaries expose `backend_status`: `mixed` when there is backend history; otherwise `unverified` when the current session registered no device, `fallback` when an unavailable request was replaced, `confirmed` when a successful FP32 capability probe identifies the selected device, and `reported` otherwise. The probe performs a 64-by-64 linear forward pass and requires CPU-reference cosine similarity above 0.999; confirmation may use cached evidence for that device, driver and torch build. It does not check the training workload or rule out framework fallbacks. Old capability flags without device evidence remain `reported`. The launch request stays available as `backend_requested` even for uninstrumented scripts.
+Summaries expose `backend_status`: `mixed` when there is backend history; otherwise `unverified` when the current session registered no device, `fallback` when an unavailable request was replaced, `failed` when the FP32 capability probe returned `False`, `confirmed` when a successful FP32 capability probe identifies the selected device, and `reported` otherwise. The probe performs a 64-by-64 linear forward pass and requires CPU-reference cosine similarity above 0.999; confirmation may use cached evidence for that device, driver and torch build. It does not check the training workload or rule out framework fallbacks. Old capability flags without device evidence remain `reported`. The launch request stays available as `backend_requested` even for uninstrumented scripts.
 
 ### Capability probing
 
@@ -483,7 +484,7 @@ Training code can branch on these, and every run records the flags it ran with.
 
 | Target | GPU | OS | Torch backend | Python | Status and notes |
 |---|---|---|---|---|---|
-| Older AMD GPU, preferred path | RX 5700 XT (RDNA1) | Windows 11 | ROCm nightly, a torch 2.15 pre-release with the `gfx1010` device package | 3.12 | Tested. Unofficial for this card. Validate each new nightly with `tt doctor --smoke`. |
+| Older AMD GPU, preferred path | RX 5700 XT (RDNA1) | Windows 11, Linux (Ubuntu kernel 7.0) | ROCm nightly (Windows; on Linux AMD's TheRock nightly, installed by `tt env create --torch rocm --gpu-target gfx1010`, which takes AMD's nightly index for this series) | 3.12 | Tested on Windows and Linux ([docs/limits.md](docs/limits.md)). Unofficial for this card; PyTorch's Linux `rocm10.0` wheel lacks `gfx1010`. Validate each nightly with `tt doctor --smoke`. |
 | Older AMD GPU, fallback | RX 5700 XT (RDNA1) | Windows 11 | `torch-directml`, torch 2.3.1 pinned | 3.11 | Tested. Frozen but stable. CPU for small models. |
 | Hosted notebooks | NVIDIA, as provided by the service | Linux | CUDA | The service's | Tested on one Google Colab Tesla T4 (driver 580.82.07, torch 2.14.1+cu130; 3 seeds × 20 epochs of nuclei U-Net, 10 of 10 check steps passed) and imported as bundles (section 11). Other services and GPUs remain untested. |
 | Apple Silicon | The chip's integrated GPU | macOS | MPS | 3.12 in the check kit | Written, untested. The backend and the macOS probes have run against fakes only; `scripts/remote_check/mac.sh` is the kit that checks them on a Mac. |
@@ -519,8 +520,8 @@ Notes:
 - ADL uses the first answering display entry. PCI location groups entries into physical cards; if multiple cards answer, the hardware probe's GPU name is preferred. `adapter_index`, `selection_rule` and `ambiguous` expose the choice. Identical names or missing PCI identities cannot identify the training card reliably. Only supported PMLog sensors are emitted, including reported zero values.
 - NVML defaults to index 0. The first `CUDA_VISIBLE_DEVICES` UUID (including a unique prefix), a single-GPU ordinal, or a numeric ordinal under `CUDA_DEVICE_ORDER=PCI_BUS_ID` can narrow it. Ambiguous numeric ordering, empty/invalid masks and MIG selectors disable the probe. `device_index` and `selection_rule` expose the choice. This reads the sampler's environment, not the child's CUDA state. Per-process memory is omitted when absent or unavailable (including WDDM's sentinel).
 - When NVML is active, it owns vendor GPU telemetry as a group: AMD values do not fill missing NVIDIA readings on mixed-card systems. Otherwise AMD supplies it. Windows counters run last and win shared utilisation/memory keys; their adapter selection remains independent. The flat keys cannot represent multiple GPUs separately.
-- `tt doctor` lists active and unavailable platform probes, keys actually read, selection details, and a merged sample. Temperature (`gpu/temp_c`, `gpu/temp_hotspot_c`) and power (`gpu/power_w`) peaks join the memory peaks in status, `tt show`, and HTML/Markdown reports. Labels and units live in `probes/metrics.py` and are exposed by the dashboard API. Memory keys use bytes / 1024² with the existing MB label.
-- AMD `gpu/power_w` is ASIC power; NVML includes associated circuitry and may average over a second, depending on GPU generation. These are vendor readings, not interchangeable board-power estimates. The current dashboard still has fixed chart groups and labels all peak tiles MB; its frontend needs a separate update to use the API metadata and chart the additional sensors.
+- `tt doctor` lists active and unavailable platform probes, keys actually read, selection details, and a merged sample. Temperature (`gpu/temp_c`, `gpu/temp_hotspot_c`) and power (`gpu/power_w`) peaks join the memory peaks in status, `tt show`, and HTML/Markdown reports. For a run that used the CPU only, the summary leaves the `gpu/` peaks out: the status file keeps them, and they are the machine's, not the run's. Labels and units live in `probes/metrics.py` and are exposed by the dashboard API. Memory keys use bytes / 1024² with the existing MB label.
+- AMD `gpu/power_w` is ASIC power; NVML includes associated circuitry and may average over a second, depending on GPU generation. These are vendor readings, not interchangeable board-power estimates. The dashboard charts temperature, power, clocks and fan with units and labels peak tiles by key suffix (`MB`, `°C`, `W`), though it still uses fixed chart groups rather than API `system_metadata` and omits less common keys such as voltages and regulator temperatures.
 
 ### Who samples
 
@@ -594,7 +595,7 @@ imagenet = "D:/datasets/imagenet"
 
 On the Linux install the same aliases point at Linux paths. Runs store the alias, never the path.
 
-A dataset fingerprint is a hash over the sorted list of relative file paths, sizes, and modification times, plus total size and file count. It is cheap, catches accidental changes, and is cached per alias for a day. Hashing file contents was planned as an opt-in for small datasets and is not built.
+A dataset fingerprint is either `stat` (default: sorted relative paths, sizes and modification times, plus total size and file count; cached for a day) or `content` (hashes every file's bytes, requested via `run.dataset(..., method="content")` or `capture.dataset_fingerprint = "content"`). See [docs/configuration.md](docs/configuration.md#datasets).
 
 ### Research-log integration
 
@@ -613,7 +614,7 @@ tt run [--backend B[,B...]] [-e ENV] [--project P] [--name N] [--group G] [--tag
        [--question Q] [--predict P] [--baseline R] [--strict] [--quiet] -- <command> [key=value ...]
 ```
 
-1. Resolve the environment. With `--backend`, the environment comes from the machine's backend mapping (section 8). With `-e`, it is the one named: a pixi environment (`NAME` or `pixi:NAME[@MANIFEST]`), `venv:PATH` or `python:PATH`. With neither, the current interpreter is used.
+1. Resolve the environment. With `--backend`, the environment comes from the machine's backend mapping (section 8). With `-e`, it is the one named: `NAME` (an environment of `tt env list` if there is one of that name, else a pixi environment), `pixi:NAME[@MANIFEST]`, `venv:PATH` or `python:PATH`. With neither, the current interpreter is used.
 2. Pre-create the run directory and write `launch.json`. The command is recorded with credential values replaced by `<redacted>`; the real command reaches the child process and nothing else (section 19).
 3. Start the child with `TT_RUN_DIR` set, so `tt.init()` attaches to the prepared run.
 4. Capture stdout and stderr to the run directory while echoing to the terminal. A credential that was given on the command line is replaced in the captured output as well.
@@ -645,17 +646,17 @@ The file of a waiting job holds the real command, because the worker has to run 
 
 ### Bundles
 
-`tt export <run>` writes a zip of one run, made to be handed to someone else. By default it leaves out checkpoints, the logs and the uncommitted diff, replaces the list of installed packages by a count, drops or rewrites the fields that name this machine, and then replaces the user name, host name, home directory and store path wherever they still appear in a text file. `--checkpoints`, `--include-logs`, `--include-patch` and `--include-packages` add those back, and `--keep-local` turns the rewriting off. The field rules live in one module, `store/shareable.py`, which the dashboard API applies too, so a field is treated the same way in a bundle and in a response.
+`tt export <run>` writes a shareable zip (`.ttrun.zip`) using the field rules in `store/shareable.py` (shared with the dashboard API) and a text-file pass that replaces user name, host name, home directory and store path. See [docs/privacy.md](docs/privacy.md) and `tt export --help` for what is omitted or rewritten by default and which flags add items back.
 
 `tt import <file>` adds a bundle to the local store. A bundle is someone else's zip file: every member name and the run id are checked before anything is written, the size is limited, and the run is marked as imported. Nothing an imported run recorded is executed afterwards (section 19). A bundle whose run is in the store already is refused. With `--force` the bundle's copy takes its place whole: the copy that was there moves to the trash, where it stays as long as a run removed with `tt rm` and from where `tt restore` brings it back, and the new copy's `imported` event names it under `replaced`. The two are never mixed, so a run directory always holds what one source wrote.
 
-Because the SDK has no dependencies, a hosted notebook can install it from the repository, train and export, and the run then appears locally beside local runs, with its own hardware fingerprint. README.md and `tt export --help` list exactly what a bundle holds.
+Because the SDK has no dependencies, a hosted notebook can install it from the repository, train and export, and the run then appears locally beside local runs, with its own hardware fingerprint.
 
 ### Other commands
 
-`tt ls`, `tt show <run>`, `tt compare <run> <run>`, `tt resume <run>`, `tt stop <run>`, `tt validate <run>`, `tt tag <run>`, `tt rm <run>` (moves to the trash) and `tt restore` (brings back from it, below), `tt home`, `tt reindex`, `tt serve`, `tt report`, `tt log-entry`, `tt config` (settings, section 7), `tt gc` (frees disk space, section 20), and `tt doctor` (prints the hardware, the telemetry probes and the configured backends). The registry, lineage and analysis commands are in sections 15 and 20.
+`tt ls`, `tt show <run>`, `tt compare <run> <run>`, `tt resume <run>`, `tt stop <run>`, `tt validate <run>`, `tt tag <run>`, `tt rm <run>`, `tt restore`, `tt home`, `tt reindex`, `tt serve`, `tt report`, `tt log-entry`, `tt config` (section 7), `tt gc` and `tt storage` (section 20), `tt doctor`, `tt remote`, and `tt pull` ([docs/remote.md](docs/remote.md)). Registry, lineage and analysis commands are in sections 15 and 20.
 
-`tt compare <run> --same FIELDS` chooses the runs itself: every run that recorded the same as the named one in each field (`project`, `group`, a whole section such as `data` or `code`, or `config.KEY`). A section is the same when the comparison lists no difference in it, so the choice and the comparison cannot disagree (`runs_sharing` in `store/compare.py`). `trash:<name>` as a run reference reads a copy in the trash, for `tt compare` only.
+`tt compare <run> --same FIELDS` chooses every run that is not archived and that `runs_sharing` (`store/compare.py`) finds no difference with in the named fields, so the choice and the comparison cannot disagree. `trash:<name>` reads a copy where it lies in the trash, for `tt compare` only. See [docs/commands.md](docs/commands.md#compare-runs).
 
 ### The trash
 
@@ -702,18 +703,11 @@ Every write goes to a file in the run directory or the queue directory, never on
 
 ### Protections
 
-There is no authentication, so anything that can send the server a request can read runs and stop them. Three things stand in for it. They are specified in docs/api.md and summarised here.
+There is no authentication, so the server enforces three browser/input boundaries (specified in [docs/api.md](docs/api.md#security)): it refuses cross-site and non-loopback `Host` requests (with a strict CSP and no CORS headers), validates every URL and manifest path name against its expected shape/directory, and serves artifacts with a fixed media type and `sandbox` CSP (non-image/audio files download as attachments).
 
-- **Requests from other web sites are refused.** The `Host` header must name the local machine, which stops DNS rebinding. A request that a browser marks as cross-site is refused, for reads under `/api/` as well as for writes. A request with a body must be JSON. No cross-origin permission header is sent. Every response carries a content security policy under which the dashboard loads nothing from another origin.
-- **Names from URLs are checked before they become paths.** A run id, a job id, an artifact path and an analysis name must each have the expected shape and stay inside their directory. The same checks apply to names read from files in a run directory, because a run can be imported.
-- **Artifacts are served as inert files**, with a fixed media type chosen from the extension and a sandboxing policy. Images and audio of a few known types are displayed; everything else, including HTML and SVG, is a download.
+Beyond those three, no request starts a program unless started with `tt serve --allow-actions` (CLI flag only, refused on non-loopback `--host`); even then, requests only name `PATH` tools found at start-up and directories under the store or `projects.roots`, and the server builds the plan itself ([docs/environments.md](docs/environments.md#from-the-dashboard)).
 
-
-Beyond those three, no request starts a program unless the dashboard was started to allow it. `--allow-actions` is a command-line flag only, never a setting or an environment variable, and is refused together with a `--host` that is not a loopback address. With it, a request still names no program, package index or step of its own: it names a tool that was found on `PATH` at start-up and a directory as the id of a workspace root with a relative path, and the server builds the plan itself (docs/environments.md).
-
-Responses also leave out what identifies the machine, by the rules `tt export` uses (section 19).
-
-`tt serve --host` binds another address and prints a warning. The `Host` check is then switched off, and a request that changes state must come from the server's own origin.
+Responses apply `store/shareable.py` plus free-text store/home redaction (section 19). `tt serve --host` prints a warning, disables the `Host` check, and requires state-changing requests to match the server's own origin.
 
 ### Live path
 
@@ -754,8 +748,8 @@ React, TypeScript, Vite, and uPlot for time series. Built assets are bundled int
 ### Checkpoints
 
 - Written to a temporary name and renamed into place, with retry, so a crash never leaves a truncated file under the final name.
-- `manifest.jsonl` records step, metrics at that step, size, and SHA-256.
-- Retention policy per run: keep the last *k* and the best by a named metric. Defaults keep disk use bounded on long runs.
+- `manifest.jsonl` records step, metrics at that step, size, and SHA-256. A deleted checkpoint's line stays and a `deleted` line follows it, so the file is the history of every save. A `policy` line notes the retention policy whenever it changes: `keep_last`, `best_metric`, `mode`, and since November 2026 `keep_every` and `keep_improved`. A reader takes a missing key as off.
+- Retention policy per run: keep the last *k* and the best by a named metric. Defaults keep disk use bounded on long runs. `keep_every` also keeps every Nth save and `keep_improved` each checkpoint that was the best so far. Which save was the Nth and which improved is counted from the manifest's history, so nothing extra is stored and a resumed run goes on counting. The rule is in `store/retention.py`, shared by the run, by `tt gc` (which leaves those checkpoints alone) and by the forecast of `tt storage`.
 - The SDK core handles files and policy. `training_tracker.torch` provides `save_checkpoint` and `load_checkpoint`, wrappers around `torch.save` and `torch.load` that also store optimiser and scheduler state.
 - `load_checkpoint` reads weights only by default. Unpickling a checkpoint can run code chosen by whoever wrote the file, and a checkpoint can arrive in an imported bundle. A file that holds more than tensors and plain values is refused unless the caller passes `weights_only=False`, which is for files the caller created.
 
@@ -780,6 +774,7 @@ class Callback:
     def on_before_optimizer_step(self, ctx): ...
     def on_step_end(self, ctx): ...
     def on_eval_end(self, ctx): ...
+    def on_epoch_end(self, ctx): ...
     def on_checkpoint(self, ctx): ...
     def on_run_end(self, ctx): ...
 ```
@@ -847,12 +842,15 @@ training-tracker/
     store/                  run directory readers and writers, bundles, shareable-field
                             rules, registry, lineage, analysis results, cleanup
     sdk/                    run, config, checkpoints, timing, callbacks, datasets
-    probes/                 cpu, gpu_windows, gpu_linux, hardware, provenance
-    backends/               registry and base class; cuda (also rocm), directml, cpu
+    probes/                 cpu, darwin, gpu_windows, gpu_adl, gpu_nvml, gpu_linux, hardware,
+    remote/                 `tt pull` transport, pull client and remote agent (docs/remote.md)
+                            hardware_darwin, provenance, metrics
+    backends/               registry and base class; cuda (also rocm), directml, mps, cpu
     torch/                  select_device, capability probes, smoke test, checkpoint I/O,
                             ONNX export
-    launcher/               cli, supervisor, envspec, queue and sweeps, registry and
-                            lineage commands, `tt config`, `tt gc`, `tt env`, `tt project`
+    launcher/               cli, supervisor, envspec, queue and sweeps, registry, lineage and
+                            remote commands, `tt config`, `tt gc`, `tt storage`, `tt env`,
+                            `tt project`
     envs/                   creating environments and projects: tools, PyTorch presets,
                             validation, plan, runner, jobs, registry (docs/environments.md)
     server/                 indexer, app, envs_api, built dashboard under static/
@@ -861,24 +859,18 @@ training-tracker/
     analysis/               loss-landscape, attribution, representation and
                             interpretability analyses
   web/                      dashboard source
-  examples/mnist_vae/
+  examples/                 mnist_vae/, nuclei_unet/
   scripts/scan_secrets.py   the secret scanner
   .githooks/pre-push        runs the scanner before a push
   .github/workflows/ci.yml
   tests/
-  docs/                     api.md, commands.md, configuration.md, environments.md, limits.md, privacy.md, remote.md
+  docs/                     api.md, commands.md, configuration.md, environments.md, limits.md,
+                            privacy.md, remote.md, remote-check.md, windows-check.md
 ```
 
 ### Packaging
 
-The package is not published on a package index. It is installed from a clone of the repository, so the names below are local installs, never a download by name.
-
-| Install, in the clone | Brings |
-|---|---|
-| `pip install -e .` | SDK, store, probes, launcher, and the `tt` command. No dependencies. |
-| `pip install -e ".[server]"` | FastAPI and uvicorn, for `tt serve` |
-
-`server` is the only extra. The torch helpers, the Trainer and the analyses import torch, which is supplied by the training environment and never pinned by this package. A `torch` extra was in the original plan and was not added, because it would have declared nothing.
+The package is not published on a package index; install it from a checkout (see [README.md](README.md#install)). `server` is the only extra (`fastapi`, `uvicorn` for `tt serve`). The torch helpers, the Trainer and the analyses import `torch`, which is supplied by the training environment and never pinned by this package. A `torch` extra was in the original plan and was not added, because it would have declared nothing.
 
 A test (`tests/test_sdk_stdlib_only.py`) enforces that nothing under `sdk/`, `store/`, `probes/`, `launcher/` or `envs/` imports a third-party package at module load, and that the SDK imports with site-packages switched off. CI runs it on every supported Python version. The original plan named import-linter for this; it is not used.
 
@@ -909,10 +901,7 @@ The rule is a pattern match. It cannot see inside one quoted argument, and it hi
 
 ### Sharing a run
 
-- `tt export` leaves out checkpoints, logs and the uncommitted diff unless asked, drops or rewrites the fields that name the machine, and replaces the user name, host name, home directory and store path wherever they remain in a text file (section 11). `dirty.patch` can contain anything in the working tree, so it needs `--include-patch`.
-- The dashboard API applies the same field rules, from the same module, and rewrites the store and home directories in free text (section 13).
-- `tt show --json` leaves out the `local` block unless `--local` is given, and `tt show` and `tt doctor` write the home directory as `~`.
-- A bundle carries config values, metrics, events and artifacts as recorded. The names of installed packages can be private, so a bundle holds their number unless `--include-packages` is given. Reports and log-entry drafts print events and the command line as recorded. All of these are to be read before they are published.
+`tt export` and the dashboard API share one field-rule module (`store/shareable.py`), which drops `local`, host/PIDs and path env vars and cuts paths in commands and names to their final component; `tt export` also defaults to omitting checkpoints, logs, `dirty.patch` and package names, and scrubs text files for local identifiers. `tt show --json` leaves out `local` unless `--local` is passed, and `tt show` and `tt doctor` write the home directory as `~`. See [docs/privacy.md](docs/privacy.md) and [docs/api.md](docs/api.md#privacy).
 
 ### Runs from elsewhere
 
@@ -926,7 +915,7 @@ The server binds to `127.0.0.1` and has no authentication. Binding elsewhere req
 
 ### The repository
 
-- `scripts/scan_secrets.py` scans for token shapes, for file names that must never be committed, for high-entropy strings compared with the accepted findings in `.secrets.baseline`, and for the strings in an optional personal deny-list, `.secrets.local`, which is never committed. It scans the working tree (`pixi run secrets`), the history (`pixi run secrets-history`), or the working tree and the commits about to be pushed (the pre-push hook, enabled with `pixi run hooks`). It fails closed: a scan that could not run counts as a failure.
+- `scripts/scan_secrets.py` scans tracked/staged/untracked files and git history (fail-closed) for token shapes, forbidden filenames, high-entropy strings against `.secrets.baseline`, and `.secrets.local`; see [docs/privacy.md](docs/privacy.md#before-you-push) for commands and pre-push hook setup.
 - CI (`.github/workflows/ci.yml`) runs for every pull request, whatever branch it targets, and for every push to `main`. On Ubuntu and Windows: lint, the tests, and the tree and history scans; the torch tests against a CPU build; the SDK tests on Python 3.11, 3.12 and 3.13. On Ubuntu only: the format check, and a rebuild of the dashboard that fails if the committed bundle differs from what `web/` produces, followed by the dashboard's render tests. A new push to a pull request stops the run for the push before it. Jobs have read-only permissions, and actions and pixi are pinned to exact versions.
 - The SDK has no dependencies. The dashboard's bundled libraries are listed in THIRD_PARTY_NOTICES.md.
 
@@ -948,25 +937,27 @@ Each milestone ends with a check that can be run, not a judgment.
 
 M1 and M2 deliver a usable command-line tracker. M3 is the largest single piece of work and the dashboard should start with only the two views listed.
 
-### Implementation status (2026-11-13)
+### Implementation status (2026-11-16)
 
 | | Status | Notes |
 |---|---|---|
-| M0 | Done | CI is written and has not run yet. |
+| M0 | Done | CI runs on `ubuntu-latest` and `windows-latest`. |
 | M1 | Done | Verified on the development machine with the MNIST VAE example on ROCm, DirectML and CPU. SDK tests pass on Python 3.11, 3.12, 3.13 and 3.14. |
-| M2 | Done, with gaps | A ROCm run was stopped and resumed on DirectML. Peak VRAM, operator fallbacks and backend changes are recorded. Not done: GPU temperature and power on Windows, and `torch.compile` probing is opt-in and untested. |
+| M2 | Done, with gaps | ROCm and DirectML resume, peak VRAM, operator fallbacks, backend changes and Windows ADL GPU temperature/power (idle) are implemented. `torch.compile` probing remains opt-in and untested. |
 | M3 | Done | Runs, Run detail, Compare and Hardware views. Checked in a headless browser in both themes, including a live run. |
-| M4 | Mostly done | Compare, static reports, `tt log-entry`, bundles, and artifact display are implemented. No run has been imported from Kaggle yet. The example logs an image artifact; nothing logs audio. |
-| M5 | Done, with gaps | Queue and sweeps (a 12-run sweep ran unattended on ROCm), the registry, the Trainer (same final loss as the hand-written loop on ROCm and DirectML), and ONNX export with the fidelity check. Queue and Models pages in the dashboard. Gaps: ONNX export is tested on CPU only; mixed precision in the Trainer is tested on CPU only; no Bayesian search. |
-| M6 | Not started | The Linux telemetry probe is written and tested against a fake sysfs tree only. Nothing has run on Linux. |
+| M4 | Mostly done | Compare, static reports, `tt log-entry`, bundles, and artifact display are implemented, and Colab T4 runs were imported as bundles. Nothing logs audio yet. |
+| M5 | Done, with gaps | Queue and sweeps (a 12-run sweep ran unattended on ROCm), the registry, the Trainer (same final loss as the hand-written loop on ROCm and DirectML), and ONNX export with the fidelity check. Queue and Models pages in the dashboard. Gaps: ONNX export and Trainer mixed precision are tested on CPU only; no Bayesian search. |
+| M6 | Mostly done | Linux CPU, Linux ROCm (TheRock nightly on RX 5700 XT, in a venv made by hand and in one made by `tt env create`), Linux CUDA (Colab T4), and Linux AMD (`sysfs`/`hwmon`) and NVIDIA (`NVML`) probes have run on real hardware. See [docs/limits.md](docs/limits.md) for exact scope and remaining untested targets (MPS, Windows CUDA, `tt env create` Linux ROCm). |
 
 Added after the original plan:
 
-- **Analysis** (`training_tracker.analysis`, `tt analyze`). Loss landscape and sharpness, input attribution, and representation analysis, plus a gradient monitor for use during training. Analyses run in the training environment and write plain JSON and PNG files into the run directory (`analysis/<name>.json`, `artifacts/analysis/<name>/`), which the dashboard renders without needing PyTorch. A user-written spec function rebuilds the model and data, because a checkpoint holds neither. Each analysis declares the context fields it needs and is skipped when they are absent.
+- **Analysis** (`training_tracker.analysis`, `tt analyze`). Loss landscape and sharpness, input attribution, and representation analysis, plus a gradient monitor for use during training. Analyses run in the training environment and write plain JSON and PNG files into the run directory (`analysis/<name>.json`, `artifacts/analysis/<name>/`), which the dashboard renders without needing PyTorch, and which `tt analyses RUN [NAME ...]` lists or prints. A user-written spec function rebuilds the model and data, because a checkpoint holds neither. Each analysis declares the context fields it needs and is skipped when they are absent.
 - **Traceability** (`training_tracker.store.lineage`, `tt trace`, `tt verify`, `tt repro`). Runs declare their inputs in `lineage.jsonl`; outputs are derived from the checkpoint, artifact and registry records that already carry hashes. Files are traced by content hash, so a renamed or moved checkpoint still resolves to the run that produced it.
 - **Mixed-precision speed** is measured by `tt doctor --smoke` alongside correctness. On the RX 5700 XT under ROCm it is slower than full precision.
 - **Layered settings** (`training_tracker.settings`, `tt config`). A per-user file, a committed project file and an uncommitted local one replace the single machine config that the original plan kept in the store (section 7). The `[capture]` settings switch parts of a run's record off, and two settings let a project require a question and a prediction.
-- **Cleanup** (`training_tracker.store.gc`, `tt gc`). Removes checkpoints that runs which ended a while ago no longer need, keeping the newest, the best and any that another run started from, and empties old entries of the trash. It reports only, unless `--apply` is given, and never follows a link or leaves the store.
+- **Cleanup** (`training_tracker.store.gc`, `tt gc`). Removes checkpoints that runs which ended a while ago no longer need, keeping the newest, the best, the ones the run was set to keep (`keep_every`, `keep_improved`) and any that another run started from, and empties old entries of the trash. It reports only, unless `--apply` is given, and never follows a link or leaves the store.
+- **Storage** (`training_tracker.store.usage`, `tt storage`). The size of each part of a run, and a forecast of what a run like it would take with a given number of checkpoint saves under a retention policy.
+- **SHAP and M-PHATE** (`analysis/attribution.py`, `analysis/m_phate.py`, `analysis/activations.py`). Three SHAP methods against a background of inputs; DeepSHAP uses Captum when the run's environment has it, and nothing else in the project imports it. M-PHATE is implemented here from the paper, because the authors' package and its dependencies are GPL-3.0 and unmaintained. It reads a history of activations that an `ActivationRecorder` saves during training (section 6), or else the run's checkpoints.
 - **Trash and restore** (`training_tracker.store.trash`, `tt rm`, `tt restore`). A removed run moves to the trash by one rename, its record sealed with a SHA-256 for each file, and comes back the same way with one `restored` event added. Every move is a line in an append-only journal, under one lock (section 11).
 - **A Settings page** in the dashboard, which changes appearance only (sections 13 and 14).
 - **Interpretability analyses**, run by `tt analyze` like the others: examples, ablation and attribution for single hidden units, activation and attribution patching, steering, sparse autoencoders, and a timeline of measurements across a run's checkpoints.
@@ -988,12 +979,11 @@ Differences from the design above, all deliberate:
 Planned in this document and not built:
 
 - A migration command for old run directories (section 6).
-- An NVIDIA telemetry probe, and the optional use of `psutil` (section 9).
-- Content hashing of datasets, and baselines given as fixed metric values (section 10).
+- The optional use of `psutil` (section 9).
+- Baselines given as fixed metric values (section 10).
 - CPU-only jobs running beside a GPU job, and a detached queue worker (section 11).
 - Reordering jobs from the dashboard (section 14).
 - A `torch` extra, and import-linter (section 18).
-- GPU temperature and power on Windows (section 9).
 
 ---
 

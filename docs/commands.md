@@ -22,7 +22,9 @@ tt serve                                              # dashboard at http://127.
 
 The dashboard has a Settings page for its appearance: the theme, the colours of plots, and which tabs and pages are shown. It can change nothing else.
 
-Other commands: `tt config` (settings, [configuration.md](configuration.md)), `tt env` and `tt project` (environments and new projects, [environments.md](environments.md)), `tt gc` (free disk space, [below](#free-disk-space)), `tt doctor`, `tt validate`, `tt tag`, `tt rm` and `tt restore` ([below](#remove-a-run-and-bring-it-back)), `tt export`, `tt import`, `tt report`, `tt log-entry`, `tt reindex`, `tt home`. Each has `--help`.
+Other commands: `tt config` (settings, [configuration.md](configuration.md)), `tt env` and `tt project` (environments and new projects, [environments.md](environments.md)), `tt gc` (free disk space, [below](#free-disk-space)), `tt doctor`, `tt validate`, `tt tag`, `tt rm` and `tt restore` ([below](#remove-a-run-and-bring-it-back)), `tt export`, `tt import`, `tt report`, `tt log-entry` (writes a draft to `docs/log/` in the working directory), `tt reindex`, `tt home` (`--path` prints the full path alone, for scripts). Each has `--help`.
+
+`tt ls`, `tt show` and `tt compare` take `--json`. A NaN or infinite value is `null` there, as in the HTTP API.
 
 `tt report <run...>` writes a self-contained HTML page and a Markdown companion, `tt-report_<timestamp>.html` and `.md`, into the current directory or the place given with `-o`.
 
@@ -55,7 +57,7 @@ One GPU means one job at a time. Jobs wait in a queue and a worker runs them in 
 ```bash
 tt queue add --backend rocm -- python train.py epochs=10
 tt sweep --backend rocm --grid lr=1e-3,3e-4 --grid latent_dim=8,16,32 -- python train.py
-tt queue ls
+tt queue ls             # a failed job's line says why: the worker's note, or the run's exit code
 tt queue run            # run everything that is queued, then exit
 tt queue stop           # ask the worker to exit after its current job
 ```
@@ -99,7 +101,20 @@ tt gc              # report what a cleanup would remove; nothing is deleted
 tt gc --apply      # delete it
 ```
 
-For each run that ended more than 14 days ago it keeps the newest checkpoint, the best one, and every checkpoint another run started from. It also removes temporary files a crash left behind, and runs that have been in the trash (`tt rm`) for more than 30 days; until then `tt restore` brings one back. A run that has not ended is never touched. The numbers are settings, and each has a flag. The rules are in [configuration.md](configuration.md#tt-gc).
+For each run that ended more than 14 days ago it keeps the newest checkpoint, the best one, the ones the run was set to keep (`keep_every`, `keep_improved`), and every checkpoint another run started from. It also removes temporary files a crash left behind, and runs that have been in the trash (`tt rm`) for more than 30 days; until then `tt restore` brings one back. A run that has not ended is never touched. The numbers are settings, and each has a flag. The rules are in [configuration.md](configuration.md#tt-gc).
+
+### How much a run takes, and how much it would
+
+```bash
+tt storage <run>                              # the size of each part of the run
+tt storage <run> --saves 100                  # a run like it with 100 checkpoint saves
+tt storage <run> --saves 100 --keep-every 10  # the same, keeping every tenth as well
+tt storage <run> --saves 100 --keep-last 0    # the same, keeping every checkpoint
+```
+
+`tt show` gives a run's total. `tt storage` splits it into checkpoints, metrics, logs, artifacts and the rest. With `--saves N` it also works out what a run like this one would take if it saved N checkpoints: the size of one checkpoint times the number the retention policy keeps, plus this run's metrics and logs in proportion. So a trial run of one or two epochs is enough to size a long one before it starts. `--checkpoint-size 1.5GB` gives the size of a checkpoint when the run has none, or when the planned model is another size. Sizes are in powers of 1000, as in `tt show`.
+
+What a run keeps while it trains is set under [`[checkpoints]`](configuration.md#checkpoints): the newest few, the best, every Nth, and each one that improved. `--keep-last`, `--keep-every` and `--keep-improved` try a policy in the forecast without changing any setting. With `--keep-improved` the forecast assumes the planned run improves as often as this one did and says so; that is an upper figure for a longer run.
 
 ## Optional: let the Trainer own the loop
 
@@ -135,6 +150,8 @@ The export is stored as a run artifact. The same input is then run through PyTor
 ```bash
 tt analyze <run> --spec analysis_spec.py                       # everything that applies
 tt analyze <run> --spec analysis_spec.py --what sharpness,landscape_2d --checkpoint best
+tt analyses <run>                        # the results a run has
+tt analyses <run> ablation dead_units    # their numbers: a name, the start of one, a kind, or a --what name. --json for the records
 ```
 
 The spec path is relative to the current directory. From the repository root, for example:
@@ -143,19 +160,64 @@ If that path is missing, a local run also tries its recorded launch working dire
 The command prints the file used and lists the attempted paths if none exists.
 Imported runs never use their recorded working directory to find executable specs.
 
-A checkpoint holds weights, not the model class or the data, so a small spec file rebuilds them once ([example](../examples/mnist_vae/analysis_spec.py)). Each analysis runs if the spec provides what it needs, and results appear on the run's Analysis tab.
+A checkpoint holds weights, not the model class or the data, so a small spec file rebuilds them once ([example](../examples/mnist_vae/analysis_spec.py)). Each analysis runs if the spec provides what it needs, and results appear on the run's Analysis tab and in `tt analyses`.
+
+With no `--what`, every analysis that applies is run. On a CPU that takes long for a convolutional model: the sharpness analysis alone took two minutes on a small U-Net at its smallest useful settings (see [limits.md](limits.md)). Name the analyses you want, and lower `--option max_batches=N`.
 
 | Area | Analyses | Methods |
 |---|---|---|
 | Loss landscape | `landscape_1d`, `landscape_2d`, `interpolation`, `trajectory`, `sharpness` | Filter-normalised random directions and PCA of the training path (Li et al. 2018); linear interpolation with a barrier measure; largest Hessian eigenvalue, Hessian trace, and SAM sharpness |
 | Attribution | `attribution`, `token_attribution` | Saliency, gradient × input, integrated gradients, SmoothGrad, occlusion, Grad-CAM (CNNs and vision transformers), attention rollout, integrated gradients over an embedding layer for text |
+| SHAP | `gradient_shap`, `kernel_shap`, `deep_shap` | Shapley values of an image's pixels against a background of typical inputs: expected gradients, KernelSHAP over a grid of image regions, and DeepSHAP through Captum |
 | Representations | `representation`, `cka`, `probe`, `embedding`, `ssl`, `latent` | Effective rank and collapse detection, linear CKA between layers, linear and k-NN probes, PCA projection, alignment and uniformity for contrastive learning, per-dimension KL and latent traversals for VAEs |
 | Units | `top_examples`, `dead_units`, `ablation`, `unit_attribution`, `feature_visualization`, `sparse_autoencoder` | For the hidden units of a layer: the examples that activate a unit most, units that never activate, the effect of removing a unit (ablation), input gradients for one unit, images optimised to activate it, and a sparse autoencoder (a small dictionary of features) trained on the layer's activations |
-| Interventions and time | `activation_patching`, `attribution_patching`, `steering`, `timeline` | Activation patching (restoring clean activations in a corrupted example to find what matters) and its gradient approximation, steering by the difference between two groups of inputs, and a timeline of metric, loss, dead units and ablation effects across the saved checkpoints |
+| Interventions and time | `activation_patching`, `attribution_patching`, `steering`, `timeline`, `m_phate` | Activation patching (restoring clean activations in a corrupted example to find what matters) and its gradient approximation, steering by the difference between two groups of inputs, a timeline of metric, loss, dead units and ablation effects across the saved checkpoints, and M-PHATE, a picture of how the hidden units change over training |
 
 The same functions can be called from a training script (`from training_tracker.analysis.landscape import plane_2d`). For health monitoring during training, `GradientMonitor` logs per-layer gradient and weight norms and flags non-finite gradients; it works as a Trainer callback or by calling `monitor.observe()` after `loss.backward()`.
 
 The Hessian-based figures need a backend that can differentiate twice. Where it cannot, they are recorded as unavailable and the first-order sharpness is still reported.
+
+### SHAP
+
+The three SHAP analyses run when the spec gives `background`, a batch of typical inputs shaped like `inputs`. They explain how far an image's score is from the mean score of the background, shared out over its pixels, and record the same overlays as the other attribution methods.
+
+| Analysis | How | Needs | Cost for each image |
+|---|---|---|---|
+| `gradient_shap` | expected gradients: integrated gradients averaged over the background | gradients | `samples` backward passes (128) |
+| `kernel_shap` | a weighted least-squares fit over coalitions of image regions (a 6 by 6 grid) | forward passes only | `samples` × background forward passes (256 × 8) |
+| `deep_shap` | Captum's `DeepLiftShap` | the `captum` package in the run's environment | one backward pass for each background example |
+
+Each result gives the mean score of the background and, for each image, the **completeness residual**: the sum of the values minus the difference they are meant to explain (`score` minus `background_score`). Read it first, against that difference.
+
+- `gradient_shap`: the residual is sampling error and falls with the square root of `--option samples=N`. If it stays as the samples rise, the model jumps somewhere between a background image and the input, for example at a hard threshold on the input, and no gradient method adds up across a jump.
+- `kernel_shap`: the residual is zero by construction. The thing to watch is that `samples` is well above the number of regions.
+- `deep_shap`: a large residual means the values are not DeepSHAP's. Captum needs the model's activations as modules (`nn.ReLU`, not `F.relu`), each used in one place, and its rule for max pooling leaves a residual of its own.
+
+When the background holds more examples than `max_background`, they are taken evenly from the batch, so a background ordered by kind still covers every kind.
+
+`deep_shap` is skipped with a message when Captum is not installed (`pip install captum` in the environment the run trained in, or run the analysis in another one with `tt analyze -e`). The other two need nothing beyond PyTorch. Options: `samples`, `seed`, `max_background`, `max_items`, and `grid` for `kernel_shap`.
+
+### M-PHATE
+
+M-PHATE (Gigante et al. 2019) draws every hidden unit at every point in training as a dot. Units that respond alike to a fixed batch of inputs sit together, and a unit's dots trace its path through training. It needs the network's state at many points in training, which the three checkpoints a run keeps do not give. Two ways to provide it:
+
+```python
+from training_tracker.analysis.activations import ActivationRecorder
+
+recorder = ActivationRecorder(run, model, ["enc1", "enc2", "bottleneck"], probe_inputs)
+for epoch in range(epochs):
+    ...
+    recorder.record(step)  # at the end of each epoch
+```
+
+With the Trainer, pass the recorder in `callbacks=[recorder]` and it records at the end of every epoch. `probe_inputs` is a fixed batch of held-out examples, the same for the whole run and after a resume.
+
+- **Record activations while training** (above). Each call saves what the probe batch does to the named layers: 2 bytes for each sample and unit, at most 64 kB for each layer with the defaults (128 samples, 256 units). A hundred epochs of seven layers is under 50 MB, against one checkpoint for each epoch.
+- **Keep more checkpoints.** Without a recorded history, `m_phate` reads the activations from the checkpoints the run kept, using the spec's `inputs` and `layers`. `[checkpoints] keep_every` keeps enough of them.
+
+`tt analyze <run> --spec ... --what m_phate` then records the picture twice, coloured by time and by layer. It does not need every epoch: it uses at most 40 points in training, spread evenly, and the units that changed most, 3,000 dots in all (`--option max_timepoints=N`, `--option max_nodes=N`). That bound is what keeps the memory to about a quarter of a gigabyte. The implementation is this project's own, written from the paper; what it does differently from the authors' software is listed at the top of `analysis/m_phate.py`.
+
+The recorded activations are derived from the probe inputs, so `tt export` leaves them out unless `--checkpoints` is given.
 
 ## Trace, verify, reproduce
 
@@ -187,33 +249,18 @@ The remote needs Python 3.8 or newer, and nothing of Reapoch: a pull sends a sma
 
 ## Install for development
 
-The `reapoch` package is not on PyPI yet. Install it from a checkout of this repository for now.
-
-Requires [pixi](https://pixi.sh).
+For installing from a checkout with `pixi` or `pip`, see [the README](../README.md#install). Development tasks require [pixi](https://pixi.sh):
 
 ```bash
 pixi install
-pixi run hooks              # once per clone: enable the pre-push hook
-pixi run check              # lint, format check, tests, secret scan
+pixi run hooks                # once per clone: enable the pre-push hook
+pixi run check                # lint, format check, tests, secret scan
 pixi run -e torch test-torch  # tests that need PyTorch (CPU build)
 pixi run tt doctor
 ```
 
-Without pixi, `pip install -e .` in the checkout installs the SDK and the `tt` command, and `pip install -e ".[server]"` adds what `tt serve` needs.
-
 The dashboard is prebuilt under `src/training_tracker/server/static`. To change it, edit `web/` and run `pixi run -e web web-install` once, then `pixi run -e web web-build`. See [privacy.md](privacy.md#before-you-push) for the secret scanner and pre-push hook.
 
-## Working, with tests
+## What is tested
 
-- The SDK, the run directory format, provenance capture, checkpoints with retention, resume, and graceful stop.
-- The launcher with pixi, venv and plain-interpreter environments.
-- ROCm, DirectML, CUDA and CPU backends, with capability probing and the smoke test.
-- Windows telemetry for CPU, RAM, GPU utilisation and per-process VRAM.
-- Layered settings with `tt config`: a global file, a committed project file and an uncommitted local one, with machine settings kept out of committed files and project approval.
-- Creating environments with `tt env` and projects with `tt project new`. The commands for every tool are checked by tests on every platform; creating one for real is tested with venv, and with uv and the first step of pixi where they are installed.
-- Switches for what a run records, and `tt gc` for freeing disk space, with a dry run by default.
-- The index database, the HTTP API with a live event stream, and the dashboard (runs, run detail, compare, queue, models, hardware, settings).
-- Portable run bundles, static HTML reports, and experiment-log drafts.
-- The job queue and sweeps, the model registry, the Trainer, and ONNX export with a fidelity check.
-- Loss-landscape, attribution and representation analyses, and lineage tracing with verification and reproduction checks.
-- Analyses of hidden units, ablation, activation and attribution patching, steering, sparse autoencoders, and a timeline across checkpoints.
+See [limits.md](limits.md) for what has been tested and what has not.

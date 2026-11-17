@@ -317,7 +317,10 @@ def export_run(
                 warn(f"left {rel} out of the bundle: a bundle may not hold a file of that name")
                 continue
             dictionary = rel.startswith("artifacts/analysis/") and path.name == "dictionary.pt"
-            if (rel.startswith("checkpoints/") or dictionary) and not include_checkpoints:
+            # Recorded activations are what the model made of the probe inputs: like weights,
+            # they can give training data away.
+            derived = dictionary or rel.startswith("artifacts/activations/")
+            if (rel.startswith("checkpoints/") or derived) and not include_checkpoints:
                 continue
             if rel == "artifacts/dirty.patch" and not include_patch:
                 continue

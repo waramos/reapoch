@@ -19,6 +19,8 @@ _REASONS = {
     "newest": "newest of their run",
     "best": "best of their run",
     "another run started from it": "another run started from them",
+    "the run keeps one of every few": "their run was set to keep one of every few",
+    "improved when saved": "they improved on every checkpoint before them",
     "no recorded hash": "no recorded hash, so their use by other runs is unknown",
 }
 
@@ -54,6 +56,7 @@ def _describe(policy: gc.Policy) -> str:
     keep = [f"the newest {policy.keep_last}"] if policy.keep_last else []
     if policy.keep_best:
         keep.append("the best")
+    keep.append("those a run was set to keep")
     keep.append("any that another run started from")
     scope = f" of project {policy.project!r}" if policy.project else ""
     text = (
@@ -161,7 +164,8 @@ def register(sub: Any) -> None:
         help="free disk space: remove old checkpoints, leftovers and long-trashed runs",
         description=(
             "Report what a cleanup would remove, and remove it with --apply. For each run "
-            "that ended a while ago the newest checkpoints, the best one, and any checkpoint "
+            "that ended a while ago the newest checkpoints, the best one, the ones the run "
+            "was set to keep ([checkpoints] keep_every and keep_improved), and any checkpoint "
             "another run started from are kept. Runs that have not ended are never touched. "
             "Defaults come from the [gc] settings."
         ),

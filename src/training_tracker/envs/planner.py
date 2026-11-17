@@ -84,24 +84,32 @@ def _installs(request: Request) -> list[tuple[str, tuple[str, ...], str | None]]
     index given on the command line takes the place of the preset's; without a
     preset it is where the extra packages come from.
     """
-    preset, reason = presets.find(request.torch, request.platform, request.python)
+    preset, reason = presets.find(
+        request.torch, request.platform, request.python, request.gpu_target is not None
+    )
     if preset is None:
         raise ValueError(f"the {request.torch} build of PyTorch cannot be used here: {reason}")
     installs = []
     if preset.packages:
         packages = preset.packages
         if preset.needs_gpu_target:
-            problem = gpu_targets.target_problem(request.gpu_target)
+            problem = gpu_targets.target_problem(request.gpu_target, request.platform)
             if problem:
                 raise ValueError(problem)
             if request.tool not in ("uv", "venv"):
+                build = "Windows ROCm" if request.platform == "win32" else "AMD's ROCm build"
                 raise ValueError(
-                    f"Windows ROCm with {request.tool} is not supported by this planner; "
+                    f"{build} with {request.tool} is not supported by this planner; "
                     "use --tool uv or --tool venv, which install AMD's extras and their "
                     "dependencies from its aggregate index"
                 )
             packages = tuple(package.format(gpu_target=request.gpu_target) for package in packages)
         index = request.index_url or preset.index_url
+        if not request.index_url and gpu_targets.stable_failure(
+            request.gpu_target, request.platform
+        ):
+            # The stable release is known not to train on this target (envs/gpu_targets.py).
+            index = gpu_targets.NIGHTLY_INDEX
         installs.append(("Install PyTorch", packages, index))
     if request.packages:
         index = None if preset.packages else request.index_url

@@ -77,13 +77,24 @@ def from_config(value: Any, base: Path) -> EnvSpec:
 
 
 def from_flag(text: str) -> EnvSpec:
-    """Parse `-e`: `NAME`, `pixi:NAME[@MANIFEST]`, `venv:PATH` or `python:PATH`."""
+    """Parse `-e`: `NAME`, `pixi:NAME[@MANIFEST]`, `venv:PATH` or `python:PATH`.
+
+    A name alone is an environment of `tt env list` when there is one of that
+    name, which is what `tt env create NAME` leaves, and a pixi environment
+    otherwise. `pixi:NAME` always means the pixi environment.
+    """
     if text.startswith("venv:"):
         return EnvSpec("venv", path=_abs(text[5:], Path.cwd()))
     if text.startswith("python:"):
         return EnvSpec("python", path=_abs(text[7:], Path.cwd()))
     if text.startswith("pixi:"):
         text = text[5:]
+    elif "@" not in text:
+        from ..envs import registry  # imported here: the registry reads this module
+
+        record = registry.read().get(text)
+        if record:
+            return from_config(record["entry"], Path.cwd())
     name, _, manifest = text.partition("@")
     return EnvSpec("pixi", name=name, manifest=_abs(manifest, Path.cwd()) if manifest else None)
 

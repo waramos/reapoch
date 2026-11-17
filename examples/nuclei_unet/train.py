@@ -265,6 +265,12 @@ def main() -> None:
         model.load_state_dict(state["model"])
         optimizer.load_state_dict(state["optimizer"])
         step, start_epoch = int(state["step"]), int(state["epoch"])
+        # The shuffle and the flips draw from generators of their own, which the
+        # global RNG state in a checkpoint does not hold. Without theirs a
+        # resumed run would replay the batches of its first epochs.
+        if "loader_rng" in state:
+            loader_generator.set_state(state["loader_rng"])
+            aug_generator.set_state(state["aug_rng"])
         print(f"resumed from step {step} (epoch {start_epoch})")
 
     sync = getattr(backend, "synchronize", None)
@@ -321,6 +327,8 @@ def main() -> None:
             metrics=metrics,
             scaler=scaler,
             epoch=epoch + 1,
+            loader_rng=loader_generator.get_state(),
+            aug_rng=aug_generator.get_state(),
         )
         print(
             f"epoch {epoch + 1}/{epochs}  val/loss {metrics['val/loss']:.4f}  "

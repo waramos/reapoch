@@ -16,6 +16,7 @@ EVENTS = (
     "on_before_optimizer_step",
     "on_step_end",
     "on_eval_end",
+    "on_epoch_end",
     "on_checkpoint",
     "on_run_end",
 )
@@ -34,6 +35,9 @@ class Callback:
     def on_step_end(self, ctx: dict[str, Any]) -> None: ...
 
     def on_eval_end(self, ctx: dict[str, Any]) -> None: ...
+
+    def on_epoch_end(self, ctx: dict[str, Any]) -> None:
+        """The epoch's training and evaluation are done; its checkpoint is not yet written."""
 
     def on_checkpoint(self, ctx: dict[str, Any]) -> None: ...
 

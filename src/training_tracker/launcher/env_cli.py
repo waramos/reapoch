@@ -53,7 +53,8 @@ def add_environment_arguments(parser: argparse.ArgumentParser, tool_required: bo
     parser.add_argument(
         "--gpu-target",
         metavar="gfxNNNN",
-        help="GPU target for Windows ROCm; omitted: recognise the machine's GPU name",
+        help="GPU target for AMD's own ROCm build (--torch rocm). On Windows, omitted: "
+        "recognise the machine's GPU name. On Linux, omitted: PyTorch's own build",
     )
     parser.add_argument(
         "--with",
@@ -156,7 +157,7 @@ def create(data: dict[str, Any], dry_run: bool, command: str) -> int:
 
     machine = envs.this_machine()
     if (
-        machine.platform == "win32"
+        machine.platform in ("win32", "linux")
         and data.get("torch") == "rocm"
         and data.get("gpu_target") is None
     ):
@@ -213,7 +214,8 @@ def cmd_tools(args: argparse.Namespace) -> int:
     rows = []
     for name in envs.TOOLS:
         tool = machine.tools[name]
-        found = _tilde(tool.path) if tool.available else f"not installed (see {tool.site})"
+        missing = getattr(tool, "reason", None) or f"not installed (see {tool.site})"
+        found = _tilde(tool.path) if tool.available else missing
         rows.append([name, tool.version or "-", found])
     print(_table(["TOOL", "VERSION", "FOUND"], rows))
     print()

@@ -14,7 +14,7 @@ early stopping, gradient accumulation and mixed precision.
     run.finish()
 
 It is a loop that emits the same events as the helpers a hand-written loop
-uses (`on_epoch_start`, `on_step_end`, `on_eval_end`, `on_checkpoint`), so
+uses (`on_epoch_start`, `on_step_end`, `on_eval_end`, `on_epoch_end`, `on_checkpoint`), so
 callbacks work the same way with either.
 """
 
@@ -27,6 +27,8 @@ from typing import Any
 import torch
 
 from .._util import read_json, warn
+from ..analysis import batch_size as _batch_size
+from ..analysis import to_device as _to_device
 from ..paths import cache_dir
 from ..sdk.callbacks import Callback
 from ..store.control import StopKind
@@ -35,29 +37,6 @@ from ..torch import BackendInfo, load_checkpoint, save_checkpoint, select_device
 __all__ = ["Trainer"]
 
 StepFn = Callable[[torch.nn.Module, Any, dict[str, Any]], Any]
-
-
-def _to_device(batch: Any, device: Any) -> Any:
-    if isinstance(batch, torch.Tensor):
-        return batch.to(device)
-    if isinstance(batch, dict):
-        return {key: _to_device(value, device) for key, value in batch.items()}
-    if isinstance(batch, (list, tuple)):
-        return type(batch)(_to_device(value, device) for value in batch)
-    return batch
-
-
-def _batch_size(batch: Any) -> int:
-    if isinstance(batch, torch.Tensor):
-        return int(batch.shape[0]) if batch.dim() else 1
-    if isinstance(batch, dict):
-        batch = list(batch.values())
-    if isinstance(batch, (list, tuple)):
-        for value in batch:
-            size = _batch_size(value)
-            if size:
-                return size
-    return 0
 
 
 def _split(output: Any) -> tuple[torch.Tensor, dict[str, Any]]:
@@ -353,6 +332,7 @@ class Trainer:
                         self._stale_epochs = 0
                     else:
                         self._stale_epochs += 1
+            run.callbacks.emit("on_epoch_end", {**self._context(), "metrics": metrics})
             epoch_stop = epoch_stop or bool(run.should_stop(at="epoch"))
             if self.epoch % self.checkpoint_every == 0 or self.epoch == epochs or epoch_stop:
                 save_checkpoint(

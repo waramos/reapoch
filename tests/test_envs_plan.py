@@ -952,6 +952,65 @@ def test_windows_rocm_old_uv_and_override_keep_the_device_extras():
     ]
 
 
+@pytest.mark.parametrize("tool", ["uv", "venv", "pixi", "conda", "mamba"])
+@pytest.mark.parametrize(
+    ("target", "channel"),
+    [
+        ("gfx1030", "https://stable.repo.amd.com/rocm/whl-next/"),
+        # AMD's stable release cannot train on Navi 10 under Linux: the nightly is the default.
+        ("gfx1010", "https://nightly.repo.amd.com/rocm/whl-next/"),
+    ],
+)
+def test_linux_rocm_with_a_target_installs_amds_build(tool, target, channel):
+    request = make_request(tool, "rocm", "linux", gpu_target=target)
+    if tool in ("pixi", "conda", "mamba"):
+        with pytest.raises(
+            ValueError, match=f"AMD's ROCm build with {tool}.*use --tool uv or --tool venv"
+        ):
+            plan(request, tools_for("linux"))
+        return
+    index = "--default-index" if tool == "uv" else "--index-url"
+    assert commands(plan(request, tools_for("linux"))) == [
+        *CREATE["linux", tool],
+        [
+            *INSTALL["linux", tool],
+            index,
+            channel,
+            f"torch[device-{target}]",
+            f"torchvision[device-{target}]",
+            "torchaudio",
+        ],
+    ]
+    command = equivalent_command(request)
+    assert command[command.index("--gpu-target") + 1] == target
+    # The default is not written into the command: repeating it gives the default again.
+    assert "--index-url" not in command
+
+
+def test_a_named_channel_wins_over_the_nightly_default_for_navi_10():
+    stable = "https://stable.repo.amd.com/rocm/whl-next/"
+    request = make_request("uv", "rocm", "linux", gpu_target="gfx1010", index_url=stable)
+    install = commands(plan(request, tools_for("linux")))[-1]
+    assert stable in install and "https://nightly.repo.amd.com/rocm/whl-next/" not in install
+    windows = make_request("uv", "rocm", "win32", gpu_target="gfx1010")
+    assert stable in commands(plan(windows, tools_for("win32")))[-1]
+
+
+def test_linux_rocm_without_a_target_is_still_pytorchs_own_build():
+    request = make_request("uv", "rocm", "linux")
+    assert commands(plan(request, tools_for("linux")))[-1] == [
+        *INSTALL["linux", "uv"],
+        "--default-index",
+        "https://download.pytorch.org/whl/rocm10.0",
+        "torch",
+        "torchvision",
+    ]
+    assert find("rocm", "linux")[0].needs_gpu_target is False
+    assert find("rocm", "linux", with_target=True)[0].needs_gpu_target is True
+    assert find("rocm", "win32")[0].needs_gpu_target is True, "Windows has AMD's build only"
+    assert len([p for p in PRESETS if p.name == "rocm" and "linux" in p.platforms]) == 2
+
+
 @pytest.mark.parametrize("target", [None, "gfx942", "gfx1010];bad", "gfx117x"])
 def test_windows_rocm_planner_requires_a_concrete_windows_target(target):
     with pytest.raises(ValueError, match="--gpu-target"):

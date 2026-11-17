@@ -12,10 +12,29 @@ from training_tracker.launcher import config_cli
 from training_tracker.launcher.cli import main
 
 
+def test_home_path_is_the_full_path_alone_for_scripts(store, capsys):
+    assert main(["home", "--path"]) == 0
+    assert capsys.readouterr().out == f"{store}\n"
+
+
+@pytest.mark.parametrize(
+    ("command", "said"),
+    [
+        (["log-entry", "--help"], ["as a Markdown file", "docs/log/", "never replaced"]),
+        (["doctor", "--help"], ["the GPU included"]),
+    ],
+)
+def test_help_says_what_a_command_writes_or_starts(command, said, capsys):
+    with pytest.raises(SystemExit):
+        main(command)
+    text = " ".join(capsys.readouterr().out.split())
+    assert all(phrase in text for phrase in said)
+
+
 def test_set_get_unset_and_show(capsys):
     assert main(["config", "set", "capture.telemetry", "false"]) == 0
     assert settings.load().get("capture.telemetry") is False
-    capsys.readouterr()
+    assert "capture.telemetry = false" in capsys.readouterr().out, "it says what it set"
     main(["config", "get", "capture.telemetry"])
     assert capsys.readouterr().out.strip() == "false"
     main(["config", "show", "--json", "--origin"])

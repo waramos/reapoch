@@ -4,7 +4,9 @@ Checkpoints are what fills a disk. A finished run rarely needs all of them, so
 a cleanup keeps, for each run that ended a while ago:
 
 - the newest few checkpoints,
-- the best one by the run's own metric, and
+- the best one by the run's own metric,
+- the ones the run itself was set to keep for good: every Nth save and each
+  that improved (`[checkpoints] keep_every` and `keep_improved`), and
 - every checkpoint another run declared as its starting point, so that no
   lineage is left pointing at a file that is gone.
 
@@ -31,6 +33,7 @@ from typing import Any
 
 from .._util import now, read_jsonl, safe_join
 from ..paths import runs_dir, trash_dir, tt_home
+from . import retention
 from .reader import RunReader, list_runs
 from .trash import record_purged, store_lock
 from .writer import JsonlWriter
@@ -162,6 +165,39 @@ def _best_metric(reader: RunReader, entries: list[dict[str, Any]]) -> tuple[str,
     return None
 
 
+def _kept_by_the_run(reader: RunReader, entries: list[dict[str, Any]]) -> dict[str, str]:
+    """Checkpoints the run was set to keep for good: every Nth save, and each that improved.
+
+    Someone who asked for every tenth checkpoint wants a history of the training. A cleanup
+    that took those away because the run is old would undo the setting.
+    """
+    manifest = read_jsonl(reader.paths.checkpoint_manifest)
+    policy: Any = None
+    # What the run itself last said, which a script may have set after it started.
+    for record in reversed(manifest):
+        if isinstance(record, dict) and isinstance(record.get("policy"), dict):
+            policy = record["policy"]
+            break
+    if policy is None:
+        recorded = reader.provenance().get("settings")
+        policy = recorded.get("checkpoints") if isinstance(recorded, dict) else None
+    policy = policy if isinstance(policy, dict) else {}
+    every = policy.get("keep_every")
+    every = every if isinstance(every, int) and not isinstance(every, bool) and every > 0 else 0
+    wants_improved = policy.get("keep_improved") is True
+    if not every and not wants_improved:
+        return {}
+    name, mode = _best_metric(reader, entries) or (None, "min")
+    nth, improved = retention.marks(retention.saves(manifest), every, name, mode)
+    reasons = {}
+    for entry in entries:
+        if entry["file"] in nth:
+            reasons[entry["file"]] = "the run keeps one of every few"
+        elif wants_improved and entry["file"] in improved:
+            reasons[entry["file"]] = "improved when saved"
+    return reasons
+
+
 def _best(entries: list[dict[str, Any]], metric: tuple[str, str] | None) -> str | None:
     if metric is None:
         return None
@@ -223,6 +259,8 @@ def _plan_run(
             best = _best(present, _best_metric(reader, present))
             if best is not None:
                 keep.setdefault(best, "best")
+        for name, why in _kept_by_the_run(reader, present).items():
+            keep.setdefault(name, why)
         for entry in present:
             digest = entry.get("sha256")
             if not isinstance(digest, str) or not digest:

@@ -286,7 +286,12 @@ def list_runs(home: Path | None = None, project: str | None = None) -> list[RunR
 
 
 def find_run(ref: str, home: Path | None = None) -> RunReader:
-    """Resolve a run by `latest`, exact id, unique id prefix or suffix, or unique name."""
+    """Resolve a run by `latest`, exact id, unique id prefix or suffix, or unique name.
+
+    A part of an id counts from four characters on. An id ends in four random
+    characters, so a shorter reference, such as a run named `a` or `r1`, would
+    sooner or later be the end of some other run's id and find that run.
+    """
     runs = list_runs(home)
     if not runs:
         raise LookupError("the store has no runs")
@@ -295,7 +300,7 @@ def find_run(ref: str, home: Path | None = None) -> RunReader:
     exact = [r for r in runs if r.id == ref]
     if exact:
         return exact[0]
-    matches = [r for r in runs if r.id.startswith(ref) or r.id.endswith(ref)]
+    matches = [r for r in runs if len(ref) >= 4 and (r.id.startswith(ref) or r.id.endswith(ref))]
     if not matches:
         matches = [r for r in runs if r.meta().get("name") == ref]
     if not matches:

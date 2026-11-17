@@ -181,7 +181,7 @@ The `metrics (last value)` rows compare final logged metrics (`train/loss`) acro
 
 Reapoch was built and tested on one Windows 11 machine with a Radeon RX 5700 XT. The short list is below; [docs/limits.md](docs/limits.md) says what was and was not tested for each.
 
-- **Linux has run on one local machine and one rented GPU:** Ubuntu with kernel 7.0 and a Radeon RX 5700 XT (CPU training, and GPU training on AMD's TheRock nightly in a venv made by hand; `tt env create` cannot make that environment on Linux yet), and a Google Colab T4 under CUDA. CUDA on Windows and on other NVIDIA cards is untested.
+- **Linux has run on one local machine and one rented GPU:** Ubuntu with kernel 7.0 and a Radeon RX 5700 XT (CPU training, and GPU training on AMD's TheRock nightly, in a venv made by hand and in one made by `tt env create --torch rocm --gpu-target gfx1010`; AMD's stable release fails on that card), and a Google Colab T4 under CUDA. CUDA on Windows and on other NVIDIA cards is untested.
 - **`tt env create` has run one real install**: ROCm on Windows with uv, on one card. The other builds and tools are planned from their projects' documentation and have not been run.
 - **GPU sensors are tested on one AMD card and one NVIDIA card.** Temperature, power, fan and clocks are read on Windows for AMD cards and on Windows and Linux for NVIDIA cards. The Windows AMD path ran on one RX 5700 XT at idle. The Linux AMD path read temperature, power, VRAM and utilisation on the same card, idle and under load. The NVIDIA probe's readings agreed with `nvidia-smi` on one Colab T4; on Windows it is tested against fake libraries only.
 - **Apple Silicon (MPS) is written and not yet run on a Mac.** The backend and the macOS probes are tested against fakes only.
@@ -201,6 +201,7 @@ Reapoch was built and tested on one Windows 11 machine with a Radeon RX 5700 XT.
 - [docs/api.md](docs/api.md): Local HTTP API endpoints, schemas, and browser request guards for `tt serve`.
 - [docs/remote.md](docs/remote.md): Pulling runs from other machines (`tt remote`, `tt pull`), and the plan for starting them there.
 - [docs/remote-check.md](docs/remote-check.md): Checking Reapoch on another machine: a rented Colab GPU or your own Linux machine, in one command, with the evidence brought back.
+- [skills/](skills/): Two skills for coding agents that use Reapoch, a first version: `reapoch-read` reads and diagnoses runs, `reapoch-run` starts and changes them. Copy the folders into your agent's skills directory.
 - [ARCHITECTURE.md](ARCHITECTURE.md): System design, run directory format, backend interface, telemetry probes, and milestone status.
 
 ## Licence

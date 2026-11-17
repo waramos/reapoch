@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pytest
+from trainer_support import make_trainer
 
 torch = pytest.importorskip("torch")
 
@@ -10,21 +11,6 @@ import training_tracker as tt  # noqa: E402
 from training_tracker.sdk.callbacks import Callback  # noqa: E402
 from training_tracker.store import RunReader  # noqa: E402
 from training_tracker.store.control import cancel_stop, request_stop  # noqa: E402
-from training_tracker.torch import select_device  # noqa: E402
-from training_tracker.trainer import Trainer  # noqa: E402
-
-
-def make_trainer(run, **kwargs):
-    model = torch.nn.Linear(1, 1, bias=False)
-    torch.nn.init.zeros_(model.weight)
-    return Trainer(
-        run,
-        model,
-        lambda p: torch.optim.SGD(p, lr=1.0),
-        lambda model, batch, ctx: model(batch).mean(),
-        backend=select_device(run, backend="cpu", probe=False),
-        **kwargs,
-    )
 
 
 def test_epoch_stop_evaluates_when_due_forces_checkpoint_and_resumes(store, monkeypatch):

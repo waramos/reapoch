@@ -145,7 +145,15 @@ def test_the_best_checkpoint_is_the_one_the_script_called_best(isolated):
     run.finish()
     reader = RunReader(run.dir)
     policies = [r["policy"] for r in read_jsonl(reader.paths.checkpoint_manifest) if "policy" in r]
-    assert policies == [{"keep_last": 0, "best_metric": "val/acc", "mode": "max"}]
+    assert policies == [
+        {
+            "keep_last": 0,
+            "best_metric": "val/acc",
+            "mode": "max",
+            "keep_every": 0,
+            "keep_improved": False,
+        }
+    ]
 
     (planned,) = gc.plan(isolated, at=later(20))["runs"]
     kept = {item["file"]: item["why"] for item in planned["kept"]}

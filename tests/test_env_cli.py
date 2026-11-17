@@ -214,6 +214,10 @@ def test_without_a_registration_the_summary_names_the_environment_itself(work, s
     location = work / "envs" / "demo"
     assert _tilde(f"tt run -e venv:{location} -- python train.py") in out
     assert envspec.from_flag(f"venv:{location}").path == str(location)
+    # Its name alone finds it too; `pixi:` still means a pixi environment of that name.
+    assert envspec.from_flag("demo") == envspec.from_flag(f"venv:{location}")
+    assert envspec.from_flag("pixi:demo") == envspec.EnvSpec("pixi", name="demo")
+    assert envspec.from_flag("other") == envspec.EnvSpec("pixi", name="other")
     assert not settings.global_config_path().exists()
 
 
