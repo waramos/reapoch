@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from training_tracker.launcher import queue as jobs
-from training_tracker.launcher import queue_cli
+from training_tracker.launcher import queue_cli, sweep_cli
 from training_tracker.launcher.supervisor import LaunchRequest
 from training_tracker.paths import queue_dir, runs_dir
 from training_tracker.store import RunReader, list_runs
@@ -336,6 +336,7 @@ def _run_cli(argv: list[str]) -> int:
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="cmd", required=True)
     queue_cli.register(sub)
+    sweep_cli.register(sub)
     args = parser.parse_args(argv)
     return int(args.func(args) or 0)
 

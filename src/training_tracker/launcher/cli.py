@@ -1377,6 +1377,7 @@ def build_parser() -> argparse.ArgumentParser:
         registry_cli,
         remote_cli,
         storage_cli,
+        sweep_cli,
         trace_cli,
     )
 
@@ -1386,6 +1387,7 @@ def build_parser() -> argparse.ArgumentParser:
     storage_cli.register(sub)
     project_cli.register(sub)
     queue_cli.register(sub)
+    sweep_cli.register(sub)
     registry_cli.register(sub)
     trace_cli.register(sub)
     remote_cli.register(sub)

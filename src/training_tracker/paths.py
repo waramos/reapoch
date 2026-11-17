@@ -46,6 +46,11 @@ def queue_dir(home: Path | None = None) -> Path:
     return (home or tt_home()) / "queue"
 
 
+def sweeps_dir(home: Path | None = None) -> Path:
+    """The records of searches that train their candidates in stages, and of seed noise."""
+    return (home or tt_home()) / "sweeps"
+
+
 def models_dir(home: Path | None = None) -> Path:
     return (home or tt_home()) / "models"
 

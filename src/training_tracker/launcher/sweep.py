@@ -1,0 +1,602 @@
+"""A search that trains its candidates in stages, one run at a time. Standard library only.
+
+Every candidate trains to the first cut, a number of epochs. The best continue from their
+checkpoints to the next cut, and so on to the end. Then the best one is trained again on
+new seeds. That is successive halving on one machine, with the confirmation built in.
+
+A search is one JSON file in `sweeps_dir()`, written after every run, so a search that
+ran out of its time or was interrupted goes on where it stopped (`run` again). Its
+candidates are ordinary runs in one group. A candidate is stopped at a cut by giving its
+launch an epoch budget, which the script honours by saying which epoch it has completed:
+`run.should_stop(at="epoch", epoch=...)`. The Trainer does.
+
+The arithmetic (which to keep, the report, the forecast) is `store/search.py`.
+"""
+
+from __future__ import annotations
+
+import os
+import threading
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from .._util import atomic_write_json, new_run_id, now, private_mkdir, read_json
+from ..paths import ensure_store, runs_dir, sweeps_dir
+from ..sdk.config import redact, redact_argv
+from ..store import search
+from ..store.control import request_stop
+from ..store.layout import RunPaths
+from ..store.reader import RunReader
+from . import queue as jobs
+from .supervisor import LaunchRequest, LaunchResult, launch
+
+SCHEMA = 1
+# A search in one of these states is over; in any other, `run` goes on with it.
+FINAL_STATES = frozenset({"done", "failed"})
+
+Launcher = Callable[[LaunchRequest], LaunchResult]
+
+
+class SweepError(Exception):
+    """The search cannot go on, for a reason the person can act on."""
+
+
+# --- the record -----------------------------------------------------------------------
+
+
+def _path(sweep_id: str) -> Path:
+    return sweeps_dir() / f"{sweep_id}.json"
+
+
+def save(record: dict[str, Any]) -> None:
+    """Write the record. A search that is over is stored without what was needed to run it.
+
+    While it can still go on, the file holds the command as it will be run, as a waiting
+    job's file does. Once it is over nothing reads that again, so the command is stored with
+    credential values replaced and the working directory is dropped.
+    """
+    ensure_store()
+    private_mkdir(sweeps_dir())
+    if record.get("state") in FINAL_STATES and isinstance(record.get("request"), dict):
+        request = dict(record["request"])
+        request["command"] = redact_argv(request.get("command") or [])
+        record["request"] = request
+        record.pop("cwd", None)
+    atomic_write_json(_path(record["id"]), record)
+
+
+def shown(record: dict[str, Any]) -> dict[str, Any]:
+    """A copy of a record with no credential value in it: the form to print or send."""
+    copy = dict(record)
+    if isinstance(copy.get("request"), dict):
+        copy["request"] = {
+            **copy["request"],
+            "command": redact_argv(copy["request"].get("command") or []),
+        }
+    copy["candidates"] = [
+        {**candidate, "params": redact(candidate.get("params") or {})}
+        for candidate in record.get("candidates") or []
+    ]
+    return copy
+
+
+def list_records() -> list[dict[str, Any]]:
+    """Every search and noise measurement in the store, oldest first."""
+    try:
+        files = list(sweeps_dir().glob("*.json"))
+    except OSError:
+        return []
+    records = [read_json(path) for path in files]
+    records = [r for r in records if isinstance(r, dict) and "id" in r and "kind" in r]
+    return sorted(records, key=lambda r: (float(r.get("created") or 0.0), str(r["id"])))
+
+
+def load(ref: str) -> dict[str, Any]:
+    """A record by its id, or by a part of the id that only one has."""
+    records = list_records()
+    for record in records:
+        if record["id"] == ref:
+            return record
+    matches = [record for record in records if ref and ref in record["id"]]
+    if len(matches) == 1:
+        return matches[0]
+    if not matches:
+        raise LookupError(f"no search or noise measurement matches {ref!r}")
+    raise LookupError(f"{ref!r} matches several: {', '.join(r['id'] for r in matches)}")
+
+
+def create(
+    request: LaunchRequest,
+    cwd: Path,
+    *,
+    sweep_id: str,
+    candidates: list[dict[str, str]],
+    metric: str,
+    mode: str,
+    cuts: list[int],
+    keep: list[int],
+    confirm_seeds: int = 0,
+    seed_key: str = "seed",
+    audit: int = 0,
+    noise: str | None = None,
+    sampler: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Write a new search and return its record. Nothing is started."""
+    if mode not in ("min", "max"):
+        raise ValueError("mode must be min or max")
+    if _path(sweep_id).exists():
+        raise ValueError(f"a search named {sweep_id!r} exists already")
+    record = {
+        "schema": SCHEMA,
+        "kind": "search",
+        "id": sweep_id,
+        "created": now(),
+        "state": "new",
+        "request": request.to_dict(),
+        "cwd": str(Path(cwd).absolute()),
+        "metric": metric,
+        "mode": mode,
+        "cuts": list(cuts),
+        "keep": list(keep),
+        "confirm_seeds": int(confirm_seeds),
+        "seed_key": seed_key,
+        "audit": int(audit),
+        "noise": noise,
+        "sampler": sampler or {"kind": "given"},
+        "seconds": 0.0,
+        "candidates": [],
+        "confirm": [],
+        "notes": [],
+    }
+    _add_candidates(record, candidates)
+    save(record)
+    return record
+
+
+def _add_candidates(record: dict[str, Any], params: list[dict[str, str]]) -> None:
+    batch = 1 + max((c["batch"] for c in record["candidates"]), default=0)
+    for values in params:
+        record["candidates"].append(
+            {
+                "id": len(record["candidates"]) + 1,
+                "batch": batch,
+                "params": dict(values),
+                "run": None,
+                "state": "waiting",
+                "cuts": [],
+                "final": None,
+                "audit": False,
+            }
+        )
+
+
+def save_noise(noise_id: str, measured: dict[str, Any]) -> dict[str, Any]:
+    """Keep a noise measurement under a name, so a search can be set against it."""
+    record = {"schema": SCHEMA, "kind": "noise", "id": noise_id, "created": now(), **measured}
+    ensure_store()
+    private_mkdir(sweeps_dir())
+    atomic_write_json(_path(noise_id), record)
+    return record
+
+
+# --- one run ----------------------------------------------------------------------------
+
+
+def _note(record: dict[str, Any], text: str, say: Callable[[str], None]) -> None:
+    if text not in [note["text"] for note in record["notes"]]:
+        record["notes"].append({"t": now(), "text": text})
+        say(text)
+
+
+def _request(record: dict[str, Any], params: dict[str, str], name: str) -> LaunchRequest:
+    request = LaunchRequest.from_dict(record["request"])
+    request.command = [*request.command, *(f"{key}={value}" for key, value in params.items())]
+    request.group = record["id"]
+    request.name = name
+    request.tags = sorted({*request.tags, "sweep"})
+    return request
+
+
+def _measure(reader: RunReader, metric: str, state: str) -> dict[str, Any]:
+    """Where a run stands: its state, the epochs it says it completed, the metric's last value."""
+    points = search.evaluations(reader, metric)
+    status = reader.status()
+    return {
+        "state": state,
+        "epochs": status.get("epochs"),
+        "value": points[-1][2] if points else None,
+        "step": points[-1][0] if points else None,
+        "evaluations": len(points),
+        "exit_code": status.get("exit_code"),
+    }
+
+
+def _train(
+    record: dict[str, Any],
+    params: dict[str, str],
+    name: str,
+    run_id: str | None,
+    budget: int | None,
+    launcher: Launcher,
+    echo: bool,
+    deadline: float | None,
+    on_start: Callable[[str], None],
+) -> tuple[str, dict[str, Any]]:
+    """Start a run, or resume `run_id`, to `budget` epochs (None: to its end)."""
+    request = _request(record, params, name)
+    request.echo = echo
+    request.epoch_budget = budget
+    if run_id is None:
+        run_id = new_run_id()
+        request.run_id = run_id
+    else:
+        request.resume_dir = runs_dir() / run_id
+    on_start(run_id)  # the record names the run before it starts, as a queued job does
+    root = runs_dir() / run_id
+    timer = None
+    if deadline is not None:
+        # The allowance ends while this run trains: ask it to stop at the end of its epoch,
+        # where it has a checkpoint to go on from.
+        timer = threading.Timer(
+            max(0.0, deadline - now()), request_stop, (RunPaths(root).stop_file, "epoch")
+        )
+        timer.daemon = True
+        timer.start()
+    previous = os.getcwd()
+    started = now()
+    try:
+        os.chdir(record["cwd"])
+        result = launcher(request)
+    finally:
+        if timer is not None:
+            timer.cancel()
+        try:
+            os.chdir(previous)
+        except OSError:
+            pass
+        record["seconds"] = float(record.get("seconds") or 0.0) + (now() - started)
+    return run_id, _measure(RunReader(root), record["metric"], result.state)
+
+
+# --- the search -------------------------------------------------------------------------
+
+
+def _reached(found: dict[str, Any], budget: int | None) -> str:
+    """What became of a run that was to train to `budget`: reached, complete, failed, or
+    interrupted before it got there."""
+    if found["state"] == "finished":
+        return "complete"
+    if found["state"] != "stopped":
+        return "failed"
+    if budget is not None and isinstance(found["epochs"], int) and found["epochs"] >= budget:
+        return "reached"
+    return "interrupted"
+
+
+def _stage(
+    record: dict[str, Any],
+    index: int,
+    live: list[dict[str, Any]],
+    launcher: Launcher,
+    echo: bool,
+    deadline: float | None,
+    say: Callable[[str], None],
+) -> str | None:
+    """Train each live candidate to cut `index` (or to the end). Returns why the search has to
+    pause, or None when the stage is complete."""
+    cuts = record["cuts"]
+    final = index >= len(cuts)
+    budget = None if final else cuts[index]
+    for candidate in live:
+        if (final and candidate["final"]) or (not final and len(candidate["cuts"]) > index):
+            continue  # done before this search was interrupted
+        if candidate.get("complete"):
+            # It ended by itself before an earlier cut (early stopping): its last value stands.
+            last = {key: candidate["cuts"][-1].get(key) for key in ("value", "step", "epochs")}
+            if final:
+                candidate["final"] = last
+                candidate["state"] = "finished"
+            else:
+                candidate["cuts"].append(last)
+            continue
+        if deadline is not None and now() >= deadline:
+            return "out_of_time"
+        target = "the end" if final else f"epoch {budget}"
+        say(f"candidate {candidate['id']} ({_params_text(candidate)}) to {target}")
+
+        def started(run_id: str, candidate: dict[str, Any] = candidate) -> None:
+            candidate["run"] = run_id
+            save(record)
+
+        _, found = _train(
+            record,
+            candidate["params"],
+            f"{record['id']}-c{candidate['id']}",
+            candidate["run"],
+            budget,
+            launcher,
+            echo,
+            deadline,
+            started,
+        )
+        outcome = _reached(found, budget)
+        if outcome == "interrupted":
+            save(record)
+            return "out_of_time" if deadline is not None and now() >= deadline else "stopped"
+        entry = {key: found[key] for key in ("value", "step", "epochs")}
+        if outcome == "failed":
+            entry["failed"] = f"the run {found['state']}" + (
+                f" (exit code {found['exit_code']})" if found.get("exit_code") is not None else ""
+            )
+            entry["kept"] = False
+            candidate["state"] = "failed"
+        elif found["value"] is None:
+            known = ", ".join(sorted(RunReader(runs_dir() / candidate["run"]).series())) or "none"
+            raise SweepError(
+                f"candidate {candidate['id']} never logged {record['metric']!r}, so the "
+                f"candidates cannot be ranked. Its run logged: {known}"
+            )
+        if outcome == "complete" and not final:
+            if not isinstance(found["epochs"], int) or found["epochs"] > budget:
+                raise SweepError(
+                    f"candidate {candidate['id']} ran to its end although it was to stop "
+                    f"after epoch {budget}: the script does not honour an epoch budget. It "
+                    "has to say which epoch it has completed, with "
+                    'run.should_stop(at="epoch", epoch=...) at the end of each epoch; the '
+                    "Trainer does. Without --cuts the same candidates run as a plain sweep."
+                )
+            candidate["complete"] = True
+        if final:
+            candidate["final"] = entry
+            if outcome != "failed":
+                candidate["state"] = "finished"
+        else:
+            rate = search.learning_rate(RunReader(runs_dir() / candidate["run"]))
+            if rate is not None:
+                entry["lr"] = rate
+            candidate["cuts"].append(entry)
+        save(record)
+        if not final and index == 0 and entry.get("lr", {}).get("rising"):
+            _note(
+                record,
+                f"The learning rate was still rising at the first cut (epoch {budget}): "
+                "the cut is inside the warm-up, where a score is mostly the seed. A later "
+                "first cut, or a shorter warm-up, gives the cut something to rank.",
+                say,
+            )
+    return None
+
+
+def _params_text(candidate: dict[str, Any]) -> str:
+    return " ".join(f"{k}={v}" for k, v in redact(candidate["params"]).items()) or "no changes"
+
+
+def _select(record: dict[str, Any], index: int, live: list[dict[str, Any]]) -> list[dict]:
+    """Mark which of `live` continue after cut `index`, and return them."""
+    values = {
+        c["id"]: c["cuts"][index]["value"] for c in live if not c["cuts"][index].get("failed")
+    }
+    order = search.rank(values, record["mode"])
+    # Counted from the size of the batch, so a candidate that failed does not shrink what a
+    # cut keeps.
+    size = sum(1 for c in record["candidates"] if c["batch"] == live[0]["batch"])
+    kept = set(order[: search.keep_counts(size, record["cuts"], record["keep"])[index]])
+    for candidate in live:
+        entry = candidate["cuts"][index]
+        if candidate["id"] in values:
+            entry["rank"] = order.index(candidate["id"]) + 1
+        entry["kept"] = candidate["id"] in kept
+        if not entry["kept"] and candidate["state"] == "waiting":
+            candidate["state"] = "cut"
+    return [candidate for candidate in live if candidate["id"] in kept]
+
+
+def _best(record: dict[str, Any]) -> dict[str, Any] | None:
+    finished = {
+        c["id"]: c["final"]["value"]
+        for c in record["candidates"]
+        if c["final"] and c["final"].get("value") is not None and not c["final"].get("failed")
+    }
+    order = search.rank(finished, record["mode"])
+    return next((c for c in record["candidates"] if order and c["id"] == order[0]), None)
+
+
+def run(
+    ref: str,
+    *,
+    within: float | None = None,
+    echo: bool = True,
+    say: Callable[[str], None] = print,
+    launcher: Launcher = launch,
+    propose: Callable[[dict[str, Any], int], list[dict[str, str]]] | None = None,
+) -> dict[str, Any]:
+    """Run a search, or go on with one that paused. Returns its record.
+
+    `within` is an allowance in seconds for this call. When it is spent the run that is
+    training is asked to stop at the end of its epoch and the search pauses in the state
+    `out_of_time`. `propose(record, count)` supplies the next batch of candidates for a
+    sampler that proposes in batches; without it there is one batch.
+
+    Raises SweepError when the search cannot go on, and RuntimeError when a queue worker or
+    another search is running.
+    """
+    record = load(ref)
+    if record.get("kind") != "search":
+        raise SweepError(f"{record['id']} is a noise measurement, not a search")
+    if record["state"] in FINAL_STATES:
+        raise SweepError(f"the search {record['id']} is over ({record['state']})")
+    deadline = None if within is None else now() + within
+    with jobs.worker_lock():
+        record["state"] = "running"
+        save(record)
+        try:
+            pause = _search(record, launcher, echo, deadline, say, propose)
+        except SweepError as exc:
+            record["state"] = "failed"
+            record["failure"] = str(exc)
+            save(record)
+            raise
+        except BaseException:
+            # Interrupted from outside (Ctrl+C, a crash): what was recorded stands.
+            record["state"] = "stopped"
+            save(record)
+            raise
+        record["state"] = pause or "done"
+        save(record)
+    return record
+
+
+def _search(
+    record: dict[str, Any],
+    launcher: Launcher,
+    echo: bool,
+    deadline: float | None,
+    say: Callable[[str], None],
+    propose: Callable[[dict[str, Any], int], list[dict[str, str]]] | None,
+) -> str | None:
+    cuts = record["cuts"]
+    sampler = record["sampler"]
+    while True:
+        batch = max(c["batch"] for c in record["candidates"])
+        live = [c for c in record["candidates"] if c["batch"] == batch and c["state"] != "failed"]
+        for index in range(len(cuts) + 1):
+            live = [c for c in live if c["state"] != "failed"]
+            pause = _stage(record, index, live, launcher, echo, deadline, say)
+            if pause:
+                return pause
+            if index < len(cuts):
+                live = [c for c in live if c["state"] != "failed"]
+                if not live:
+                    break
+                live = _select(record, index, live)
+                save(record)
+        wanted = int(sampler.get("trials") or 0) - len(record["candidates"])
+        if propose is None or wanted <= 0:
+            break
+        _add_candidates(record, propose(record, min(wanted, int(sampler.get("batch") or wanted))))
+        save(record)
+
+    # Train on some of the candidates the first cut dropped, to see what the cut cost.
+    if cuts and record["audit"]:
+        dropped = [
+            c
+            for c in record["candidates"]
+            if c["cuts"] and c["cuts"][0].get("kept") is False and not c["cuts"][0].get("failed")
+        ]
+        dropped.sort(key=lambda c: c["cuts"][0].get("rank", 1e9))
+        chosen = dropped[: record["audit"]]
+        for candidate in chosen:
+            candidate["audit"] = True
+        pause = _stage(record, len(cuts), chosen, launcher, echo, deadline, say)
+        if pause:
+            return pause
+
+    best = _best(record)
+    if best is None:
+        raise SweepError("no candidate finished with a value, so there is nothing to confirm")
+    seeds, known = _confirm_seeds(record, best)
+    if seeds and not known:
+        _note(
+            record,
+            f"Candidate {best['id']}'s run recorded no seed, so it cannot be checked that the "
+            f"seeds it is trained on again ({', '.join(seeds)}) differ from its own.",
+            say,
+        )
+    for seed in seeds:
+        entry = next(
+            (c for c in record["confirm"] if c["candidate"] == best["id"] and c["seed"] == seed),
+            None,
+        )
+        if entry is not None and entry.get("done"):
+            continue
+        if deadline is not None and now() >= deadline:
+            return "out_of_time"
+        if entry is None:
+            entry = {"candidate": best["id"], "seed": seed, "run": None, "value": None}
+            record["confirm"].append(entry)
+        say(f"candidate {best['id']} again with {record['seed_key']}={seed}")
+
+        def started(run_id: str, entry: dict[str, Any] = entry) -> None:
+            entry["run"] = run_id
+            save(record)
+
+        _, found = _train(
+            record,
+            {**best["params"], record["seed_key"]: seed},
+            f"{record['id']}-c{best['id']}-seed{seed}",
+            entry["run"],
+            None,
+            launcher,
+            echo,
+            deadline,
+            started,
+        )
+        if _reached(found, None) == "interrupted":
+            save(record)
+            return "out_of_time" if deadline is not None and now() >= deadline else "stopped"
+        entry.update(value=found["value"] if found["state"] == "finished" else None, done=True)
+        if found["state"] != "finished":
+            entry["failed"] = f"the run {found['state']}"
+        save(record)
+    return None
+
+
+def _confirm_seeds(record: dict[str, Any], best: dict[str, Any]) -> tuple[list[str], bool]:
+    """The seeds to train the best candidate on again, and whether its own seed is known.
+
+    They follow the seed its run recorded, so they differ from it.
+    """
+    count = int(record["confirm_seeds"])
+    if count <= 0:
+        return [], True
+    used = None
+    if best.get("run"):
+        used = (RunReader(runs_dir() / best["run"]).provenance().get("seed") or {}).get("value")
+    known = isinstance(used, int) and not isinstance(used, bool)
+    start = used + 1 if known else 1
+    return [str(start + offset) for offset in range(count)], known
+
+
+# --- runs that differ only in their seed ------------------------------------------------
+
+
+def run_seeds(
+    request: LaunchRequest,
+    cwd: Path,
+    seeds: list[str],
+    *,
+    group: str,
+    seed_key: str = "seed",
+    echo: bool = True,
+    say: Callable[[str], None] = print,
+    launcher: Launcher = launch,
+) -> list[str]:
+    """Train the same command once for each seed, one after another. Returns the run ids.
+
+    Raises SweepError when a run does not finish: a run that was stopped or that failed says
+    nothing about the spread of a full training, and the seeds after it are not started.
+    """
+    record = {
+        "request": request.to_dict(),
+        "cwd": str(Path(cwd).absolute()),
+        "id": group,
+        "metric": "",
+        "seconds": 0.0,
+    }
+    ids: list[str] = []
+    with jobs.worker_lock():
+        for seed in seeds:
+            say(f"{seed_key}={seed}")
+            name = f"{group}-seed{seed}"
+            _, found = _train(
+                record, {seed_key: seed}, name, None, None, launcher, echo, None, ids.append
+            )
+            if found["state"] != "finished":
+                left = len(seeds) - len(ids)
+                raise SweepError(
+                    f"the run with {seed_key}={seed} ({ids[-1]}) {found['state']}, so the "
+                    "spread of a full training cannot be read"
+                    + (f"; {left} more seed(s) were not started" if left else "")
+                )
+    return ids

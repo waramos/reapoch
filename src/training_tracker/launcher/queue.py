@@ -13,7 +13,8 @@ import random
 import socket
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -246,6 +247,20 @@ def _acquire_lock() -> Path:
         raise RuntimeError(f"could not acquire the worker lock {path}")
     finally:
         temporary.unlink(missing_ok=True)
+
+
+@contextmanager
+def worker_lock() -> Iterator[None]:
+    """Hold the queue worker's lock, so that nothing else trains on this machine meanwhile.
+
+    A search holds it while it runs its candidates: `tt queue run` then refuses to start,
+    and so does a second search. Raises RuntimeError when a worker already has it.
+    """
+    lock = _acquire_lock()
+    try:
+        yield
+    finally:
+        lock.unlink(missing_ok=True)
 
 
 def _recover_crashed() -> None:

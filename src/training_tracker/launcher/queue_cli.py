@@ -1,12 +1,10 @@
-"""`tt queue` and `tt sweep`. Wired into the parser with `register(sub)`."""
+"""`tt queue`. Wired into the parser with `register(sub)`. `tt sweep` is `sweep_cli.py`."""
 
 from __future__ import annotations
 
 import argparse
-import dataclasses
 import json
 import sys
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -125,53 +123,11 @@ def _queue_clear(args: argparse.Namespace) -> int:
     return 0
 
 
-# --- tt sweep ----------------------------------------------------------------
-
-
-def _sweep(args: argparse.Namespace) -> int:
-    cli = _cli()
-    grid: dict[str, list[str]] = {}
-    for text in args.grid or []:
-        try:
-            key, values = jobs.parse_grid_argument(text)
-        except ValueError as exc:
-            raise SystemExit(f"tt sweep: bad --grid: {exc}") from None
-        grid[key] = values
-    if not grid:
-        raise SystemExit("tt sweep: give at least one --grid KEY=V1,V2")
-    if args.random is not None and args.random < 1:
-        raise SystemExit("tt sweep: --random must be at least 1")
-    command = cli.command_from_args(args, "tt sweep")
-    combos = jobs.expand_grid(grid, random_count=args.random, seed=args.seed)
-    if not combos:
-        raise SystemExit("tt sweep: the grid has no combinations")
-    group = args.group or f"sweep-{datetime.now().strftime('%m%d-%H%M%S')}"
-    requests = cli.build_requests(args, command)
-    cwd = Path.cwd()
-    count = 0
-    for params in combos:
-        extra = [f"{key}={value}" for key, value in params.items()]
-        for base in requests:
-            count += 1
-            request = dataclasses.replace(
-                base,
-                command=[*base.command, *extra],
-                group=group,
-                name=f"{args.name}-{count}" if args.name else None,
-                tags=list(base.tags),
-            )
-            jobs.add(request, cwd=cwd, sweep={"id": group, "params": dict(params)})
-    print(f"queued {count} jobs in group {group}")
-    if args.run:
-        return _run_worker(0.0, None, args.quiet)
-    return 0
-
-
 # --- registration ------------------------------------------------------------
 
 
 def register(sub: Any) -> None:
-    """Add `queue` and `sweep` to the top-level subparsers."""
+    """Add `queue` to the top-level subparsers."""
     add_run_arguments = _cli().add_run_arguments
 
     queue = sub.add_parser("queue", help="queue training commands and run them one at a time")
@@ -207,16 +163,3 @@ def register(sub: Any) -> None:
 
     p = actions.add_parser("clear", help="remove the records of finished jobs")
     p.set_defaults(func=_queue_clear)
-
-    p = sub.add_parser("sweep", help="queue one job per hyperparameter combination")
-    add_run_arguments(p)
-    p.add_argument(
-        "--grid",
-        action="append",
-        metavar="KEY=V1,V2",
-        help="values to try for KEY, passed as KEY=VALUE after the command; repeatable",
-    )
-    p.add_argument("--random", type=int, metavar="N", help="sample N combinations instead of all")
-    p.add_argument("--seed", type=int, default=0, help="seed for --random")
-    p.add_argument("--run", action="store_true", help="start the worker right away")
-    p.set_defaults(func=_sweep)
