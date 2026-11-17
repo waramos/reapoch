@@ -87,11 +87,18 @@ Make two short runs first (`tt run --backend cpu -- python slow.py`, stopped aft
 - **Queue with host details off.** With `capture.host_details = false` in the settings, `tt queue add --backend cpu -- python slow.py` and `tt queue run`: the job should end `done`. It failed with `KeyError: 'cwd'` before the fix.
 - **A second worker.** While `tt queue run` is busy, a second `tt queue run` in another console should refuse to start.
 - **`tt pull` from Windows.** If a remote is to hand: `tt pull <remote>` twice. The second pull should copy only what is new. The test for this failed on Windows because the test wrote `\r\n`; the command itself has not run from a Windows machine against a real host.
+- **Stopping the dashboard.** With the dashboard open in a browser tab, press Ctrl+C in the console that runs `tt serve`. Expected: it ends within about three seconds. Before the fix it waited for the tab to close.
+- **`tt home --path`.** Expected: the full path of the store with backslashes, and nothing else on the line.
 - **The hardware fingerprint.** `tt doctor` before and after updating: the fingerprint should not have changed. The change to it (the NVIDIA driver's version in place of the kernel release) is for Linux only.
+- **Checkpoint retention.** In a project with `[checkpoints] keep_last = 1` and `keep_every = 3` in `tt.toml`, train any script that saves a checkpoint each epoch for 7 epochs on the CPU. Expected: `tt show <run>` lists the checkpoints of epochs 3, 6 and 7, and the others are gone from the run's `checkpoints` folder. Deleting a file another program holds open fails on Windows, so do it once with the dashboard open on the run.
+- **`tt storage`.** `tt storage <run>` and `tt storage <run> --saves 100 --keep-every 10`: the parts should add up to the folder's size in Explorer (which counts in powers of 1024, where the command counts in powers of 1000), and the forecast should keep 13 or 14 checkpoints.
+- **The activation recorder.** Run the PyTorch suite (`pixi run --frozen -e torch test-torch`): `tests/test_analysis_m_phate.py` replaces a recorded file with a later one for the same step, which on Windows fails if anything holds the file open. Then `tt analyze <run> --what m_phate` on a run that recorded activations, if one is to hand.
 
 ## 7. On the GPU, only when asked
 
 These start work on the GPU. Do not run them unless the owner asked for it in the same session.
+
+- **AMD's stable ROCm build and batch normalisation.** On Linux, an environment made from AMD's stable channel for gfx1010 (`torch 2.14.0+rocm10.1.0`) cannot run batch normalisation on images of 64 by 64 pixels or more on a Radeon RX 5700 XT: the GPU library fails to compile that kernel (`miopenStatusUnknownError`). The smoke test now trains a small convolutional model and fails there. Windows installs the same release. In the environment `tt env create --torch rocm` made on Windows, run `tt doctor --smoke --backend rocm` and note whether `convnet_parity` passes. On Linux the command now takes the nightly channel for this series by itself; on Windows it still takes the stable one. If the check fails on Windows, the nightly channel (`--index-url https://nightly.repo.amd.com/rocm/whl-next/`) is the one to try, the entry for gfx1010 in `envs/gpu_targets.py` should cover Windows too, and [limits.md](limits.md) and [environments.md](environments.md#rocm-on-windows) need the result.
 
 - `tt doctor --smoke` on the backend this machine uses (`directml`, or `rocm` in the environment made for it): should pass as it did before the review.
 - A short training run on that backend, stopped with one Ctrl+C: the stop should behave as in section 3, with the GPU's process gone afterwards.

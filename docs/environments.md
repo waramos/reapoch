@@ -4,27 +4,13 @@
 
 ## The idea
 
-Each backend needs its own build of PyTorch, and two builds cannot share an environment. So a machine that trains on more than one backend has more than one environment, and each backend maps to an environment in your machine settings (`[backends.environments]` in your global settings file or in the project's `tt.local.toml`, never in a committed file):
+Each backend needs its own build of PyTorch, and two builds cannot share an environment. Map each backend to its environment under `[backends.environments]` in your global settings or `tt.local.toml` (see [configuration.md](configuration.md#backendsenvironments) for all entry forms).
 
-```toml
-[backends.environments]
-rocm = { venv = "~/venvs/example" }
-cpu  = { pixi = "cpu", manifest = "~/projects/workspace/pixi.toml" }
-```
-
-On Windows, a path such as `D:/venvs/example` works the same way, and `directml` (`torch-directml`) is available as a Windows-only backend.
-
-`tt env create` creates an environment with the tool you choose (uv, pixi, venv, conda or mamba), installs the right PyTorch build from the right package index, and with `--register-as` writes the `[backends.environments]` entry. It never installs the tracker itself into the environment. The launcher makes the tracker importable in whatever environment it starts, so the environment only holds what your training script needs.
+`tt env create` creates an environment with the tool you choose (uv, pixi, venv, conda or mamba), installs the right PyTorch build from the right package index, and with `--register-as` writes the `[backends.environments]` entry. It never installs the tracker itself into the environment: the launcher makes the tracker importable so the environment holds only what your training script needs.
 
 Everything `tt env create` is about to do is a list of steps, and `--dry-run` prints that list instead of running it. Nothing happens that is not in the list.
 
-Before trusting a backend, and after every change to a nightly build, run:
-
-```bash
-tt doctor --smoke
-```
-
-It trains a small model on each configured backend, compares the numbers with the CPU, and measures which features (mixed precision, half precision, memory statistics) work on this machine. It also times mixed precision against full precision, because working is not the same as helping. On one card (Radeon RX 5700 XT) and one build (ROCm nightly), `tt doctor --smoke` measured mixed precision as computing correctly and running at 0.23x the speed of full precision on a convolutional model, since that card has no half-precision matrix hardware; that figure is from `tt doctor --smoke` on that one card and build, not a general result. The Trainer warns if you enable mixed precision on a backend where it was measured as slower.
+Before trusting a backend, and after every change to a nightly build, run `tt doctor --smoke`. It trains two small models on each configured backend, a fully connected one and a convolutional one with batch normalisation, compares the numbers with the CPU, checks features (mixed precision, half precision, memory statistics), and times mixed precision against full precision. On one Radeon RX 5700 XT with one nightly ROCm build, it measured mixed precision at 0.23x the speed of full precision on a convolutional model (that card has no half-precision matrix hardware; that figure is for one card and build, not a general result). The Trainer warns if you enable mixed precision on a backend where it was measured as slower.
 
 ## Quick start
 
@@ -80,7 +66,7 @@ tt env create NAME --tool {uv,pixi,venv,conda,mamba} [--path DIR | --in-store] [
 |---|---|
 | `NAME` | What the tracker calls the environment. It starts with a letter or a digit and holds at most 64 letters, digits, `.`, `_` or `-`. |
 | `--tool` | The tool that creates it. It must be installed. |
-| `--gpu-target` | With `--torch rocm` on Windows, the GPU target from AMD's lookup table, such as `gfx1010`. Without it the tracker recognises the GPU name. Other platforms and builds refuse this option. |
+| `--gpu-target` | With `--torch rocm`, the GPU target from AMD's lookup table, such as `gfx1010`, for AMD's own build. On Windows the tracker recognises the GPU name without it. On Linux, without it, PyTorch's own ROCm build is installed. macOS and the other builds refuse this option. |
 | `--path DIR` | Where the environment goes. `~` is the home directory, and a relative path starts at the working directory. For pixi it is the directory that holds, or will hold, `pixi.toml`. For the other tools the directory must not exist yet. |
 | `--in-store` | Put the environment into the store, at `envs/NAME`, also when you are inside a project. Not together with `--path`. |
 | `--python VERSION` | The Python version, written like `3.12`. The default is `3.12`. For venv the default is the Python that runs `tt`, because venv builds on an interpreter that is already installed. For pixi in a directory that already has a `pixi.toml` there is no default: the Python that manifest asks for stays. |
@@ -233,13 +219,13 @@ One table in the code, `src/training_tracker/envs/presets.py`. Each row is the i
 | `cuda` | Linux | `torch torchvision` | the default index (the CUDA 13.2 build) | 3.11 to 3.15 |
 | `cuda` | Windows | `torch torchvision` | `https://download.pytorch.org/whl/cu132` | 3.11 to 3.15 |
 | `rocm` | Linux | `torch torchvision` | `https://download.pytorch.org/whl/rocm10.0` | 3.11 to 3.15 |
-| `rocm` | Windows | `torch[device-gfxNNNN] torchvision[device-gfxNNNN] torchaudio` | `https://stable.repo.amd.com/rocm/whl-next/` | 3.10 to 3.14 |
+| `rocm` with `--gpu-target` | Linux, Windows | `torch[device-gfxNNNN] torchvision[device-gfxNNNN] torchaudio` | `https://stable.repo.amd.com/rocm/whl-next/` | 3.10 to 3.14 |
 | `directml` | Windows | `torch-directml` | the default index | 3.9 to 3.12 |
 
 Sources:
 
 - `cpu`, `cuda`, Linux `rocm`: the selector on [pytorch.org, Get Started](https://pytorch.org/get-started/locally/). The Linux ROCm install line is unchanged.
-- Windows `rocm`: [TheRock releases](https://github.com/ROCm/TheRock/blob/main/RELEASES.md#installing-multi-arch-pytorch-python-packages), using the stable channel listed there. Python versions were checked against Windows wheels of [torch itself in AMD's stable index](https://stable.repo.amd.com/rocm/whl-next/torch/).
+- `rocm` with a GPU target: [TheRock releases](https://github.com/ROCm/TheRock/blob/main/RELEASES.md#installing-multi-arch-pytorch-python-packages), using the stable channel listed there. The document gives one install line for Windows and Linux. Python versions were checked against the Windows and Linux wheels of [torch itself in AMD's stable index](https://stable.repo.amd.com/rocm/whl-next/torch/).
 - `directml`: [Enable PyTorch with DirectML on Windows](https://learn.microsoft.com/en-us/windows/ai/directml/pytorch-windows) at Microsoft Learn. The Python versions are those of the published `torch-directml` wheels. The package is a public preview and installs the torch version it was built for, 2.4.1.
 
 A preset that does not apply is still listed by `tt env tools`, with the reason: the platform (`Linux only`) or the Python version (`needs Python 3.9 to 3.12`). Asking for it is refused with the same reason.
@@ -260,6 +246,41 @@ The tracker installs a build by running the install line its publisher gives. Th
 - **DirectML** installs `torch-directml` (MIT), whose notice on PyPI says the software may collect information and send it to Microsoft, and that it collects "the GPU device info and operators that fall back to CPU". The notice names no switch for it. Reapoch sends nothing itself; this is the package's own behaviour. If that matters to you, use another backend.
 
 This was read from each publisher's pages on 2026-11-16 and is not legal advice.
+
+### ROCm on Linux
+
+Linux has two ROCm builds, and `--gpu-target` chooses between them.
+
+**Without `--gpu-target`: PyTorch's own build.** It is compiled for a fixed list of GPU targets: gfx908, gfx90a, gfx942, gfx950, gfx1030, gfx1100 to gfx1103, gfx1150, gfx1151, gfx1200, gfx1201 and gfx1250 (`PYTORCH_ROCM_ARCH` in PyTorch's wheel build script at v2.15.0, read on 2026-11-16). On a card outside the list, such as the Radeon RX 5000 series, every operation on the GPU fails with `hipErrorInvalidImage`. The plan says so before anything is installed, when the GPU's name tells which target it is:
+
+```
+> tt env create amd-env --tool uv --torch rocm --dry-run
+[tt] warning: This GPU (... Navi 10 [Radeon RX 5600 OEM/5600 XT / 5700/5700 XT]) looks like gfx1010, and PyTorch's own ROCm build has no GPU code for gfx1010: every operation on the GPU would fail. Add --gpu-target gfx1010 to install AMD's build, which has.
+```
+
+The name Linux has for a card lists every card built on the same chip. The tracker looks each one up in AMD's table and names a target only when those that are published agree. It is a suggestion in a warning: the build is chosen by the flag you give.
+
+**With `--gpu-target gfxNNNN`: AMD's own build**, from its TheRock project, as on Windows. The packages bring their ROCm libraries, so ROCm need not be installed. The target must be in AMD's Linux tables, which have the Windows targets and gfx942 and gfx950 beside them.
+
+```
+tt env create amd-env --tool uv --torch rocm --gpu-target gfx1010
+tt env check amd-env
+tt doctor --smoke --backend rocm -e amd-env
+```
+
+Run the smoke test before you trust the environment: an install that succeeds says nothing about the card.
+
+**Radeon RX 5600 XT, 5700 and 5700 XT (Navi 10, gfx1010).** For this series the command installs AMD's **nightly** build, not its stable release, and the plan says so. The reason is one measurement: on a Radeon RX 5700 XT under Ubuntu, AMD's stable release 10.1.0 installs, passes `tt env check`, and cannot train a model with batch normalisation, because its kernel for images of 64 by 64 pixels and more does not compile for that card (`miopenStatusUnknownError`). The nightly builds of 2026-10-29 and 2026-11-16 trained there. The other cards of the series take the same packages and have not been tried. If you own one:
+
+- Create the environment as above, with no `--index-url`. `tt env create ... --dry-run` shows the index it will use.
+- Run `tt doctor --smoke --backend rocm -e amd-env` before training. It trains a small convolutional model with batch normalisation for this reason, and fails on a build with the fault.
+- A nightly build changes from day to day. When one passes, keep that environment and do not recreate it without need. If one fails the smoke test, try again a day or two later, or keep using the environment that passed.
+- To try the stable release, for example after AMD publishes a new one, name it: `--index-url https://stable.repo.amd.com/rocm/whl-next/`. If its smoke test passes on your card, the entry for gfx1010 in `envs/gpu_targets.py` can go: please report it.
+- On Windows the stable release stays the default for these cards: whether it has the same fault there is not known ([windows-check.md](windows-check.md)).
+
+Never set `HSA_OVERRIDE_GFX_VERSION` to make a build accept a card it has no code for: on a card that also drives the screen, that can freeze the desktop.
+
+Like the Windows preset, this one supports uv and venv only.
 
 ### ROCm on Windows
 
@@ -323,7 +344,7 @@ Creating an environment runs package managers, which download other people's cod
 
 The dashboard has an Environments page: the environments the tracker knows, a form for a new one, and a preview of the steps that would run. What it may do depends on how the dashboard was started.
 
-The API accepts an optional `gpu_target` for Windows ROCm and returns the resolved target in the plan's `request`. Presets expose `needs_gpu_target`. The form still needs a target input tied to that field, with blank meaning automatic recognition, and should display the plan's detection and sanity-test notes. The API's copied command already includes the resolved `--gpu-target`. Automatic recognition in API validation uses cached hardware; it starts no hardware probe in response to a plan request.
+The API accepts an optional `gpu_target` for ROCm on Windows and Linux and returns the resolved target in the plan's `request`. Presets expose `needs_gpu_target`. The form still needs a target input tied to that field, with blank meaning automatic recognition, and should display the plan's detection and sanity-test notes. The API's copied command already includes the resolved `--gpu-target`. Automatic recognition in API validation uses cached hardware; it starts no hardware probe in response to a plan request.
 
 ```
 > tt serve                    # the page shows the plan and the command to copy; it starts nothing
