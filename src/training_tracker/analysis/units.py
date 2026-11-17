@@ -120,21 +120,68 @@ def _images(inputs: Any, render: Callable | None = None) -> torch.Tensor | None:
     return None
 
 
-def _collect(model, batches, layer, device, reduce="mean"):
-    chunks, activities = [], []
-    with preserved(model), torch.no_grad(), capture(model, [layer], to_cpu=True) as seen:
+def _collect_all(model, batches, layers, device) -> dict[str, dict[str, torch.Tensor]]:
+    """What the batches do to each layer, in one pass of the model.
+
+    For each layer that ran: `mean` and `max`, every example's activation of every unit
+    reduced over positions; `abs_max`, the largest magnitude; and `activity`, each unit's
+    mean magnitude over the examples.
+    """
+    parts: dict[str, dict[str, list[torch.Tensor]]] = {}
+    with preserved(model), torch.no_grad(), capture(model, layers, to_cpu=True) as seen:
         for batch in batches:
             seen.clear()
             model(to_device(_inputs(batch), device))
-            if layer not in seen:
-                raise ValueError("the selected layer did not run")
-            chunks.append(unit_activations(seen[layer], reduce).float())
-            activities.append(
-                unit_activations(seen[layer].float().abs()).mean(dim=0) * seen[layer].shape[0]
-            )
-    if not chunks or not sum(len(x) for x in chunks):
-        raise ValueError("the analysis inputs contain no examples")
-    return torch.cat(chunks), torch.stack(activities).sum(dim=0) / sum(len(x) for x in chunks)
+            for layer, output in seen.items():
+                found = parts.setdefault(layer, {"mean": [], "max": [], "abs_max": [], "sum": []})
+                magnitude = output.float().abs()
+                found["mean"].append(unit_activations(output, "mean").float())
+                found["max"].append(unit_activations(output, "max").float())
+                found["abs_max"].append(unit_activations(magnitude, "max"))
+                found["sum"].append(unit_activations(magnitude).mean(dim=0) * output.shape[0])
+    stats = {}
+    for layer, found in parts.items():
+        count = sum(len(x) for x in found["mean"])
+        if count:
+            stats[layer] = {key: torch.cat(found[key]) for key in ("mean", "max", "abs_max")}
+            stats[layer]["activity"] = torch.stack(found["sum"]).sum(dim=0) / count
+    return stats
+
+
+def collect(
+    model: torch.nn.Module,
+    loader: Iterable,
+    layers: Sequence[str],
+    device: Any = "cpu",
+    max_batches: int = 4,
+    max_samples: int = 256,
+) -> dict:
+    """One pass over the data for several layers, to hand to `top_examples`, `dead_units`
+    and `ablation` as `shared`, so that they do not each run the model again."""
+    batches, capped = _batches(loader, max_batches, max_samples)
+    return {
+        "batches": batches,
+        "capped": capped,
+        "max_batches": max_batches,
+        "max_samples": max_samples,
+        "stats": _collect_all(model, batches, list(layers), device),
+    }
+
+
+def _data(shared, loader, max_batches, max_samples):  # noqa: ANN202
+    """The batches and limits to work with: those of a shared pass when there is one."""
+    if shared is None:
+        return (*_batches(loader, max_batches, max_samples), max_batches, max_samples)
+    return shared["batches"], shared["capped"], shared["max_batches"], shared["max_samples"]
+
+
+def _collect(model, batches, layer, device, reduce="mean", shared=None):
+    stats = shared["stats"] if shared is not None else _collect_all(model, batches, [layer], device)
+    if layer not in stats:
+        if shared is None and not sum(batch_size(batch) for batch in batches):
+            raise ValueError("the analysis inputs contain no examples")
+        raise ValueError("the selected layer did not run")
+    return stats[layer][reduce], stats[layer]["activity"]
 
 
 def _limit_note(hit: bool, max_batches: int, max_samples: int, max_units: int) -> str:
@@ -158,13 +205,19 @@ def top_examples(
     max_units: int = 8,
     reduce: str = "mean",
     render: Callable | None = None,
+    shared: dict | None = None,
 ) -> dict:
-    """Rank examples by a unit's mean (or maximum) activation across positions."""
+    """Rank examples by a unit's mean (or maximum) activation across positions.
+
+    `shared` is what `collect` returned for these layers; its data and limits are then used.
+    """
     if not 1 <= top_k <= 50 or top_k * max_units > 400:
         raise ValueError("top_k must be 1 to 50 and top_k * max_units at most 400")
+    if reduce not in ("mean", "max"):
+        raise ValueError("reduce must be 'mean' or 'max'")
     with timer() as clock:
-        batches, capped = _batches(loader, max_batches, max_samples)
-        values, activity = _collect(model, batches, layer, device, reduce)
+        batches, capped, max_batches, max_samples = _data(shared, loader, max_batches, max_samples)
+        values, activity = _collect(model, batches, layer, device, reduce, shared)
         selected, unit_cap, selection_note = _chosen(units, activity, max_units, values.shape[0])
         if not activity.any():
             return _inactive_report(sink, "top-examples", layer, selection_note)
@@ -218,26 +271,24 @@ def dead_units(
     max_batches: int = 4,
     max_samples: int = 512,
     max_units: int = 200,
+    shared: dict | None = None,
 ) -> dict:
-    """Count every unit; `max_units` only caps the displayed least-active units."""
+    """Count every unit; `max_units` only caps the displayed least-active units.
+
+    `shared` is what `collect` returned for these layers; its data and limits are then used.
+    """
     if threshold < 0:
         raise ValueError("threshold must be nonnegative")
     if max_units < 1:
         raise ValueError("max_units must be positive")
     display_limit = min(max_units, 50)
     with timer() as clock:
-        batches, capped = _batches(loader, max_batches, max_samples)
-        counts, samples = None, 0
-        with preserved(model), torch.no_grad(), capture(model, [layer], to_cpu=True) as seen:
-            for batch in batches:
-                seen.clear()
-                model(to_device(_inputs(batch), device))
-                if layer not in seen:
-                    raise ValueError("the selected layer did not run")
-                active = unit_activations(seen[layer].abs(), "max") > threshold
-                current = active.sum(dim=0)
-                counts = current if counts is None else counts + current
-                samples += active.shape[0]
+        batches, capped, max_batches, max_samples = _data(shared, loader, max_batches, max_samples)
+        stats = shared["stats"] if shared else _collect_all(model, batches, [layer], device)
+        if layer not in stats:
+            raise ValueError("the selected layer did not run")
+        active = stats[layer]["abs_max"] > threshold
+        counts, samples = active.sum(dim=0), active.shape[0]
         frequencies = counts.float() / samples
         dead = int((counts == 0).sum())
         count = len(counts)
@@ -317,15 +368,19 @@ def ablation(
     max_batches: int = 4,
     max_samples: int = 256,
     max_units: int = 16,
+    shared: dict | None = None,
 ) -> dict:
-    """Replace one unit at a time (or a whole layer) by zero or its dataset mean."""
+    """Replace one unit at a time (or a whole layer) by zero or its dataset mean.
+
+    `shared` is what `collect` returned for these layers; its data and limits are then used.
+    """
     if mode not in ("zero", "mean"):
         raise ValueError("mode must be zero or mean")
     if loss_fn is None and metric is None:
         raise ValueError("ablation needs loss_fn or metric")
     with timer() as clock:
-        batches, capped = _batches(loader, max_batches, max_samples)
-        values, activity = _collect(model, batches, layer, device)
+        batches, capped, max_batches, max_samples = _data(shared, loader, max_batches, max_samples)
+        values, activity = _collect(model, batches, layer, device, shared=shared)
         selected, unit_cap, selection_note = _chosen(units, activity, max_units, values.shape[0])
         if not activity.any():
             return _inactive_report(sink, "ablation", layer, selection_note)
@@ -662,9 +717,23 @@ def _run(kind: str, ctx: Context, sink: Sink, options: dict) -> None:
         "max_samples": int(options.get("max_samples", 256)),
         "max_units": int(options.get("max_units", 200 if kind == "dead_units" else 8)),
     }
+    shared = None
+    if kind in ("top_examples", "ablation", "dead_units"):
+        require(ctx, "loader")
+        # The three read the same data at the same layers, so the model runs over it once.
+        key = ("units", id(ctx.loader), tuple(layers), common["max_batches"], common["max_samples"])
+        if key not in ctx.cache:
+            ctx.cache[key] = collect(
+                ctx.model,
+                ctx.loader,
+                layers,
+                ctx.device,
+                common["max_batches"],
+                common["max_samples"],
+            )
+        shared = ctx.cache[key]
     for layer in layers:
         if kind in ("top_examples", "ablation", "dead_units"):
-            require(ctx, "loader")
             if kind == "top_examples":
                 top_examples(
                     sink,
@@ -676,6 +745,7 @@ def _run(kind: str, ctx: Context, sink: Sink, options: dict) -> None:
                     top_k=int(options.get("top_k", 5)),
                     reduce=options.get("reduce", "mean"),
                     render=ctx.render,
+                    shared=shared,
                     **common,
                 )
             elif kind == "dead_units":
@@ -686,6 +756,7 @@ def _run(kind: str, ctx: Context, sink: Sink, options: dict) -> None:
                     layer,
                     ctx.device,
                     threshold=float(options.get("threshold", 1e-8)),
+                    shared=shared,
                     **common,
                 )
             else:
@@ -702,6 +773,7 @@ def _run(kind: str, ctx: Context, sink: Sink, options: dict) -> None:
                     units=options.get("units"),
                     mode=options.get("mode", "zero"),
                     whole_layer=bool(options.get("whole_layer", False)),
+                    shared=shared,
                     **common,
                 )
         else:

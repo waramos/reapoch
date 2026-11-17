@@ -709,15 +709,20 @@ def _opt_int(opts: dict, name: str, default: int | None) -> int | None:
 
 
 def _features(ctx: Context, opts: dict, loader: Any, with_labels: bool = False) -> Any:
-    return extract(
-        ctx.model,
-        loader,
-        ctx.layers,
-        ctx.device,
-        max_batches=_opt_int(opts, "max_batches", 8),
-        pool=opts.get("pool", "mean"),
-        with_labels=with_labels,
-    )
+    """The layers' features over a loader. Analyses that ask for the same pass share it."""
+    max_batches, pool = _opt_int(opts, "max_batches", 8), opts.get("pool", "mean")
+    key = ("features", id(loader), tuple(ctx.layers), max_batches, pool, with_labels)
+    if key not in ctx.cache:
+        ctx.cache[key] = extract(
+            ctx.model,
+            loader,
+            ctx.layers,
+            ctx.device,
+            max_batches=max_batches,
+            pool=pool,
+            with_labels=with_labels,
+        )
+    return ctx.cache[key]
 
 
 def _run_representation(ctx: Context, sink: Sink, opts: dict) -> None:

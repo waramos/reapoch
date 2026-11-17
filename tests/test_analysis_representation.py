@@ -438,6 +438,45 @@ def test_analyses_skip_without_the_needed_context(tmp_path):
     assert list_results(tmp_path / "run") == []
 
 
+def _count_forwards(model):
+    calls = {"n": 0}
+    forward = model.forward
+
+    def counted(*args, **kwargs):
+        calls["n"] += 1
+        return forward(*args, **kwargs)
+
+    model.forward = counted
+    return calls
+
+
+def test_analyses_that_read_the_same_data_run_the_model_over_it_once(tmp_path):
+    x, y = blobs(n_per=30, classes=3, dim=8)
+    batches = [x[i : i + 16] for i in range(0, 90, 16)]
+    labelled = [(x[i : i + 16], y[i : i + 16]) for i in range(0, 90, 16)]
+    ctx = _context(loader=batches, labelled_loader=labelled, layers=["0", "2"])
+    calls = _count_forwards(ctx.model)
+    sink = Sink(tmp_path / "run", step=1)
+    opts = {"max_batches": 4, "seed": 1, "k": 5, "test_fraction": 0.25}
+    rep.ANALYSES["representation"](ctx, sink, opts)
+    assert calls["n"] == 4
+    rep.ANALYSES["cka"](ctx, sink, opts)
+    assert calls["n"] == 4  # the same loader, layers and limits: nothing is run again
+    rep.ANALYSES["probe"](ctx, sink, opts)
+    rep.ANALYSES["embedding"](ctx, sink, opts)
+    assert calls["n"] == 8  # one more pass, over the labelled loader, for the two of them
+    rep.ANALYSES["cka"](ctx, sink, {**opts, "max_batches": 2})
+    assert calls["n"] == 10  # another limit is another pass
+
+    # What is shared is what a pass of its own gives.
+    alone = _context(loader=batches, labelled_loader=labelled, layers=["0", "2"])
+    rep.ANALYSES["cka"](alone, Sink(tmp_path / "alone", step=1), opts)
+    assert (
+        load_result(tmp_path / "alone", "cka-step1")["data"]
+        == load_result(tmp_path / "run", "cka-step1")["data"]
+    )
+
+
 def test_analyses_run_on_a_tiny_model(tmp_path):
     x, y = blobs(n_per=30, classes=3, dim=8)
     batches = [x[i : i + 16] for i in range(0, 90, 16)]

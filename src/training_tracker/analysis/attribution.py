@@ -617,9 +617,11 @@ def gradient_shap(
             # Whole passes over the background in a fresh order use each example equally often,
             # which leaves less sampling error than independent draws.
             rounds = math.ceil(samples / len(base))
+            # Cut to the number of samples: a last group of draws that is not full would
+            # otherwise take more background examples than it has positions.
             order = torch.cat(
                 [torch.randperm(len(base), generator=generator) for _ in range(rounds)]
-            )
+            )[:samples]
             positions = torch.rand(samples, generator=generator)
             total = torch.zeros_like(xi)
             for start in _chunks(samples, batch):

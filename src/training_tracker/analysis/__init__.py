@@ -12,8 +12,9 @@ Use the functions directly from a script:
     sink = Sink(run, step=step, backend=backend.name)
     plane_2d(sink, model, loss_fn, loader, device=backend.device)
 
-or after the fact with `tt analyze <run> --spec analysis_spec.py`, which loads
-a checkpoint and calls the same functions (see `runner.py`).
+or after the fact with `tt analyze <run>`, which loads a checkpoint, calls the
+`build` function of the project's `analysis_spec.py` and then the same functions
+(see `runner.py`). `analysis.spec` has ready-made specs for common tasks.
 
 Conventions shared by every analysis:
 
@@ -231,11 +232,15 @@ class Sink:
         step: int | None = None,
         checkpoint: str | None = None,
         backend: str | None = None,
+        about: dict[str, Any] | None = None,
     ) -> None:
         self.run_dir = Path(getattr(target, "dir", target))
         self.step = step
         self.checkpoint = checkpoint
         self.backend = backend
+        # What the spec chose, in words (`Context.about`). Stored with every result's
+        # settings, so a result says what it measured without the spec file to hand.
+        self.about = about
         self.recorded: list[str] = []
 
     def record(
@@ -259,6 +264,8 @@ class Sink:
             key: value if isinstance(value, bytes) else tensor_to_png(value, image_scale)
             for key, value in (images or {}).items()
         }
+        if self.about:
+            params = {**(params or {}), "spec": dict(self.about)}
         record = _store.save_result(
             self.run_dir,
             kind,
@@ -355,3 +362,9 @@ class Context:
     # N x H x W x 3 in [0, 1], for galleries. Not needed for image tensors.
     render: Callable[[torch.Tensor], torch.Tensor] | None = None
     extra: dict[str, Any] = field(default_factory=dict)
+    # What the spec chose, in words: which examples, what `metric` measures. `tt analyze`
+    # stores it with each result. The factories in `analysis.spec` fill it in.
+    about: dict[str, Any] = field(default_factory=dict)
+    # What a pass over the data found, kept for the next analysis that asks for the same
+    # pass. It holds while the model is unchanged, which every analysis leaves it.
+    cache: dict[Any, Any] = field(default_factory=dict, repr=False, compare=False)
