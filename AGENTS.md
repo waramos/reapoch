@@ -2,7 +2,7 @@
 
 This file is for coding agents that change this repository. An agent that uses Reapoch inside someone's training project needs different instructions; those are not here.
 
-Reapoch is a local-first training tracker. It is installed as `reapoch`, imported as `training_tracker`, and run as `tt`. [ARCHITECTURE.md](ARCHITECTURE.md) section 18 has the layout, and [docs/limits.md](docs/limits.md) says what has and has not been tested.
+Reapoch is a local-first training tracker. It is installed as `reapoch`, imported as `training_tracker`, and run as `tt`. [ARCHITECTURE.md](ARCHITECTURE.md) section 18 has the layout, and [docs/limits.md](docs/limits.md) says what has and has not been tested. [docs/windows-check.md](docs/windows-check.md) lists what still needs a check by hand on a Windows desktop.
 
 ## Checks
 
@@ -10,7 +10,8 @@ Everything runs through [pixi](https://pixi.sh). Use `--frozen` so the lock file
 
 | Command | What it checks |
 |---|---|
-| `pixi run --frozen lint` | ruff |
+| `pixi run --frozen lint` | ruff's lint rules |
+| `pixi run --frozen fmt-check` | ruff's formatter; `pixi run --frozen fmt` applies what it reports |
 | `pixi run --frozen test` | the main suite |
 | `pixi run --frozen -e torch test-torch` | everything that needs PyTorch, on a CPU-only build |
 | `pixi run --frozen -e py311 test-sdk` | the SDK on Python 3.11 (also `py312`, `py313`) |

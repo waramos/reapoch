@@ -399,13 +399,10 @@ def _history_cautions(readers: list[RunReader]) -> list[dict[str, str]]:
     return cautions
 
 
-def compare(readers: list[RunReader]) -> dict[str, Any]:
-    """Side-by-side comparison of two or more runs.
-
-    `what_changed` lists which of config, code, data, environment, hardware and
-    backend differ, which is the question to answer before reading any chart.
-    """
-    summaries = [summarize(r) for r in readers]
+def _difference_rows(
+    readers: list[RunReader], provenances: list[dict[str, Any]]
+) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+    """Each config key and each provenance field of the runs, with whether it differs."""
     configs = [flatten(r.config()) for r in readers]
     keys = sorted({k for c in configs for k in c})
     config_rows = []
@@ -413,7 +410,6 @@ def compare(readers: list[RunReader]) -> dict[str, Any]:
         values = [c.get(key, _MISSING) for c in configs]
         config_rows.append({"key": key, "values": values, "differs": _differing(values)})
 
-    provenances = [r.provenance() for r in readers]
     datasets = [p.get("datasets") or {} for p in provenances]
     aliases = sorted({alias for records in datasets for alias in records})
     data_fields = {}
@@ -482,6 +478,90 @@ def compare(readers: list[RunReader]) -> dict[str, Any]:
         ]
         for section, fields in sections.items()
     }
+    return config_rows, provenance_rows
+
+
+# What two runs can be asked to share: where they are filed, or a whole section
+# of what `compare` sets side by side. One config key is written `config.KEY`.
+SHARED_FIELDS = (
+    "project",
+    "group",
+    "config",
+    "code",
+    "data",
+    "environment",
+    "hardware",
+    "backend",
+)
+
+
+def runs_sharing(
+    reference: RunReader, others: list[RunReader], fields: list[str]
+) -> list[RunReader]:
+    """The runs among `others` that recorded the same as `reference` in every one of `fields`.
+
+    This is how a set of runs is chosen for a controlled comparison: hold the
+    data and the code fixed, say, and what `compare` then lists as differing
+    is what was varied.
+
+    A section is the same when `compare` would list no difference in it, so
+    the two never disagree. That includes a section in which neither run
+    recorded anything. Raises ValueError for a field that is not in
+    `SHARED_FIELDS` and not `config.KEY`, and for a config key the reference
+    run does not have.
+    """
+    reference_config = flatten(reference.config())
+    for field in fields:
+        if field.startswith("config."):
+            key = field[len("config.") :]
+            if key not in reference_config:
+                known = ", ".join(sorted(reference_config)) or "none"
+                raise ValueError(f"{reference.id} has no config key {key!r} (its keys: {known})")
+        elif field not in SHARED_FIELDS:
+            raise ValueError(
+                f"{field!r} is not something runs can be matched on; "
+                f"use {', '.join(SHARED_FIELDS)} or config.KEY"
+            )
+    reference_meta, reference_provenance = reference.meta(), reference.provenance()
+    found = []
+    for other in others:
+        config_rows, provenance_rows = _difference_rows(
+            [reference, other], [reference_provenance, other.provenance()]
+        )
+        changed = {row["key"] for row in config_rows if row["differs"]}
+        filed = {
+            name: other.meta().get(name) == reference_meta.get(name)
+            for name in ("project", "group")
+        }
+        if all(_shares(field, filed, changed, provenance_rows) for field in fields):
+            found.append(other)
+    return found
+
+
+def _shares(
+    field: str,
+    filed: dict[str, bool],
+    changed: set[str],
+    provenance_rows: dict[str, list[dict[str, Any]]],
+) -> bool:
+    if field in filed:
+        return filed[field]
+    if field == "config":
+        return not changed
+    if field.startswith("config."):
+        return field[len("config.") :] not in changed
+    return not any(row["differs"] for row in provenance_rows[field])
+
+
+def compare(readers: list[RunReader]) -> dict[str, Any]:
+    """Side-by-side comparison of two or more runs.
+
+    `what_changed` lists which of config, code, data, environment, hardware and
+    backend differ, which is the question to answer before reading any chart.
+    """
+    summaries = [summarize(r) for r in readers]
+    provenances = [r.provenance() for r in readers]
+    config_rows, provenance_rows = _difference_rows(readers, provenances)
     what_changed = [s for s, rows in provenance_rows.items() if any(r["differs"] for r in rows)]
     if any(row["differs"] for row in config_rows):
         what_changed.insert(0, "config")

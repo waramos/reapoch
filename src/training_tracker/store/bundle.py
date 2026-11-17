@@ -35,7 +35,8 @@ from .._util import (
     safe_join,
     warn,
 )
-from ..paths import ensure_store, runs_dir, staging_dir, trash_dir, tt_home
+from ..paths import ensure_store, runs_dir, staging_dir, tt_home
+from . import trash
 from .layout import RunPaths, valid_run_id
 from .reader import RunReader
 from .shareable import (
@@ -486,17 +487,6 @@ def _present(path: Path) -> bool:
     return path.exists() or path.is_symlink()
 
 
-def _trash_slot(home: Path | None, run_id: str) -> Path:
-    """A free place in the trash for the run that a forced import replaces."""
-    trash = trash_dir(home)
-    private_mkdir(trash)
-    slot, count = trash / run_id, 1
-    while slot.exists() or slot.is_symlink():
-        count += 1
-        slot = trash / f"{run_id}.{count}"
-    return slot
-
-
 def import_run(bundle: Path, home: Path | None = None, force: bool = False) -> RunReader:
     """Add a bundle to the local store and return the imported run.
 
@@ -513,7 +503,7 @@ def import_run(bundle: Path, home: Path | None = None, force: bool = False) -> R
 
     With `force`, a run of the same id that is in the store already is moved
     to the trash whole, and the `imported` event of the new copy names it
-    under `replaced`.
+    under `replaced`. `tt restore` brings it back (see `store/trash.py`).
     """
     bundle = Path(bundle)
     label = bundle.name
@@ -542,11 +532,6 @@ def import_run(bundle: Path, home: Path | None = None, force: bool = False) -> R
             staging_root = staging_dir(home)
             private_mkdir(staging_root)
             staging = Path(tempfile.mkdtemp(prefix="import-", dir=staging_root))
-            # --force over a run that is here already. That run leaves whole,
-            # for the trash, where `tt rm` would have put it: nothing of it is
-            # mixed with the bundle's files, and it can still be taken back.
-            replaced = _trash_slot(home, run_id) if _present(target) else None
-            moved = False
             try:
                 paths = RunPaths(staging)
                 for info, parts in members:
@@ -555,21 +540,30 @@ def import_run(bundle: Path, home: Path | None = None, force: bool = False) -> R
                     with archive.open(info) as source, open(out, "wb") as sink:
                         shutil.copyfileobj(source, sink)
                 _mark_imported(paths)
-                _record_import(paths, label, replaced.name if replaced else None)
-                try:
-                    if replaced is not None:
-                        target.rename(replaced)
-                        moved = True
-                    staging.rename(target)
-                except BaseException:
-                    if moved and not _present(target):
-                        replaced.rename(target)
-                    raise
-                if replaced is not None:
+                # Unpacking can take minutes and needs no lock. The lock is for
+                # the moves alone, and what is in the store is looked at again
+                # under it: another command may have changed that meanwhile.
+                with trash.store_lock(home):
+                    if _present(target) and not force:
+                        raise FileExistsError(f"run {run_id} is already in the store (use --force)")
+                    # --force over a run that is here already. That run leaves
+                    # whole, for the trash, where `tt rm` would have put it:
+                    # nothing of it is mixed with the bundle's files, and
+                    # `tt restore` can bring it back.
+                    replaced = trash.free_slot(home, run_id) if _present(target) else None
+                    _record_import(paths, label, replaced.name if replaced else None)
+                    moved = False
                     try:
-                        os.utime(replaced)  # `tt gc` counts the days in the trash from now
-                    except OSError:
-                        pass
+                        if replaced is not None:
+                            target.rename(replaced)
+                            moved = True
+                        staging.rename(target)
+                    except BaseException:
+                        if moved and not _present(target):
+                            replaced.rename(target)
+                        raise
+                    if replaced is not None:
+                        trash.record_trashed(home, replaced, run_id, "import")
             finally:
                 shutil.rmtree(staging, ignore_errors=True)
 

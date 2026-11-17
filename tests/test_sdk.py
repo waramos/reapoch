@@ -225,6 +225,26 @@ def test_seed_is_recorded(store):
 # --- resume ----------------------------------------------------------------
 
 
+def test_a_point_logged_in_one_clock_tick_with_a_checkpoint_is_after_it(store, monkeypatch):
+    """Windows' clock ticks every 15.6 ms before Python 3.13, so a loop can save a
+    checkpoint and log the next step at one clock reading."""
+    clock = [time.time() - 100.0]  # in the past, so later tests see times move on
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    run = tt.init(project="p", argv=[])
+    run.log({"loss": 3.0}, step=3)
+    run.checkpoints.save({"w": 3}, step=4)
+    run.log({"loss": 4.0}, step=4)  # logged after the checkpoint: a resume throws it away
+    run.finish(status="failed")
+
+    clock[0] += 1.0
+    monkeypatch.setenv("TT_RESUME_FROM", run.id)
+    resumed = tt.init(project="p", argv=[])
+    resumed.log({"loss": 40.0}, step=4)
+    resumed.finish()
+    points = RunReader(run.dir).series()["loss"]
+    assert [(p[0], p[2]) for p in points] == [(3, 3.0), (4, 40.0)]
+
+
 def test_resume_continues_one_series_from_the_checkpoint(store, monkeypatch):
     run = tt.init(project="p", config={"lr": 0.1}, argv=[])
     for step in range(6):

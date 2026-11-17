@@ -1,10 +1,17 @@
 name: CI
 
+# Every pull request is checked, whatever branch it targets. A pull request
+# into a branch other than main used to run nothing, and a test that failed on
+# Windows reached main unseen that way.
 on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+
+# A new push to a pull request stops the run for the push before it.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Least privilege: every job only reads the repository. A job that ever needs
 # more must ask for it in its own `permissions` block.
@@ -38,6 +45,11 @@ jobs:
 
       - name: Lint
         run: pixi run lint
+
+      # ruff's answer does not depend on the platform, so one of the two asks.
+      - name: Check formatting
+        if: matrix.os == 'ubuntu-latest'
+        run: pixi run fmt-check
 
       - name: Test
         run: pixi run test
@@ -123,3 +135,5 @@ jobs:
             exit 1
           fi
           echo "The committed dashboard matches a fresh build."
+      - name: Render tests
+        run: pixi run -e web web-test

@@ -11,6 +11,7 @@ import signal
 import stat
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -19,9 +20,21 @@ from typing import Any
 _ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz"
 
 
+_clock = threading.Lock()
+_last_time = 0.0
+
+
 def now() -> float:
-    """Unix time in seconds."""
-    return time.time()
+    """Unix time in seconds, never the same twice in one process.
+
+    The order of a run's records is read from their times, and Windows' clock
+    ticks every 15.6 ms before Python 3.13: without this, a point logged in the
+    same tick as a checkpoint cannot be told from one logged before it.
+    """
+    global _last_time
+    with _clock:
+        _last_time = max(time.time(), math.nextafter(_last_time, math.inf))
+        return _last_time
 
 
 def new_run_id() -> str:

@@ -176,7 +176,9 @@ $TT_HOME/                       or the `store` setting; default: ~/.training-tra
   queue/                        one file per job, and the worker's lock
   models/                       registered model versions (section 15)
   cache/                        hardware description, dataset fingerprints, smoke results
-  trash/                        runs removed with `tt rm`, and runs that `tt import --force` replaced
+  trash/                        runs removed with `tt rm`, and runs that `tt import --force` or `tt restore --force` replaced
+  journal.jsonl                 one line for each run moved to the trash, restored or deleted for good; appended only
+  journal.lock                  held while a run is moved in or out of the trash
   staging/                      a bundle being imported, until it is checked and marked
   runs/
     <run_id>/
@@ -645,13 +647,27 @@ The file of a waiting job holds the real command, because the worker has to run 
 
 `tt export <run>` writes a zip of one run, made to be handed to someone else. By default it leaves out checkpoints, the logs and the uncommitted diff, replaces the list of installed packages by a count, drops or rewrites the fields that name this machine, and then replaces the user name, host name, home directory and store path wherever they still appear in a text file. `--checkpoints`, `--include-logs`, `--include-patch` and `--include-packages` add those back, and `--keep-local` turns the rewriting off. The field rules live in one module, `store/shareable.py`, which the dashboard API applies too, so a field is treated the same way in a bundle and in a response.
 
-`tt import <file>` adds a bundle to the local store. A bundle is someone else's zip file: every member name and the run id are checked before anything is written, the size is limited, and the run is marked as imported. Nothing an imported run recorded is executed afterwards (section 19). A bundle whose run is in the store already is refused. With `--force` the bundle's copy takes its place whole: the copy that was there moves to the trash, where it stays as long as a run removed with `tt rm`, and the new copy's `imported` event names it under `replaced`. The two are never mixed, so a run directory always holds what one source wrote.
+`tt import <file>` adds a bundle to the local store. A bundle is someone else's zip file: every member name and the run id are checked before anything is written, the size is limited, and the run is marked as imported. Nothing an imported run recorded is executed afterwards (section 19). A bundle whose run is in the store already is refused. With `--force` the bundle's copy takes its place whole: the copy that was there moves to the trash, where it stays as long as a run removed with `tt rm` and from where `tt restore` brings it back, and the new copy's `imported` event names it under `replaced`. The two are never mixed, so a run directory always holds what one source wrote.
 
 Because the SDK has no dependencies, a hosted notebook can install it from the repository, train and export, and the run then appears locally beside local runs, with its own hardware fingerprint. README.md and `tt export --help` list exactly what a bundle holds.
 
 ### Other commands
 
-`tt ls`, `tt show <run>`, `tt compare <run> <run>`, `tt resume <run>`, `tt stop <run>`, `tt validate <run>`, `tt tag <run>`, `tt rm <run>` (moves to a trash folder), `tt home`, `tt reindex`, `tt serve`, `tt report`, `tt log-entry`, `tt config` (settings, section 7), `tt gc` (frees disk space, section 20), and `tt doctor` (prints the hardware, the telemetry probes and the configured backends). The registry, lineage and analysis commands are in sections 15 and 20.
+`tt ls`, `tt show <run>`, `tt compare <run> <run>`, `tt resume <run>`, `tt stop <run>`, `tt validate <run>`, `tt tag <run>`, `tt rm <run>` (moves to the trash) and `tt restore` (brings back from it, below), `tt home`, `tt reindex`, `tt serve`, `tt report`, `tt log-entry`, `tt config` (settings, section 7), `tt gc` (frees disk space, section 20), and `tt doctor` (prints the hardware, the telemetry probes and the configured backends). The registry, lineage and analysis commands are in sections 15 and 20.
+
+`tt compare <run> --same FIELDS` chooses the runs itself: every run that recorded the same as the named one in each field (`project`, `group`, a whole section such as `data` or `code`, or `config.KEY`). A section is the same when the comparison lists no difference in it, so the choice and the comparison cannot disagree (`runs_sharing` in `store/compare.py`). `trash:<name>` as a run reference reads a copy in the trash, for `tt compare` only.
+
+### The trash
+
+`store/trash.py` holds every move of a whole run between `runs/` and `trash/`. The rules are these.
+
+- **One rename.** A run directory is moved by a single rename, so a reader finds the run in one place or the other. The trash must therefore be on the same filesystem as `runs/`; a move across filesystems is refused, not copied.
+- **Two renames, with an undo.** A forced import and a forced restore replace a run that is in the store: the run there is renamed into the trash, then the new one is renamed into place. If the second rename fails, the first is undone. If the process dies between the two, both copies are in the trash and either can be restored. For that moment the id is in neither place, and a reader sees no run.
+- **A name is never reused while it is taken.** A run enters the trash under its id, or under the id with `.2`, `.3` and so on after it if a copy is there already.
+- **The seal.** When a run enters the trash, each file of its record gets its size and SHA-256 written into the journal. Checkpoint and artifact files are summed up as one hash of their names and sizes, because hashing them could take minutes and their manifests hold a hash of each already. `tt restore` computes the seal again and refuses a run whose seal differs, unless `--allow-changed`.
+- **Nothing is rewritten.** A restore appends one `restored` event to the run's `events.jsonl`, with the name it had in the trash, when and why it went there, whether the seal matched (`verified`: true, false, or null where there was no seal), and under `replaced` the copy it displaced.
+- **The journal.** `journal.jsonl` gets one line for each move: `trashed` (with `why`: `rm`, `import` or `restore`, and the seal), `restored` and `purged`. A line is added with one write and flushed to the disk. No line is ever changed or removed. The directories are the truth and the journal is their history: a run in the trash with no line, from an earlier version or from a crash before the line was written, is restored unchecked.
+- **One lock.** `journal.lock` is held, as an operating-system file lock, by `tt rm`, `tt restore`, the last step of `tt import` and each deletion `tt gc` makes in the trash. It goes with the process that holds it, so a killed command leaves nothing locked. A command that waits ten seconds for it gives up and says so. `tt gc --apply` also leaves alone an entry that reached the trash after its plan was made.
 
 ---
 
@@ -911,7 +927,7 @@ The server binds to `127.0.0.1` and has no authentication. Binding elsewhere req
 ### The repository
 
 - `scripts/scan_secrets.py` scans for token shapes, for file names that must never be committed, for high-entropy strings compared with the accepted findings in `.secrets.baseline`, and for the strings in an optional personal deny-list, `.secrets.local`, which is never committed. It scans the working tree (`pixi run secrets`), the history (`pixi run secrets-history`), or the working tree and the commits about to be pushed (the pre-push hook, enabled with `pixi run hooks`). It fails closed: a scan that could not run counts as a failure.
-- CI (`.github/workflows/ci.yml`) runs on Ubuntu and Windows: lint, the tests, and the tree and history scans; the torch tests against a CPU build; the SDK tests on Python 3.11, 3.12 and 3.13; and, on Ubuntu only, a rebuild of the dashboard that fails if the committed bundle differs from what `web/` produces. Jobs have read-only permissions, and actions and pixi are pinned to exact versions.
+- CI (`.github/workflows/ci.yml`) runs for every pull request, whatever branch it targets, and for every push to `main`. On Ubuntu and Windows: lint, the tests, and the tree and history scans; the torch tests against a CPU build; the SDK tests on Python 3.11, 3.12 and 3.13. On Ubuntu only: the format check, and a rebuild of the dashboard that fails if the committed bundle differs from what `web/` produces, followed by the dashboard's render tests. A new push to a pull request stops the run for the push before it. Jobs have read-only permissions, and actions and pixi are pinned to exact versions.
 - The SDK has no dependencies. The dashboard's bundled libraries are listed in THIRD_PARTY_NOTICES.md.
 
 ---
@@ -951,6 +967,7 @@ Added after the original plan:
 - **Mixed-precision speed** is measured by `tt doctor --smoke` alongside correctness. On the RX 5700 XT under ROCm it is slower than full precision.
 - **Layered settings** (`training_tracker.settings`, `tt config`). A per-user file, a committed project file and an uncommitted local one replace the single machine config that the original plan kept in the store (section 7). The `[capture]` settings switch parts of a run's record off, and two settings let a project require a question and a prediction.
 - **Cleanup** (`training_tracker.store.gc`, `tt gc`). Removes checkpoints that runs which ended a while ago no longer need, keeping the newest, the best and any that another run started from, and empties old entries of the trash. It reports only, unless `--apply` is given, and never follows a link or leaves the store.
+- **Trash and restore** (`training_tracker.store.trash`, `tt rm`, `tt restore`). A removed run moves to the trash by one rename, its record sealed with a SHA-256 for each file, and comes back the same way with one `restored` event added. Every move is a line in an append-only journal, under one lock (section 11).
 - **A Settings page** in the dashboard, which changes appearance only (sections 13 and 14).
 - **Interpretability analyses**, run by `tt analyze` like the others: examples, ablation and attribution for single hidden units, activation and attribution patching, steering, sparse autoencoders, and a timeline of measurements across a run's checkpoints.
 

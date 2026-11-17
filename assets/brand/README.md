@@ -31,8 +31,8 @@ The name "Reapoch", the symbol and the wordmark belong to William Alexander Ramo
 - Using the name or the symbol for anything beyond this software: as the name or logo of another product, service, company or organisation, or in a way that suggests the project made or approves something it did not.
 - Presenting a changed version as Reapoch. A changed version that is passed on must say that it is changed, or carry another name, and must not use the symbol as its own.
 
-**Reserved to contributors**
+**Reserved to contributors who hold a signed agreement**
 
-Clothing and other merchandise that carry the name or the symbol, and representing the project, are reserved to the contributors to the original software and its repository, William Alexander Ramos (`waramos`) among them. A contributor is someone whose work has been merged into that repository.
+Clothing and other merchandise that carry the name or the symbol, and representing the project, are reserved to William Alexander Ramos (`waramos`) and to contributors to the original software and its repository who hold a written agreement for that use, signed by William Alexander Ramos. A contributor is someone whose work has been merged into that repository. A merged contribution does not give this right by itself: the signed agreement does, and it says what it covers.
 
 Any other use needs written permission from William Alexander Ramos.

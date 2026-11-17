@@ -8,6 +8,7 @@ tt run --backend rocm,cuda,cpu -- python train.py     # the same config on each 
 tt ls                                                 # recent runs
 tt show latest                                        # config, backend, metrics, step time
 tt compare <run> <run>                                # what differs, side by side
+tt compare <run> --same data,code                     # the same, against every run with the same data and code
 tt stop <run>                                         # ask a run to stop after its current step
 tt stop <run> --at epoch                              # ask it to finish its epoch, checkpoint, then stop
 tt stop <run> --cancel                                # withdraw a stop request not yet acted on
@@ -21,11 +22,31 @@ tt serve                                              # dashboard at http://127.
 
 The dashboard has a Settings page for its appearance: the theme, the colours of plots, and which tabs and pages are shown. It can change nothing else.
 
-Other commands: `tt config` (settings, [configuration.md](configuration.md)), `tt env` and `tt project` (environments and new projects, [environments.md](environments.md)), `tt gc` (free disk space, [below](#free-disk-space)), `tt doctor`, `tt validate`, `tt tag`, `tt rm`, `tt export`, `tt import`, `tt report`, `tt log-entry`, `tt reindex`, `tt home`. Each has `--help`.
+Other commands: `tt config` (settings, [configuration.md](configuration.md)), `tt env` and `tt project` (environments and new projects, [environments.md](environments.md)), `tt gc` (free disk space, [below](#free-disk-space)), `tt doctor`, `tt validate`, `tt tag`, `tt rm` and `tt restore` ([below](#remove-a-run-and-bring-it-back)), `tt export`, `tt import`, `tt report`, `tt log-entry`, `tt reindex`, `tt home`. Each has `--help`.
 
 `tt report <run...>` writes a self-contained HTML page and a Markdown companion, `tt-report_<timestamp>.html` and `.md`, into the current directory or the place given with `-o`.
 
 `tt log-entry <run>` drafts an experiment-log entry in Markdown. It fills in what the run recorded: the question and the prediction written before the result existed, the commit, environment, seed and command, and a metric table, set against `--baseline <run>` if one is given. It leaves headed blanks for the interpretation. The draft goes to `docs/log/<date>-<run name>.md` under the current directory, or to the file or directory given with `-o`, and an existing entry is never overwritten.
+
+## Compare runs
+
+```bash
+tt compare <run> <run> <run>                    # the runs you name
+tt compare <run> --same data,code               # this run and every run with the same data and code
+tt compare <run> --same project,config.model    # ... in the same project, with the same value of one config key
+tt compare <run> trash:<name>                   # a run and a copy of it that lies in the trash
+```
+
+A comparison starts with what differs between the runs: config, code, data, environment, hardware or backend. It then lists the config keys and the recorded fields that differ, each metric's last value, and the step time. The dashboard's Compare page shows the same and draws every metric with one line for each run.
+
+`--same` picks the runs for you. Name one run and the fields the others must share with it, and it is compared with every run in the store that recorded the same in all of them. What the comparison then lists as differing is what was varied, with the rest held fixed. That is the way to see what a learning rate or a change of architecture did.
+
+- The fields are `project`, `group`, `config`, `code`, `data`, `environment`, `hardware` and `backend`, and `config.KEY` for one config key.
+- A field is the same when the comparison would list no difference in it. That includes a field in which neither run recorded anything.
+- The newest six matching runs are shown; `-n` changes the number. Archived runs are left out.
+- It ends with the address of the Compare page for the same runs. With `--json` the match is under `matched`.
+
+`trash:<name>` reads a copy where it lies, without restoring it. It is how the copy in the store is set beside the copy that `tt import --force` replaced. Only `tt compare` takes it.
 
 ## Queue jobs and sweeps
 
@@ -50,6 +71,25 @@ tt models mnist-vae                                  # versions, with the run, c
 
 A registered version is a copy of the checkpoint plus a record of where it came from. It survives the run's own checkpoint retention, `tt gc`, and the run being deleted.
 
+## Remove a run and bring it back
+
+```bash
+tt rm <run>                  # move the run to the trash
+tt restore                   # what is in the trash, why, and how long it is kept
+tt restore <name>            # bring one back
+tt restore <name> --force    # swap it with the run of the same id that is in the store
+```
+
+`tt rm` deletes nothing. It moves the run's directory to `trash/` in the store, and `tt gc` deletes it once it has been there for 30 days (`trash_days`). `tt import --force` sends the copy it replaces to the same place. Until then `tt restore` brings a run back.
+
+- **A run moves whole.** Going and coming back are each one rename of its directory, so a run is in the store or in the trash and never partly in both.
+- **Nothing it recorded is rewritten.** A restored run is the files that left, with one `restored` event added at the end of its event log.
+- **Its record is sealed.** When a run enters the trash, the size and SHA-256 of each file of its record is written down. `tt restore` checks them first and refuses a run whose record changed while it lay there; `--allow-changed` restores it as it is and says so in the event. Checkpoint and artifact files are checked by name and size only: their own manifests hold a hash of each, which `tt verify` checks.
+- **A run in the store is never written over.** If the store holds a run of the same id, `tt restore` stops. With `--force` the two change places and the copy from the store goes to the trash. A run that is still running is never displaced.
+- **Every move is written down** in `journal.jsonl` in the store, one line each for a run that was removed, restored or deleted for good. Lines are only ever added.
+
+A restore over a run that is in the store is two renames. If the second fails, the first is undone. If the process is killed between them, both copies are in the trash and either can be restored. A run that was put in the trash before this version has no seal; it is restored and reported as not checked.
+
 ## Free disk space
 
 Checkpoints are what fills a disk. `tt gc` removes the ones that finished runs no longer need.
@@ -59,7 +99,7 @@ tt gc              # report what a cleanup would remove; nothing is deleted
 tt gc --apply      # delete it
 ```
 
-For each run that ended more than 14 days ago it keeps the newest checkpoint, the best one, and every checkpoint another run started from. It also removes temporary files a crash left behind, and runs that have been in the trash (`tt rm`) for more than 30 days. A run that has not ended is never touched. The numbers are settings, and each has a flag. The rules are in [configuration.md](configuration.md#tt-gc).
+For each run that ended more than 14 days ago it keeps the newest checkpoint, the best one, and every checkpoint another run started from. It also removes temporary files a crash left behind, and runs that have been in the trash (`tt rm`) for more than 30 days; until then `tt restore` brings one back. A run that has not ended is never touched. The numbers are settings, and each has a flag. The rules are in [configuration.md](configuration.md#tt-gc).
 
 ## Optional: let the Trainer own the loop
 
@@ -154,7 +194,7 @@ Requires [pixi](https://pixi.sh).
 ```bash
 pixi install
 pixi run hooks              # once per clone: enable the pre-push hook
-pixi run check              # lint, tests, secret scan
+pixi run check              # lint, format check, tests, secret scan
 pixi run -e torch test-torch  # tests that need PyTorch (CPU build)
 pixi run tt doctor
 ```

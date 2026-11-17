@@ -13,6 +13,7 @@ Working, with tests:
 - Switches for what a run records, and `tt gc` for freeing disk space, with a dry run by default.
 - The index database, the HTTP API with a live event stream, and the dashboard (runs, run detail, compare, queue, models, hardware, settings).
 - Portable run bundles, static HTML reports, and experiment-log drafts.
+- The trash: `tt rm`, and `tt restore` with a seal on the run's record, a journal of every move and a lock. `tt compare --same`, which picks the runs that share the fields you name.
 - The job queue and sweeps, the model registry, the Trainer, and ONNX export with a fidelity check.
 - Loss-landscape, attribution and representation analyses, and lineage tracing with verification and reproduction checks.
 - Analyses of hidden units, ablation, activation and attribution patching, steering, sparse autoencoders, and a timeline across checkpoints.
@@ -30,6 +31,9 @@ Known limits:
 - **Analysis cost scales with model and data size.** A 21 x 21 loss surface is 441 evaluations; the Hessian estimates need double backward passes. Use `--option max_batches=N` and `--option points=N` on larger models.
 - **`tt repro` does not check the training environment.** It would have to start it to list its packages. The environment is reported as not inspected, with a note on how to compare the package list by hand.
 - **One GPU, one machine to start runs from.** No multi-GPU orchestration, no remote access to the dashboard, no authentication. The dashboard binds to 127.0.0.1. Runs on another machine can be pulled home, live, with `tt pull` over SSH or `colab ssh`. Starting them there from here is planned: see [docs/remote.md](remote.md). `tt pull` has followed live runs from a second store on the same machine and from a Colab T4 session; its `ssh://` transport has not yet reached a real host.
+- **The trash has run on Linux only.** `tt rm` and `tt restore` were used by hand on Ubuntu. On Windows the code has run in the automated tests on CI's `windows-latest` and nowhere else: the lock there is a different system call (`msvcrt.locking`), and Windows refuses to rename a run directory while a program such as the dashboard has one of its files open. [windows-check.md](windows-check.md) lists this and the other things from the review of 2026-11-16 that still need a check by hand on a Windows desktop.
+- **The seal covers a run's record, not the contents of its checkpoints.** Checkpoint and artifact files are sealed by name and size. A change inside one that keeps its size is not seen by `tt restore`; `tt verify` checks those files against the hashes in their manifests.
+- **`tt compare --same` reads every run.** It opens the config and provenance of each run in the store, without the index. That is quick for hundreds of runs and has not been timed on thousands. On the dashboard, runs are still chosen by ticking them; it has no control for choosing them by shared fields.
 
 - **MPS and macOS have not run on a Mac.** The MPS backend, macOS CPU/RAM/process
   probe, hardware description and remote-check failure paths are tested on Linux

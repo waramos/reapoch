@@ -9,7 +9,8 @@ a cleanup keeps, for each run that ended a while ago:
   lineage is left pointing at a file that is gone.
 
 It also removes temporary files a crash left behind, and empties the trash of
-runs that were removed long enough ago.
+runs that were removed long enough ago. Until then `tt restore` brings a
+removed run back (`store/trash.py`).
 
 Deleting is the one thing in this project that cannot be undone, so the work is
 split in two. `plan` only reads and returns what would be removed. `apply`
@@ -31,6 +32,7 @@ from typing import Any
 from .._util import now, read_jsonl, safe_join
 from ..paths import runs_dir, trash_dir, tt_home
 from .reader import RunReader, list_runs
+from .trash import record_purged, store_lock
 from .writer import JsonlWriter
 
 # A run in one of these states is over. `stale` is a run whose process died.
@@ -448,10 +450,32 @@ def apply(result: dict[str, Any], home: Path | None = None) -> dict[str, Any]:
             continue
         size = tree_size(path)
         try:
-            _remove_tree(path)
+            # The lock `tt rm` and `tt restore` take: a run is never deleted
+            # while one of them is moving it.
+            with store_lock(home):
+                if _trashed_after_plan(path, item, result):
+                    skip({"trash": name}, "it came to the trash after the plan was made")
+                    continue
+                _remove_tree(path)
         except OSError as exc:
             skip({"trash": name}, type(exc).__name__)
             continue
+        record_purged(home, name, size)
         done["trash"] += 1
         done["bytes"] += size
     return done
+
+
+def _trashed_after_plan(path: Path, item: dict[str, Any], result: dict[str, Any]) -> bool:
+    """True if the directory under this name is newer than the one the plan chose.
+
+    Between `plan` and `apply` a run can be restored and another put in the
+    trash under the same name. That one has not waited its days.
+    """
+    at, age = result.get("at"), item.get("age_days")
+    info = _plain_dir(path)
+    if info is None or not all(
+        isinstance(value, (int, float)) and not isinstance(value, bool) for value in (at, age)
+    ):
+        return False
+    return info.st_mtime > at - age * _DAY + 1.0

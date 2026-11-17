@@ -317,7 +317,7 @@ Machine settings. Defaults for [`tt gc`](#tt-gc). Each has a flag on the command
 | `older_than_days` | number | `14.0` | 0 to 36,500 | `--older-than` | Runs that ended more recently than this keep all their checkpoints. |
 | `keep_last` | whole number | `1` | 0 to 1,000,000 | `--keep-last` | The newest checkpoints kept per run. |
 | `keep_best` | true or false | `true` | | `--no-keep-best` | Also keep the best checkpoint. |
-| `trash_days` | number | `30.0` | 0 to 36,500 | `--trash-days` | Runs removed with `tt rm` are deleted for good after this long. |
+| `trash_days` | number | `30.0` | 0 to 36,500 | `--trash-days` | Runs removed with `tt rm` are deleted for good after this long. Until then `tt restore` brings one back. |
 
 The two `keep_last` settings read differently at zero. `[checkpoints] keep_last = 0` keeps every checkpoint while a run trains. `[gc] keep_last = 0` keeps no checkpoint for being new.
 

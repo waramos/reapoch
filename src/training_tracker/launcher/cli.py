@@ -17,8 +17,8 @@ from pathlib import Path
 from typing import Any
 
 from .. import __version__, settings
-from .._util import atomic_write_json, json_line, now, private_mkdir, warn
-from ..paths import cache_dir, trash_dir, tt_home
+from .._util import atomic_write_json, json_line, now, warn
+from ..paths import cache_dir, tt_home
 from ..report.common import timing_ms, timing_rows
 from ..sdk.config import REDACTED
 from ..store import RunReader, find_run, list_runs, validate_run_dir
@@ -26,6 +26,7 @@ from ..store.compare import (
     backend_label,
     compare,
     current_backend,
+    runs_sharing,
     timing_breakdown,
 )
 from ..store.control import cancel_stop, request_stop
@@ -110,6 +111,32 @@ def _resolve(ref: str) -> RunReader:
         return find_run(ref)
     except LookupError as exc:
         raise SystemExit(f"tt: {exc}") from None
+
+
+_TRASH = "trash:"
+
+
+def _resolve_copy(ref: str) -> RunReader:
+    """A run in the store, or with `trash:NAME` a copy of one that lies in the trash.
+
+    For commands that only read. A copy in the trash is not a run of the
+    store, and nothing may tag, resume, stop or export it from there.
+    """
+    if not ref.startswith(_TRASH):
+        return _resolve(ref)
+    from ..store import trash
+
+    try:
+        return trash.reader(ref[len(_TRASH) :])
+    except LookupError as exc:
+        raise SystemExit(f"tt: {exc}") from None
+
+
+def _column(run_id: str) -> str:
+    """A run id cut down to a table heading that still tells two runs apart."""
+    if run_id.startswith(_TRASH):
+        return _TRASH + run_id.rsplit("-", 1)[-1]
+    return run_id[-9:]
 
 
 # --- run -------------------------------------------------------------------
@@ -500,19 +527,64 @@ def _print_comparison_cautions(result: dict) -> None:
             print(f"  {caution['run']} ({caution['section']}): {caution['text']}")
 
 
+# Where `tt serve` listens unless it is told otherwise.
+_DASHBOARD = "http://127.0.0.1:8765"
+
+
+def _runs_sharing(args: argparse.Namespace) -> tuple[list[RunReader], dict[str, Any]]:
+    """The run that was named, and the newest runs that share `--same` with it."""
+    if len(args.runs) != 1:
+        raise SystemExit("tt compare: --same takes one run and finds the others")
+    reference = _resolve(args.runs[0])
+    fields = [field.strip() for field in args.same.split(",") if field.strip()]
+    if not fields:
+        raise SystemExit("tt compare: --same needs at least one field")
+    others = [
+        reader
+        for reader in reversed(list_runs())
+        if reader.id != reference.id and not reader.annotations()["archived"]
+    ]
+    try:
+        found = runs_sharing(reference, others, fields)
+    except ValueError as exc:
+        raise SystemExit(f"tt compare: {exc}") from None
+    if not found:
+        raise SystemExit(
+            f"tt compare: no other run recorded the same {', '.join(fields)} as {reference.id}"
+        )
+    shown = found[: max(1, args.limit)]
+    matched = {"reference": reference.id, "same": fields, "found": len(found), "shown": len(shown)}
+    return [reference, *shown], matched
+
+
 def cmd_compare(args: argparse.Namespace) -> int:
-    readers = [_resolve(ref) for ref in args.runs]
-    if len(readers) < 2:
-        raise SystemExit("tt compare: give at least two runs")
+    matched = None
+    # Callers that build the arguments themselves need not know of `--same`.
+    if getattr(args, "same", None):
+        readers, matched = _runs_sharing(args)
+    else:
+        readers = [_resolve_copy(ref) for ref in args.runs]
+        if len(readers) < 2:
+            raise SystemExit("tt compare: give at least two runs, or one run and --same")
     result = compare(readers)
+    if matched:
+        result["matched"] = matched
     if args.json:
         print(json.dumps(result, default=str))
         return 0
-    ids = [r["id"][-9:] for r in result["runs"]]
+    if matched:
+        fields, found, shown = ", ".join(matched["same"]), matched["found"], matched["shown"]
+        cut = f"; the {shown} newest are shown (-n for more)" if shown < found else ""
+        print(f"{found} other run(s) recorded the same {fields} as {matched['reference']}{cut}")
+    ids = [_column(r["id"]) for r in result["runs"]]
     changed = ", ".join(result["what_changed"]) or "nothing recorded"
     print(f"what differs: {changed}\n")
     _print_comparison_cautions(result)
     rows = [["state", *[r["state"] for r in result["runs"]]]]
+    if any(r["id"].startswith(_TRASH) for r in result["runs"]):
+        # Two copies of one run agree on almost everything; how far each got is what tells
+        # them apart.
+        rows += [["steps", *[_fmt_number(r["last_step"]) for r in result["runs"]]]]
     rows += [["backend", *[backend_label(r, short=True) for r in result["runs"]]]]
     rows += [["time", *[_fmt_duration(r["duration_s"]) for r in result["runs"]]]]
     print(_table(["", *ids], rows))
@@ -535,6 +607,10 @@ def cmd_compare(args: argparse.Namespace) -> int:
         ]
         print(_table(["key", *ids], rows))
     _print_timings(readers)
+    if matched:
+        # The Compare page draws the same set, one line for each run on every metric.
+        runs = ",".join(r["id"] for r in result["runs"])
+        print(f"\nplots of these runs: `tt serve`, then {_DASHBOARD}/#/compare?runs={runs}")
     return 0
 
 
@@ -643,18 +719,105 @@ def cmd_validate(args: argparse.Namespace) -> int:
 # --- manage ----------------------------------------------------------------
 
 
+def _in_use_hint(exc: OSError) -> str:
+    # Windows does not rename a directory while any program has a file in it open.
+    if os.name == "nt" and isinstance(exc, PermissionError):
+        return " (a program, perhaps the dashboard, has one of its files open)"
+    return ""
+
+
 def cmd_rm(args: argparse.Namespace) -> int:
+    from ..store import trash
+
     for ref in args.runs:
         reader = _resolve(ref)
         if reader.state() == "running":
             print(f"{reader.id}: still running; stop it first", file=sys.stderr)
             return 1
-        trash = trash_dir()
-        private_mkdir(trash)  # a removed run still holds everything it recorded
-        shutil.move(str(reader.paths.root), str(trash / reader.id))
-        os.utime(trash / reader.id)
-        print(f"moved {reader.id} to {trash}")
+        try:
+            slot = trash.move_to_trash(reader.paths.root, "rm")
+        except OSError as exc:
+            print(f"tt rm: {reader.id} was not moved: {exc}{_in_use_hint(exc)}", file=sys.stderr)
+            return 1
+        print(f"moved {reader.id} to {slot.parent}; `tt restore {slot.name}` brings it back")
     return 0
+
+
+def _kept_for(days: float) -> str:
+    if days <= 0:
+        return "due: the next `tt gc --apply` deletes it"
+    return "less than a day" if days < 1 else f"{days:.0f} day" + ("" if round(days) == 1 else "s")
+
+
+def _list_trash(args: argparse.Namespace) -> int:
+    from ..store import trash
+
+    found = trash.entries()
+    keep, at = settings.load().section("gc")["trash_days"], now()
+    for entry in found:
+        entry["days_left"] = max(0.0, keep - (at - entry["trashed_at"]) / 86400.0)
+    if args.json:
+        print(json.dumps(found))
+        return 0
+    if not found:
+        print(f"the trash in {_tilde(tt_home())} is empty")
+        return 0
+    rows = [
+        [
+            entry["name"],
+            (entry["run_name"] or "-") if entry["restorable"] else "(not a run directory)",
+            entry["project"] or "-",
+            _fmt_time(entry["trashed_at"]),
+            trash.REASONS.get(entry["why"], "not recorded"),
+            _kept_for(entry["days_left"]),
+        ]
+        for entry in found
+    ]
+    print(_table(["NAME", "RUN", "PROJECT", "IN THE TRASH SINCE", "WHY", "KEPT FOR"], rows))
+    print("\n`tt restore NAME` brings one back. `tt compare RUN trash:NAME` reads one where it is.")
+    return 0
+
+
+def cmd_restore(args: argparse.Namespace) -> int:
+    from ..store import trash
+
+    if not args.runs:
+        return _list_trash(args)
+    done: list[dict[str, Any]] = []
+    code = 0
+    for ref in args.runs:
+        try:
+            result = trash.restore(ref, force=args.force, allow_changed=args.allow_changed)
+        except trash.TrashChanged as exc:
+            print(f"tt restore: {exc}", file=sys.stderr)
+            for change in exc.changes[:20]:
+                print(f"  {change}", file=sys.stderr)
+            code = 1
+            break
+        except (LookupError, ValueError, RuntimeError, OSError) as exc:
+            print(f"tt restore: {exc}{_in_use_hint(exc)}", file=sys.stderr)
+            code = 1
+            break
+        done.append(result)
+        if args.json:
+            continue
+        run_id = result["run_id"]
+        if result["verified"]:
+            checked = "its record is as it was when it went there"
+        elif result["verified"] is None:
+            checked = "no seal was taken when it went there, so its files were not checked"
+        else:
+            count = len(result["changed"])
+            checked = f"restored as it is now: {count} file(s) of its record changed there"
+        print(f"restored {run_id} from the trash; {checked}")
+        if result["replaced"]:
+            print(
+                f"the copy of {run_id} that was in the store is in the trash as "
+                f"{result['replaced']}"
+            )
+    if args.json:
+        print(json.dumps(done))
+    return code
 
 
 def cmd_tag(args: argparse.Namespace) -> int:
@@ -1005,7 +1168,24 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_show)
 
     p = sub.add_parser("compare", help="compare two or more runs")
-    p.add_argument("runs", nargs="+")
+    p.add_argument(
+        "runs", nargs="+", help="runs to compare; trash:NAME is a copy that lies in the trash"
+    )
+    p.add_argument(
+        "--same",
+        metavar="FIELDS",
+        help="give one run, and compare it with every run that recorded the same in these "
+        "fields, separated by commas: project, group, config, code, data, environment, "
+        "hardware, backend, or config.KEY for one config key. What then differs is what "
+        "was varied",
+    )
+    p.add_argument(
+        "-n",
+        "--limit",
+        type=int,
+        default=6,
+        help="with --same: how many other runs at most, newest first (default 6)",
+    )
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_compare)
 
@@ -1016,6 +1196,27 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("rm", help="move runs to the trash folder")
     p.add_argument("runs", nargs="+")
     p.set_defaults(func=cmd_rm)
+
+    p = sub.add_parser(
+        "restore", help="bring runs back from the trash; with no run, list what is in it"
+    )
+    p.add_argument(
+        "runs",
+        nargs="*",
+        help="a name from the list, a unique part of one, or a unique run name",
+    )
+    p.add_argument(
+        "--force",
+        action="store_true",
+        help="swap with a run of the same id that is in the store; that copy goes to the trash",
+    )
+    p.add_argument(
+        "--allow-changed",
+        action="store_true",
+        help="restore a run whose record changed while it was in the trash",
+    )
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_restore)
 
     p = sub.add_parser("tag", help="edit tags, note and archive flag")
     p.add_argument("run")
