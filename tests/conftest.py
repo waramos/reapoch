@@ -18,6 +18,7 @@ _TT_VARS = (
     "TT_SUPERVISED",
     "TT_BACKEND",
     "TT_STRICT_DEVICE",
+    "TT_EPOCH_BUDGET",
 )
 
 

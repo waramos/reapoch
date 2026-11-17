@@ -404,6 +404,15 @@ def _history_cautions(readers: list[RunReader]) -> list[dict[str, str]]:
     return cautions
 
 
+def _selection_text(selection: Any) -> str | None:
+    """One line for a recorded data selection, the same for the same choice."""
+    if not isinstance(selection, dict):
+        return None
+    head = f"{selection.get('kind')}: {selection.get('examples')} of {selection.get('of')}"
+    rest = sorted((k, v) for k, v in selection.items() if k not in ("kind", "examples", "of"))
+    return head + "".join(f", {key} {value}" for key, value in rest)
+
+
 def _difference_rows(
     readers: list[RunReader], provenances: list[dict[str, Any]]
 ) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
@@ -426,6 +435,14 @@ def _difference_rows(
         data_fields[f"{alias}.method"] = [
             (records.get(alias) or {}).get("method", "stat") if alias in records else None
             for records in datasets
+        ]
+
+    # A run that trained on a part of its data recorded which (`Run.data_selection`). The
+    # dataset's own fingerprint cannot tell: it is the same for a tenth as for the whole.
+    selections = [p.get("data_selection") or {} for p in provenances]
+    for name in sorted({name for records in selections for name in records}):
+        data_fields[f"{name}.selection"] = [
+            _selection_text(records[name]) if name in records else None for records in selections
         ]
 
     def field(section: str, name: str) -> list[Any]:
