@@ -6,7 +6,7 @@ This page lists what has changed since Reapoch was last used by hand on a Window
 
 ## Before you start
 
-- Nothing here needs a GPU, except the last section. That section needs the owner's go-ahead in the session that runs it (rule 2 of [AGENTS.md](../AGENTS.md)).
+- Nothing here needs a GPU, except the last section before the closing one. That section needs the owner's go-ahead in the session that runs it (rule 2 of [AGENTS.md](../AGENTS.md)).
 - Use a store of its own, so that no real run is touched. In PowerShell: `$env:TT_HOME = "$env:TEMP\tt-windows-check"`.
 - Several checks use this script. Save it as `slow.py`. It needs no PyTorch.
 
@@ -94,7 +94,42 @@ Make two short runs first (`tt run --backend cpu -- python slow.py`, stopped aft
 - **`tt storage`.** `tt storage <run>` and `tt storage <run> --saves 100 --keep-every 10`: the parts should add up to the folder's size in Explorer (which counts in powers of 1024, where the command counts in powers of 1000), and the forecast should keep 13 or 14 checkpoints.
 - **The activation recorder.** Run the PyTorch suite (`pixi run --frozen -e torch test-torch`): `tests/test_analysis_m_phate.py` replaces a recorded file with a later one for the same step, which on Windows fails if anything holds the file open. Then `tt analyze <run> --what m_phate` on a run that recorded activations, if one is to hand.
 
-## 7. On the GPU, only when asked
+## 7. A search with cuts
+
+`tt sweep --cuts` stops each candidate at the end of an epoch and resumes it later, so it leans on what sections 3 and 4 check, many times over, and adds a timer and a lock of its own. Save this as `search.py`; it needs no PyTorch.
+
+```python
+import pickle
+import time
+
+import training_tracker as tt
+
+run = tt.init(project="windows-check", config={"lr": 0.1, "seed": 0, "epochs": 6})
+cfg = run.config
+start = 0
+if run.resumed and run.checkpoints.latest() is not None:
+    with open(run.checkpoints.latest(), "rb") as handle:
+        start = pickle.load(handle)["epoch"]
+run.record_seed(int(cfg.seed), ["python"])
+for epoch in range(start, int(cfg.epochs)):
+    done = epoch + 1
+    time.sleep(2)
+    score = (1 - abs(float(cfg.lr) - 0.3)) * (1 - 0.5**done) + 0.001 * int(cfg.seed)
+    run.log({"val/score": score}, step=done * 10)
+    run.checkpoints.save({"epoch": done}, done * 10, metrics={"val/score": score})
+    if run.should_stop(at="epoch", epoch=done):
+        break
+run.finish()
+```
+
+1. **A whole search.** `tt sweep --grid lr=0.1,0.2,0.3,0.4 --cuts 2,4 --metric val/score --mode max --confirm-seeds 1 --group w1 -- python search.py`. Expected: exit code 0; the table shows candidate 3 (`lr=0.3`) kept at both cuts and finished, candidates 1 and 4 cut at epoch 2 and candidate 2 at epoch 4; `tt ls` shows five runs in the group `w1`, the cut ones `stopped`. Each resume starts the script again in the same run: a failure here is most likely the old checkpoint file still being open, or the working directory.
+2. **The time allowance.** The same with `--group w2 --within 5s`. Expected: exit code 2, the state `out_of_time`, and the first candidate stopped before epoch 2. Then `tt sweep continue w2` finishes it with exit code 0. This is the timer writing a stop request into a run another process has open.
+3. **Ctrl+C.** Start it again with `--group w3` and press Ctrl+C once while a candidate trains. Expected: that run stops at the end of its epoch, the search ends in the state `stopped` with exit code 2 and no traceback, and `tt sweep continue w3` goes on. Compare with section 3: one Ctrl+C in a console reaches the whole process group on Windows.
+4. **One training at a time.** While a search runs, `tt queue run` in a second console should refuse with `a queue worker is already running`, and so should a second search.
+5. **The record.** Open `sweeps\w1.json` in the store: lines end in `\n`, there is no `cwd` key, and the command holds no local path beyond the script's own name as it was typed.
+6. **Noise.** `tt sweep noise --seeds 3 --metric val/score --as n1 -- python search.py`: three runs, and a spread of 0.001 at every epoch.
+
+## 8. On the GPU, only when asked
 
 These start work on the GPU. Do not run them unless the owner asked for it in the same session.
 

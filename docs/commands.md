@@ -64,6 +64,21 @@ tt queue stop           # ask the worker to exit after its current job
 
 `tt sweep` queues one job per combination, in one group, so the runs line up on the Compare page. `--random N` samples the grid instead of running all of it.
 
+### Search with cuts
+
+With `--cuts`, `tt sweep` does not queue: it runs a search. Every candidate trains to the first cut, the best continue from their checkpoints, and the winner is trained again on new seeds.
+
+```bash
+tt sweep noise --seeds 3 --metric val/dice -- python train.py          # how much a seed alone does
+tt sweep plan --grid lr=3e-4,1e-3,3e-3 --cuts 2,5 --metric val/dice --like RUN --within 3h   # what fits; runs nothing
+tt sweep --grid lr=3e-4,1e-3,3e-3 --cuts 2,5 --metric val/dice --mode max --noise NAME -- python train.py
+tt sweep report NAME        # each cut's margin against the noise, what the cuts cost, the winner
+tt sweep continue NAME      # go on with a search that ran out of its --within, or was interrupted
+tt sweep ls
+```
+
+The script has to say which epoch it has completed, `run.should_stop(at="epoch", epoch=...)`, which the Trainer does. [search.md](search.md) has the rest: the noise table, the plan, `--space` and `--sampler optuna`, `--audit`, shorter epochs on a share of the data, and why the learning-rate schedule decides whether an early cut means anything.
+
 ## Keep a model
 
 ```bash
@@ -148,19 +163,17 @@ The export is stored as a run artifact. The same input is then run through PyTor
 ## Analyse a trained model
 
 ```bash
-tt analyze <run> --spec analysis_spec.py                       # everything that applies
-tt analyze <run> --spec analysis_spec.py --what sharpness,landscape_2d --checkpoint best
+tt analyze <run> --check                 # which analyses the spec provides for; analyses nothing
+tt analyze <run>                         # everything that applies, with the project's analysis_spec.py
+tt analyze <run> --what sharpness,landscape_2d --checkpoint best
+tt analyze <run> --spec other_spec.py:build_small
 tt analyses <run>                        # the results a run has
 tt analyses <run> ablation dead_units    # their numbers: a name, the start of one, a kind, or a --what name. --json for the records
 ```
 
-The spec path is relative to the current directory. From the repository root, for example:
-`tt analyze <run> --spec examples/mnist_vae/analysis_spec.py`.
-If that path is missing, a local run also tries its recorded launch working directory.
-The command prints the file used and lists the attempted paths if none exists.
-Imported runs never use their recorded working directory to find executable specs.
+A checkpoint holds weights, not the model class or the data, so a small spec file rebuilds them once: a function `build(request)` that returns a `Context`. For classification, segmentation and regression a factory fills it in from the model, some held-out data and the loss. [analysis-spec.md](analysis-spec.md) describes the file, the factories and what each analysis needs; the examples are [a U-Net through a factory](../examples/nuclei_unet/analysis_spec.py) and [a VAE by hand](../examples/mnist_vae/analysis_spec.py). Each analysis runs if the spec provides what it needs, and results appear on the run's Analysis tab and in `tt analyses`.
 
-A checkpoint holds weights, not the model class or the data, so a small spec file rebuilds them once ([example](../examples/mnist_vae/analysis_spec.py)). Each analysis runs if the spec provides what it needs, and results appear on the run's Analysis tab and in `tt analyses`.
+The spec is `analysis_spec.py` in the current directory unless `--spec` names another; a path is relative to the current directory. If the file is not there, a local run also tries its recorded launch working directory. The command prints the file used and lists the attempted paths if none exists. Imported runs never use their recorded working directory to find executable specs.
 
 With no `--what`, every analysis that applies is run. On a CPU that takes long for a convolutional model: the sharpness analysis alone took two minutes on a small U-Net at its smallest useful settings (see [limits.md](limits.md)). Name the analyses you want, and lower `--option max_batches=N`.
 
@@ -176,6 +189,10 @@ With no `--what`, every analysis that applies is run. On a CPU that takes long f
 The same functions can be called from a training script (`from training_tracker.analysis.landscape import plane_2d`). For health monitoring during training, `GradientMonitor` logs per-layer gradient and weight norms and flags non-finite gradients; it works as a Trainer callback or by calling `monitor.observe()` after `loss.backward()`.
 
 The Hessian-based figures need a backend that can differentiate twice. Where it cannot, they are recorded as unavailable and the first-order sharpness is still reported.
+
+Analyses that read the same data share one pass of the model over it: `representation` with `cka`, `probe` with `embedding`, and `top_examples`, `dead_units` and `ablation` for all their layers. On the nuclei U-Net that took those six analyses from 116 s to 37 s on the CPU.
+
+The landscapes can evaluate several points in one call of the model (`--option chunk=N`; 1 is one at a time). It pays for a small fully connected model on a GPU, and not for convolutions or on a CPU, so the default stacks points only in the first case: [limits.md](limits.md) has the measurements.
 
 ### SHAP
 

@@ -50,13 +50,37 @@ tt queue run          # runs what is queued, one job at a time, then exits
 
 A sweep makes one job for each combination, so two grids of three values are nine runs.
 
+## A search with cuts
+
+When the user wants the best of several settings and not every one trained in full:
+
+```bash
+tt sweep noise --seeds 3 --backend cpu --metric val/dice -- python train.py     # how much a seed alone does
+tt sweep plan --grid lr=3e-4,1e-3,3e-3 --cuts 2,5 --metric val/dice --like RUN --within 3h
+tt sweep --backend cpu --grid lr=3e-4,1e-3,3e-3 --cuts 2,5 --metric val/dice --mode max \
+         --noise NAME --within 3h -- python train.py
+tt sweep continue NAME      # after it ran out of its time or was interrupted (exit code 2)
+```
+
+Every candidate trains to the first cut (an epoch), the best continue from their checkpoints, and the winner is trained again on two new seeds. It runs in the foreground, one training at a time.
+
+- **Show the user the plan first.** `tt sweep plan` runs nothing and says how many runs, how long and how much disk, from a finished run of the same script (`--like`). Always give `--within`.
+- **Measure the noise first, on the configuration the search starts from.** It is three full trainings. Without it the report cannot say whether a cut's gap is larger than what a seed does. `--difference D` says from which epoch a difference of D shows: place the first cut after it.
+- **The script must say its epoch:** `run.should_stop(at="epoch", epoch=completed)`, which the Trainer does. If it does not, the search stops on its first candidate and says so; change the script, do not work around it.
+- **Mind the schedule.** A cosine or one-cycle schedule cut early has not been annealed, and a cut inside the warm-up ranks seeds. The search says when the learning rate was still rising at the first cut. Prefer a schedule that can be cut (a constant rate with a cooldown) for a search.
+- **`--audit 1`** trains one cut candidate on to the end. It is the only direct evidence of what a cut dropped; use it when a wrong cut would matter.
+- `--space lr=log:1e-4:1e-2 --random 8` draws candidates from a range. `--sampler optuna --trials N` lets Optuna propose them, if Optuna is installed in the Python that runs `tt`; with a dozen trials it is no better than random.
+
+Read the result with `tt sweep report NAME` (reapoch-read).
+
 ## Analyses
 
 ```bash
-tt analyze RUN --spec analysis_spec.py --what attribution,probe,ablation --option max_batches=2
+tt analyze RUN --check                                   # which analyses the spec provides for
+tt analyze RUN --what attribution,probe,ablation --option max_batches=2
 ```
 
-`tt analyze` loads a checkpoint and runs the spec file, which is code: read it before you run it. With no `--what` it runs every analysis that applies, and on a CPU the loss-landscape and sharpness analyses of a convolutional model take many minutes. Start with the ones that answer the question, and read the results with reapoch-read.
+`tt analyze` loads a checkpoint and runs the project's `analysis_spec.py` (or `--spec FILE.py`), which is code: read it before you run it. `--check` builds the spec and analyses nothing: it lists the analyses that have what they need, what the others lack, and what the spec chose (which examples, what an intervention is judged by). If the project has no spec, write one with a factory of `training_tracker.analysis.spec` (`classification`, `segmentation`, `regression`): the model, some held-out data and the loss are all it takes. With no `--what` it runs every analysis that applies, and on a CPU the loss-landscape and sharpness analyses of a convolutional model take many minutes. Start with the ones that answer the question, and read the results with reapoch-read.
 
 The names `--what` takes: `sharpness`, `landscape_1d`, `landscape_2d`, `interpolation`, `trajectory`, `attribution`, `token_attribution`, `gradient_shap`, `kernel_shap`, `deep_shap`, `representation`, `cka`, `probe`, `embedding`, `ssl`, `latent`, `top_examples`, `unit_attribution`, `ablation`, `feature_visualization`, `dead_units`, `activation_patching`, `attribution_patching`, `steering`, `timeline`, `sparse_autoencoder`, `m_phate`. An analysis is skipped, with the reason, when the spec does not provide what it needs.
 
@@ -65,6 +89,7 @@ The names `--what` takes: `sharpness`, `landscape_1d`, `landscape_2d`, `interpol
 | Command | What it does |
 |---|---|
 | `tt rm RUN` | moves a run to the trash; `tt restore NAME` brings it back |
+| `tt sweep --cuts`, `tt sweep noise --seeds`, `tt sweep continue` | start many trainings, one after another; show the plan first |
 | `tt gc --apply` | deletes for good; show the user the dry run (`tt gc`) first |
 | `tt import FILE --force`, `tt restore NAME --force` | replaces a run in the store; the copy that was there goes to the trash |
 | `tt models-rm`, `tt queue clear`, `tt env remove --delete` | delete a model version, finished jobs, an environment |

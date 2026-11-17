@@ -58,10 +58,21 @@ Answer these one by one. Do not add them up into one verdict.
 
 - Read `cautions` first. Runs on different data, on a backend that failed its check, or with non-finite metrics cannot be ranked. Say so.
 - An empty `cautions` is not a clean bill. Nothing warns about one seed on each side, or about a run that was stopped and resumed: look for `resume` in its `events`. A resumed run follows the path of an uninterrupted one only if its script saves every random generator it uses.
-- `tt compare RUN --same data,code` finds the runs that held those fixed, so what differs is what was varied. `data` means the same data file: a run that used part of it still matches, so add the config key that says how much (`--same data,config.limit`).
+- `tt compare RUN --same data,code` finds the runs that held those fixed, so what differs is what was varied. `data` means the same data file, and the same part of it where the script recorded the part (`data_selection` in the provenance, written by the tracker's samplers). A script that cuts its data by a config key of its own still matches: add that key (`--same data,config.limit`).
 - One seed on each side shows a direction, not a result. A difference counts when it is larger than the spread between seeds. Say how many seeds each side has.
 - Rank on the best validation value and on the last, and say which you used. The text form shows the last value only; the best is `min` or `max` under `metrics` in the JSON. Never rank on the training loss.
 - The run a run was meant to be compared with is `run.baseline` in `tt show RUN --json`.
+
+## Searches
+
+`tt sweep ls` lists the searches and noise measurements in the store. `tt sweep report NAME` prints one; `--json` gives the record and the findings as numbers.
+
+- **A noise measurement** is the spread of a metric between runs that differ only in their seed, epoch by epoch. Two single runs have to differ by more than 2.8 times the spread before the difference means anything. From three runs the spread itself is rough: the output says by how much.
+- **In a search's report, read the margins first.** At each cut: how far the last candidate kept led the first one cut, and, when a noise measurement was given, whether that is clear of the spread. A margin inside the noise means the cut chose partly by luck.
+- **A candidate that was cut was not shown to be worse at the end.** Only an audited candidate (`audit`) was trained on. If none was, say that the search cannot tell what its cuts dropped.
+- **The winner counts with its confirmation seeds.** Give its mean and spread, and the runner-up's score, which is one seed. Without confirmation seeds, say that the winner is one run.
+- A search in the state `out_of_time` or `stopped` is not finished: its table has gaps. `failed` comes with the reason.
+- The same validation data chose the winner and scores it, so its score flatters it a little; more candidates make that worse.
 
 ## Analyses
 
@@ -71,7 +82,7 @@ Answer these one by one. Do not add them up into one verdict.
 
 Before you rely on a number, find out what it is a number of:
 
-- **Read the spec file** the analyses were made with (`analysis_spec.py` in the project). It says which examples were chosen and what `metric` measures. A record does not, and the word means different things: a Dice of eight examples in one analysis, a mean prediction in another.
+- **Find what the spec chose.** A result made with a spec factory says it in `params.spec`: which examples, what attribution explains, what an intervention is judged by. `tt analyze RUN --check` prints the same and runs no analysis. When `params.spec` is absent the spec was written by hand: read the file (`analysis_spec.py` in the project), because `metric` can then mean different things in different analyses, a Dice of eight examples in one and a mean prediction in another.
 - **`params` holds the limits an analysis ran under, not what it used.** The number of examples is in `data`, often in the `summary` sentence. An analysis of 32 examples is a hint.
 - **An analysis describes one checkpoint.**
 - **Look at the pictures before you cite an attribution.** Each entry of a record's `images` is a path, such as `analysis/NAME/overlay-0.png`, and the picture is at `GET http://127.0.0.1:8765/api/runs/ID/artifacts/PATH` when the dashboard is running.
