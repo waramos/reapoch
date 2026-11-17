@@ -186,6 +186,8 @@ _SCHEMA: dict[str, Any] = {
         "keep_last": _Key("int", 3, 0, 1_000_000),
         "best_metric": _Key("str", ""),
         "mode": _Key("enum", "min", choices=("min", "max")),
+        "keep_every": _Key("int", 0, 0, 1_000_000),
+        "keep_improved": _flag(False),
     },
     "analysis": {
         "max_batches": _Key("int", 4, 1, 10_000),
@@ -1047,6 +1049,8 @@ _GLOBAL_TEMPLATE = """\
 # keep_last = 3              # 0 keeps every checkpoint
 # best_metric = "val/loss"
 # mode = "min"
+# keep_every = 0             # also keep every Nth checkpoint saved
+# keep_improved = false      # also keep each checkpoint that was the best so far
 
 # Defaults for "tt gc", which frees disk space.
 # [gc]
@@ -1093,6 +1097,8 @@ _PROJECT_TEMPLATE = """\
 # keep_last = 3              # 0 keeps every checkpoint during training
 # best_metric = "val/loss"
 # mode = "min"
+# keep_every = 0             # also keep every Nth checkpoint saved, e.g. 10
+# keep_improved = false      # also keep each checkpoint that was the best so far
 
 # [analysis]
 # max_batches = 4

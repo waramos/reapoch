@@ -32,6 +32,7 @@ from ..store.compare import (
 from ..store.control import cancel_stop, request_stop
 from ..store.layout import TERMINAL_STATES
 from ..store.summary import summarize
+from ..store.usage import PARTS, run_usage
 from . import envspec
 from .supervisor import LaunchRequest, _sdk_path, launch
 
@@ -387,6 +388,7 @@ def cmd_show(args: argparse.Namespace) -> int:
             "checkpoints": reader.checkpoints(),
             "artifacts": reader.artifacts(),
             "events": reader.events(),
+            "storage": run_usage(reader),
         }
         if not args.local:
             # This output is easy to paste somewhere public. Without --local it
@@ -512,6 +514,9 @@ def _show_text(reader: RunReader, info: dict[str, Any]) -> None:
         print("\ncheckpoints")
         for entry in checkpoints:
             print(f"  step {entry['step']:<8} {entry['file']}  {entry['size'] / 1e6:.1f} MB")
+    usage = run_usage(reader)
+    parts = ", ".join(f"{part} {usage[part] / 1e6:.1f}" for part in PARTS if usage[part] >= 5e4)
+    print(f"\nstorage\n  {usage['total'] / 1e6:.1f} MB on disk ({parts})")
     artifacts = reader.artifacts()
     if artifacts:
         print("\nartifacts")
@@ -1371,12 +1376,14 @@ def build_parser() -> argparse.ArgumentParser:
         queue_cli,
         registry_cli,
         remote_cli,
+        storage_cli,
         trace_cli,
     )
 
     config_cli.register(sub)
     env_cli.register(sub)
     gc_cli.register(sub)
+    storage_cli.register(sub)
     project_cli.register(sub)
     queue_cli.register(sub)
     registry_cli.register(sub)

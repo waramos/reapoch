@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from .._util import now, private_mkdir, read_jsonl, safe_join, sha256_file, warn
+from ..store import retention
 from ..store.writer import JsonlWriter
 
 Saver = Callable[[Any, Path], None]
@@ -49,7 +50,9 @@ class CheckpointManager:
     """Writes checkpoints atomically and keeps disk use bounded.
 
     Retention keeps the last `keep_last` checkpoints plus the best one by
-    `best_metric`, if a metric is named.
+    `best_metric`, if a metric is named. `keep_every=N` also keeps every Nth
+    save, and `keep_improved` each checkpoint that was the best so far when it
+    was saved. `keep_last=0` keeps everything. The rule is in `store/retention.py`.
     """
 
     def __init__(
@@ -59,6 +62,8 @@ class CheckpointManager:
         keep_last: int = 3,
         best_metric: str | None = None,
         mode: str = "min",
+        keep_every: int = 0,
+        keep_improved: bool = False,
     ) -> None:
         self.directory = Path(directory)
         self.manifest_path = self.directory / "manifest.jsonl"
@@ -67,6 +72,11 @@ class CheckpointManager:
         self.keep_last = keep_last
         self.best_metric = best_metric
         self.mode = mode
+        self.keep_every = max(0, int(keep_every))
+        self.keep_improved = bool(keep_improved)
+        # Every save the manifest records, deleted ones included: which save was the Nth and
+        # which improved on the ones before it is read from this.
+        self._history: list[dict[str, Any]] = retention.saves(read_jsonl(self.manifest_path))
         self._entries: list[dict[str, Any]] = self._load()
         self._recorded_policy: dict[str, Any] | None = None
         self._recency_warned = any(
@@ -78,10 +88,18 @@ class CheckpointManager:
         keep_last: int | None = None,
         best_metric: str | None = None,
         mode: str | None = None,
+        keep_every: int | None = None,
+        keep_improved: bool | None = None,
     ) -> CheckpointManager:
         """Change the retention policy. Returns self so calls can be chained."""
         if keep_last is not None:
             self.keep_last = keep_last
+        if keep_every is not None:
+            if keep_every < 0:
+                raise ValueError("keep_every must be 0 or more")
+            self.keep_every = int(keep_every)
+        if keep_improved is not None:
+            self.keep_improved = bool(keep_improved)
         if best_metric is not None:
             self.best_metric = best_metric
         if mode is not None:
@@ -119,16 +137,8 @@ class CheckpointManager:
     def latest_step(self) -> int | None:
         return self._entries[-1]["step"] if self._entries else None
 
-    def _score(self, entry: dict[str, Any]) -> float | None:
-        if not self.best_metric:
-            return None
-        value = (entry.get("metrics") or {}).get(self.best_metric)
-        if not isinstance(value, (int, float)) or not math.isfinite(value):
-            return None
-        return float(value)
-
     def _best_entry(self) -> dict[str, Any] | None:
-        scored = [(self._score(e), e) for e in self._entries]
+        scored = [(retention.score(e, self.best_metric), e) for e in self._entries]
         scored = [(s, e) for s, e in scored if s is not None]
         if not scored:
             return None
@@ -184,6 +194,7 @@ class CheckpointManager:
         }
         self._entries = [e for e in self._entries if e["file"] != name] + [entry]
         self._entries.sort(key=lambda r: (r["step"], r["t"]))
+        self._history.append(entry)
         self._record_policy()
         self._manifest.write(entry)
         self._prune()
@@ -198,18 +209,24 @@ class CheckpointManager:
         settings were recorded. `tt gc` reads the last such note, so that the
         checkpoint it treats as best is the one the script treated as best.
         """
-        policy = {"keep_last": self.keep_last, "best_metric": self.best_metric, "mode": self.mode}
+        policy = self._policy()
         if policy != self._recorded_policy:
             self._manifest.write({"policy": policy, "t": now()})
             self._recorded_policy = policy
 
+    def _policy(self) -> dict[str, Any]:
+        return {
+            "keep_last": self.keep_last,
+            "best_metric": self.best_metric,
+            "mode": self.mode,
+            "keep_every": self.keep_every,
+            "keep_improved": self.keep_improved,
+        }
+
     def _prune(self) -> None:
         if self.keep_last is None or self.keep_last <= 0:
             return
-        keep = {e["file"] for e in self._entries[-self.keep_last :]}
-        best = self._best_entry()
-        if best is not None:
-            keep.add(best["file"])
+        keep = retention.kept(self._entries, self._history, **self._policy())
         for entry in list(self._entries):
             if entry["file"] in keep:
                 continue
