@@ -9,6 +9,8 @@ Methods (all return CPU tensors):
 - `attention_rollout`: token-to-token flow through attention layers, `(N, T, T)`.
 - `layer_integrated_gradients`: integrated gradients at a layer's output, for inputs that are
   not differentiable (token ids), `(N, T)`.
+- `gradient_shap`, `kernel_shap`, `deep_shap`: Shapley values against a background of inputs,
+  signed and shaped like the inputs. `deep_shap` needs the Captum package.
 
 Conventions:
 
@@ -35,16 +37,30 @@ from typing import Any
 import torch
 import torch.nn.functional as F  # noqa: N812
 
-from . import Context, Sink, _resolve_colormap, normalize01, overlay, require, timer, to_device
+from . import (
+    Context,
+    Sink,
+    Skip,
+    _resolve_colormap,
+    normalize01,
+    overlay,
+    require,
+    timer,
+    to_device,
+)
+from .activations import spread
 
 __all__ = [
     "ANALYSES",
     "attention_rollout",
     "attribute_images",
     "attribute_tokens",
+    "deep_shap",
+    "gradient_shap",
     "gradient_x_input",
     "grad_cam",
     "integrated_gradients",
+    "kernel_shap",
     "layer_integrated_gradients",
     "occlusion",
     "saliency",
@@ -526,6 +542,298 @@ def layer_integrated_gradients(
     return torch.cat(attributions), torch.stack(deltas)
 
 
+# --- Shapley values against a background -----------------------------------------------------
+#
+# The three methods explain `f(x) - mean f(background)`: how far this input's score is from the
+# score of typical inputs, shared out over the input's elements. Each returns
+# `(values, delta, expected)` on the CPU. `expected[i]` is the mean score of the background for
+# example i's target, and `delta[i]` is `sum(values[i]) - (f(x_i) - expected[i])`: zero when the
+# values account for the whole difference, and the first thing to read before trusting them.
+
+
+def _background(x: torch.Tensor, background: torch.Tensor, limit: int) -> torch.Tensor:
+    if background is None or len(background) < 1 or int(limit) < 1:
+        raise ValueError("SHAP needs at least one background example")
+    if background.shape[1:] != x.shape[1:]:
+        raise ValueError(
+            f"background examples are {tuple(background.shape[1:])}, "
+            f"inputs are {tuple(x.shape[1:])}"
+        )
+    # Spread over the batch, not its first few: a background is often ordered by kind.
+    chosen = background[spread(len(background), int(limit))]
+    return chosen.detach().to(device=x.device, dtype=x.dtype)
+
+
+def _shap_result(
+    forward: Forward,
+    x: torch.Tensor,
+    base: torch.Tensor,
+    tg: torch.Tensor | None,
+    values: list[torch.Tensor],
+    batch: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    expected = torch.stack(
+        [
+            _scores(forward, base, None if tg is None else tg[i].expand(len(base)), batch).mean()
+            for i in range(len(x))
+        ]
+    )
+    stacked = torch.stack([value.detach().float().cpu() for value in values])
+    delta = stacked.flatten(1).sum(dim=1) - (_scores(forward, x, tg, batch) - expected)
+    return stacked, delta, expected
+
+
+def gradient_shap(
+    forward: Forward,
+    inputs: torch.Tensor,
+    background: torch.Tensor,
+    targets: torch.Tensor | None = None,
+    *,
+    samples: int = 128,
+    batch: int = 16,
+    seed: int = 0,
+    max_background: int = 32,
+    model: torch.nn.Module | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Expected gradients (Erion et al. 2021), the estimator behind GradientSHAP.
+
+    For each input, the mean of `(x - b) * gradient at (b + a (x - b))` over `samples` draws of a
+    background example `b` and a position `a` in [0, 1]. It is integrated gradients averaged over
+    many baselines, so it needs no single reference input.
+
+    `delta` is sampling error and falls with the square root of `samples`. A `delta` that stays
+    when `samples` rises means the model jumps somewhere between a background example and the
+    input, as with a hard threshold on the input: no path method adds up across a jump.
+    """
+    x = _prep(inputs)
+    base = _background(x, background, max_background)
+    samples, batch = max(1, int(samples)), max(1, int(batch))
+    generator = torch.Generator().manual_seed(int(seed))
+    values = []
+    with _eval_mode(forward, model):
+        tg = _resolve_targets(forward, x, targets, batch)
+        for i in range(len(x)):
+            xi = x[i]
+            # Whole passes over the background in a fresh order use each example equally often,
+            # which leaves less sampling error than independent draws.
+            rounds = math.ceil(samples / len(base))
+            order = torch.cat(
+                [torch.randperm(len(base), generator=generator) for _ in range(rounds)]
+            )
+            positions = torch.rand(samples, generator=generator)
+            total = torch.zeros_like(xi)
+            for start in _chunks(samples, batch):
+                b = base[order[start : start + batch].to(base.device)]
+                a = positions[start : start + batch].to(device=x.device, dtype=x.dtype)
+                diff = xi - b
+                points = b + a.reshape(-1, *([1] * xi.dim())) * diff
+                chunk_targets = None if tg is None else tg[i].expand(len(b))
+                total = total + (diff * _input_grad(forward, points, chunk_targets)).sum(dim=0)
+            values.append(total / samples)
+        return _shap_result(forward, x, base, tg, values, batch)
+
+
+def _regions(x: torch.Tensor, grid: int | tuple[int, int]) -> tuple[torch.Tensor, int]:
+    """The region each element of one example belongs to, flattened, and the number of regions.
+
+    Images are cut into a grid that all channels share. Anything else is one region per element.
+    """
+    if x.dim() in (3, 4):
+        height, width = x.shape[-2:]
+        rows, cols = (grid, grid) if isinstance(grid, int) else grid
+        rows, cols = min(max(1, int(rows)), height), min(max(1, int(cols)), width)
+        row = torch.arange(height) * rows // height
+        col = torch.arange(width) * cols // width
+        cells = row[:, None] * cols + col[None, :]
+        return cells.expand(x.shape[1:]).reshape(-1), rows * cols
+    size = x[0].numel()
+    return torch.arange(size), size
+
+
+def _coalitions(
+    features: int, samples: int, generator: torch.Generator
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Rows of 0/1 saying which regions keep the input's values, and the weight of each row."""
+    if features <= 12 and 2**features - 2 <= samples:
+        # Few enough regions to try every coalition: the answer is then exact.
+        codes = torch.arange(1, 2**features - 1)
+        masks = ((codes[:, None] >> torch.arange(features)) & 1).float()
+        weights = torch.tensor(
+            [
+                (features - 1) / (math.comb(features, k) * k * (features - k))
+                for k in masks.sum(dim=1).long().tolist()
+            ]
+        )
+        return masks, weights
+    if samples < features:
+        raise ValueError(
+            f"kernel_shap has {features} regions and {samples} samples; it needs at least as many "
+            "samples as regions. Raise `samples` or use a coarser `grid`."
+        )
+    # Drawing the size of a coalition in proportion to the kernel's total weight for that size,
+    # then its members at random, samples coalitions from the kernel itself, so every row counts
+    # equally. Each coalition is paired with its complement, which halves the sampling error.
+    sizes = torch.arange(1, features).float()
+    chance = 1.0 / (sizes * (features - sizes))
+    rows = []
+    for _ in range(samples // 2):
+        size = int(torch.multinomial(chance, 1, generator=generator)) + 1
+        mask = torch.zeros(features)
+        mask[torch.randperm(features, generator=generator)[:size]] = 1.0
+        rows.extend((mask, 1.0 - mask))
+    masks = torch.stack(rows)
+    return masks, torch.ones(len(masks))
+
+
+def kernel_shap(
+    forward: Forward,
+    inputs: torch.Tensor,
+    background: torch.Tensor,
+    targets: torch.Tensor | None = None,
+    *,
+    samples: int = 256,
+    grid: int | tuple[int, int] = (6, 6),
+    batch: int = 16,
+    seed: int = 0,
+    max_background: int = 8,
+    model: torch.nn.Module | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """KernelSHAP (Lundberg and Lee 2017): Shapley values from forward passes alone.
+
+    An image is cut into `grid` regions; an input that is not an image has one region per
+    element. For each of `samples` coalitions of regions, the regions outside it take the values
+    of each background example in turn, and the scores are averaged. The values are the weighted
+    least-squares fit to those scores, constrained to add up to `f(x) - expected`, so `delta` is
+    zero by construction and says nothing here. With 12 regions or fewer and enough samples every
+    coalition is tried and the values are exact for the regions.
+
+    A region's value is spread evenly over its elements. The cost is
+    `samples * len(background)` forward passes for each input, and no gradient is needed.
+    """
+    x = _prep(inputs)
+    base = _background(x, background, max_background)
+    batch = max(1, int(batch))
+    cells, features = _regions(x, grid)
+    generator = torch.Generator().manual_seed(int(seed))
+    masks = weights = None
+    if features > 1:
+        masks, weights = _coalitions(features, max(1, int(samples)), generator)
+    counts = torch.bincount(cells, minlength=features).float()
+    per_pass = max(1, batch // len(base))
+    values = []
+    with _eval_mode(forward, model), torch.no_grad():
+        tg = _resolve_targets(forward, x, targets, batch)
+        for i in range(len(x)):
+            xi = x[i]
+            ti = None if tg is None else tg[i]
+            target = None if ti is None else ti.expand(len(base))
+            expected = _scores(forward, base, target, batch).mean()
+            gap = _scores(forward, xi[None], _slice(tg, i, i + 1), 1)[0] - expected
+            if masks is None:
+                phi = gap.reshape(1)
+            else:
+                diff = xi - base
+                responses = []
+                for start in _chunks(len(masks), per_pass):
+                    keep = masks[start : start + per_pass][:, cells]
+                    keep = keep.reshape(-1, 1, *xi.shape).to(device=x.device, dtype=x.dtype)
+                    mixed = (base + keep * diff).reshape(-1, *xi.shape)
+                    repeated = None if ti is None else ti.expand(len(mixed))
+                    scores = _scores(forward, mixed, repeated, batch)
+                    responses.append(scores.reshape(-1, len(base)).mean(dim=1) - expected)
+                # The last region's value is whatever is left of the gap, which builds the
+                # constraint into the fit: solve for the others, with that one substituted.
+                design = (masks[:, :-1] - masks[:, -1:]).double()
+                response = (torch.cat(responses) - masks[:, -1] * gap).double()
+                root = weights.double().sqrt()
+                solved = torch.linalg.lstsq(design * root[:, None], (response * root)[:, None])
+                rest = solved.solution[:, 0].float()
+                phi = torch.cat((rest, (gap - rest.sum()).reshape(1)))
+            values.append((phi / counts)[cells].reshape(xi.shape))
+        return _shap_result(forward, x, base, tg, values, batch)
+
+
+def deep_shap(
+    forward: Forward,
+    inputs: torch.Tensor,
+    background: torch.Tensor,
+    targets: torch.Tensor | None = None,
+    *,
+    batch: int = 16,
+    max_background: int = 32,
+    model: torch.nn.Module | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """DeepSHAP (Lundberg and Lee 2017), through Captum's `DeepLiftShap`.
+
+    One backward pass per background example, with DeepLIFT's rules in place of the gradient at
+    each activation. Captum has to find those activations as modules: a model that calls
+    `torch.relu` or `F.relu` directly, or uses one activation module in two places, gets values
+    that are not DeepSHAP, and `delta` is then far from zero.
+
+    Raises `Skip` when Captum is not installed.
+    """
+    try:
+        from captum.attr import DeepLiftShap
+    except ImportError:
+        raise Skip(
+            "deep_shap needs the captum package, which is not installed in this environment; "
+            "gradient_shap and kernel_shap need nothing"
+        ) from None
+    x = _prep(inputs)
+    base = _background(x, background, max_background)
+    if len(base) < 2:
+        raise ValueError("deep_shap needs at least two background examples")
+    batch = max(1, int(batch))
+
+    class _Score(torch.nn.Module):
+        """`forward` as a module, so that Captum can reach the model's layers through it."""
+
+        def __init__(self, target: torch.Tensor | None) -> None:
+            super().__init__()
+            self.reachable = torch.nn.ModuleList(_find_modules(forward, model))
+            self.target = target
+
+        def forward(self, batch_inputs: torch.Tensor) -> torch.Tensor:
+            target = None if self.target is None else self.target.expand(len(batch_inputs))
+            return _select(forward(batch_inputs), target)
+
+    values = []
+    with _eval_mode(forward, model):
+        tg = _resolve_targets(forward, x, targets, batch)
+        with torch.enable_grad():
+            for i in range(len(x)):
+                explainer = DeepLiftShap(_Score(None if tg is None else tg[i]))
+                values.append(explainer.attribute(x[i : i + 1].clone(), baselines=base)[0].detach())
+        return _shap_result(forward, x, base, tg, values, batch)
+
+
+def _region_sums(values: torch.Tensor, cells: int = 8) -> list[list[list[float]]]:
+    """The signed values of each image summed over a coarse grid, rows from the top.
+
+    The overlays show where the values are large and lose their sign. This keeps it, in a few
+    numbers: a positive cell raised the score above the background's, a negative one lowered
+    it, and the cells of an image add up to the sum of its values.
+    """
+    signed = values if values.dim() == 3 else values.sum(dim=1)
+    count, height, width = signed.shape
+    rows, cols = min(cells, height), min(cells, width)
+    row = torch.arange(height) * rows // height
+    col = torch.arange(width) * cols // width
+    cell = (row[:, None] * cols + col[None, :]).reshape(-1)
+    sums = torch.zeros(count, rows * cols).index_add_(1, cell, signed.reshape(count, -1))
+    return [
+        [[round(v, 6) for v in line] for line in grid]
+        for grid in sums.reshape(count, rows, cols).tolist()
+    ]
+
+
+_SHAP_METHODS: dict[str, Callable[..., Any]] = {
+    "gradient_shap": gradient_shap,
+    "kernel_shap": kernel_shap,
+    "deep_shap": deep_shap,
+}
+
+
 # --- helpers for recording ------------------------------------------------------------------------
 
 
@@ -561,8 +869,12 @@ _IMAGE_METHODS: dict[str, Callable[..., Any]] = {
     "smoothgrad": smoothgrad,
     "occlusion": occlusion,
     "grad_cam": grad_cam,
+    **_SHAP_METHODS,
 }
 _TITLES = {
+    "gradient_shap": "GradientSHAP",
+    "kernel_shap": "KernelSHAP",
+    "deep_shap": "DeepSHAP",
     "saliency": "Saliency",
     "gradient_x_input": "Gradient x input",
     "integrated_gradients": "Integrated gradients",
@@ -580,6 +892,7 @@ def _options_for(function: Callable[..., Any], options: dict[str, Any]) -> dict[
         "model",
         "layer",
         "baseline",
+        "background",
     }
     return {key: value for key, value in options.items() if key in names}
 
@@ -603,12 +916,14 @@ def attribute_images(
     max_items: int = 8,
     image_scale: int | None = None,
     colormap: str = "viridis",
+    background: torch.Tensor | None = None,
     **method_options: Any,
 ) -> list[dict[str, Any]]:
     """Attribute the first `max_items` images with each method and record one result per method.
 
     `inputs` is `(N, C, H, W)` or `(N, H, W)`. Method options (`steps`, `samples`, `noise`,
-    `seed`, `window`, `stride`, `value`, `batch`, `grid`) go to the methods that take them.
+    `seed`, `window`, `stride`, `value`, `batch`, `grid`, `max_background`) go to the methods
+    that take them. The SHAP methods need `background`, a batch of typical inputs.
     Returns the data dict of each result; with `sink=None` nothing is written.
     """
     if inputs.dim() not in (3, 4):
@@ -621,6 +936,8 @@ def attribute_images(
         raise ValueError("grad_cam needs both `model` and `cam_layer`")
     if "occlusion" in chosen and inputs.dim() != 4:
         raise ValueError("occlusion needs (N, C, H, W) inputs")
+    if background is None and any(m in _SHAP_METHODS for m in chosen):
+        raise ValueError("the SHAP methods need `background`, a batch of typical inputs")
     colormap, color_note = _resolve_colormap(colormap)
 
     count = min(int(max_items), len(inputs))
@@ -642,8 +959,23 @@ def attribute_images(
             function = _IMAGE_METHODS[method]
             options = _options_for(function, method_options)
             delta = None
+            per_item: list[dict[str, float]] = [{} for _ in range(count)]
             with timer() as clock:
-                if method == "grad_cam":
+                if method in _SHAP_METHODS:
+                    raw, delta_values, expected = function(
+                        forward, x, background, tg, model=model, **options
+                    )
+                    delta = float(delta_values.abs().mean())
+                    regions = _region_sums(raw)
+                    per_item = [
+                        {
+                            "background_score": float(expected[i]),
+                            "completeness_delta": float(delta_values[i]),
+                            "region_values": regions[i],
+                        }
+                        for i in range(count)
+                    ]
+                elif method == "grad_cam":
                     raw = grad_cam(model, cam_layer, forward, x, tg, **options)
                 elif method == "integrated_gradients":
                     raw, delta_values = integrated_gradients(
@@ -666,6 +998,7 @@ def attribute_images(
                         "label": _label(labels, target_list[i]),
                         "image_key": f"overlay-{i}",
                         "input_key": f"input-{i}",
+                        **per_item[i],
                     }
                 )
             data = {"method": method, "items": items, "completeness_delta": delta}
@@ -803,7 +1136,28 @@ def _run_token_attribution(ctx: Context, sink: Sink, options: dict[str, Any]) ->
     )
 
 
+def _run_shap(method: str, ctx: Context, sink: Sink, options: dict[str, Any]) -> None:
+    require(ctx, "forward", "inputs", "background")
+    inputs = to_device(ctx.inputs, ctx.device)
+    if inputs.dim() not in (3, 4):
+        raise Skip("the SHAP analyses record images: inputs must be (N, C, H, W) or (N, H, W)")
+    attribute_images(
+        sink,
+        ctx.forward,
+        inputs,
+        to_device(ctx.targets, ctx.device),
+        methods=[method],
+        model=ctx.model,
+        labels=ctx.extra.get("class_names"),
+        max_items=int(options.get("max_items", 4 if method == "kernel_shap" else 8)),
+        colormap=options.get("colormap", "viridis"),
+        background=to_device(ctx.background, ctx.device),
+        **_options_for(_SHAP_METHODS[method], options),
+    )
+
+
 ANALYSES: dict[str, Callable[[Context, Sink, dict], None]] = {
     "attribution": _run_attribution,
     "token_attribution": _run_token_attribution,
+    **{name: functools.partial(_run_shap, name) for name in _SHAP_METHODS},
 }

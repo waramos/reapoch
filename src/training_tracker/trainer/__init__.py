@@ -14,7 +14,7 @@ early stopping, gradient accumulation and mixed precision.
     run.finish()
 
 It is a loop that emits the same events as the helpers a hand-written loop
-uses (`on_epoch_start`, `on_step_end`, `on_eval_end`, `on_checkpoint`), so
+uses (`on_epoch_start`, `on_step_end`, `on_eval_end`, `on_epoch_end`, `on_checkpoint`), so
 callbacks work the same way with either.
 """
 
@@ -332,6 +332,7 @@ class Trainer:
                         self._stale_epochs = 0
                     else:
                         self._stale_epochs += 1
+            run.callbacks.emit("on_epoch_end", {**self._context(), "metrics": metrics})
             epoch_stop = epoch_stop or bool(run.should_stop(at="epoch"))
             if self.epoch % self.checkpoint_every == 0 or self.epoch == epochs or epoch_stop:
                 save_checkpoint(

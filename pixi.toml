@@ -59,7 +59,7 @@ onnx = "*"
 onnxruntime = "*"
 
 [feature.torch.tasks]
-test-torch = { cmd = "pytest tests/test_torch.py tests/test_analysis_landscape.py tests/test_analysis_attribution.py tests/test_analysis_representation.py tests/test_analysis_runner.py tests/test_privacy_sharing.py tests/test_shareable.py tests/test_analysis_units.py tests/test_analysis_patching.py tests/test_analysis_timeline.py tests/test_analysis_sae.py tests/test_analysis_hooks.py tests/test_analysis_blocks.py tests/test_rocm_safety.py tests/test_mps.py tests/test_trainer_stop.py tests/test_trainer_resume.py tests/test_reported_fallbacks.py tests/test_lineage.py tests/test_example_nuclei.py", description = "Tests that need PyTorch (run with -e torch)" }
+test-torch = { cmd = "pytest tests/test_torch.py tests/test_analysis_landscape.py tests/test_analysis_attribution.py tests/test_analysis_representation.py tests/test_analysis_runner.py tests/test_privacy_sharing.py tests/test_shareable.py tests/test_analysis_units.py tests/test_analysis_patching.py tests/test_analysis_timeline.py tests/test_analysis_sae.py tests/test_analysis_hooks.py tests/test_analysis_blocks.py tests/test_rocm_safety.py tests/test_mps.py tests/test_trainer_stop.py tests/test_trainer_resume.py tests/test_reported_fallbacks.py tests/test_lineage.py tests/test_example_nuclei.py tests/test_analysis_shap.py tests/test_analysis_m_phate.py", description = "Tests that need PyTorch (run with -e torch)" }
 
 [environments]
 default = ["py314", "dev", "server"]

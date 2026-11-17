@@ -324,7 +324,7 @@ def test_early_stopping_after_patience_epochs_without_improvement(store):
 
 
 def test_step_may_return_a_dict_and_callbacks_fire(store):
-    seen = {"epochs": 0, "steps": 0, "evals": 0, "checkpoints": 0}
+    seen = {"epochs": 0, "steps": 0, "evals": 0, "checkpoints": 0, "epoch_ends": []}
 
     class Counter(Callback):
         def on_epoch_start(self, ctx):
@@ -335,6 +335,11 @@ def test_step_may_return_a_dict_and_callbacks_fire(store):
 
         def on_eval_end(self, ctx):
             seen["evals"] += 1
+            assert "val/loss" in ctx["metrics"]
+
+        def on_epoch_end(self, ctx):
+            # After the epoch's evaluation and before its checkpoint.
+            seen["epoch_ends"].append((ctx["step"], seen["evals"], seen["checkpoints"]))
             assert "val/loss" in ctx["metrics"]
 
         def on_checkpoint(self, ctx):
@@ -351,6 +356,7 @@ def test_step_may_return_a_dict_and_callbacks_fire(store):
                       backend=_cpu(run), log_every=1, callbacks=[Counter()])  # fmt: skip
     trainer.fit(_loader(*_data(64)), _loader(*_data(32, seed=1)), epochs=2)
     run.finish()
+    assert seen.pop("epoch_ends") == [(2, 1, 0), (4, 2, 1)]
     assert seen == {"epochs": 2, "steps": 4, "evals": 2, "checkpoints": 2}
     series = RunReader(run.dir).series()
     assert "train/mae" in series and "val/mae" in series

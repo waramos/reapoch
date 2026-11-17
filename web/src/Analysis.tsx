@@ -153,7 +153,7 @@ function SurfaceMap({ surface }: { surface: Surface }) {
 
 // --- scatter -------------------------------------------------------------------
 
-function Scatter({ points, labels }: { points: number[][]; labels: number[] | null }) {
+function Scatter({ points, labels, names }: { points: number[][]; labels: number[] | null; names?: string[] | null }) {
   const { palette } = useSettings();
   const canvas = useRef<HTMLCanvasElement>(null);
   const width = 440;
@@ -196,7 +196,7 @@ function Scatter({ points, labels }: { points: number[][]; labels: number[] | nu
           {classes.map((label, index) => (
             <span key={label}>
               <i style={{ background: seriesColor(index) }} />
-              class {label}
+              {names?.[label] ?? `class ${label}`}
             </span>
           ))}
         </div>
@@ -463,6 +463,18 @@ const Result = memo(function Result({ id, record, theme }: { id: string; record:
     }
     case "embedding_2d": {
       const explained = (data.explained ?? []) as number[];
+      if (data.method === "m_phate") {
+        const steps = (data.steps ?? []) as number[];
+        const units = (data.units ?? []) as unknown[];
+        return (
+          <>
+            <Scatter points={data.points as number[][]} labels={(data.labels as number[] | null) ?? null} names={(data.label_names as string[] | null) ?? null} />
+            <p className="muted small">
+              M-PHATE of {units.length} hidden units at {steps.length} points in training, from {String(data.source)}. Each dot is one unit at one point in training. Dots are close when the units respond alike to the probe inputs, or when they are the same unit at nearby times, so a unit traces a path. Layers: <span className="mono">{String(data.layer)}</span>.
+            </p>
+          </>
+        );
+      }
       return (
         <>
           <Scatter points={data.points as number[][]} labels={(data.labels as number[] | null) ?? null} />
@@ -608,9 +620,16 @@ export const AnalysisTab = memo(function AnalysisTab({ id, theme }: { id: string
           typeof record.data.method === "string"
             ? `: ${record.data.method.replace(/_/g, " ")}`
             : "";
+        // An M-PHATE result is stored as an embedding and says in its title how it is coloured.
+        const mPhate =
+          kind === "embedding_2d" &&
+          record.data &&
+          typeof record.data === "object" &&
+          !Array.isArray(record.data) &&
+          record.data.method === "m_phate";
         const heading =
-          kind === "report"
-            ? title || "Report"
+          kind === "report" || mPhate
+            ? title || KIND_TITLES[kind] || "Report"
             : `${KIND_TITLES[kind] ?? kind}${method}`;
         return (
           <details key={name} id={`analysis-report-${index}`} className="section analysis-report" open>

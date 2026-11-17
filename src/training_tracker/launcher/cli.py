@@ -1245,8 +1245,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="write a bundle of a run for sharing; `tt export --help` says what it holds",
         description=(
             "Write a zip of one run. By default the bundle is made for sharing. It leaves out "
-            "checkpoints, learned analysis dictionaries, stdout.log, stderr.log and the "
-            "uncommitted diff. From the run's "
+            "checkpoints, learned analysis dictionaries, recorded activations, stdout.log, "
+            "stderr.log and the uncommitted diff. From the run's "
             "records it drops the `local` block of provenance.json, recorded environment "
             "variables that hold a path, the working directory, the host name, process ids, "
             "the stderr tail of a failure and the command line kept with a relaunch event. It "
@@ -1266,8 +1266,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--checkpoints",
         action="store_true",
-        help="include checkpoints and learned analysis dictionaries; they can retain training "
-        "information and are copied without being searched",
+        help="include checkpoints, learned analysis dictionaries and recorded activations; "
+        "they can retain training information and are copied without being searched",
     )
     p.add_argument(
         "--include-packages",
