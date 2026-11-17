@@ -73,14 +73,16 @@ web = ["py314", "web"]
 test = "pytest"
 lint = "ruff check ."
 fmt = "ruff format ."
+fmt-check = { cmd = "ruff format --check .", description = "Fail if `pixi run fmt` would change a file" }
 secrets = { cmd = "python scripts/scan_secrets.py", description = "Scan every file git would commit for secrets" }
 secrets-history = { cmd = "python scripts/scan_secrets.py --history", description = "Scan every commit on local branches and tags for secrets" }
-check = { depends-on = ["lint", "test", "secrets"] }
+check = { depends-on = ["lint", "fmt-check", "test", "secrets"] }
 hooks = { cmd = "git config core.hooksPath .githooks", description = "Enable version-controlled git hooks (run once per clone)" }
 serve = { cmd = "tt serve", description = "Start the local dashboard on 127.0.0.1" }
 # The SDK must import and pass its tests on every supported Python. So must
-# what creates environments (tests/test_env*.py), which is standard library only too.
-test-sdk = { cmd = "pytest tests/test_sdk_stdlib_only.py tests/test_store.py tests/test_sdk.py tests/test_envs_plan.py tests/test_envs_validate.py tests/test_envs_registry.py tests/test_envs_run.py tests/test_envs_jobs.py tests/test_env_cli.py", description = "SDK and environment tests (run with -e py311 / py312 / py313)" }
+# what creates environments (tests/test_env*.py), which is standard library only too,
+# and the trash (tests/test_trash.py), whose file lock is a different call on Windows.
+test-sdk = { cmd = "pytest tests/test_sdk_stdlib_only.py tests/test_store.py tests/test_trash.py tests/test_sdk.py tests/test_envs_plan.py tests/test_envs_validate.py tests/test_envs_registry.py tests/test_envs_run.py tests/test_envs_jobs.py tests/test_env_cli.py", description = "SDK and environment tests (run with -e py311 / py312 / py313)" }
 
 [feature.web.tasks]
 web-install = { cmd = "npm ci", cwd = "web" }
