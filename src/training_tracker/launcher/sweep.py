@@ -15,8 +15,10 @@ The arithmetic (which to keep, the report, the forecast) is `store/search.py`.
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import os
+import statistics
 import threading
 import time
 from collections.abc import Callable
@@ -155,10 +157,13 @@ def create(
     confirm_seeds: int = 0,
     seed_key: str = "seed",
     audit: int = 0,
+    cut_window: int = 1,
     noise: str | None = None,
     sampler: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Write a new search and return its record. Nothing is started."""
+    if type(cut_window) is not int or cut_window < 1:
+        raise ValueError("cut window must be an integer of 1 or more")
     if mode not in ("min", "max"):
         raise ValueError("mode must be min or max")
     if _path(sweep_id).exists():
@@ -174,6 +179,7 @@ def create(
         "metric": metric,
         "mode": mode,
         "cuts": list(cuts),
+        "cut_window": cut_window,
         "keep": list(keep),
         "confirm_seeds": int(confirm_seeds),
         "seed_key": seed_key,
@@ -362,7 +368,11 @@ def _stage(
             continue  # done before this search was interrupted
         if candidate.get("complete"):
             # It ended by itself before an earlier cut (early stopping): its last value stands.
-            last = {key: candidate["cuts"][-1].get(key) for key in ("value", "step", "epochs")}
+            last = {
+                key: candidate["cuts"][-1][key]
+                for key in ("value", "step", "epochs", "score")
+                if key in candidate["cuts"][-1]
+            }
             if final:
                 candidate["final"] = last
                 candidate["state"] = "finished"
@@ -373,6 +383,8 @@ def _stage(
         if pause:
             return pause
         target = "the end" if final else f"epoch {budget}"
+        if not final and record.get("cut_window", 1) > 1:
+            target += f" (cut window {record['cut_window']})"
         say(f"candidate {candidate['id']} ({_params_text(candidate)}) to {target}")
 
         def started(run_id: str, candidate: dict[str, Any] = candidate) -> None:
@@ -428,6 +440,10 @@ def _stage(
             if outcome != "failed":
                 candidate["state"] = "finished"
         else:
+            points = search.evaluations(RunReader(runs_dir() / candidate["run"]), record["metric"])
+            entry["score"] = cut_score(
+                [value for _, _, value in points], record.get("cut_window", 1)
+            )
             rate = search.learning_rate(RunReader(runs_dir() / candidate["run"]))
             if rate is not None:
                 entry["lr"] = rate
@@ -451,7 +467,9 @@ def _params_text(candidate: dict[str, Any]) -> str:
 def _select(record: dict[str, Any], index: int, live: list[dict[str, Any]]) -> list[dict]:
     """Mark which of `live` continue after cut `index`, and return them."""
     values = {
-        c["id"]: c["cuts"][index]["value"] for c in live if not c["cuts"][index].get("failed")
+        c["id"]: c["cuts"][index].get("score", c["cuts"][index]["value"])
+        for c in live
+        if not c["cuts"][index].get("failed")
     }
     order = search.rank(values, record["mode"])
     # Counted from the size of the batch, so a candidate that failed does not shrink what a
@@ -721,3 +739,74 @@ def run_seeds(
                     + (f"; {left} more seed(s) were not started" if left else "")
                 )
     return ids
+
+
+def cut_score(values: list[float], window: int) -> float | None:
+    """The mean of the last available metric values at a cut."""
+    return statistics.fmean(values[-window:]) if values else None
+
+
+def report(record: dict[str, Any], measured: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Describe cuts using their recorded ranking scores and matching seed noise."""
+    ranked = copy.deepcopy(record)
+    for candidate in ranked["candidates"]:
+        for entry in candidate["cuts"]:
+            entry["value"] = entry.get("score", entry["value"])
+    window = record.get("cut_window", 1)
+    noise = copy.deepcopy(measured)
+    if noise and window > 1:
+        rows = measured["evaluations"]
+        for index, row in enumerate(noise["evaluations"]):
+            recent = rows[max(0, index + 1 - window) : index + 1]
+            values = [
+                statistics.fmean(seed) for seed in zip(*(r["values"] for r in recent), strict=True)
+            ]
+            row["spread"] = statistics.stdev(values)
+    result = search.report(ranked, noise)
+    sentences = result["sentences"]
+    sentences[:] = [
+        text.replace("clear of the noise", "clear of seed noise at this epoch")
+        for text in sentences
+    ]
+    notes = []
+    if window > 1:
+        notes.append(
+            f"Cut window {window}: ranking uses the mean of the last {window} recorded values "
+            "(fewer when unavailable)."
+        )
+    if measured:
+        settings = measured.get("config") or measured.get("params") or {}
+        named = (
+            " (" + ", ".join(f"{key}={value}" for key, value in settings.items()) + ")"
+            if settings
+            else ""
+        )
+        notes.append(
+            f"Seed noise was measured at one configuration{named}; "
+            "a gap clear of seed noise at a cut says nothing about whether the order "
+            "holds at the end."
+        )
+        notes.append(
+            "Seed spread uses "
+            + (
+                f"each seed's mean over the same cut window {window}."
+                if window > 1
+                else "each seed's value at the cut epoch."
+            )
+        )
+    if len(record["cuts"]) > 1 and record.get("audit"):
+        notes.append(f"The audit covers the first cut only (epoch {record['cuts'][0]}).")
+    for index, epoch in enumerate(record["cuts"]):
+        dropped = [
+            c
+            for c in record["candidates"]
+            if len(c["cuts"]) > index
+            and c["cuts"][index].get("kept") is False
+            and not c["cuts"][index].get("failed")
+        ]
+        if dropped and not any(
+            c.get("audit") and c.get("final") and not c["final"].get("failed") for c in dropped
+        ):
+            notes.append(f"Nothing dropped at the cut at epoch {epoch} was trained on.")
+    sentences[:0] = notes
+    return result

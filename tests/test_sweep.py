@@ -425,7 +425,7 @@ def test_noise_trains_the_seeds_and_a_search_is_set_against_it(script, capsys):
     assert cli([*argv, "--group", "s2", "--", *script]) == 0
     out = capsys.readouterr().out
     # 0.3 leads 0.31 by 0.0075 at the cut, against a spread of 0.001.
-    assert "against a seed spread of 0.001: clear of the noise" in out
+    assert "against a seed spread of 0.001: clear of seed noise at this epoch" in out
     assert "No seed noise was measured" not in out
     # The plan is printed first, with the pace of the noise runs.
     assert "3 candidates, cut at epoch 2 of 6, keeping 1" in out and "The pace is run" in out
@@ -454,6 +454,10 @@ def test_the_plan_says_what_fits_without_running_anything(script, capsys):
     # 6 x 2 + 2 x 2 + 1 x 2 + 1 x 6 epochs.
     assert "In all: 24 epochs, the work of 4.0 full trainings" in out
     assert len(list_runs()) == 1 and not list(sweeps_dir().glob("*.json"))
+    assert cli([*argv, "--audit", "2", "--cut-window", "3"]) == 0
+    audited = capsys.readouterr().out
+    assert "In all: 32 epochs" in audited
+    assert "lr=0.3" in audited and "different pace" in audited and "Cut window 3" in audited
 
     assert cli([*argv, "--within", "0.001s"]) == 0
     assert "That does not fit in 0s. Not even one candidate would." in capsys.readouterr().out
@@ -483,3 +487,162 @@ def test_the_command_refuses_what_it_cannot_do(script):
     assert sweep_cli.parse_duration("1h30m") == 5400 and sweep_cli.parse_duration("90") == 90
     with pytest.raises(ValueError, match="cannot read"):
         sweep_cli.parse_duration("soon")
+
+
+@pytest.mark.parametrize("window,kept", [(1, [2, 4]), (3, [2, 3])])
+def test_recorded_curves_change_cut_ranking(window, kept):
+    curves = [
+        [
+            0.2182,
+            0.8291,
+            0.8735,
+            0.8785,
+            0.8801,
+            0.8660,
+            0.8855,
+            0.8791,
+            0.8782,
+            0.8872,
+            0.8939,
+            0.8659,
+        ],
+        [
+            0.3538,
+            0.6253,
+            0.8338,
+            0.8577,
+            0.8755,
+            0.8900,
+            0.8859,
+            0.8778,
+            0.8881,
+            0.8895,
+            0.8989,
+            0.8933,
+        ],
+        [
+            0.4625,
+            0.7836,
+            0.8672,
+            0.8687,
+            0.8836,
+            0.8937,
+            0.8930,
+            0.8805,
+            0.8967,
+            0.8941,
+            0.9055,
+            0.8720,
+        ],
+        [
+            0.1804,
+            0.7728,
+            0.7564,
+            0.8451,
+            0.8800,
+            0.8681,
+            0.8833,
+            0.8755,
+            0.8705,
+            0.8902,
+            0.8913,
+            0.8855,
+        ],
+    ]
+    candidates = [
+        {
+            "id": i,
+            "batch": 1,
+            "state": "waiting",
+            "cuts": [{"value": values[-1], "score": sweep.cut_score(values, window)}],
+        }
+        for i, values in enumerate(curves, 1)
+    ]
+    record = {"mode": "max", "cuts": [12], "keep": [2], "candidates": candidates}
+    assert sorted(c["id"] for c in sweep._select(record, 0, candidates)) == kept
+
+
+def test_window_search_and_old_record(script, capsys):
+    make(script, rates(0.2, 0.3), cuts=(2, 4), cut_window=3, confirm_seeds=0, audit=1)
+    record, said = go()
+    assert "cut window 3" in said[0]
+    for candidate in record["candidates"]:
+        points = reader(candidate["run"]).series()["val/score"]
+        assert candidate["cuts"][0]["score"] == pytest.approx(sum(p[2] for p in points[:2]) / 2)
+    sweep_cli._print_report(record)
+    out = capsys.readouterr().out
+    assert "Cut window 3" in out and "first cut only" in out
+    record.pop("cut_window")
+    for candidate in record["candidates"]:
+        for entry in candidate["cuts"]:
+            entry.pop("score", None)
+    sweep.save(record)
+    assert cli(["sweep", "report", "sweep-test", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["report"]["winner"] == 2
+
+
+def test_window_noise_uses_seed_means():
+    record = {
+        "id": "test",
+        "state": "done",
+        "metric": "score",
+        "mode": "max",
+        "cuts": [2],
+        "confirm": [],
+        "cut_window": 2,
+        "candidates": [
+            {"id": i, "final": None, "cuts": [{"value": value, "score": value, "kept": i == 1}]}
+            for i, value in [(1, 2), (2, 1)]
+        ],
+    }
+    measured = {
+        "evaluations": [
+            {"evaluation": 1, "values": [0, 2], "spread": 2**0.5},
+            {"evaluation": 2, "values": [2, 0], "spread": 2**0.5},
+        ]
+    }
+    result = sweep.report(record, measured)
+    assert result["cuts"][0]["spread"] == 0
+    assert result["cuts"][0]["clear"] is True
+    assert "Nothing dropped at the cut at epoch 2 was trained on." in result["sentences"]
+    assert "same cut window 2" in " ".join(result["sentences"])
+
+
+@pytest.mark.parametrize("value", [0, -1, 1.5, "3", True])
+def test_invalid_cut_window(script, value):
+    with pytest.raises(ValueError, match="cut window"):
+        make(script, rates(0.2), cut_window=value)
+
+
+def test_report_marks_second_cut_as_unaudited():
+    record = {
+        "id": "test",
+        "state": "done",
+        "metric": "score",
+        "mode": "max",
+        "cuts": [2, 4],
+        "audit": 1,
+        "candidates": [
+            {
+                "id": 1,
+                "cuts": [{"value": 3, "kept": True}, {"value": 3, "kept": True}],
+                "final": {"value": 3},
+            },
+            {
+                "id": 2,
+                "cuts": [{"value": 2, "kept": True}, {"value": 2, "kept": False}],
+                "final": None,
+            },
+            {"id": 3, "cuts": [{"value": 1, "kept": False}], "final": {"value": 1}, "audit": True},
+        ],
+    }
+    sentences = sweep.report(record)["sentences"]
+    assert "The audit covers the first cut only (epoch 2)." in sentences
+    assert "Nothing dropped at the cut at epoch 4 was trained on." in sentences
+    assert "Nothing dropped at the cut at epoch 2 was trained on." not in sentences
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "1.5"])
+def test_command_validates_window(script, value):
+    with pytest.raises(SystemExit):
+        cli(["sweep", "--grid", "lr=0.2", "--cuts", "2", "--cut-window", value, "--", *script])

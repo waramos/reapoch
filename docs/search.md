@@ -183,4 +183,22 @@ The record stays in this store. `tt export` and `tt pull` carry a search's runs 
 
 ## What has been tested
 
-See [limits.md](limits.md) for the full statement. In short: the arithmetic is unit-tested; the search is tested end to end by starting real processes of a small script (cuts, resumes, failures, the time allowance, the audit, Optuna through a stand-in); the Trainer and the nuclei example are tested under a budget on the CPU; and one real search of the nuclei U-Net ran on a CPU. No search has run on a GPU or on Windows outside the automated tests.
+See [limits.md](limits.md) for the full statement. In short: the arithmetic is unit-tested; the search is tested end to end by starting real processes of a small script (cuts, resumes, failures, the time allowance, the audit, Optuna through a stand-in); the Trainer and the nuclei example are tested under a budget on the CPU; and one real search of the nuclei U-Net ran on a CPU. The GPU search described above was supplied as evidence; Windows searches have run only in automated tests.
+
+`--cut-window N` ranks each cut by the mean of the last N recorded metric values up to that cut (fewer if unavailable); N must be at least 1 and defaults to 1. The plan accepts and shows it without changing the forecast. With noise, the spread is computed over each seed's mean over the same window, rather than averaging epoch spreads. The report names that choice. A gap described as “clear of seed noise at this epoch” says nothing about whether the order holds at the end; noise was measured at one configuration. The report identifies the first cut as the audit's scope and says when nothing dropped at a cut was trained on.
+
+The plan accepts `--audit N` and counts the remaining epochs of up to N candidates dropped at the first cut. It names the pace run and its settings for keys the candidates vary; changing model or data size can change the pace. It does not combine timings from different configurations. In `tt ls`, TIME excludes waiting between complete recorded training stretches; JSON `duration_s` remains wall-clock time, and incomplete event histories fall back to that figure.
+
+On 2026-11-18 a search ran on a cloud GPU: eight candidates (four learning rates by two widths of the nuclei U-Net), 24 epochs, cuts after epochs 6 and 12, with seed noise measured first from five seeds at one configuration. The second cut, which the report called clear (its gap was 102 % of the smallest gap that seed noise could not explain), dropped the candidate that ended best. The plan had forecast 8m46s from the pace of a narrow model; the wide models ran at about half that speed and the search took 19m16s.
+
+To find out how a cut should rank, all eight candidates were then trained to the end for six seeds, and each rule was worked out afterwards from the complete curves (regret is the final Dice of the grid's best minus that of the candidate chosen):
+
+| Ranking at a cut | Cuts 6 and 12: best found, mean regret | Cuts 4 and 8 | One cut at 8 |
+|---|---|---|---|
+| the value at the cut (`--cut-window 1`, the default) | 1 of 6, 0.0014 | 3 of 6, 0.0008 | 3 of 6, 0.0008 |
+| mean of the last 2 | 2 of 6, 0.0012 | 5 of 6, 0.0004 | 4 of 6, 0.0007 |
+| mean of the last 3 | 3 of 6, 0.0009 | 4 of 6, 0.0007 | 4 of 6, 0.0007 |
+| mean of the last 5 | 3 of 6, 0.0009 | 2 of 6, 0.0014 | 5 of 6, 0.0003 |
+| best value so far (not an option of the tool) | 4 of 6, 0.0004 | 5 of 6, 0.0004 | 4 of 6, 0.0005 |
+
+A random pick of the eight gives up 0.0041, and one run's final value moves by about 0.0016 from seed to seed. So every rule is far better than chance, every difference between rules is smaller than the seed-to-seed spread, and six seeds show only weakly (1.5 to 2 standard errors) that a window of 2 or 3 beats a single epoch. A window of 5 was the worst rule when the cuts came early. One model, one data set, one grid.
