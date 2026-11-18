@@ -1,0 +1,878 @@
+"""GPU energy, electricity cost and carbon accounting tests."""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from training_tracker import settings
+from training_tracker.launcher.cli import main
+from training_tracker.store import RunPaths, RunReader
+from training_tracker.store.energy import (
+    carbon_table,
+    energy_account,
+    gpu_energy,
+    lookup_country,
+)
+
+
+@pytest.fixture
+def isolated(store: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """Point TT_HOME and TT_CONFIG_DIR at temporary directories."""
+    config_dir = tmp_path / "config"
+    monkeypatch.setenv("TT_HOME", str(store))
+    monkeypatch.setenv("TT_CONFIG_DIR", str(config_dir))
+    monkeypatch.setenv("TT_PROJECT_DIR", "")
+    settings._forget()
+    settings._TRACKED.clear()
+    settings._EMITTED.clear()
+    return store
+
+
+def _write_run(
+    home: Path,
+    run_id: str,
+    samples: list[dict[str, Any]] | None = None,
+    *,
+    name: str | None = None,
+    started_at: float | None = None,
+    ended_at: float | None = None,
+    gpu_name: str | None = None,
+    trailing_partial: bytes = b"",
+) -> RunReader:
+    root = home / "runs" / run_id
+    paths = RunPaths(root)
+    paths.ensure()
+    paths.run_json.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "id": run_id,
+                "name": name or run_id,
+                "project": "energy-test",
+                "created": 1_700_000_000.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    status: dict[str, Any] = {"state": "finished"}
+    if started_at is not None:
+        status["started_at"] = started_at
+    if ended_at is not None:
+        status["ended_at"] = ended_at
+    paths.status_json.write_text(json.dumps(status), encoding="utf-8")
+    if gpu_name is not None:
+        paths.provenance_json.write_text(
+            json.dumps({"hardware": {"gpu": gpu_name}}),
+            encoding="utf-8",
+        )
+    if samples is not None:
+        raw = b"".join((json.dumps(sample) + "\n").encode("utf-8") for sample in samples)
+        paths.system.write_bytes(raw + trailing_partial)
+    return RunReader(root)
+
+
+def test_constant_power_over_one_hour_gives_tenth_kwh(isolated: Path) -> None:
+    samples = [{"t": float(t), "m": {"gpu/power_w": 100.0}} for t in range(0, 3601, 2)]
+    reader = _write_run(isolated, "20261117-100000-aaaa", samples)
+    result = gpu_energy(reader)
+    assert result["measured"] is True
+    assert result["status"] == "measured"
+    assert result["joules"] == pytest.approx(360_000.0, abs=1e-6)
+    assert result["kwh"] == pytest.approx(0.1, abs=1e-9)
+    assert result["samples"] == 1801
+    assert result["seconds_covered"] == pytest.approx(3600.0)
+    assert result["seconds_not_covered"] == pytest.approx(0.0)
+    assert result["mean_watts"] == pytest.approx(100.0)
+    assert result["peak_watts"] == pytest.approx(100.0)
+    assert result["first_sample_t"] == 0.0
+    assert result["last_sample_t"] == 3600.0
+
+
+def test_ramp_is_integrated_with_trapezoid_rule(isolated: Path) -> None:
+    # Linear ramp from 50 W to 150 W over 0..10 s -> average 100 W -> 1000 J.
+    samples = [
+        {"t": 0.0, "m": {"gpu/power_w": 50.0}},
+        {"t": 2.0, "m": {"gpu/power_w": 70.0}},
+        {"t": 6.0, "m": {"gpu/power_w": 110.0}},
+        {"t": 10.0, "m": {"gpu/power_w": 150.0}},
+    ]
+    reader = _write_run(isolated, "20261117-100001-bbbb", samples)
+    result = gpu_energy(reader)
+    assert result["joules"] == pytest.approx(1000.0)
+    assert result["kwh"] == pytest.approx(1000.0 / 3_600_000.0)
+    assert result["mean_watts"] == pytest.approx(100.0)
+    assert result["peak_watts"] == pytest.approx(150.0)
+
+
+def test_gap_is_not_integrated_across_and_is_reported(isolated: Path) -> None:
+    # Median interval is 2 s, so gap limit is 10 s. The 100 s jump is a gap.
+    samples = [
+        {"t": 0.0, "m": {"gpu/power_w": 100.0}},
+        {"t": 2.0, "m": {"gpu/power_w": 100.0}},
+        {"t": 4.0, "m": {"gpu/power_w": 100.0}},
+        {"t": 104.0, "m": {"gpu/power_w": 200.0}},
+        {"t": 106.0, "m": {"gpu/power_w": 200.0}},
+    ]
+    reader = _write_run(isolated, "20261117-100002-cccc", samples)
+    result = gpu_energy(reader)
+    assert result["seconds_covered"] == pytest.approx(6.0)
+    assert result["seconds_not_covered"] == pytest.approx(100.0)
+    # 4 s at 100 W (400 J) + 2 s at 200 W (400 J) = 800 J; gap is skipped.
+    assert result["joules"] == pytest.approx(800.0)
+
+
+def test_zero_or_one_sample_returns_not_measured_and_never_zero(isolated: Path) -> None:
+    no_file = _write_run(isolated, "20261117-100003-dddd", None)
+    no_power = _write_run(
+        isolated,
+        "20261117-100004-eeee",
+        [{"t": 1.0, "m": {"cpu/util": 10.0}}, {"t": 3.0, "m": {"cpu/util": 12.0}}],
+    )
+    one_sample = _write_run(
+        isolated,
+        "20261117-100005-ffff",
+        [{"t": 1.0, "m": {"gpu/power_w": 80.0}}],
+    )
+    for reader, expected_count in ((no_file, 0), (no_power, 0), (one_sample, 1)):
+        result = gpu_energy(reader)
+        assert result["measured"] is False
+        assert result["status"] == "not measured"
+        assert isinstance(result["reason"], str) and result["reason"]
+        assert result["samples"] == expected_count
+        for key in (
+            "joules",
+            "kwh",
+            "seconds_covered",
+            "seconds_not_covered",
+            "mean_watts",
+            "peak_watts",
+            "first_sample_t",
+            "last_sample_t",
+        ):
+            assert result[key] is None
+
+
+def test_cutoff_last_line_is_tolerated(isolated: Path) -> None:
+    samples = [
+        {"t": 0.0, "m": {"gpu/power_w": 120.0}},
+        {"t": 2.0, "m": {"gpu/power_w": 120.0}},
+    ]
+    reader = _write_run(
+        isolated,
+        "20261117-100006-gggg",
+        samples,
+        trailing_partial=b'{"t": 4.0, "m": {"gpu/power_w": 99',
+    )
+    result = gpu_energy(reader)
+    assert result["measured"] is True
+    assert result["samples"] == 2
+    assert result["joules"] == pytest.approx(240.0)
+
+
+def test_cost_and_carbon_from_settings_and_hand_intensity_wins(
+    isolated: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    samples = [{"t": float(t), "m": {"gpu/power_w": 100.0}} for t in range(0, 3601, 2)]
+    reader = _write_run(
+        isolated,
+        "20261117-100007-hhhh",
+        samples,
+        started_at=0.0,
+        ended_at=3600.0,
+        gpu_name="Test GPU 8GB",
+    )
+    cfg_path = settings.global_config_path()
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(
+        '[energy]\nother_watts = 200\nprice_per_kwh = 0.25\ncurrency = "GBP"\ncountry = "GBR"\n',
+        encoding="utf-8",
+    )
+    settings._forget()
+
+    assert main(["energy", reader.id]) == 0
+    out = capsys.readouterr().out
+    assert "0.100 kWh" in out
+    assert "0.200 kWh" in out
+    assert "0.300 kWh" in out
+    assert "0.0750 GBP" in out
+    gbr = lookup_country("GBR")
+    expected_co2 = 0.3 * gbr["g_co2e_per_kwh"]
+    assert f"{expected_co2:.1f} g" in out
+    assert f"Carbon intensity: Ember, Yearly Electricity Data, {gbr['year']}, CC BY 4.0" in out
+    assert "average" in out and "marginal" in out
+    assert "rental or cloud fee is not an electricity cost" in out
+
+    # Now add g_co2e_per_kwh to settings; it must win over country, and Ember
+    # attribution + CC BY 4.0 must not appear in the text output.
+    cfg_path.write_text(
+        "[energy]\n"
+        "other_watts = 200\n"
+        "price_per_kwh = 0.25\n"
+        'currency = "GBP"\n'
+        'country = "GBR"\n'
+        "g_co2e_per_kwh = 500\n",
+        encoding="utf-8",
+    )
+    settings._forget()
+    assert main(["energy", reader.id]) == 0
+    manual_out = capsys.readouterr().out
+    assert "150.0 g" in manual_out
+    assert "Ember, Yearly Electricity Data" not in manual_out
+    assert "CC BY 4.0" not in manual_out
+
+
+def test_country_matching_and_unknown_country_suggestions() -> None:
+    upper = lookup_country("GBR")
+    lower = lookup_country("gbr")
+    mixed = lookup_country("gBr")
+    by_name = lookup_country("United Kingdom")
+    assert upper == lower == mixed == by_name
+    assert upper["iso3"] == "GBR"
+
+    with pytest.raises(ValueError) as exc_info:
+        lookup_country("Germny")
+    message = str(exc_info.value)
+    assert "Germany (DEU)" in message
+    assert len(message.split("close matches:", 1)[1].split(",")) >= 2
+
+    with pytest.raises(ValueError) as code_exc:
+        lookup_country("GBX")
+    assert "United Kingdom (GBR)" in str(code_exc.value)
+
+
+def test_absent_settings_produce_hints_without_error(isolated: Path) -> None:
+    # 2 s steps for 1800 s at 100 W gives 0.05 kWh without gaps.
+    samples = [{"t": float(t), "m": {"gpu/power_w": 100.0}} for t in range(0, 1801, 2)]
+    reader = _write_run(isolated, "20261117-100008-iiii", samples)
+    account = energy_account(gpu_energy(reader))
+    assert account["cost"] is None and account["co2e_g"] is None
+    joined = "\n".join(account["hints"])
+    assert "energy.other_watts" in joined
+    assert "energy.price_per_kwh" in joined
+    assert "energy.country" in joined and "energy.g_co2e_per_kwh" in joined
+
+
+def test_json_output_is_strict_with_units_labels_and_model_card(
+    isolated: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    samples = [{"t": float(t), "m": {"gpu/power_w": 50.0}} for t in range(0, 1801, 2)]
+    measured = _write_run(
+        isolated,
+        "20261117-100009-jjjj",
+        samples,
+        started_at=0.0,
+        ended_at=1800.0,
+        gpu_name="Radeon Test",
+    )
+    unmeasured = _write_run(isolated, "20261117-100010-kkkk", [])
+
+    cfg_path = settings.global_config_path()
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text('[energy]\ncountry = "FRA"\nother_watts = 50\n', encoding="utf-8")
+    settings._forget()
+
+    assert (
+        main(
+            [
+                "energy",
+                measured.id,
+                unmeasured.id,
+                "--price",
+                "0.3",
+                "--currency",
+                "EUR",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    raw = capsys.readouterr().out
+
+    def _reject_constant(val: str) -> None:
+        raise ValueError(f"non-standard JSON constant {val!r}")
+
+    payload = json.loads(raw, parse_constant=_reject_constant)
+    assert payload["settings"]["other_watts"] == {"value": 50.0, "source": "configuration"}
+    assert payload["settings"]["price_per_kwh"] == {"value": 0.3, "source": "option"}
+    assert payload["settings"]["currency"] == {"value": "EUR", "source": "option"}
+    assert payload["settings"]["country"] == {"value": "FRA", "source": "configuration"}
+
+    first, second = payload["runs"]
+    assert first["gpu_energy_kwh"] == pytest.approx(0.025, abs=1e-12)
+    assert first["gpu_energy_joules"] == pytest.approx(90_000.0, abs=1e-6)
+    assert first["other_energy_kwh"] == pytest.approx(0.025, abs=1e-12)
+    assert first["total_energy_kwh"] == pytest.approx(0.05, abs=1e-12)
+    assert first["labels"]["gpu_energy"] == "measured"
+    assert first["labels"]["other_energy"] == "entered"
+    assert first["labels"]["carbon_intensity"] == "table"
+
+    fra = lookup_country("FRA")
+    card = first["model_card"]
+    assert set(card) == {
+        "emissions",
+        "source",
+        "training_type",
+        "geographical_location",
+        "hardware_used",
+    }
+    assert card["emissions"] == pytest.approx(0.05 * fra["g_co2e_per_kwh"])
+    assert "Ember, Yearly Electricity Data" in card["source"]
+    assert card["training_type"] is None
+    assert card["geographical_location"] == "France"
+    assert card["hardware_used"] == "Radeon Test"
+
+    assert second["measured"] is False
+    assert second["gpu_energy_kwh"] is None
+    assert second["model_card"]["emissions"] is None
+    assert second["model_card"]["hardware_used"] is None
+
+
+def test_text_shows_wh_below_tenth_kwh_and_missing_run_errors(
+    isolated: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    samples = [{"t": float(t), "m": {"gpu/power_w": 50.0}} for t in range(0, 1801, 2)]
+    reader = _write_run(isolated, "20261117-100011-mmmm", samples)
+    assert main(["energy", reader.id]) == 0
+    out = capsys.readouterr().out
+    assert "0.0250 kWh (25.0 Wh)" in out
+
+    assert main(["energy", "no-such-run"]) == 3
+    assert "no run matches" in capsys.readouterr().err
+    assert main(["energy", reader.id, "--country", "Germny"]) == 1
+    assert "close matches" in capsys.readouterr().err
+
+
+def test_cli_overrides_apply_only_to_that_call(
+    isolated: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    samples = [{"t": float(t), "m": {"gpu/power_w": 100.0}} for t in range(0, 3601, 2)]
+    reader = _write_run(isolated, "20261117-100012-nnnn", samples)
+    cfg_path = settings.global_config_path()
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text("[energy]\ng_co2e_per_kwh = 500\n", encoding="utf-8")
+    settings._forget()
+
+    assert main(["energy", reader.id, "--country", "FRA", "--other-watts", "100", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["settings"]["country"] == {"value": "FRA", "source": "option"}
+    assert payload["settings"]["other_watts"] == {"value": 100.0, "source": "option"}
+    fra = lookup_country("FRA")
+    assert payload["runs"][0]["emissions_g_co2e"] == pytest.approx(0.2 * fra["g_co2e_per_kwh"])
+
+    # Configured g_co2e_per_kwh still stands on the next call.
+    assert main(["energy", reader.id, "--json"]) == 0
+    next_payload = json.loads(capsys.readouterr().out)
+    assert next_payload["settings"]["g_co2e_per_kwh"] == {
+        "value": 500.0,
+        "source": "configuration",
+    }
+    assert next_payload["runs"][0]["emissions_g_co2e"] == pytest.approx(50.0)
+
+
+def test_carbon_table_loads_with_world_and_positive_values() -> None:
+    rows = carbon_table()
+    assert len(rows) > 100
+    wld = [row for row in rows if row["iso3"] == "WLD"]
+    assert len(wld) == 1
+    assert wld[0]["area"] == "World"
+    for row in rows:
+        assert row["iso3"] and row["area"]
+        assert row["year"] >= 2000
+        assert math.isfinite(row["g_co2e_per_kwh"]) and row["g_co2e_per_kwh"] > 0.0
+
+
+def test_bad_energy_settings_warn_and_are_ignored(
+    isolated: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg_path = settings.global_config_path()
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(
+        "[energy]\n"
+        "other_watts = -5\n"
+        'price_per_kwh = "free"\n'
+        "currency = 42\n"
+        "country = 99\n"
+        "g_co2e_per_kwh = -1\n",
+        encoding="utf-8",
+    )
+    loaded = settings.load(refresh=True, quiet=True)
+    assert loaded.get("energy") == {
+        "other_watts": None,
+        "price_per_kwh": None,
+        "currency": "",
+        "country": "",
+        "g_co2e_per_kwh": None,
+    }
+    assert len(loaded.warnings) == 5
+
+    # Machine settings in a committed tt.toml must be ignored too.
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "tt.toml").write_text("[energy]\nother_watts = 100\n", encoding="utf-8")
+    monkeypatch.setenv("TT_PROJECT_DIR", str(project))
+    loaded_project = settings.load(refresh=True, quiet=True)
+    assert loaded_project.get("energy.other_watts") is None
+    assert any("energy.other_watts" in w and "tt.local.toml" in w for w in loaded_project.warnings)
+
+
+def test_short_run_explains_sampling_interval_and_hints_show_config_set(
+    isolated: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    reader = _write_run(
+        isolated,
+        "20261117-100013-short",
+        [{"t": 10.5, "m": {"gpu/power_w": 45.0}}],
+        started_at=10.0,
+        ended_at=11.2,
+    )
+    assert main(["energy", reader.id]) == 0
+    out = capsys.readouterr().out
+    assert "1.2 s" in out
+    assert "every 2 seconds" in out
+    assert "tt config set energy.other_watts" in out
+    assert "tt config set energy.price_per_kwh" in out
+    assert "tt config set energy.country" in out
+
+
+def _strict_json(raw: str) -> Any:
+    def _reject(token: str) -> None:
+        raise ValueError(f"non-standard JSON constant {token!r}")
+
+    return json.loads(raw, parse_constant=_reject)
+
+
+def _write_rich_run(
+    home: Path,
+    run_id: str,
+    samples: list[dict[str, Any]] | None,
+    *,
+    name: str | None = None,
+    backend: dict[str, Any] | None = None,
+    scalars: dict[str, list[float]] | None = None,
+    primary: str | None = None,
+    direction: str = "max",
+    started_at: float = 0.0,
+    ended_at: float = 1800.0,
+) -> RunReader:
+    reader = _write_run(
+        home,
+        run_id,
+        samples,
+        name=name,
+        started_at=started_at,
+        ended_at=ended_at,
+    )
+    if backend is not None:
+        reader.paths.provenance_json.write_text(
+            json.dumps({"backend": backend, "hardware": {"gpu": "Test GPU"}}),
+            encoding="utf-8",
+        )
+    if primary is not None:
+        reader.paths.declarations_json.write_text(
+            json.dumps(
+                {
+                    "schema": 1,
+                    "task": "test",
+                    "primary": primary,
+                    "metrics": {primary: {"direction": direction, "split": "val"}},
+                }
+            ),
+            encoding="utf-8",
+        )
+    if scalars:
+        lines: list[str] = []
+        count = max(len(vals) for vals in scalars.values())
+        for step in range(count):
+            row = {k: vals[step] for k, vals in scalars.items() if step < len(vals)}
+            lines.append(json.dumps({"step": step, "t": float(step), "m": row}))
+        reader.paths.scalars.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return reader
+
+
+def _gpu_backend(name: str = "rocm") -> dict[str, Any]:
+    return {
+        "backend": name,
+        "device": "cuda:0",
+        "device_name": "Test GPU",
+        "capabilities": {"fp32": True, "device_checked": "cuda:0"},
+    }
+
+
+def test_show_energy_measured_with_and_without_settings_and_unmeasured(
+    isolated: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    samples = [{"t": float(t), "m": {"gpu/power_w": 50.0}} for t in range(0, 1801, 2)]
+    measured = _write_rich_run(
+        isolated,
+        "20261117-100020-showm",
+        samples,
+        backend=_gpu_backend(),
+    )
+    unmeasured = _write_rich_run(isolated, "20261117-100021-showu", None)
+
+    assert main(["show", unmeasured.id]) == 0
+    unm_out = capsys.readouterr().out
+    assert "energy: not measured (no gpu/power_w samples)" in unm_out
+
+    assert main(["show", unmeasured.id, "--json"]) == 0
+    unm_json = _strict_json(capsys.readouterr().out)
+    assert unm_json["energy"]["measured"] is False
+    assert unm_json["energy"]["gpu_energy_kwh"] is None
+
+    assert main(["show", measured.id]) == 0
+    plain_out = capsys.readouterr().out
+    assert "\nenergy\n" in plain_out
+    assert "0.0250 kWh (25.0 Wh)" in plain_out
+    assert "100.0% of run covered" in plain_out
+    assert "measured" in plain_out
+    assert "other" not in plain_out and "cost" not in plain_out
+
+    cfg_path = settings.global_config_path()
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(
+        '[energy]\nother_watts = 150\nprice_per_kwh = 0.25\ncurrency = "GBP"\ncountry = "GBR"\n',
+        encoding="utf-8",
+    )
+    settings._forget()
+
+    assert main(["show", measured.id]) == 0
+    full_out = capsys.readouterr().out
+    assert "0.0250 kWh (25.0 Wh)" in full_out
+    assert "0.0750 kWh (75.0 Wh)" in full_out
+    assert "0.100 kWh" in full_out
+    assert "0.0250 GBP" in full_out
+    assert "entered" in full_out
+    assert "measured + entered" in full_out
+    assert "table" in full_out
+    assert "CO2e" in full_out
+
+    assert main(["show", measured.id, "--json"]) == 0
+    full_json = _strict_json(capsys.readouterr().out)
+    energy = full_json["energy"]
+    assert energy["measured"] is True
+    assert energy["used_gpu"] is True
+    assert energy["coverage_ratio"] == pytest.approx(1.0)
+    assert energy["gpu_energy_kwh"] == pytest.approx(0.025, abs=1e-12)
+    assert energy["other_energy_kwh"] == pytest.approx(0.075, abs=1e-12)
+    assert energy["total_energy_kwh"] == pytest.approx(0.1, abs=1e-12)
+    assert energy["cost"] == pytest.approx(0.025, abs=1e-12)
+    gbr = lookup_country("GBR")
+    assert energy["emissions_g_co2e"] == pytest.approx(0.1 * gbr["g_co2e_per_kwh"])
+    assert "summary" in full_json and "storage" in full_json
+
+
+def test_compare_energy_measured_mixed_and_per_improvement(
+    isolated: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    s1 = [{"t": float(t), "m": {"gpu/power_w": 40.0}} for t in range(0, 1801, 2)]  # 20 Wh
+    s2 = [{"t": float(t), "m": {"gpu/power_w": 60.0}} for t in range(0, 1801, 2)]  # 30 Wh
+    r1 = _write_rich_run(
+        isolated,
+        "20261117-100030-cmpa",
+        s1,
+        backend=_gpu_backend(),
+        primary="val/dice",
+        direction="max",
+        scalars={"val/dice": [0.70, 0.75, 0.80]},
+    )
+    r2 = _write_rich_run(
+        isolated,
+        "20261117-100031-cmpb",
+        s2,
+        backend=_gpu_backend(),
+        primary="val/dice",
+        direction="max",
+        scalars={"val/dice": [0.70, 0.90, 0.85]},
+    )
+    unmeasured = _write_rich_run(
+        isolated,
+        "20261117-100032-cmpu",
+        None,
+        backend=_gpu_backend(),
+        primary="val/dice",
+        direction="max",
+        scalars={"val/dice": [0.70, 0.80]},
+    )
+
+    cfg_path = settings.global_config_path()
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(
+        '[energy]\nother_watts = 100\nprice_per_kwh = 0.20\ncurrency = "EUR"\n',
+        encoding="utf-8",
+    )
+    settings._forget()
+
+    assert main(["compare", r1.id, r2.id]) == 0
+    out = capsys.readouterr().out
+    assert "gpu energy" in out
+    assert "total energy" in out
+    assert "cost" in out
+    # r1 improved by 0.10 (200 Wh/unit -> 2.0 Wh per 0.01 val/dice); r2 improved by 0.20 (1.5).
+    assert "Wh per 0.01 val/dice" in out
+    assert "not shown" not in out
+
+    assert main(["compare", r1.id, r2.id, "--json"]) == 0
+    payload = _strict_json(capsys.readouterr().out)
+    assert len(payload["energy"]) == 2
+    assert payload["energy"][0]["gpu_energy_kwh"] == pytest.approx(0.02, abs=1e-12)
+    assert payload["energy"][1]["gpu_energy_kwh"] == pytest.approx(0.03, abs=1e-12)
+    epi = payload["energy_per_improvement"]
+    assert epi["metric"] == "val/dice"
+    assert epi["direction"] == "max"
+    assert epi["improvement"] == [pytest.approx(0.1), pytest.approx(0.2)]
+    assert epi["gpu_kwh_per_unit"] == [pytest.approx(0.2), pytest.approx(0.15)]
+
+    # Mixed measured and unmeasured adds a caution in both text and JSON.
+    assert main(["compare", r1.id, unmeasured.id]) == 0
+    mixed_out = capsys.readouterr().out
+    assert "cannot be compared" in mixed_out
+    assert "not measured" in mixed_out
+    assert main(["compare", r1.id, unmeasured.id, "--json"]) == 0
+    mixed_json = _strict_json(capsys.readouterr().out)
+    assert any(
+        c["section"] == "energy" and c["kind"] == "unmeasured_energy"
+        for c in mixed_json["cautions"]
+    )
+
+
+def test_compare_energy_per_improvement_missing_or_mismatched_primary(
+    isolated: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    samples = [{"t": float(t), "m": {"gpu/power_w": 50.0}} for t in range(0, 1801, 2)]
+    dice_max = _write_rich_run(
+        isolated,
+        "20261117-100040-dmax",
+        samples,
+        backend=_gpu_backend(),
+        primary="val/dice",
+        direction="max",
+        scalars={"val/dice": [0.5, 0.8]},
+    )
+    dice_min = _write_rich_run(
+        isolated,
+        "20261117-100041-dmin",
+        samples,
+        backend=_gpu_backend(),
+        primary="val/dice",
+        direction="min",
+        scalars={"val/dice": [0.8, 0.5]},
+    )
+    loss_min = _write_rich_run(
+        isolated,
+        "20261117-100042-lmin",
+        samples,
+        backend=_gpu_backend(),
+        primary="val/loss",
+        direction="min",
+        scalars={"val/loss": [1.0, 0.4]},
+    )
+    plain = _write_rich_run(
+        isolated,
+        "20261117-100043-none",
+        samples,
+        backend=_gpu_backend(),
+        scalars={"loss": [1.0, 0.4]},
+    )
+
+    for left, right, expected_why in (
+        (dice_max, plain, "not all runs declare a primary metric"),
+        (plain, plain, "no run declares a primary metric"),
+        (dice_max, loss_min, "different primary metrics"),
+        (dice_max, dice_min, "different directions"),
+    ):
+        if left is right:
+            plain2 = _write_rich_run(
+                isolated,
+                "20261117-100044-non2",
+                samples,
+                backend=_gpu_backend(),
+                scalars={"loss": [1.0, 0.4]},
+            )
+            assert main(["compare", plain.id, plain2.id]) == 0
+            out = capsys.readouterr().out
+            assert "energy per unit of improvement:" in out
+            assert expected_why in out
+            assert "Wh per " not in out
+            continue
+        assert main(["compare", left.id, right.id]) == 0
+        out = capsys.readouterr().out
+        assert "energy per unit of improvement:" in out
+        assert expected_why in out
+        assert "Wh per " not in out
+
+
+def test_ls_never_reads_system_and_show_compare_read_once_per_run(
+    isolated: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    samples = [{"t": float(t), "m": {"gpu/power_w": 50.0}} for t in range(0, 1801, 2)]
+    r1 = _write_rich_run(isolated, "20261117-100050-perf1", samples, backend=_gpu_backend())
+    r2 = _write_rich_run(isolated, "20261117-100051-perf2", samples, backend=_gpu_backend())
+
+    calls = 0
+    orig_system = RunReader.system
+
+    def counted_system(self: RunReader) -> list[dict[str, Any]]:
+        nonlocal calls
+        calls += 1
+        return orig_system(self)
+
+    monkeypatch.setattr(RunReader, "system", counted_system)
+
+    assert main(["ls"]) == 0
+    capsys.readouterr()
+    assert calls == 0
+
+    assert main(["show", r1.id]) == 0
+    capsys.readouterr()
+    assert calls == 1
+
+    calls = 0
+    assert main(["compare", r1.id, r2.id]) == 0
+    capsys.readouterr()
+    assert calls == 2
+
+
+def test_cpu_fallback_and_unverified_gpu_labels_across_commands(
+    isolated: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    samples = [{"t": float(t), "m": {"gpu/power_w": 12.0}} for t in range(0, 1801, 2)]
+    cpu_run = _write_rich_run(
+        isolated,
+        "20261117-100060-cpu0",
+        samples,
+        backend={"backend": "cpu"},
+    )
+    fallback_run = _write_rich_run(
+        isolated,
+        "20261117-100061-fb00",
+        samples,
+        backend={"backend": "cpu", "fallback_from": "rocm"},
+    )
+    unverified_run = _write_rich_run(isolated, "20261117-100062-unv0", samples, backend=None)
+    gpu_run = _write_rich_run(
+        isolated,
+        "20261117-100063-gpu0",
+        samples,
+        backend=_gpu_backend(),
+    )
+
+    cmd = ["energy", cpu_run.id, fallback_run.id, unverified_run.id, gpu_run.id, "--json"]
+    assert main(cmd) == 0
+    energy_json = _strict_json(capsys.readouterr().out)
+    assert [r["used_gpu"] for r in energy_json["runs"]] == [False, False, None, True]
+
+    for reader, phrase in (
+        (cpu_run, "did not use the GPU"),
+        (fallback_run, "did not use the GPU"),
+        (unverified_run, "cannot tell"),
+    ):
+        assert main(["energy", reader.id]) == 0
+        e_out = capsys.readouterr().out
+        assert "while the run was alive" in e_out
+        assert phrase in e_out
+
+        assert main(["show", reader.id]) == 0
+        s_out = capsys.readouterr().out
+        assert "while the run was alive" in s_out
+        assert phrase in s_out
+
+    assert main(["show", cpu_run.id, "--json"]) == 0
+    assert _strict_json(capsys.readouterr().out)["energy"]["used_gpu"] is False
+    assert main(["show", unverified_run.id, "--json"]) == 0
+    assert _strict_json(capsys.readouterr().out)["energy"]["used_gpu"] is None
+
+    assert main(["compare", cpu_run.id, gpu_run.id]) == 0
+    cmp_out = capsys.readouterr().out
+    assert "while the run was alive" in cmp_out
+    assert "did not use the GPU" in cmp_out
+    assert main(["compare", cpu_run.id, gpu_run.id, "--json"]) == 0
+    cmp_json = _strict_json(capsys.readouterr().out)
+    assert [e["used_gpu"] for e in cmp_json["energy"]] == [False, True]
+
+
+def test_energy_statements_print_only_when_applicable(
+    isolated: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    unmeasured = _write_run(isolated, "20261117-100070-unm", None, started_at=0.0, ended_at=10.0)
+    cfg_path = settings.global_config_path()
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(
+        '[energy]\nother_watts = 100\nprice_per_kwh = 0.25\ncurrency = "GBP"\ncountry = "GBR"\n',
+        encoding="utf-8",
+    )
+    settings._forget()
+
+    assert main(["energy", unmeasured.id]) == 0
+    out = capsys.readouterr().out
+    assert "not measured" in out
+    assert "Measured:" not in out
+    assert "Entered by user" not in out
+    assert "Carbon intensity:" not in out
+    assert "marginal" not in out
+    assert "rental or cloud fee" not in out
+
+    # Measured run with no price/carbon settings must not print carbon or rental statements.
+    cfg_path.write_text("", encoding="utf-8")
+    settings._forget()
+    samples = [{"t": float(t), "m": {"gpu/power_w": 50.0}} for t in range(0, 1801, 2)]
+    measured = _write_run(isolated, "20261117-100071-meas", samples)
+    assert main(["energy", measured.id]) == 0
+    meas_out = capsys.readouterr().out
+    assert "Measured:" in meas_out
+    assert "marginal" not in meas_out
+    assert "rental or cloud fee" not in meas_out
+
+
+def test_energy_json_follows_read_command_error_contract(
+    isolated: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    samples = [{"t": float(t), "m": {"gpu/power_w": 50.0}} for t in range(0, 1801, 2)]
+    r1 = _write_run(isolated, "20261117-100080-err1", samples, name="dup")
+    _write_run(isolated, "20261117-100081-err2", samples, name="dup")
+
+    assert main(["energy", "no-such-run", "--json"]) == 3
+    captured = capsys.readouterr()
+    doc = _strict_json(captured.out)
+    assert set(doc) == {"error"}
+    assert doc["error"]["kind"] == "not_found"
+    assert doc["error"]["message"] in captured.err
+
+    assert main(["energy", "dup", "--json"]) == 4
+    captured = capsys.readouterr()
+    doc = _strict_json(captured.out)
+    assert doc["error"]["kind"] == "ambiguous"
+    assert doc["error"]["message"] in captured.err
+
+    assert main(["energy", r1.id, "--country", "Germny", "--json"]) == 1
+    captured = capsys.readouterr()
+    doc = _strict_json(captured.out)
+    assert doc["error"]["kind"] == "error"
+    assert "close matches" in doc["error"]["message"]
+    assert doc["error"]["message"] in captured.err
+
+    assert main(["energy", r1.id, "--price", "-1", "--json"]) == 2
+    captured = capsys.readouterr()
+    doc = _strict_json(captured.out)
+    assert doc["error"]["kind"] == "usage"
+    assert doc["error"]["message"] in captured.err
+
+    with pytest.raises(SystemExit) as stopped:
+        main(["energy", "--json"])
+    assert stopped.value.code == 2
+    captured = capsys.readouterr()
+    doc = _strict_json(captured.out)
+    assert doc["error"]["kind"] == "usage"
+    assert "tt energy: error:" in captured.err
+
+
+def test_a_very_small_energy_is_not_printed_as_zero() -> None:
+    from training_tracker.launcher.energy_cli import fmt_energy
+
+    assert fmt_energy(0.0000275) == "0.0275 Wh"
+    assert fmt_energy(0.0103) == "0.0103 kWh (10.3 Wh)"
+    assert fmt_energy(0.25) == "0.250 kWh"
