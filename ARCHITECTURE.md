@@ -174,6 +174,7 @@ $TT_HOME/                       or the `store` setting; default: ~/.training-tra
   index.sqlite                  rebuildable index
   capabilities/                 cached backend capability probes
   queue/                        one file per job, and the worker's lock
+  sweeps/                       one file per search with cuts, and per noise measurement (section 11)
   models/                       registered model versions (section 15)
   cache/                        hardware description, dataset fingerprints, smoke results
   trash/                        runs removed with `tt rm`, and runs that `tt import --force` or `tt restore --force` replaced
@@ -206,7 +207,7 @@ The store holds command lines, uncommitted diffs, logs and checkpoints. On Linux
 | `launch.json` | Once, by `tt run` | What the launcher was asked to do: the command with credential values replaced, working directory, backend and environment. `tt resume` reads it |
 | `config.json` | Once at init | Fully resolved configuration, frozen, with credential values replaced (section 19) |
 | `provenance.json` | Once at init | Git, environment, packages, hardware, backend, command, seed, dataset fingerprints, the settings in effect, and the `local` block (section 10) |
-| `status.json` | On state change only | Current state, PIDs, host, start and end times, exit code, failure summary |
+| `status.json` | On state change only | Current state, PIDs, host, start and end times, exit code, failure summary, and `epochs`: how many epochs the script said it completed (`should_stop(at="epoch", epoch=...)`), absent when it never said |
 | `metrics/scalars.jsonl` | Appended | One line per `log` call |
 | `metrics/system.jsonl` | Appended | Telemetry samples; also serves as the heartbeat |
 | `metrics/timing.jsonl` | Appended | Step phase breakdown for profiled steps |
@@ -287,7 +288,8 @@ One process writes to a run. Calling `tt.init()` in a spawned child process (`mu
 | `run.phase(name)` | Context manager timing a named phase of a step |
 | `run.checkpoints.save(state, step, metrics=None)` | Atomic checkpoint write with retention policy |
 | `run.checkpoints.latest()` / `.best()` | Paths for resume and evaluation |
-| `run.should_stop(at="step")` | True when a stop applies at `"step"` or `"epoch"`; honours cancellations until it acts |
+| `run.should_stop(at="step", epoch=None)` | True when a stop applies at `"step"` or `"epoch"`; honours cancellations until it acts. At an epoch's end, `epoch` is the number of epochs completed: it is recorded, and a run launched with an epoch budget stops when it reaches it (section 11) |
+| `run.data_selection(name, kind, examples, of, **details)` | Record that the run trains on a part of its data (a fixed subset, or a fresh share each epoch), in `provenance.json` under `data_selection`. `tt compare` lists it under data, so a run on part of a dataset does not pass for one on all of it |
 | `run.stop_requested` | Pending stop kind observed for the run (`"step"`, `"epoch"`, or `None`) |
 | `run.finish(status=None)` | Close the run. Also registered with `atexit`. Without a status the run ends as `finished`, `stopped` or `failed`, according to what happened. |
 
@@ -597,6 +599,8 @@ On the Linux install the same aliases point at Linux paths. Runs store the alias
 
 A dataset fingerprint is either `stat` (default: sorted relative paths, sizes and modification times, plus total size and file count; cached for a day) or `content` (hashes every file's bytes, requested via `run.dataset(..., method="content")` or `capture.dataset_fingerprint = "content"`). See [docs/configuration.md](docs/configuration.md#datasets).
 
+A fingerprint describes the dataset, not how much of it a run used. A run that trains on a part records the part: `provenance.data_selection` maps a name (`train`) to `{kind, examples, of, ...}`, where `kind` is `subset` for a fixed part or `share` for a fresh one each epoch, and the rest identifies the choice (a seed, a digest of the indices). `training_tracker.torch.data` writes it from `ShareSampler` and `stratified_subset`; a script that selects its data another way calls `run.data_selection` itself. The comparison's data section has one row for each recorded selection.
+
 ### Research-log integration
 
 - `question` and `prediction` are recorded at init, before any result exists. `tt run` accepts them as `--question` and `--predict`.
@@ -642,7 +646,18 @@ The file of a waiting job holds the real command, because the worker has to run 
 
 ### Sweeps
 
-`tt sweep` expands a grid (`--grid KEY=V1,V2`) or a random sample of it (`--random N`) into queue entries sharing a `group`. Bayesian search is not built in. An adapter for Optuna is a later option, with Optuna choosing parameters and the queue running the trials.
+`tt sweep` expands a grid (`--grid KEY=V1,V2`) or a random sample of it (`--random N`) into queue entries sharing a `group`.
+
+### Searches with cuts
+
+With `--cuts`, `tt sweep` runs a search in the foreground (`launcher/sweep.py`; [docs/search.md](docs/search.md)): every candidate trains to the first cut, a number of epochs, the best continue from their checkpoints to the next, and the best at the end is trained again on new seeds. It is synchronous successive halving for one machine. The design choices:
+
+- **A cut is an epoch budget on a launch.** `LaunchRequest.epoch_budget` reaches the script as `TT_EPOCH_BUDGET`. `run.should_stop(at="epoch", epoch=N)` returns true once N reaches it, the run records a `budget_reached` event and ends as `stopped`, and the next stage resumes the same run with a larger budget or none. The variable is never inherited: the supervisor removes it from every launch that names no budget. A script that does not pass `epoch` cannot be stopped this way; the search detects that on its first candidate, which finishes instead of stopping, and fails with what to change.
+- **The search holds the queue worker's lock** (`queue.worker_lock`), so it, a second search and `tt queue run` exclude each other.
+- **The record is the only state.** `sweeps/<name>.json` (`schema` 1, `kind` `search`) is rewritten atomically after every run: the candidates with their settings, run ids, and `value`, `step`, `epochs`, `rank` and `kept` at each cut, the final value, the confirmation runs, the seconds spent and the notes printed. A search in the state `out_of_time` or `stopped` is continued from it; `done` and `failed` are final. Like a waiting job's file, the record of a search that can still go on holds the real command and the working directory; in a final state the command is stored with credential values replaced and the directory is dropped.
+- **Time.** `--within` sets a deadline. A timer writes an epoch stop request for the run that is training when it passes, so the run ends at a checkpoint and resumes later.
+- **Noise.** `tt sweep noise` stores the spread of a metric between runs that differ only in their seed (`kind` `noise`). The report sets each cut's margin against it. The arithmetic of noise, cuts, forecast and report is `store/search.py`, which starts nothing.
+- **Optuna is an adapter, not a dependency** (`launcher/sweep_optuna.py`). It is imported on use from the Python that runs `tt`. For each batch a study is rebuilt in memory from the record, so nothing of Optuna's is stored and its pruners are not used.
 
 ### Bundles
 
@@ -782,6 +797,7 @@ class Callback:
 - Every run carries a callback list (`run.add_callback`). The SDK itself emits `on_run_start`, `on_checkpoint` and `on_run_end`, so those hooks fire in a hand-written loop too.
 - The Trainer is a loop that emits all of the events in a fixed order. It takes a model, an optimiser or a function that makes one, data loaders, and a `training_step` function, and adds gradient accumulation, mixed precision gated on the `amp` capability, evaluation cadence, and early stopping.
 - Hand-written loops remain fully supported. The Trainer removes boilerplate; it is not required for any tracker feature.
+- At the start of each epoch the Trainer calls `set_epoch(epoch)` on the training loader's sampler when it has one (a distributed sampler, or `ShareSampler`), and at the end it passes the number of completed epochs to `run.should_stop(at="epoch", epoch=...)`, which is what lets a search stop it at a cut.
 
 The final short gradient group is averaged over the batches actually accumulated, including for loaders without a length and with gradient scaling. A step stop mid-epoch clears pending gradients, skips evaluation and checkpointing for that incomplete epoch, records `stop_discarded` and prints once how many steps since the last checkpoint resume will repeat, and leaves already completed updates in memory. An epoch stop finishes the current epoch, runs validation if scheduled by `eval_every`, and saves a checkpoint even when `checkpoint_every` would skip that epoch. `Trainer.fit` returns `stop_kind` (`None`, `"step"`, or `"epoch"`) alongside `stop_requested`.
 
@@ -847,9 +863,11 @@ training-tracker/
                             hardware_darwin, provenance, metrics
     backends/               registry and base class; cuda (also rocm), directml, mps, cpu
     torch/                  select_device, capability probes, smoke test, checkpoint I/O,
-                            ONNX export
-    launcher/               cli, supervisor, envspec, queue and sweeps, registry, lineage and
-                            remote commands, `tt config`, `tt gc`, `tt storage`, `tt env`,
+                            ONNX export; data: a share of the data each epoch, a recorded
+                            subset, a schedule that can be cut
+    launcher/               cli, supervisor, envspec, queue, sweeps and searches with cuts
+                            (sweep, sweep_cli, sweep_optuna), registry, lineage and remote
+                            commands, `tt config`, `tt gc`, `tt storage`, `tt env`,
                             `tt project`
     envs/                   creating environments and projects: tools, PyTorch presets,
                             validation, plan, runner, jobs, registry (docs/environments.md)
@@ -857,15 +875,17 @@ training-tracker/
     report/                 static HTML and Markdown reports, log-entry drafts
     trainer/                the optional Trainer
     analysis/               loss-landscape, attribution, representation and
-                            interpretability analyses
+                            interpretability analyses; spec: ready-made specs for
+                            classification, segmentation and regression
   web/                      dashboard source
   examples/                 mnist_vae/, nuclei_unet/
   scripts/scan_secrets.py   the secret scanner
   .githooks/pre-push        runs the scanner before a push
   .github/workflows/ci.yml
   tests/
-  docs/                     api.md, commands.md, configuration.md, environments.md, limits.md,
-                            privacy.md, remote.md, remote-check.md, windows-check.md
+  docs/                     analysis-spec.md, api.md, commands.md, configuration.md,
+                            environments.md, limits.md, privacy.md, remote.md,
+                            remote-check.md, search.md, windows-check.md
 ```
 
 ### Packaging
@@ -907,7 +927,7 @@ The rule is a pattern match. It cannot see inside one quoted argument, and it hi
 
 An imported bundle is someone else's file. Every name in it is checked before anything is written, and the run is marked as imported. From then on nothing it recorded chooses a program, an environment or a directory: `tt resume` refuses it, `tt analyze` runs in an environment of this machine, and `tt repro` inspects only this machine's state. Names read from its manifests are checked like names from a URL, and its artifacts are served as inert files.
 
-Two things do run code. Loading a checkpoint without the weights-only default unpickles whatever the file holds (section 15). `tt analyze --spec` runs the Python file it is given. Neither is done on the tracker's own initiative.
+Two things do run code. Loading a checkpoint without the weights-only default unpickles whatever the file holds (section 15). `tt analyze` runs the spec file it is given, or `analysis_spec.py` in the current directory or the one a local run was started in. Neither is done on the tracker's own initiative, and for an imported run the directory it recorded is never searched.
 
 ### The server
 
@@ -960,6 +980,10 @@ Added after the original plan:
 - **SHAP and M-PHATE** (`analysis/attribution.py`, `analysis/m_phate.py`, `analysis/activations.py`). Three SHAP methods against a background of inputs; DeepSHAP uses Captum when the run's environment has it, and nothing else in the project imports it. M-PHATE is implemented here from the paper, because the authors' package and its dependencies are GPL-3.0 and unmaintained. It reads a history of activations that an `ActivationRecorder` saves during training (section 6), or else the run's checkpoints.
 - **Trash and restore** (`training_tracker.store.trash`, `tt rm`, `tt restore`). A removed run moves to the trash by one rename, its record sealed with a SHA-256 for each file, and comes back the same way with one `restored` event added. Every move is a line in an append-only journal, under one lock (section 11).
 - **A Settings page** in the dashboard, which changes appearance only (sections 13 and 14).
+- **The analysis spec as a standard** (`analysis/spec.py`, `analysis/runner.py`; [docs/analysis-spec.md](docs/analysis-spec.md)). The contract is one function, `build(request)`, returning a `Context`. Factories for classification, segmentation and regression fill the `Context` from a model, held-out data and a loss, and write what they chose into `Context.about`, which is stored in each result's `params.spec`. `NEEDS` in the runner lists the fields each analysis needs; `tt analyze --check` prints it for a spec without analysing, and a test runs every analysis against four specs to hold the table to what the analyses do.
+- **Analyses share passes over the data** (`Context.cache`): the representation analyses, and the unit analyses for all their layers, run the model over the same data once. The landscapes can evaluate several points in one call of the model (`torch.func.vmap` over stacked weights, the `chunk` option); the default does so only where it was measured to pay ([docs/limits.md](docs/limits.md)).
+- **Searches with cuts** (`launcher/sweep.py`, `store/search.py`, `tt sweep --cuts`; section 11, [docs/search.md](docs/search.md)): seed noise, successive halving by epoch budgets, a plan from measured pace, a report of what the cuts cost, and Optuna as an optional proposer.
+- **Named sets of extra packages** for `tt env create --set` (`envs/presets.py`): `analysis`.
 - **Interpretability analyses**, run by `tt analyze` like the others: examples, ablation and attribution for single hidden units, activation and attribution patching, steering, sparse autoencoders, and a timeline of measurements across a run's checkpoints.
 
 Differences from the design above, all deliberate:

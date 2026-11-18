@@ -4,15 +4,28 @@ References: Li et al. 2018, "Visualizing the Loss Landscape of Neural Nets"
 (filter-normalised random directions, PCA of the training trajectory) and
 Goodfellow et al. 2015 (linear interpolation between solutions).
 
-Cost: every grid point is one `evaluate_loss` pass over (at most) `max_batches`
-batches, so a 21 x 21 plane is 441 passes. Losses are always evaluated in eval
-mode. The model is restored (weights, buffers, per-module train/eval mode)
+Cost: every grid point is one loss evaluation over (at most) `max_batches`
+batches, so a 21 x 21 plane is 441 evaluations. Losses are always evaluated in
+eval mode. The model is restored (weights, buffers, per-module train/eval mode)
 afterwards, even when `loss_fn` raises. `requires_grad` flags and `.grad` are
 never touched.
 
+`chunk` says how many points are evaluated in one call of the model. With 1 the
+weights are copied into the model point by point (`param.copy_(...)` under
+`torch.no_grad()`). Above 1 the weights of several points are stacked and the
+model runs once for all of them (`torch.func.vmap`). The losses agree to
+rounding. What it gains was measured on a Radeon RX 5700 XT and an 8-core CPU:
+a small fully connected model was 8 times faster on the GPU; a small
+convolutional one 1.3 times, for 24 times the memory; a U-Net on 256 by 256
+images was 1.6 times slower; and on the CPU nothing was faster. So with 0, the
+choice `tt analyze` makes, points are stacked only on a GPU and only for a
+model without convolutions, as many as fit in a share of the free memory. A
+model or loss that cannot be stacked (it branches on values, or draws random
+numbers in eval mode) is evaluated point by point, and the result says so.
+
 Backend notes: eigendecompositions happen on the CPU in float64 on small
 matrices; on the device only forward passes and float32 elementwise arithmetic
-run. Weights are perturbed under `torch.no_grad()` with `param.copy_(...)`.
+run.
 """
 
 from __future__ import annotations
@@ -24,7 +37,7 @@ from typing import Any
 
 import torch
 
-from . import Context, LossFn, Sink, Skip, evaluate_loss, require, timer
+from . import Context, LossFn, Sink, Skip, batch_size, evaluate_loss, require, timer, to_device
 
 __all__ = [
     "ANALYSES",
@@ -39,6 +52,9 @@ __all__ = [
 ]
 
 _EPS = 1e-10
+_MAX_CHUNK = 32  # the most points stacked into one call, whatever the memory
+_CHUNK_ELSEWHERE = 4  # on a device whose free memory cannot be read
+_MEMORY_SHARE = 0.4  # of the device's free memory that stacked points may take
 _MIN_SPAN = 1e-3  # smallest grid half-extent for a degenerate trajectory
 _NORMALIZATIONS = ("filter", "layer", "none")
 _DIRECTION_LABELS = {
@@ -155,20 +171,6 @@ def _linspace(low: float, high: float, count: int) -> list[float]:
     return [low + (high - low) * i / (count - 1) for i in range(count - 1)] + [float(high)]
 
 
-def _move(
-    params: list[torch.nn.Parameter],
-    base: Sequence[torch.Tensor],
-    terms: Sequence[tuple[float, Sequence[torch.Tensor]]],
-) -> None:
-    """Set each parameter to `base + sum(coef * direction)` under no_grad."""
-    with torch.no_grad():
-        for index, param in enumerate(params):
-            value = base[index]
-            for coef, direction in terms:
-                value = value + coef * direction[index]
-            param.copy_(value)
-
-
 def _check_direction(
     model: torch.nn.Module, direction: Sequence[torch.Tensor], label: str
 ) -> list[torch.Tensor]:
@@ -212,6 +214,201 @@ def _record(
     return data
 
 
+class _LossOf(torch.nn.Module):
+    """`loss_fn(model, batch)` as a module, so its weights can be swapped for a call."""
+
+    def __init__(self, model: torch.nn.Module, loss_fn: LossFn) -> None:
+        super().__init__()
+        self.model = model
+        self._loss_fn = loss_fn
+
+    def forward(self, batch: Any) -> torch.Tensor:
+        return self._loss_fn(self.model, batch)
+
+
+def _combine(
+    anchors: Sequence[dict[str, torch.Tensor]], coefs: Sequence[float], key: str
+) -> torch.Tensor:
+    """`sum(coef * anchor[key])`, left to right, over the anchors that have the key."""
+    value = None
+    for coef, anchor in zip(coefs, anchors, strict=True):
+        if key in anchor:
+            term = coef * anchor[key]
+            value = term if value is None else value + term
+    return value
+
+
+def _varying(anchors: Sequence[dict[str, torch.Tensor]]) -> list[str]:
+    """The keys whose value differs from point to point."""
+    keys = []
+    for key in anchors[0]:
+        if any(key in anchor and bool(anchor[key].any()) for anchor in anchors[1:]):
+            keys.append(key)
+    return keys
+
+
+def _stacking_pays(model: torch.nn.Module, device: Any) -> bool:
+    """Whether stacked points were measured to be faster for this kind of model and device."""
+    if torch.device(device).type == "cpu":
+        return False
+    # Stacked convolutions become grouped ones, which were slower or no faster where measured.
+    return not any(isinstance(m, torch.nn.modules.conv._ConvNd) for m in model.modules())
+
+
+def _auto_chunk(device: Any, forward_bytes: int) -> int:
+    """How many points to stack, from the device's free memory and what one point took."""
+    if torch.device(device).type != "cuda":
+        return _CHUNK_ELSEWHERE
+    try:
+        free, _total = torch.cuda.mem_get_info(device)
+    except Exception:  # noqa: BLE001 - a build without the query still evaluates
+        return _CHUNK_ELSEWHERE
+    return int(max(1, min(_MAX_CHUNK, _MEMORY_SHARE * free // max(forward_bytes, 1))))
+
+
+def _forward_bytes(
+    model: torch.nn.Module, loss_fn: LossFn, loader: Iterable[Any], device: Any
+) -> int:
+    """Peak device memory one loss evaluation of one batch adds, or 0 where it cannot be read."""
+    if torch.device(device).type != "cuda":
+        return 0
+    try:
+        before = torch.cuda.memory_allocated(device)
+        torch.cuda.reset_peak_memory_stats(device)
+        evaluate_loss(model, loss_fn, loader, device, max_batches=1)
+        return max(0, int(torch.cuda.max_memory_allocated(device)) - int(before))
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _is_out_of_memory(exc: BaseException) -> bool:
+    return isinstance(exc, getattr(torch, "OutOfMemoryError", ())) or (
+        isinstance(exc, RuntimeError) and "out of memory" in str(exc).lower()
+    )
+
+
+def _stacked_losses(
+    model: torch.nn.Module,
+    loss_fn: LossFn,
+    loader: Iterable[Any],
+    device: Any,
+    stacked: dict[str, torch.Tensor],
+    count: int,
+    max_batches: int | None,
+) -> list[float]:
+    """Mean loss for each of `count` sets of weights, the model called once for each batch."""
+    wrapper = _LossOf(model, loss_fn)
+    state = {f"model.{key}": value for key, value in stacked.items()}
+    total = torch.zeros(count, dtype=torch.float64)
+    seen = 0
+    with torch.no_grad():
+        for index, batch in enumerate(loader):
+            if max_batches is not None and index >= max_batches:
+                break
+            batch = to_device(batch, device)
+            size = batch_size(batch) or 1
+
+            def one(weights: dict[str, torch.Tensor], batch: Any = batch) -> torch.Tensor:
+                return torch.func.functional_call(wrapper, weights, (batch,))
+
+            losses = torch.func.vmap(one)(state)
+            if tuple(losses.shape) != (count,):
+                raise ValueError("loss_fn must return one number")
+            total += losses.detach().to("cpu", torch.float64) * size
+            seen += size
+    return (total / seen).tolist() if seen else [float("nan")] * count
+
+
+def _evaluate_points(
+    model: torch.nn.Module,
+    loss_fn: LossFn,
+    loader: Iterable[Any],
+    device: Any,
+    anchors: Sequence[dict[str, torch.Tensor]],
+    coefs: Sequence[Sequence[float]],
+    max_batches: int | None,
+    chunk: int = 1,
+) -> tuple[list[float], dict[str, Any]]:
+    """The loss at each point, and how it was computed.
+
+    A point's weights are `sum(coefs[point][k] * anchors[k])`: an anchor maps the names of
+    the model's state (parameters, and buffers where they move) to tensors on the device.
+    The second result is `{"chunk": points in one call, "note": why it fell back, if it did}`.
+    """
+    if chunk < 0:
+        raise ValueError("chunk must be 0 (chosen from free memory) or more")
+    live = model.state_dict()
+    modes = [(module, module.training) for module in model.modules()]
+    model.eval()
+    note = None
+    try:
+        varying = _varying(anchors)
+        if chunk == 0 and not _stacking_pays(model, device):
+            chunk = 1
+        elif chunk == 0:
+            # One point first: it measures what a point costs in memory.
+            with torch.no_grad():
+                for key in anchors[0]:
+                    live[key].copy_(_combine(anchors, coefs[0], key))
+            chunk = _auto_chunk(device, _forward_bytes(model, loss_fn, loader, device))
+        chunk = max(1, min(chunk, _MAX_CHUNK, len(coefs)))
+        losses: list[float] = []
+        if chunk > 1 and varying:
+            with torch.no_grad():
+                for key in anchors[0]:
+                    if key not in varying:
+                        # The same at every point: set once, and left out of the stack.
+                        live[key].copy_(_combine(anchors, coefs[0], key))
+            start = 0
+            while start < len(coefs) and chunk > 1:
+                part = coefs[start : start + chunk]
+                try:
+                    stacked = {}
+                    for key in varying:
+                        shape = (len(part),) + (1,) * anchors[0][key].dim()
+                        value = None
+                        for k, anchor in enumerate(anchors):
+                            if key not in anchor:
+                                continue
+                            weights = torch.tensor(
+                                [c[k] for c in part], dtype=anchor[key].dtype, device=device
+                            ).reshape(shape)
+                            term = weights * anchor[key].unsqueeze(0)
+                            value = term if value is None else value + term
+                        stacked[key] = value
+                    losses += _stacked_losses(
+                        model, loss_fn, loader, device, stacked, len(part), max_batches
+                    )
+                    start += len(part)
+                except Exception as exc:  # noqa: BLE001 - whatever stops stacking, go one by one
+                    stacked = {}
+                    if _is_out_of_memory(exc):
+                        chunk //= 2
+                        if torch.device(device).type == "cuda":
+                            torch.cuda.empty_cache()
+                        note = f"out of memory when stacking points; continued with {chunk}"
+                    elif start:
+                        raise  # it worked for earlier points, so this is a real failure
+                    else:
+                        chunk = 1
+                        note = f"points evaluated one at a time: {type(exc).__name__}: {exc}"[:300]
+            coefs = coefs[start:]
+        for point in coefs:
+            with torch.no_grad():
+                for key in anchors[0]:
+                    live[key].copy_(_combine(anchors, point, key))
+            losses.append(float(evaluate_loss(model, loss_fn, loader, device, max_batches)))
+    finally:
+        for module, training in modes:
+            module.training = training
+    return losses, {"chunk": chunk, **({"note": note} if note else {})}
+
+
+def _named(model: torch.nn.Module, tensors: Sequence[torch.Tensor]) -> dict[str, torch.Tensor]:
+    names = [name for name, _ in model.named_parameters()]
+    return dict(zip(names, tensors, strict=True))
+
+
 def _evaluate_grid(
     model: torch.nn.Module,
     loss_fn: LossFn,
@@ -223,17 +420,16 @@ def _evaluate_grid(
     xs: Sequence[float],
     ys: Sequence[float],
     max_batches: int | None,
-) -> list[list[float]]:
+    chunk: int = 1,
+) -> tuple[list[list[float]], dict[str, Any]]:
     """`result[i][j]` is the loss at `base + xs[j] * d1 + ys[i] * d2`."""
-    params = list(model.parameters())
-    result = []
-    for y in ys:
-        row = []
-        for x in xs:
-            _move(params, base, ((x, d1), (y, d2)))
-            row.append(float(evaluate_loss(model, loss_fn, loader, device, max_batches)))
-        result.append(row)
-    return result
+    anchors = [_named(model, base), _named(model, d1), _named(model, d2)]
+    coefs = [(1.0, x, y) for y in ys for x in xs]
+    losses, how = _evaluate_points(
+        model, loss_fn, loader, device, anchors, coefs, max_batches, chunk
+    )
+    width = len(xs)
+    return [losses[row * width : (row + 1) * width] for row in range(len(ys))], how
 
 
 # --- analyses ------------------------------------------------------------------------
@@ -251,11 +447,13 @@ def line_1d(
     max_batches: int | None = None,
     seed: int = 0,
     normalization: str = "filter",
+    chunk: int = 1,
 ) -> dict[str, Any]:
     """Loss at `points` offsets in `[-span, span]` along one direction from the current weights.
 
     Without `direction`, a random one is drawn (see `random_direction`). Uses
-    exactly `points` loss evaluations.
+    exactly `points` loss evaluations; `chunk` is how many share a call of the
+    model (see the module's notes).
     """
     xs = _linspace(-span, span, points)
     with timer() as clock, _preserved(model) as original:
@@ -265,12 +463,17 @@ def line_1d(
         else:
             vector = _check_direction(model, direction, "direction")
             label = "custom direction"
-        base = [original[name] for name, _ in model.named_parameters()]
-        params = list(model.parameters())
-        losses = []
-        for x in xs:
-            _move(params, base, ((x, vector),))
-            losses.append(float(evaluate_loss(model, loss_fn, loader, device, max_batches)))
+        base = {name: original[name] for name, _ in model.named_parameters()}
+        losses, how = _evaluate_points(
+            model,
+            loss_fn,
+            loader,
+            device,
+            [base, _named(model, vector)],
+            [(1.0, x) for x in xs],
+            max_batches,
+            chunk,
+        )
     data = {
         "x": xs,
         "loss": losses,
@@ -285,6 +488,7 @@ def line_1d(
         "seed": seed,
         "normalization": normalization,
         "custom_direction": direction is not None,
+        **how,
     }
     return _record(
         sink,
@@ -320,6 +524,7 @@ def interpolate(
     extend: float = 0.25,
     labels: tuple[str, str] = ("a", "b"),
     max_batches: int | None = None,
+    chunk: int = 1,
 ) -> dict[str, Any]:
     """Loss along `(1 - alpha) * a + alpha * b` for alpha in `[-extend, 1 + extend]`.
 
@@ -332,21 +537,27 @@ def interpolate(
     """
     alphas = _interpolation_grid(points, extend)
     with timer() as clock, _preserved(model):
-        live = model.state_dict()
-        entries: list[tuple[str, torch.Tensor, torch.Tensor | None]] = []
-        for key, ref in live.items():
+        start: dict[str, torch.Tensor] = {}
+        end: dict[str, torch.Tensor] = {}
+        fixed: dict[str, torch.Tensor] = {}
+        for key, ref in model.state_dict().items():
             a = _entry(state_a, key, "state_a").detach().to(ref.device, ref.dtype)
             if ref.is_floating_point():
-                b = _entry(state_b, key, "state_b").detach().to(ref.device, ref.dtype)
-                entries.append((key, a, b))
+                start[key] = a
+                end[key] = _entry(state_b, key, "state_b").detach().to(ref.device, ref.dtype)
             else:
-                entries.append((key, a, None))
-        losses = []
-        for alpha in alphas:
-            with torch.no_grad():
-                for key, a, b in entries:
-                    live[key].copy_(a if b is None else (1.0 - alpha) * a + alpha * b)
-            losses.append(float(evaluate_loss(model, loss_fn, loader, device, max_batches)))
+                fixed[key] = a
+        _load_state(model, fixed)
+        losses, how = _evaluate_points(
+            model,
+            loss_fn,
+            loader,
+            device,
+            [start, end],
+            [(1.0 - alpha, alpha) for alpha in alphas],
+            max_batches,
+            chunk,
+        )
     loss_a = losses[alphas.index(0.0)]
     loss_b = losses[alphas.index(1.0)]
     barrier = 0.0
@@ -368,6 +579,7 @@ def interpolate(
         "extend": extend,
         "max_batches": max_batches,
         "labels": list(labels),
+        **how,
     }
     return _record(
         sink,
@@ -392,11 +604,12 @@ def plane_2d(
     max_batches: int | None = None,
     seed: int = 0,
     normalization: str = "filter",
+    chunk: int = 1,
 ) -> dict[str, Any]:
     """Loss on a `points x points` grid over two directions, centred on the current weights.
 
-    Uses exactly `points * points` loss evaluations. `loss[i][j]` is the loss at
-    `y[i]`, `x[j]`.
+    Uses exactly `points * points` loss evaluations, `chunk` of them in each
+    call of the model. `loss[i][j]` is the loss at `y[i]`, `x[j]`.
     """
     xs = _linspace(-span, span, points)
     with timer() as clock, _preserved(model) as original:
@@ -412,7 +625,9 @@ def plane_2d(
             d2 = _check_direction(model, directions[1], "directions[1]")
             label = "custom directions"
         base = [original[name] for name, _ in model.named_parameters()]
-        grid = _evaluate_grid(model, loss_fn, loader, device, base, d1, d2, xs, xs, max_batches)
+        grid, how = _evaluate_grid(
+            model, loss_fn, loader, device, base, d1, d2, xs, xs, max_batches, chunk
+        )
     data = {
         "x": xs,
         "y": list(xs),
@@ -428,6 +643,7 @@ def plane_2d(
         "seed": seed,
         "normalization": normalization,
         "custom_directions": directions is not None,
+        **how,
     }
     return _record(
         sink,
@@ -450,6 +666,7 @@ def trajectory_pca(
     points: int = 21,
     margin: float = 0.3,
     max_batches: int | None = None,
+    chunk: int = 1,
 ) -> dict[str, Any]:
     """Loss on the plane of the top two principal directions of a training trajectory.
 
@@ -483,10 +700,10 @@ def trajectory_pca(
                 offset += param.numel()
         diffs -= diffs[-1].clone()
 
-        chunk = 1 << 20
+        block_size = 1 << 20
         gram = torch.zeros(count, count, dtype=torch.float64)
-        for start in range(0, total, chunk):
-            block = diffs[:, start : start + chunk].to(torch.float64)
+        for start in range(0, total, block_size):
+            block = diffs[:, start : start + block_size].to(torch.float64)
             gram += block @ block.T
         gram = (gram + gram.T) / 2
         evals, evecs = torch.linalg.eigh(gram)
@@ -511,9 +728,11 @@ def trajectory_pca(
             if not valid[k]:
                 continue
             weights = (vecs[k] / math.sqrt(lam[k])).unsqueeze(0)
-            for start in range(0, total, chunk):
-                block = diffs[:, start : start + chunk].to(torch.float64)
-                flat_dirs[k][start : start + chunk] = (weights @ block).squeeze(0).to(torch.float32)
+            for start in range(0, total, block_size):
+                block = diffs[:, start : start + block_size].to(torch.float64)
+                flat_dirs[k][start : start + block_size] = (
+                    (weights @ block).squeeze(0).to(torch.float32)
+                )
         del diffs
         dirs: list[list[torch.Tensor]] = [[], []]
         for k in range(2):
@@ -531,8 +750,18 @@ def trajectory_pca(
 
         _load_state(model, {**trajectory[-1][1]})
         base = get_weights(model)
-        grid = _evaluate_grid(
-            model, loss_fn, loader, device, base, dirs[0], dirs[1], axes[0], axes[1], max_batches
+        grid, how = _evaluate_grid(
+            model,
+            loss_fn,
+            loader,
+            device,
+            base,
+            dirs[0],
+            dirs[1],
+            axes[0],
+            axes[1],
+            max_batches,
+            chunk,
         )
     data = {
         "x": axes[0],
@@ -551,6 +780,7 @@ def trajectory_pca(
         "max_batches": max_batches,
         "checkpoints": count,
         "steps": steps,
+        **how,
     }
     return _record(
         sink,
@@ -567,7 +797,8 @@ def trajectory_pca(
 
 
 def _common(options: dict[str, Any]) -> dict[str, Any]:
-    return {"max_batches": options.get("max_batches", 4)}
+    # 0: as many points in one call as the device's free memory allows, 1 on the CPU.
+    return {"max_batches": options.get("max_batches", 4), "chunk": int(options.get("chunk", 0))}
 
 
 def _run_line_1d(ctx: Context, sink: Sink, options: dict[str, Any]) -> None:

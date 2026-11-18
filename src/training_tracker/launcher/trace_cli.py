@@ -193,9 +193,10 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     reader = _resolve(args.run)
     # FILE.py or FILE.py:FUNCTION. A Windows path has a colon of its own after
     # the drive letter, so only a trailing `:identifier` counts as a function.
-    head, colon, tail = args.spec.rpartition(":")
+    given = args.spec or "analysis_spec.py"
+    head, colon, tail = given.rpartition(":")
     function = tail if colon and tail.isidentifier() and len(head) > 1 else None
-    spec_path = Path(head if function else args.spec)
+    spec_path = Path(head if function else given)
     tried = [spec_path.resolve()]
     if not spec_path.is_file() and not reader.is_imported():
         cwd = reader.launch().get("cwd")
@@ -204,7 +205,15 @@ def cmd_analyze(args: argparse.Namespace) -> int:
             if tried[-1].is_file():
                 spec_path = tried[-1]
     if not spec_path.is_file():
-        raise SystemExit("tt analyze: no spec file at " + " or ".join(map(str, tried)))
+        raise SystemExit(
+            "tt analyze: no spec file at "
+            + " or ".join(map(str, tried))
+            + (
+                ""
+                if args.spec
+                else ". Name one with --spec; docs/analysis-spec.md says how to write it"
+            )  # fmt: skip
+        )
     print(f"[tt] using spec {_tilde(str(spec_path.resolve()))}", file=sys.stderr, flush=True)
     # What an imported run recorded was written by someone else. Its environment
     # names an interpreter to start, so it is never used: the analysis runs in
@@ -241,6 +250,8 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         command += ["--what", args.what]
     for option in args.option or []:
         command += ["--option", option]
+    if args.check:
+        command += ["--check"] + (["--json"] if args.json else [])
     env = dict(os.environ)
     env["TT_HOME"] = str(tt_home().resolve())
     if backend:
@@ -255,9 +266,12 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     if executable:
         argv[0] = executable
     before = {entry["name"] for entry in list_results(reader.paths.root)}
-    print(f"[tt] analysing {reader.id} in {_tilde(spec.label())}"
-          + (f" backend={backend}" if backend else ""), file=sys.stderr, flush=True)  # fmt: skip
+    print(f"[tt] {'checking the spec for' if args.check else 'analysing'} {reader.id} in "
+          f"{_tilde(spec.label())}" + (f" backend={backend}" if backend else ""),
+          file=sys.stderr, flush=True)  # fmt: skip
     code = subprocess.run(argv, env=env, cwd=spec_path.resolve().parent).returncode
+    if args.check:
+        return code
     added = [e for e in list_results(reader.paths.root) if e["name"] not in before]
     print(f"[tt] {len(added)} result(s) recorded", file=sys.stderr)
     for entry in added:
@@ -353,7 +367,17 @@ def register(sub: Any) -> None:
         help="run analyses on a run: loss landscape, attribution, representations, units, patching",
     )
     p.add_argument("run")
-    p.add_argument("--spec", required=True, help="FILE.py[:FUNCTION] that builds the context")
+    p.add_argument(
+        "--spec",
+        help="FILE.py[:FUNCTION] that builds the context; default analysis_spec.py, looked "
+        "for here and where the run was started",
+    )
+    p.add_argument(
+        "--check",
+        action="store_true",
+        help="build the spec and say which analyses it provides for; analyse nothing",
+    )
+    p.add_argument("--json", action="store_true", help="with --check, print the answer as JSON")
     p.add_argument("--what", help="comma-separated analyses; default is every one that applies")
     p.add_argument("--checkpoint", default="latest", help="latest, best, a step, or a file name")
     p.add_argument("--backend", help="analyse on a different backend than the run trained on")

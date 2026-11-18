@@ -186,7 +186,9 @@ def test_tools_says_what_was_found_and_whether_actions_are_on(start, tmp_path, a
         "roots",
         "backends",
         "limits",
+        "package_sets",
     }
+    assert payload["package_sets"]["analysis"]["packages"][0] == "captum"
     assert payload["actions"] is actions
     assert [tool["name"] for tool in payload["tools"]] == ["uv", "pixi", "venv", "conda", "mamba"]
     uv, pixi, venv = payload["tools"][:3]

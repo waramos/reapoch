@@ -59,7 +59,8 @@ A tool is looked for in the directories of `PATH` and nowhere else. It is asked 
 ```
 tt env create NAME --tool {uv,pixi,venv,conda,mamba} [--path DIR | --in-store] [--python VERSION]
               [--torch {none,cpu,cuda,rocm,directml}] [--gpu-target gfxNNNN] [--with PACKAGE ...]
-              [--index-url URL] [--register-as BACKEND] [--global | --local] [--dry-run]
+              [--set {analysis}] [--index-url URL] [--register-as BACKEND] [--global | --local]
+              [--dry-run]
 ```
 
 | Option | What it does |
@@ -72,6 +73,7 @@ tt env create NAME --tool {uv,pixi,venv,conda,mamba} [--path DIR | --in-store] [
 | `--python VERSION` | The Python version, written like `3.12`. The default is `3.12`. For venv the default is the Python that runs `tt`, because venv builds on an interpreter that is already installed. For pixi in a directory that already has a `pixi.toml` there is no default: the Python that manifest asks for stays. |
 | `--torch PRESET` | A PyTorch build from the [table below](#pytorch-builds). The default is `none`. |
 | `--with PACKAGE ...` | Extra packages by name, such as `numpy`, `numpy>=2` or `name[extra]==1.2`. At most 40. An address, a path, an option or a name that ends like an archive (`x.zip`, `x.whl`, `x.tar.gz`) is refused. |
+| `--set NAME` | A named set of extra packages, installed with the `--with` packages after PyTorch, so it never chooses the PyTorch build. `analysis` is `captum`, `shap`, `scikit-learn`, `umap-learn` and `matplotlib`: of these the tracker's own analyses use only `captum`, for `deep_shap`; the others are what analysis work beside the tracker usually wants. All are under MIT or BSD licences. `tt env tools` lists the sets. |
 | `--index-url URL` | A package index to take the PyTorch build from in place of the preset's own, for another CUDA version or a mirror. Without `--torch` it is the index for the `--with` packages. |
 | `--register-as BACKEND` | Use the environment for a backend: writes `backends.environments.BACKEND` as the last step. |
 | `--global`, `--local` | With `--register-as`: write to the global settings file, or to the project's `tt.local.toml`. |
@@ -153,7 +155,10 @@ With `--delete` it also deletes the directory, under the conditions in [How remo
 Forgot the environment demo.
 Removed the setting backends.environments.cuda (global).
 Deleted D:\ml-runs\envs\demo
+Its packages may still take space in the cache they were installed from; `uv cache clean` empties that cache.
 ```
+
+The last line matters for disk space. uv, pip, pixi and conda install from a cache of their own, and uv and pixi link an environment's files into it instead of copying them. Deleting the environment then frees nothing until the cache is emptied: on one Linux machine a deleted 5.5 GB environment came off the disk only with `uv cache clean`, which freed 23 GiB of builds that no environment used any more. The command names the cleaner of the tool that made the environment (`pip cache purge`, `pixi clean cache`, `conda clean --all`). It empties the whole cache, so the next install downloads again.
 
 ## `tt project new`
 

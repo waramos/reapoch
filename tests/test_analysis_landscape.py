@@ -606,6 +606,124 @@ def test_evaluation_counts(tmp_path):
     assert calls["n"] == 9
 
 
+# --- several points in one call of the model ------
+
+
+def conv_loader() -> list:
+    g = torch.Generator().manual_seed(2)
+    return [
+        (torch.randn(4, 1, 4, 4, generator=g), torch.randn(4, 3, generator=g)) for _ in range(2)
+    ]
+
+
+def settled_conv_model() -> torch.nn.Module:
+    """The conv model after a few training batches, so its running statistics are not the
+    initial zeros and ones."""
+    model = make_conv_model()
+    model.train()
+    for x, _ in conv_loader():
+        model(x)
+    return model.eval()
+
+
+@pytest.mark.parametrize("chunk", [2, 4, 32])
+def test_stacked_points_give_the_losses_of_one_at_a_time(chunk):
+    model, loader = settled_conv_model(), conv_loader()
+    serial = ls.plane_2d(None, model, mse, loader, DEVICE, points=4)
+    before = snapshot(model)
+    loss_fn, calls = counting(mse)
+    stacked = ls.plane_2d(None, model, loss_fn, loader, DEVICE, points=4, chunk=chunk)
+    assert torch.allclose(torch.tensor(stacked["loss"]), torch.tensor(serial["loss"]), atol=1e-5)
+    # One call for each batch and group of points, not one for each point.
+    assert calls["n"] == 2 * -(-16 // chunk)
+    assert_unchanged(model, before)
+
+
+def test_stacked_line_and_trajectory_agree_with_one_at_a_time():
+    model = make_mlp(False)
+    line = [ls.line_1d(None, model, mse, LOADER, DEVICE, points=7, chunk=c) for c in (1, 3)]
+    assert line[1]["loss"] == pytest.approx(line[0]["loss"], abs=1e-5)
+    path = [
+        ls.trajectory_pca(None, model, mse, LOADER, DEVICE, mlp_trajectory(model), 3, chunk=c)
+        for c in (1, 4)
+    ]
+    assert torch.allclose(torch.tensor(path[1]["loss"]), torch.tensor(path[0]["loss"]), atol=1e-5)
+
+
+def test_stacked_interpolation_moves_the_batchnorm_statistics_too():
+    model, loader = settled_conv_model(), conv_loader()
+    state_a = {k: v.clone() for k, v in model.state_dict().items()}
+    other = make_conv_model()
+    other.train()
+    for x, _ in loader:
+        other(x * 3 + 1)
+    state_b = {k: v.clone() for k, v in other.state_dict().items()}
+    assert not torch.equal(state_a["1.running_mean"], state_b["1.running_mean"])
+    runs = [
+        ls.interpolate(None, model, mse, loader, DEVICE, state_a, state_b, points=6, chunk=c)
+        for c in (1, 3)
+    ]
+    assert runs[1]["loss"] == pytest.approx(runs[0]["loss"], abs=1e-5)
+    assert runs[1]["barrier"] == pytest.approx(runs[0]["barrier"], abs=1e-5)
+
+
+def test_a_loss_that_cannot_be_stacked_is_evaluated_one_at_a_time(tmp_path):
+    model = make_mlp(False)
+
+    def branching(model, batch):
+        loss = mse(model, batch)
+        return loss if float(loss) >= 0 else -loss  # reads a value, which stacking cannot
+
+    sink = plain_sink(tmp_path)
+    stacked = ls.line_1d(sink, model, branching, LOADER, DEVICE, points=5, chunk=4)
+    assert stacked["loss"] == ls.line_1d(None, model, mse, LOADER, DEVICE, points=5)["loss"]
+    params = load_result(tmp_path / "run", "landscape-1d-step5")["params"]
+    assert params["chunk"] == 1
+    assert "one at a time" in params["note"]
+
+
+def test_stacking_halves_the_group_when_memory_runs_out(monkeypatch):
+    model = make_mlp(False)
+    real = ls._stacked_losses
+    sizes = []
+
+    def short_of_memory(model, loss_fn, loader, device, stacked, count, max_batches):
+        sizes.append(count)
+        if count > 3:
+            raise RuntimeError("CUDA out of memory. Tried to allocate 2.00 GiB")
+        return real(model, loss_fn, loader, device, stacked, count, max_batches)
+
+    monkeypatch.setattr(ls, "_stacked_losses", short_of_memory)
+    halved = ls.line_1d(None, model, mse, LOADER, DEVICE, points=6, chunk=8)
+    monkeypatch.setattr(ls, "_stacked_losses", real)
+    assert halved["loss"] == pytest.approx(
+        ls.line_1d(None, model, mse, LOADER, DEVICE, points=6)["loss"], abs=1e-5
+    )
+    assert sizes == [6, 3, 3]
+
+
+def test_the_automatic_choice_stacks_only_where_it_was_measured_to_pay(monkeypatch):
+    dense = torch.nn.Sequential(torch.nn.Linear(3, 4), torch.nn.Tanh(), torch.nn.Linear(4, 1))
+    assert not ls._stacking_pays(dense, "cpu")
+    assert ls._stacking_pays(dense, "cuda:0")
+    assert not ls._stacking_pays(make_conv_model(), "cuda:0")
+    # On the CPU the automatic choice is one point at a time: one call for each point and batch.
+    loss_fn, calls = counting(mse)
+    assert ls.line_1d(None, dense, loss_fn, LOADER, DEVICE, points=5, chunk=0)
+    assert calls["n"] == 5 * len(LOADER)
+    # On a GPU it is what fits in a share of the free memory, within a ceiling.
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device=None: (1000, 8000))
+    assert ls._auto_chunk("cuda:0", 100) == 4
+    assert ls._auto_chunk("cuda:0", 1) == ls._MAX_CHUNK
+    assert ls._auto_chunk("cuda:0", 5000) == 1
+    assert ls._auto_chunk("mps", 100) == ls._CHUNK_ELSEWHERE
+
+
+def test_chunk_must_not_be_negative():
+    with pytest.raises(ValueError, match="chunk"):
+        ls.line_1d(None, make_mlp(False), mse, LOADER, DEVICE, points=3, chunk=-1)
+
+
 # --- ANALYSES entry points ------
 
 

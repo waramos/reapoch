@@ -113,6 +113,7 @@ def test_tools_shows_what_is_installed_and_which_builds_apply(work, capsys):
         "default_python",
         "backends",
         "limits",
+        "package_sets",
     }
     assert data["platform"] == host_platform()
     assert [tool["name"] for tool in data["tools"]] == ["uv", "pixi", "venv", "conda", "mamba"]
@@ -163,6 +164,29 @@ def test_a_dry_run_prints_the_commands_and_runs_nothing(work, bin_dir, store, ca
     assert tool_calls(bin_dir) == []
     assert not location.parent.exists() and not registry.registry_path().exists()
     assert not settings.global_config_path().exists()
+
+
+def test_a_named_set_adds_its_packages_after_pytorch(work, bin_dir, store, capsys):
+    arguments = ["env", "create", "demo", "--tool", "uv", "--set", "analysis"]
+    assert main([*arguments, "--with", "einops", "captum", "--dry-run"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    installs = [line for line in lines if " pip install " in line]
+    # One install line: the set, then --with, and captum only once.
+    assert len(installs) == 1
+    assert installs[0].endswith(" captum shap scikit-learn umap-learn matplotlib einops")
+    assert tool_calls(bin_dir) == []
+
+    assert main(["env", "tools"]) == 0
+    listed = capsys.readouterr().out
+    assert "Sets of extra packages (--set):" in listed
+    assert "analysis  captum shap scikit-learn umap-learn matplotlib" in listed
+    assert main(["env", "tools", "--json"]) == 0
+    sets = json.loads(capsys.readouterr().out)["package_sets"]
+    assert sets["analysis"]["packages"][0] == "captum" and list(sets) == ["analysis"]
+
+    with pytest.raises(SystemExit):  # a set that does not exist is refused before anything runs
+        main(["env", "create", "demo", "--tool", "uv", "--set", "everything", "--dry-run"])
+    capsys.readouterr()
 
 
 def test_create_runs_the_plan_and_says_how_to_use_the_environment(work, bin_dir, store, capsys):
@@ -397,6 +421,9 @@ def test_delete_removes_what_create_made(work, store, capsys):
     assert capsys.readouterr().out.splitlines() == [
         "Forgot the environment demo.",
         _tilde(f"Deleted {location}"),
+        # The files of an environment are often links into the tool's cache.
+        "Its packages may still take space in the cache they were installed from; "
+        "`uv cache clean` empties that cache.",
     ]
     assert not location.exists() and location.parent.is_dir()
 

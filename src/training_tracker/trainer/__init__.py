@@ -267,6 +267,11 @@ class Trainer:
                 stopped_early = True
                 run.event("early_stop", epoch=self.epoch, monitor=self.monitor, best=self.best)
                 break
+            # A sampler that draws by epoch (a distributed one, or a `ShareSampler`) is told
+            # which epoch this is, so a resumed run goes on with the sequence it left.
+            set_epoch = getattr(getattr(train_loader, "sampler", None), "set_epoch", None)
+            if callable(set_epoch):
+                set_epoch(self.epoch)
             run.callbacks.emit("on_epoch_start", self._context())
             pending = 0
             for batch in run.timed(train_loader):
@@ -318,7 +323,7 @@ class Trainer:
             if self.scheduler is not None:
                 self.scheduler.step()
             self.epoch += 1
-            epoch_stop = bool(run.should_stop(at="epoch"))
+            epoch_stop = bool(run.should_stop(at="epoch", epoch=self.epoch))
 
             metrics = {}
             if val_loader is not None and self.epoch % self.eval_every == 0:
@@ -333,7 +338,7 @@ class Trainer:
                     else:
                         self._stale_epochs += 1
             run.callbacks.emit("on_epoch_end", {**self._context(), "metrics": metrics})
-            epoch_stop = epoch_stop or bool(run.should_stop(at="epoch"))
+            epoch_stop = epoch_stop or bool(run.should_stop(at="epoch", epoch=self.epoch))
             if self.epoch % self.checkpoint_every == 0 or self.epoch == epochs or epoch_stop:
                 save_checkpoint(
                     run,

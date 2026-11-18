@@ -79,6 +79,10 @@ class LaunchRequest:
     # Use this run id instead of generating one. Lets a queue record which run
     # a job became before the job has finished.
     run_id: str | None = None
+    # Stop at the end of this epoch (counted over the whole run, resumes included), for a
+    # search that trains its candidates in stages. The script has to say which epoch it
+    # has completed: `run.should_stop(at="epoch", epoch=...)`, which the Trainer does.
+    epoch_budget: int | None = None
 
     _SAVED = (
         "command",
@@ -267,6 +271,10 @@ def _launch(request: LaunchRequest, pending: list[int]) -> LaunchResult:
         env.pop("TT_RESUME", None)
     if request.backend:
         env["TT_BACKEND"] = request.backend
+    # Never inherited: a budget is for the one launch that names it.
+    env.pop("TT_EPOCH_BUDGET", None)
+    if request.epoch_budget is not None:
+        env["TT_EPOCH_BUDGET"] = str(int(request.epoch_budget))
     env["TT_STRICT_DEVICE"] = "1" if strict_device else "0"
     argv, env = build(request.env_spec, request.command, env)
     env["PYTHONPATH"] = os.pathsep.join(p for p in (_sdk_path(), env.get("PYTHONPATH", "")) if p)

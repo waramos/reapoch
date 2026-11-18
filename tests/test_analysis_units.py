@@ -176,6 +176,69 @@ def test_entry_points_record_and_skip_missing_context(tmp_path):
             function(Context(net, "cpu"), sink, {})
 
 
+def _count_forwards(net):
+    calls = {"n": 0}
+    forward = net.forward
+
+    def counted(*args, **kwargs):
+        calls["n"] += 1
+        return forward(*args, **kwargs)
+
+    net.forward = counted
+    return calls
+
+
+def _three_layers():
+    torch.manual_seed(3)
+    return torch.nn.Sequential(
+        torch.nn.Linear(4, 6), torch.nn.ReLU(), torch.nn.Linear(6, 5), torch.nn.Linear(5, 1)
+    )
+
+
+def test_unit_analyses_share_one_pass_over_the_data(tmp_path):
+    torch.manual_seed(4)
+    loader = [torch.randn(5, 4), torch.randn(3, 4)]
+    layers = ["0", "1", "2"]
+    net = _three_layers()
+    before = snapshot(net)
+    calls = _count_forwards(net)
+    ctx = Context(net, "cpu", loader=loader, layers=layers, metric=lambda output: output)
+    sink = Sink(tmp_path / "run", step=5)
+    units.ANALYSES["top_examples"](ctx, sink, {})
+    units.ANALYSES["dead_units"](ctx, sink, {})
+    # Two batches, read once for three layers and two analyses.
+    assert calls["n"] == 2
+    units.ANALYSES["ablation"](ctx, sink, {"max_units": 2})
+    # Ablation scores a baseline and two units for each layer, and collects nothing again.
+    assert calls["n"] == 2 + 3 * (1 + 2) * 2
+    assert_unchanged(net, before)
+
+    # Each record is the one the analysis gives when it reads the data by itself.
+    alone = _three_layers()
+    for layer in layers:
+        for kind, function in (
+            ("top-examples", units.top_examples),
+            ("dead-units", units.dead_units),
+        ):
+            name = f"{kind}-{layer}-step5"
+            expected = function(None, alone, loader, layer, max_samples=256)
+            stored = load_result(sink.run_dir, name)["data"]
+            assert stored["blocks"] == expected["blocks"], name
+            assert stored["summary"] == expected["summary"], name
+
+
+def test_a_shared_pass_reports_its_own_limits_and_a_layer_that_did_not_run():
+    net = _three_layers()
+    loader = [torch.ones(4, 4), torch.ones(4, 4), torch.ones(4, 4)]
+    shared = units.collect(net, loader, ["0"], max_batches=2, max_samples=6)
+    assert sum(len(batch) for batch in shared["batches"]) == 6 and shared["capped"]
+    assert shared["stats"]["0"]["mean"].shape == (6, 6)
+    result = units.dead_units(None, net, [], "0", shared=shared)
+    assert "6 examples" in result["summary"] and "2 batches" in result["summary"]
+    with pytest.raises(ValueError, match="did not run"):
+        units.top_examples(None, net, [], "2", shared=shared)
+
+
 def test_invalid_limits_and_empty_data():
     net = model()
     with pytest.raises(ValueError, match="no examples"):

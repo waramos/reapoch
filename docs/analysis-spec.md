@@ -1,0 +1,119 @@
+# The analysis spec
+
+`tt analyze` runs analyses on a finished run. A checkpoint holds weights, not the model class or the data, so the project says once how to rebuild them: a file named `analysis_spec.py` with one function.
+
+```python
+# analysis_spec.py
+from training_tracker.analysis import spec
+
+
+def build(request):
+    model = MyNet(**request.config.model)
+    images, labels = load_validation_data(request.config.data)
+    return spec.classification(request, model, images, labels)
+```
+
+```bash
+tt analyze RUN --check     # which analyses this spec provides for, and what it chose
+tt analyze RUN             # run them
+```
+
+That is the whole standard: **a function `build(request)` that returns a `Context`**. `tt analyze` looks for `analysis_spec.py` in the directory it is run from and then in the one the run was started in; `--spec FILE.py[:FUNCTION]` names another file or function. The file is your project's code and is executed, like the training script. For a run that was imported from a bundle only the file you name or the one in the current directory is used, never one the bundle recorded.
+
+## What `build` receives
+
+| Field of `request` | What it is |
+|---|---|
+| `config` | The run's config, as the training script saw it |
+| `state` | The loaded checkpoint (a dict, usually with a `"model"` entry), or `None` when the run has none |
+| `checkpoint`, `step` | The checkpoint's file name and step |
+| `device`, `backend` | Where to put the model: the backend the run trained on, or the one given with `--backend` |
+| `run` | A reader for the run's files |
+
+## The factories
+
+Writing a `Context` by hand means choosing some twenty things, and the same things for every project of a kind. The factories in `training_tracker.analysis.spec` choose them from the three things only the project knows: the model, some held-out data in memory, and the loss.
+
+| Factory | For a model where | Attribution explains | An intervention is judged by |
+|---|---|---|---|
+| `spec.classification(request, model, inputs, labels)` | `model(inputs)` is scores, `(N, classes)` | the score of each example's own class | that score, or the loss |
+| `spec.segmentation(request, model, images, masks, loss=...)` | `model(images)` is a mask, `(N, 1, H, W)`, logits unless `from_logits=False` | the mean foreground score of each image | the share of each image predicted as foreground |
+| `spec.regression(request, model, inputs, targets)` | `model(inputs)` is numbers, `(N,)` or `(N, outputs)` | each example's prediction | the same |
+| `spec.supervised(request, model, inputs, targets, loss=...)` | any other model trained on inputs and targets | what you give as `forward` | what you give as `metric` |
+
+Each of them:
+
+- loads the checkpoint's `"model"` weights into the model, moves it to the device and sets it to evaluation mode (`load=False` when the spec loads them itself);
+- makes the loss and the batches the landscape and sharpness analyses need (`batch_size`, default 32);
+- picks the **examples** to explain (`examples`, default 8), spread evenly, or taken from each group in turn when there are groups;
+- picks the **background** the SHAP analyses compare with (`background`, default 16) from the other examples;
+- reads the **layers** as the model's main blocks, its direct children that have weights, at most eight (`layers=[...]` names them);
+- takes the last convolution with more than one output channel for Grad-CAM;
+- writes what it chose, in words, into `Context.about`.
+
+What a factory cannot know is given by name:
+
+| Argument | What it enables |
+|---|---|
+| `groups=tensor`, `group_names=[...]` | Probes and the embedding picture: one integer for each example (a class, a kind of image). For classification the labels are the groups |
+| `corrupt=function` | Activation and attribution patching: `corrupt(examples)` returns the examples damaged in the way patching should undo |
+| `contrast=(a, b)` | Steering: two group values; the direction goes from the second towards the first |
+| any field of `Context` | Replaces the factory's choice: `metric=...`, `cam_layer=...`, `render=...`, `encode=...` |
+
+A name that is not a field of `Context` is refused, so a misspelt one does not pass silently. The example for the nuclei U-Net is twenty lines of its own: [examples/nuclei_unet/analysis_spec.py](../examples/nuclei_unet/analysis_spec.py). A model that fits no factory, such as the VAE of [examples/mnist_vae/analysis_spec.py](../examples/mnist_vae/analysis_spec.py), builds its `Context` directly; both are the same standard.
+
+### Why segmentation is judged without the masks
+
+An analysis that intervenes (ablation, patching, steering) calls `metric(output)` with the model's output alone, sometimes for the examples and sometimes for batches of the data. A number that needs the true mask can therefore only be computed by guessing which batch the output belongs to. The factory does not guess: it judges by the share of the image predicted as foreground, which means the same thing in every analysis. Give `metric=` to judge by something else, and say what in `about={"interventions are judged by": "..."}`.
+
+## What the spec chose is stored with every result
+
+```
+the spec says:
+  task                         segmentation
+  weights                      checkpoint step-000000272.pt (step 272)
+  data                         137 examples in batches of 16
+  loss                         segmentation_loss
+  examples                     8 examples, taken from each group in turn
+  background                   12 other examples, spread evenly
+  attribution explains         the mean foreground score of each image
+  interventions are judged by  the share of each image that is predicted as foreground
+  layers                       enc1, enc2, enc3, bottleneck, dec3, dec2, dec1
+  probes tell apart            fluorescence, stained
+  patching undoes              inverted_contrast of the examples
+  steering direction           from fluorescence towards stained
+```
+
+`tt analyze --check` prints it, and each result's record holds it under `params.spec` (`tt analyses RUN NAME --json`). A result then says what it measured without the spec file to hand. A `Context` written by hand can fill in `about` itself; left empty, nothing is stored.
+
+## Which analyses a spec provides for
+
+`tt analyze RUN --check` builds the spec, which loads its model and data, and analyses nothing. `--json` gives the answer as `{"about": ..., "analyses": {name: [what is missing]}}`. Each analysis needs these fields of the `Context`:
+
+| Analyses | Need |
+|---|---|
+| `sharpness`, `landscape_1d`, `landscape_2d` | `loss_fn`, `loader` |
+| `interpolation`, `trajectory` | the same, and 2 or 3 checkpoints still in the run |
+| `attribution` | `forward`, `inputs` |
+| `gradient_shap`, `kernel_shap`, `deep_shap` | `forward`, `inputs`, `background` (and Captum for `deep_shap`) |
+| `token_attribution` | `forward`, `embedding_layer`, `token_ids` |
+| `representation`, `cka`, `top_examples`, `dead_units` | `loader`, `layers` |
+| `probe` | `labelled_loader`, `layers` |
+| `embedding` | `layers`, and `labelled_loader` or `loader` |
+| `unit_attribution`, `feature_visualization` | `layers`, `inputs` |
+| `ablation`, `sparse_autoencoder` | `layers`, `loader`, and `metric` or `loss_fn` |
+| `activation_patching`, `attribution_patching` | `layers`, `clean_inputs`, `corrupted_inputs`, and a number to judge by |
+| `steering` | `layers`, `inputs`, `positive_inputs`, `negative_inputs`, and a number to judge by |
+| `timeline` | a checkpoint, `loader` or `inputs`, and a number to judge by |
+| `ssl` | `encode`, and `extra["pairs"]` |
+| `latent` | `posterior`, `loader` |
+| `m_phate` | activations recorded during training, or 3 checkpoints with `inputs` and `layers` |
+
+"A number to judge by" is `metric`, or `forward` with `targets`, or `loss_fn`. The table is `NEEDS` in `analysis/runner.py`, and a test runs every analysis against four specs to check that what the table calls ready runs and what it calls lacking is skipped. An analysis can still be skipped for what the data turns out to be: inputs that are not images, a metric with no gradient.
+
+## Conventions every spec follows
+
+- `loss_fn(model, batch)` takes a batch that is already on the device and returns one number, the mean over the batch.
+- `loader` yields batches on the CPU, in the shape the training loop uses. A list of batches is a loader.
+- `metric(output)` returns one value for each example, or one number.
+- Analyses never leave a model changed: weights, `requires_grad` flags and train or eval mode are restored.

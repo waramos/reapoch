@@ -29,6 +29,27 @@ tt run --backend cpu -- python train.py seed=2
 
 For a quick check that everything is wired up, `python train.py epochs=2 limit=96 base=8` runs in under a minute on a CPU.
 
+## Analyse a run
+
+`analysis_spec.py` in this folder tells `tt analyze` how to rebuild the model. It is the segmentation factory with the four things only this project knows: the two kinds of image, the layers, what patching undoes and which way steering goes ([docs/analysis-spec.md](../../docs/analysis-spec.md)).
+
+```bash
+tt analyze RUN --check                              # which analyses it provides for, and what it chose
+tt analyze RUN --what probe,dead_units,attribution  # from this folder
+```
+
+## Search for a learning rate
+
+The script honours an epoch budget and has a schedule that can be cut, so it can be searched in stages ([docs/search.md](../../docs/search.md)):
+
+```bash
+tt sweep noise --seeds 3 --metric val/dice -- python train.py schedule=constant_cooldown epochs=6
+tt sweep --grid lr=3e-4,1e-3,3e-3,1e-2 --cuts 2,4 --keep 2,1 --metric val/dice --mode max \
+         --noise NAME -- python train.py schedule=constant_cooldown epochs=6
+```
+
+`schedule=constant_cooldown` holds the learning rate and lowers it over the last `cooldown` share of the steps; `data_share=0.25` makes an epoch a fresh random quarter of the training images; `polarity=dark_background` inverts images with a bright background; `record_activations=64` saves what 64 validation images do to each block every epoch, for M-PHATE. The defaults of all four leave the benchmark below as it was.
+
 ## Read the result
 
 Print the Markdown summary and inspect the full provenance comparison:

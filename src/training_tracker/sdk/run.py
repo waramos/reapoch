@@ -99,7 +99,7 @@ class NullRun:
     def stop_requested(self) -> StopKind | None:
         return None
 
-    def should_stop(self, at: StopKind = "step") -> bool:
+    def should_stop(self, at: StopKind = "step", epoch: int | None = None) -> bool:
         if at not in ("step", "epoch"):
             raise ValueError("stop point must be step or epoch")
         return False
@@ -143,6 +143,10 @@ class Run:
         self._stop_requested: StopKind | None = None
         self._stop_acted_step = False
         self._stop_acted_epoch = False
+        # How many epochs this launch may reach, set by a search that trains its candidates
+        # in stages (`tt sweep --cuts`). The run stops at the end of that epoch, to be resumed.
+        self._epoch_budget = _epoch_budget(os.environ.get("TT_EPOCH_BUDGET"))
+        self._epochs: int | None = previous_status.get("epochs") if resumed else None
         self._telemetry_interval = telemetry_interval
         self._capture = capture if capture is not None else settings.load().section("capture")
 
@@ -295,12 +299,31 @@ class Run:
         self._refresh_stop_state()
         return self._stop_requested
 
-    def should_stop(self, at: StopKind = "step") -> bool:
-        """True once a stop request applies at ``at`` (``'step'`` or ``'epoch'``)."""
+    def should_stop(self, at: StopKind = "step", epoch: int | None = None) -> bool:
+        """True once a stop request applies at ``at`` (``'step'`` or ``'epoch'``).
+
+        At the end of an epoch, give ``epoch``: how many epochs are complete, counting those
+        before a resume. The run records it, and it is how a run that was given an epoch
+        budget (``tt sweep --cuts`` trains its candidates in stages) knows to stop there.
+        """
         if at not in ("step", "epoch"):
             raise ValueError("stop point must be step or epoch")
         if at == "step" and self._stop_acted_step:
             return True
+        if at == "epoch" and epoch is not None:
+            self._epochs = int(epoch)
+            if self._epoch_budget is not None and self._epochs >= self._epoch_budget:
+                if not self._stop_acted_epoch:
+                    self.event("budget_reached", epoch=self._epochs, budget=self._epoch_budget)
+                self._stop_acted_epoch = True
+                return True
+        elif at == "epoch" and self._epoch_budget is not None:
+            self._warn_once(
+                "epoch_budget",
+                f"this run was given a budget of {self._epoch_budget} epoch(s) and cannot "
+                "tell when it is reached: pass epoch= to should_stop(at='epoch'), the number "
+                "of epochs completed",
+            )
         if at == "epoch" and (self._stop_acted_epoch or self._stop_acted_step):
             return True
         self._refresh_stop_state()
@@ -396,6 +419,25 @@ class Run:
 
     def record_seed(self, seed: int, generators: list[str]) -> None:
         self._amend_provenance("seed", {"value": seed, "generators": generators})
+
+    def data_selection(self, name: str, kind: str, examples: int, of: int, **details: Any) -> None:
+        """Record that the run trains on a part of its data, so comparisons can tell.
+
+        `name` says which data (``"train"``), `kind` how the part is chosen (``"subset"``
+        for a fixed one, ``"share"`` for a fresh one each epoch), `examples` how many
+        examples it holds out of `of`, and `details` whatever identifies the choice: a
+        seed, what it was stratified by, a digest of the indices. Without this record, a
+        run on a tenth of a dataset looks like a run on all of it: the dataset's own
+        fingerprint is the same.
+        """
+        selections = (read_json(self.paths.provenance_json, {}) or {}).get("data_selection") or {}
+        selections[str(name)] = {
+            "kind": str(kind),
+            "examples": int(examples),
+            "of": int(of),
+            **details,
+        }
+        self._amend_provenance("data_selection", selections)
 
     def register_backend(
         self,
@@ -504,6 +546,8 @@ class Run:
                 "failure": self._failure,
                 "last_step": self._step,
             }
+            if self._epochs is not None:
+                changes["epochs"] = self._epochs
             if peaks:
                 changes["peaks"] = peaks
             self._write_status(**changes)
@@ -511,6 +555,15 @@ class Run:
             warn(f"finish() could not write the final state: {exc!r}")
         if _active is self:
             _active = None
+
+
+def _epoch_budget(text: str | None) -> int | None:
+    """The epoch budget an environment variable gives, or None when it gives none."""
+    try:
+        value = int(text) if text else 0
+    except ValueError:
+        return None
+    return value if value > 0 else None
 
 
 def _install_excepthook() -> None:

@@ -149,6 +149,15 @@ def test_gradient_shap_is_seeded_and_converges_on_a_model_with_interactions() ->
 # --- KernelSHAP ------------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize(("samples", "batch"), [(10, 4), (5, 16), (7, 3)])
+def test_gradient_shap_takes_any_number_of_samples(samples: int, batch: int) -> None:
+    # A last group of draws that is not full once took more background examples than positions.
+    background = torch.tensor([[0.0, 0.0, 0.0], [1.0, 2.0, -1.0], [2.0, -1.0, 0.5]])
+    values, _, expected = attr.gradient_shap(linear, X, background, samples=samples, batch=batch)
+    assert values.shape == X.shape
+    assert torch.allclose(expected, linear(background).mean().expand(2))
+
+
 def test_kernel_shap_with_every_coalition_equals_the_definition() -> None:
     x = torch.tensor([[2.0, 3.0, 1.0]])
     base = torch.tensor([[0.0, 0.0, 0.0], [1.0, 1.0, 0.0]])

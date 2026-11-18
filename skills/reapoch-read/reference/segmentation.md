@@ -49,3 +49,5 @@ Take the cheapest change that the evidence points at, and predict its result bef
 - Augmentation lowers the training metric by design. Judge it on validation.
 - A change that helps one kind of image can cost another. Report the metric for each kind when the script logs it.
 - Chosen on the validation set often enough, a change stops being evidence. Count the variants you tried and say the number.
+- Two runs differ by their seed alone. On one small U-Net the Dice of three seeds spread by 0.2 after the first epoch and by 0.001 at the end: a difference smaller than about three times the spread at that epoch is not a finding. `tt sweep noise` measures it.
+- With the spec factory for segmentation, an intervention (ablation, patching, steering) is judged by the share of the image predicted as foreground, not by Dice: it says that the prediction changed, not that it got worse. `params.spec` of the result says which it was.

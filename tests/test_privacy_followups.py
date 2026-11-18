@@ -227,6 +227,8 @@ def test_analysis_terminal_shortens_the_home_directory(store, tmp_path, monkeypa
         checkpoint="latest",
         what=None,
         option=[],
+        check=False,
+        json=False,
     )
     assert trace_cli.cmd_analyze(args) == 0
     output = capsys.readouterr().err

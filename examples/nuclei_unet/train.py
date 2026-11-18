@@ -8,6 +8,7 @@ Run through the launcher to compare backends on one machine:
 
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
@@ -21,19 +22,59 @@ from torch.utils.data import DataLoader, TensorDataset
 
 import training_tracker as tt
 from training_tracker.torch import load_checkpoint, save_checkpoint, select_device
+from training_tracker.torch.data import ShareSampler
 
 DEFAULTS = {
     "data": "bbbc038",
     "epochs": 20,
     "batch_size": 16,
     "lr": 1e-3,
+    # "constant" keeps `lr` throughout. "warmup_cosine" treats `lr` as the peak: a linear
+    # rise from a tenth of it over the first `warmup` share of the steps, then a cosine fall.
+    # "constant_cooldown" keeps `lr` and lowers it in a straight line over the last
+    # `cooldown` share of the steps. Until then it does not depend on `epochs`, so a run
+    # that is stopped early trained as a shorter one would have: the schedule to search with
+    # (`tt sweep --cuts`). A cosine cut early has not been annealed.
+    "schedule": "constant",
+    "warmup": 0.1,
+    "cooldown": 0.2,
+    # Below 1: every epoch trains on a fresh random share of the training images, so that
+    # epochs are shorter and a search can compare candidates before one full pass.
+    "data_share": 1.0,
+    # "as_is" feeds the model the image as it is. "dark_background" inverts an image
+    # whose background is bright, so nuclei are the bright part of every image.
+    "polarity": "as_is",
     "base": 32,
     "amp": False,
     "seed": 0,
     "num_workers": 0,
     "limit": 0,
     "fingerprint": "content",
+    # Above 0: save what this many validation images do to each block at the end of every
+    # epoch, for the analyses that follow units through training (M-PHATE).
+    "record_activations": 0,
 }
+
+# The validation set holds two kinds of image, and one mean hides the weaker kind.
+# The rule is the one in analysis_spec.py: a bright background is a stained image.
+BRIGHT = 0.4
+KINDS = ("fluorescence", "stained")
+
+
+def image_kinds(images: torch.Tensor) -> torch.Tensor:
+    """0 for a dark background (fluorescence), 1 for a bright one (stained); images in [0, 1]."""
+    return (images.float().mean(dim=(1, 2, 3)) > BRIGHT).long()
+
+
+def to_dark_background(images: torch.Tensor) -> torch.Tensor:
+    """Invert each image whose background is bright; images in [0, 1].
+
+    A stained image has dark nuclei on a bright background and a fluorescence image
+    the reverse. Inverted, the two kinds agree on which side of the contrast a nucleus
+    is, so what the model learns on the many fluorescence images serves the few stained.
+    """
+    bright = images.mean(dim=(1, 2, 3), keepdim=True) > BRIGHT
+    return torch.where(bright, 1.0 - images, images)
 
 
 class DoubleConv(nn.Module):
@@ -65,8 +106,18 @@ def _up_concat(up: torch.Tensor, skip: torch.Tensor) -> torch.Tensor:
 class UNet(nn.Module):
     """Four-level U-Net with channels `base`, `2*base`, `4*base`, `8*base`."""
 
-    def __init__(self, in_channels: int = 3, out_channels: int = 1, base: int = 32) -> None:
+    def __init__(
+        self,
+        in_channels: int = 3,
+        out_channels: int = 1,
+        base: int = 32,
+        polarity: str = "as_is",
+    ) -> None:
         super().__init__()
+        if polarity not in ("as_is", "dark_background"):
+            raise ValueError(f"unknown polarity {polarity!r}: use as_is or dark_background")
+        # Part of the model, so evaluation and the analysis spec see the same input as training.
+        self.polarity = polarity
         self.enc1 = DoubleConv(in_channels, base)
         self.pool1 = nn.MaxPool2d(2)
         self.enc2 = DoubleConv(base, base * 2)
@@ -86,6 +137,8 @@ class UNet(nn.Module):
         self.head = nn.Conv2d(base, out_channels, kernel_size=1)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.polarity == "dark_background":
+            x = to_dark_background(x)
         e1 = self.enc1(x)
         e2 = self.enc2(self.pool1(e1))
         e3 = self.enc3(self.pool2(e2))
@@ -109,6 +162,27 @@ def soft_dice_loss(logits: torch.Tensor, targets: torch.Tensor, eps: float = 1e-
 def segmentation_loss(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
     bce = F.binary_cross_entropy_with_logits(logits, targets)
     return bce + soft_dice_loss(logits, targets)
+
+
+def learning_rate(
+    step: int, total_steps: int, peak: float, schedule: str, warmup: float, cooldown: float = 0.2
+) -> float:
+    """The learning rate for `step`. A function of the step alone, so a resume needs no state."""
+    if schedule == "constant":
+        return peak
+    if schedule == "constant_cooldown":
+        falling = max(1, round(cooldown * total_steps))
+        left = total_steps - step
+        return peak if left > falling else peak * max(left, 0) / (falling + 1)
+    if schedule != "warmup_cosine":
+        raise ValueError(
+            f"unknown schedule {schedule!r}: use constant, constant_cooldown or warmup_cosine"
+        )
+    warm_steps = max(1, round(warmup * total_steps))
+    if step < warm_steps:
+        return peak * (0.1 + 0.9 * step / warm_steps)
+    progress = (step - warm_steps) / max(1, total_steps - warm_steps)
+    return peak * 0.5 * (1.0 + math.cos(math.pi * min(1.0, progress)))
 
 
 def random_flips(
@@ -180,10 +254,13 @@ def evaluate(
     loss_total = 0.0
     dice_total = 0.0
     count = 0
+    kind_dice = [0.0 for _ in KINDS]
+    kind_count = [0 for _ in KINDS]
     try:
         for images, masks in loader:
             images = images.to(device).float() / 255.0
             masks = masks.to(device).float()
+            kinds = image_kinds(images).cpu()
             with autocast_ctx():
                 logits = model(images)
                 loss = segmentation_loss(logits, masks)
@@ -200,11 +277,19 @@ def evaluate(
             )
             dice_total += float(dice.sum().item())
             count += batch
+            for index in range(len(KINDS)):
+                chosen = kinds == index
+                kind_dice[index] += float(dice[chosen].sum().item())
+                kind_count[index] += int(chosen.sum().item())
     finally:
         model.train()
     if count == 0:
         raise ValueError("validation dataset is empty")
-    return {"val/loss": loss_total / count, "val/dice": dice_total / count}
+    metrics = {"val/loss": loss_total / count, "val/dice": dice_total / count}
+    for index, kind in enumerate(KINDS):
+        if kind_count[index] > 0:
+            metrics[f"val/dice_{kind}"] = kind_dice[index] / kind_count[index]
+    return metrics
 
 
 def main() -> None:
@@ -236,13 +321,32 @@ def main() -> None:
         val=len(val_images),
         size=int(payload.get("size", train_images.shape[-1])),
     )
+    # How many images of each kind stand behind the per-kind Dice.
+    train_kinds = image_kinds(train_images.float() / 255.0)
+    val_kinds = image_kinds(val_images.float() / 255.0)
+    run.event(
+        "kinds",
+        rule=f"mean intensity > {BRIGHT} is stained",
+        **{f"train_{kind}": int((train_kinds == i).sum()) for i, kind in enumerate(KINDS)},
+        **{f"val_{kind}": int((val_kinds == i).sum()) for i, kind in enumerate(KINDS)},
+    )
 
     loader_generator = torch.Generator().manual_seed(seed)
     aug_generator = torch.Generator().manual_seed(seed)
+    train_set = TensorDataset(train_images, train_masks)
+    # A share of the data each epoch: the sampler draws it from the seed and the epoch, so
+    # every candidate of a search sees the same images in the same order, and it writes the
+    # share into the run's record.
+    share_sampler = (
+        ShareSampler(train_set, float(cfg.data_share), seed)
+        if float(cfg.data_share) < 1.0
+        else None
+    )
     train_loader = DataLoader(
-        TensorDataset(train_images, train_masks),
+        train_set,
         batch_size=int(cfg.batch_size),
-        shuffle=True,
+        shuffle=share_sampler is None,
+        sampler=share_sampler,
         num_workers=int(cfg.num_workers),
         generator=loader_generator,
     )
@@ -254,10 +358,22 @@ def main() -> None:
     )
 
     # Move the model to the device before creating the optimizer (DirectML replaces parameters).
-    model = UNet(in_channels=3, out_channels=1, base=int(cfg.base)).to(device)
+    model = UNet(in_channels=3, out_channels=1, base=int(cfg.base), polarity=str(cfg.polarity)).to(
+        device
+    )
     optimizer = torch.optim.Adam(model.parameters(), lr=float(cfg.lr))
     autocast_ctx, scaler = configure_amp(run, backend, bool(cfg.amp))
     run.checkpoints.configure(best_metric="val/dice", mode="max")
+    recorder = None
+    if int(cfg.record_activations) > 0:
+        from training_tracker.analysis.activations import ActivationRecorder
+
+        recorder = ActivationRecorder(
+            run,
+            model,
+            ["enc1", "enc2", "enc3", "bottleneck", "dec3", "dec2", "dec1"],
+            val_images[: int(cfg.record_activations)].float() / 255.0,
+        )
 
     step, start_epoch = 0, 0
     if run.resumed and run.checkpoints.latest() is not None:
@@ -276,10 +392,16 @@ def main() -> None:
     sync = getattr(backend, "synchronize", None)
     model.train()
     epochs = int(cfg.epochs)
+    total_steps = epochs * len(train_loader)
+    peak_lr, schedule, warmup = float(cfg.lr), str(cfg.schedule), float(cfg.warmup)
+    cooldown = float(cfg.cooldown)
+    learning_rate(0, total_steps, peak_lr, schedule, warmup)  # an unknown schedule fails here
     for epoch in range(start_epoch, epochs):
         if run.should_stop():
             print("stop requested; exiting before epoch starts")
             break
+        if share_sampler is not None:
+            share_sampler.set_epoch(epoch)
         seen = 0
         if callable(sync):
             sync()
@@ -292,6 +414,9 @@ def main() -> None:
                 images = images.float() / 255.0
                 masks = masks.float()
                 images, masks = random_flips(images, masks, aug_generator, device)
+                lr = learning_rate(step, total_steps, peak_lr, schedule, warmup, cooldown)
+                for group in optimizer.param_groups:
+                    group["lr"] = lr
                 optimizer.zero_grad(set_to_none=True)
                 with autocast_ctx():
                     logits = model(images)
@@ -305,7 +430,7 @@ def main() -> None:
                     optimizer.step()
             seen += images.size(0)
             if step % 10 == 0:
-                run.log({"train/loss": loss.item()}, step=step)
+                run.log({"train/loss": loss.item(), "train/lr": lr}, step=step)
             step += 1
             if run.should_stop():
                 break
@@ -319,6 +444,8 @@ def main() -> None:
         metrics["train/images_per_s"] = seen / elapsed
         metrics["epoch"] = epoch + 1
         run.log(metrics, step=max(0, step - 1))
+        if recorder is not None:
+            recorder.record(step)
         save_checkpoint(
             run,
             step,
@@ -336,7 +463,9 @@ def main() -> None:
         )
         # `tt stop --at epoch` is honoured here, after the epoch's checkpoint, so a
         # resume repeats nothing. (`run.should_stop()` above sees only a step stop.)
-        if run.should_stop(at="epoch"):
+        # The epoch is given so that a run started with an epoch budget (`tt sweep --cuts`
+        # trains its candidates in stages) stops when it reaches it.
+        if run.should_stop(at="epoch", epoch=epoch + 1):
             print("stop requested; exiting at the end of the epoch")
             break
     run.finish()

@@ -361,9 +361,12 @@ These routes are the dashboard's side of `tt env` and `tt project new`, which [e
   "default_python": "3.12",
   "roots": [{"id": "store", "label": "<store>/envs"}, {"id": "0", "label": "D:/ml"}],
   "backends": ["rocm", "cuda", "directml", "mps", "cpu"],
-  "limits": {"max_packages": 40, "timeout_seconds": 1800}
+  "limits": {"max_packages": 40, "timeout_seconds": 1800},
+  "package_sets": {"analysis": {"packages": ["captum", "shap", "scikit-learn", "umap-learn", "matplotlib"], "note": "..."}}
 }
 ```
+
+`package_sets` are the named sets of extra packages that `tt env create --set` takes. A request to the API names packages one by one; the sets are listed so that a page can offer them.
 
 The five tools are always listed, found or not. They are looked for on `PATH` once, when `tt serve` starts, and asked for their version then; no request makes the server look again. A preset that cannot be used on this platform is listed with `available: false` and the `reason`. `roots` are the places an environment can go: the store, and each directory of the `projects.roots` setting under its position in that list. A label is the directory, with the store and the home directory shortened as everywhere else.
 

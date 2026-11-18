@@ -186,7 +186,7 @@ Reapoch was built and tested on one Windows 11 machine with a Radeon RX 5700 XT.
 - **GPU sensors are tested on one AMD card and one NVIDIA card.** Temperature, power, fan and clocks are read on Windows for AMD cards and on Windows and Linux for NVIDIA cards. The Windows AMD path ran on one RX 5700 XT at idle. The Linux AMD path read temperature, power, VRAM and utilisation on the same card, idle and under load. The NVIDIA probe's readings agreed with `nvidia-smi` on one Colab T4; on Windows it is tested against fake libraries only.
 - **Apple Silicon (MPS) is written and not yet run on a Mac.** The backend and the macOS probes are tested against fakes only.
 - **ONNX export and Trainer mixed precision are tested on CPU only.**
-- **Sweeps are grid or random only** (no Bayesian search).
+- **A search with cuts has run on one model, on a CPU.** `tt sweep --cuts` trains candidates in stages and says how far its answer can be trusted; its sampling is a grid, random, or Optuna when that is installed. It has not run on a GPU.
 - **Model analyses are exercised on small models**, and cost scales with model and data size (`--option max_batches=N`, `--option points=N`).
 - **`tt repro` does not start the training environment** to inspect its installed packages.
 - **One GPU, one machine to start runs from**: no multi-GPU orchestration or remote authentication. Runs on other machines can be pulled in live with `tt pull` (SSH or Colab); starting them remotely is planned.
@@ -194,6 +194,8 @@ Reapoch was built and tested on one Windows 11 machine with a Radeon RX 5700 XT.
 ## Documentation
 
 - [docs/commands.md](docs/commands.md): CLI reference, queue and sweeps, model registry, cleanup, Trainer, ONNX export, analyses, lineage, and development checks.
+- [docs/search.md](docs/search.md): Searching for hyperparameters with `tt sweep --cuts`: seed noise first, cuts and resumes, a plan from measured pace, a report of what the cuts cost, Optuna as an option.
+- [docs/analysis-spec.md](docs/analysis-spec.md): The file that tells `tt analyze` how to rebuild a model: one function, ready-made factories for common tasks, and `--check`.
 - [docs/configuration.md](docs/configuration.md): Layered settings (`config.toml`, `tt.toml`, `tt.local.toml`), machine-setting approval, `[capture]` switches, and `tt gc`.
 - [docs/environments.md](docs/environments.md): Backend environment mapping, `tt doctor --smoke`, `tt env`, and `tt project new`.
 - [docs/privacy.md](docs/privacy.md): What runs record locally, what `tt export` and the API strip, credential redaction, and secret scanning.

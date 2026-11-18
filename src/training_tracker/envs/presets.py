@@ -16,6 +16,34 @@ from typing import Any
 
 PLATFORM_NAMES = {"win32": "Windows", "linux": "Linux", "darwin": "macOS"}
 
+# Named sets of packages for `tt env create --set`. They are added to the `--with`
+# packages, so they install after PyTorch and never choose its build. Each row
+# says what in the tracker uses the package; the rest is there because analysis
+# work beside the tracker usually wants it. Licences, read from each project's
+# repository on 2026-11-16: captum BSD-3-Clause, shap MIT, scikit-learn
+# BSD-3-Clause, umap-learn BSD-3-Clause, matplotlib its own BSD-style licence.
+# Left out on purpose: phate and m-phate (GPL-3.0; the tracker has its own
+# M-PHATE), quantus and zennit (LGPL-3.0). Optuna is not a set: `tt sweep
+# --sampler optuna` imports it in the Python that runs `tt`, not in a training
+# environment.
+PACKAGE_SETS: dict[str, tuple[tuple[str, ...], str]] = {
+    "analysis": (
+        ("captum", "shap", "scikit-learn", "umap-learn", "matplotlib"),
+        "For analysis work. The tracker's deep_shap analysis needs captum; its other "
+        "analyses need only PyTorch.",
+    ),
+}
+
+
+def packages_of(sets: list[str] | tuple[str, ...], extra: list[str] | tuple[str, ...]) -> list:
+    """The packages of the named sets, then `extra`, each once, in that order."""
+    wanted: list[str] = []
+    for name in sets:
+        wanted.extend(PACKAGE_SETS[name][0])
+    wanted.extend(extra)
+    return list(dict.fromkeys(wanted))
+
+
 # The Python versions the current stable PyTorch (2.15.0) is published for.
 # Source: https://pytorch.org/get-started/locally/ ("Latest Stable PyTorch
 # requires Python 3.11 or later"), and the wheels listed under
