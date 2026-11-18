@@ -62,6 +62,7 @@ or log entry, or launch/control a training run do not require `--yes`.
 | `tt validate` | No | Read-only |
 | `tt diagnose` | No | Read-only |
 | `tt energy` | No | Read-only |
+| `tt price` | No | Reads an opt-in price source and changes only its own cache |
 | `tt home` | No | Read-only |
 | `tt storage` | No | Read-only in this version (reports usage and forecasts; has no delete mode) |
 | `tt tag` | No | Appends an annotation entry; never deletes or overwrites |
@@ -127,6 +128,19 @@ In agent mode:
 - In agent mode, starting `tt queue run` or any run-starting form of `tt sweep`
   without at least one of `--max-runs` or `--max-minutes` is refused with exit
   code `8` and a message naming both options.
+
+### A budget of energy or money
+
+`--max-runs` and `--max-minutes` limit a queue or a search by count and by time. A loop that
+an agent drives one run at a time can also keep a budget of energy, or of money at an
+electricity price: after each run `tt energy RUN --json` gives what the run used
+(`gpu_energy_kwh`, `total_energy_kwh` when a rest-of-machine figure is entered, and `cost`),
+and `tt price --json` gives the day's price when a source is set
+([energy.md](energy.md#a-live-price)). [`examples/experiment_loop/`](../examples/experiment_loop/README.md)
+is such a loop, written out: it changes one setting at a time, decides across seeds on the
+declared validation metric, and stops before the run that would take it past its budget.
+It is a script that calls the commands above, not a part of the tool: nothing in `tt`
+refuses a run for its energy.
 
 ## Untrusted text
 

@@ -67,6 +67,9 @@ token.json
 *.safetensors
 *.onnx
 
+# --- What the examples write when they are run ---
+loop-report.json
+
 # --- Local state: databases and logs ---
 *.sqlite
 *.sqlite3
