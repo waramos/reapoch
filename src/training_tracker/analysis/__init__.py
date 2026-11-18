@@ -27,6 +27,7 @@ Conventions shared by every analysis:
 
 from __future__ import annotations
 
+import inspect
 import time
 import warnings
 from collections.abc import Callable, Iterable
@@ -49,11 +50,32 @@ __all__ = [
     "timer",
     "evaluate_loss",
     "overlay",
+    "prepare_metric",
     "tensor_to_png",
     "to_device",
 ]
 
 LossFn = Callable[[torch.nn.Module, Any], torch.Tensor]
+
+
+def prepare_metric(metric: Callable) -> Callable:
+    """Choose once whether a metric receives its output's batch."""
+    if getattr(metric, "_analysis_metric", False):
+        return metric
+    try:
+        parameters = list(inspect.signature(metric).parameters.values())
+        takes_batch = (
+            any(p.kind == p.VAR_POSITIONAL for p in parameters)
+            or sum(p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD) for p in parameters) >= 2
+        )
+    except (TypeError, ValueError):
+        takes_batch = False
+
+    def call(output: Any, batch: Any) -> torch.Tensor:
+        return metric(output, batch) if takes_batch else metric(output)
+
+    call._analysis_metric = True
+    return call
 
 
 def to_device(batch: Any, device: Any) -> Any:
@@ -346,10 +368,10 @@ class Context:
     # Earlier checkpoints of the same run, oldest first, for trajectory plots.
     trajectory: list[tuple[int, dict[str, torch.Tensor]]] = field(default_factory=list)
     # Interventions on internal activations (units, patching, steering).
-    # `metric(model_output)` is the number an intervention is judged by: one
-    # value per example, or a scalar. Without it, analyses fall back to
+    # `metric(model_output[, batch])` judges an intervention: one value per example,
+    # or a scalar. Without it, analyses fall back to
     # `forward` and `targets`, or to `loss_fn`.
-    metric: Callable[[Any], torch.Tensor] | None = None
+    metric: Callable[..., torch.Tensor] | None = None
     # Activation patching: two batches of the same shape, where the model
     # behaves as wanted on the first and differently on the second.
     clean_inputs: torch.Tensor | None = None

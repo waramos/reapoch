@@ -113,7 +113,7 @@ def supervised(
     task: str = "supervised",
     forward: Callable[[torch.Tensor], torch.Tensor] | None = None,
     explains: str = "the model's output",
-    metric: Callable[[Any], torch.Tensor] | None = None,
+    metric: Callable[..., torch.Tensor] | None = None,
     judged_by: str | None = None,
     groups: torch.Tensor | None = None,
     group_names: Sequence[str] | None = None,
@@ -134,7 +134,7 @@ def supervised(
 
     - `forward` is what attribution explains, one row for each example: by default the model's
       output. `explains` says it in words.
-    - `metric` is the number an intervention is judged by, from the model's output alone, one
+    - `metric` judges an intervention from the output and optionally its batch, with one
       value for each example. `judged_by` says it in words.
     - `groups` is one integer for each example (a class, a kind of image). Probes learn to tell
       the groups apart, and the examples are taken from each group in turn.
@@ -183,7 +183,7 @@ def supervised(
         "loader": _batches(inputs, targets, size=batch_size),
         "forward": forward or model,
         "inputs": picked,
-        "targets": targets[chosen] if example_targets else None,
+        "targets": targets[chosen] if example_targets or task == "segmentation" else None,
         "background": inputs[others] if others else None,
         "metric": metric,
         "layers": names,
@@ -261,8 +261,8 @@ def segmentation(
     """A model that predicts a mask: `model(images)` is `(N, 1, H, W)`, logits by default.
 
     Attribution explains the mean foreground score of an image. An intervention is judged by
-    the share of the image predicted as foreground, which needs no mask and so means the same
-    in every analysis; give `metric` to judge by something else. Galleries show the predicted
+    Dice against the true mask, or mean foreground probability without targets.
+    Give `metric` to judge by something else. Galleries show the predicted
     mask. `groups` (a kind for each image) gives the probes something to tell apart.
     """
 
@@ -270,8 +270,22 @@ def segmentation(
         values = output.float()
         return torch.sigmoid(values) if from_logits else values
 
-    def share(output: Any) -> torch.Tensor:
-        return probability(output).flatten(1).mean(dim=1)
+    def dice(output: Any, batch: Any = None) -> torch.Tensor:
+        values = probability(output).flatten(1)
+        targets = batch[1] if isinstance(batch, (tuple, list)) and len(batch) >= 2 else None
+        if targets is None:
+            return values.mean(dim=1)
+        # A thresholded mask has no gradient. An analysis that needs one (attribution
+        # patching) gets the same formula on the probabilities: soft Dice.
+        predicted = values if values.requires_grad else (values > 0.5).float()
+        truth = (targets.to(values.device).float() > 0.5).float().flatten(1)
+        intersection = (predicted * truth).sum(dim=1)
+        denominator = predicted.sum(dim=1) + truth.sum(dim=1)
+        return torch.where(
+            denominator == 0,
+            torch.ones_like(denominator),
+            2.0 * intersection / denominator.clamp(min=1.0),
+        )
 
     def render(values: torch.Tensor) -> torch.Tensor:
         # Galleries take N x H x W or N x H x W x 3: a mask from the output, or an input image.
@@ -287,9 +301,12 @@ def segmentation(
         task="segmentation",
         forward=lambda x: model(x).flatten(1).mean(dim=1),
         explains="the mean foreground score of each image",
-        metric=options.pop("metric", share),
+        metric=options.pop("metric", dice),
         judged_by=options.pop(
-            "judged_by", "the share of each image that is predicted as foreground"
+            "judged_by",
+            "the Dice of each image's predicted mask against its true mask "
+            "(higher is better; on probabilities where a gradient is needed); without "
+            "targets, the share predicted as foreground (mean foreground probability)",
         ),
         **options,
     )

@@ -10,7 +10,7 @@ from typing import Any
 
 import torch
 
-from . import Context, Sink, Skip, batch_size, require, timer, to_device
+from . import Context, Sink, Skip, batch_size, prepare_metric, require, timer, to_device
 from . import blocks as b
 from .hooks import capture, expand_units, intervene, preserved, unit_activations, unit_count
 
@@ -347,7 +347,11 @@ def _score(model, batches, device, loss_fn=None, metric=None):
     with torch.no_grad():
         for batch in batches:
             batch = to_device(batch, device)
-            value = metric(model(_inputs(batch))) if metric is not None else loss_fn(model, batch)
+            value = (
+                metric(model(_inputs(batch)), batch)
+                if metric is not None
+                else loss_fn(model, batch)
+            )
             size = batch_size(batch)
             total += float(torch.as_tensor(value).detach().float().cpu().mean()) * size
             count += size
@@ -374,6 +378,7 @@ def ablation(
 
     `shared` is what `collect` returned for these layers; its data and limits are then used.
     """
+    metric = prepare_metric(metric) if metric is not None else None
     if mode not in ("zero", "mean"):
         raise ValueError("mode must be zero or mean")
     if loss_fn is None and metric is None:

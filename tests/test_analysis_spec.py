@@ -151,7 +151,7 @@ def test_a_factory_says_when_it_cannot_load_or_the_data_does_not_match():
         spec.regression(request(), classifier(), images, labels.float(), contrast=(0, 1))
 
 
-def test_segmentation_judges_by_the_predicted_share_and_renders_masks():
+def test_segmentation_judges_by_dice_and_renders_masks():
     images, masks = mask_data()
     kinds = (torch.arange(len(images)) % 4 == 0).long()
 
@@ -173,12 +173,12 @@ def test_segmentation_judges_by_the_predicted_share_and_renders_masks():
     assert ctx.forward(images[:3]).shape == (3,)
     share = ctx.metric(ctx.model(images[:3]))
     assert share.shape == (3,) and bool(((share >= 0) & (share <= 1)).all())
-    assert ctx.targets is None
+    assert ctx.targets.shape == (4, 1, 6, 6)
     assert ctx.render(ctx.model(images[:3])).shape == (3, 6, 6)
     assert ctx.render(torch.rand(2, 3, 6, 6)).shape == (2, 6, 6, 3)
     assert torch.equal(ctx.corrupted_inputs, 1 - ctx.clean_inputs)
     assert len(ctx.positive_inputs) == 5 and len(ctx.negative_inputs) == 15
-    assert ctx.about["interventions are judged by"].startswith("the share of each image")
+    assert ctx.about["interventions are judged by"].startswith("the Dice of each image")
     assert ctx.about["patching undoes"] == "invert of the examples"
     assert ctx.about["steering direction"] == "from plain towards rare"
     assert ctx.about["loss"] == "dice_loss"

@@ -37,7 +37,7 @@ Writing a `Context` by hand means choosing some twenty things, and the same thin
 | Factory | For a model where | Attribution explains | An intervention is judged by |
 |---|---|---|---|
 | `spec.classification(request, model, inputs, labels)` | `model(inputs)` is scores, `(N, classes)` | the score of each example's own class | that score, or the loss |
-| `spec.segmentation(request, model, images, masks, loss=...)` | `model(images)` is a mask, `(N, 1, H, W)`, logits unless `from_logits=False` | the mean foreground score of each image | the share of each image predicted as foreground |
+| `spec.segmentation(request, model, images, masks, loss=...)` | `model(images)` is a mask, `(N, 1, H, W)`, logits unless `from_logits=False` | the mean foreground score of each image | Dice against the true mask (higher is better); mean foreground probability without targets |
 | `spec.regression(request, model, inputs, targets)` | `model(inputs)` is numbers, `(N,)` or `(N, outputs)` | each example's prediction | the same |
 | `spec.supervised(request, model, inputs, targets, loss=...)` | any other model trained on inputs and targets | what you give as `forward` | what you give as `metric` |
 
@@ -62,9 +62,15 @@ What a factory cannot know is given by name:
 
 A name that is not a field of `Context` is refused, so a misspelt one does not pass silently. The example for the nuclei U-Net is twenty lines of its own: [examples/nuclei_unet/analysis_spec.py](../examples/nuclei_unet/analysis_spec.py). A model that fits no factory, such as the VAE of [examples/mnist_vae/analysis_spec.py](../examples/mnist_vae/analysis_spec.py), builds its `Context` directly; both are the same standard.
 
-### Why segmentation is judged without the masks
+### How segmentation is judged against the masks
 
-An analysis that intervenes (ablation, patching, steering) calls `metric(output)` with the model's output alone, sometimes for the examples and sometimes for batches of the data. A number that needs the true mask can therefore only be computed by guessing which batch the output belongs to. The factory does not guess: it judges by the share of the image predicted as foreground, which means the same thing in every analysis. Give `metric=` to judge by something else, and say what in `about={"interventions are judged by": "..."}`.
+A spec may give `metric(output)` or `metric(output, batch)`, returning one value per example or a scalar. Each analysis reads the callable's signature once: a second positional argument (including `*args`) receives the batch; an unreadable signature keeps the output-only form. Lambdas, callable objects and `functools.partial` work too. Errors inside the metric are not used to guess its signature.
+
+Ablation and sparse-autoencoder measurements pass the loader batch that produced the output, moved to the analysis device. Timeline uses the same bounded loader batches at every checkpoint, or `(ctx.inputs, ctx.targets)` when there is no loader. Patching and steering pass `(inputs, targets)`, with `ctx.targets` cut to the same examples and moved to the device; missing targets are `None`. Clean, corrupted and patched outputs are all judged against the clean examples' targets. Steering uses the evaluated examples' targets at every strength, rather than the positive or negative group's targets. A custom spec must keep `ctx.targets` aligned with its clean examples.
+
+The segmentation factory retains the example masks and judges interventions by per-image Dice: predicted probabilities above 0.5 against true masks above 0.5, with Dice 1 when both are empty. Higher Dice is better; a negative ablation change means Dice fell, while importance is ranked by the absolute change. Without targets it preserves the former fallback, the mean foreground probability (the share predicted as foreground). A custom `metric=` still wins; describe it with `judged_by=` or `about={"interventions are judged by": "..."}`. A thresholded mask has no gradient, so where an analysis needs one (attribution patching) the same formula is applied to the probabilities instead (soft Dice).
+
+Two equal circles one radius apart have the same area, but their Dice is 0.39. An intervention that shifts a nucleus without changing its area now registers an effect.
 
 ## What the spec chose is stored with every result
 
@@ -77,14 +83,14 @@ the spec says:
   examples                     8 examples, taken from each group in turn
   background                   12 other examples, spread evenly
   attribution explains         the mean foreground score of each image
-  interventions are judged by  the share of each image that is predicted as foreground
+  interventions are judged by  the Dice of each image's predicted mask against its true mask (higher is better); without targets, the share predicted as foreground (mean foreground probability)
   layers                       enc1, enc2, enc3, bottleneck, dec3, dec2, dec1
   probes tell apart            fluorescence, stained
   patching undoes              inverted_contrast of the examples
   steering direction           from fluorescence towards stained
 ```
 
-`tt analyze --check` prints it, and each result's record holds it under `params.spec` (`tt analyses RUN NAME --json`). A result then says what it measured without the spec file to hand. A `Context` written by hand can fill in `about` itself; left empty, nothing is stored.
+`tt analyze --check` prints it, and each result's record holds it under `params.spec` (`tt analyses RUN NAME --json`). A result then says what it measured without the spec file to hand. A `Context` written by hand can fill in `about` itself; left empty, nothing is stored. Old results load and display their original share wording and values unchanged; they are not Dice results and must not be compared as the same measure. No schema change is needed: the description remains in `params.spec`. Timeline re-evaluates every checkpoint with one current spec and the same batches; it never overlays old stored share results with new Dice results. It flags mixed target availability, because batches with and without masks would combine Dice and the foreground-share fallback.
 
 ## Which analyses a spec provides for
 
@@ -115,5 +121,5 @@ the spec says:
 
 - `loss_fn(model, batch)` takes a batch that is already on the device and returns one number, the mean over the batch.
 - `loader` yields batches on the CPU, in the shape the training loop uses. A list of batches is a loader.
-- `metric(output)` returns one value for each example, or one number.
+- `metric(output)` or `metric(output, batch)` returns one value for each example, or one number. Loader batches keep their structure; context examples use `(inputs, targets)`, including `None` targets.
 - Analyses never leave a model changed: weights, `requires_grad` flags and train or eval mode are restored.

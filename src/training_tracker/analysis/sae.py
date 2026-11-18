@@ -11,7 +11,7 @@ import torch
 
 from .._util import durable_replace, private_mkdir, safe_join, warn
 from ..store.analysis import unique_name
-from . import Context, Sink, Skip, require, timer, to_device
+from . import Context, Sink, Skip, prepare_metric, require, timer, to_device
 from . import batch_size as example_count
 from . import blocks as b
 from .hooks import capture, intervene, preserved, unit_axis
@@ -185,6 +185,7 @@ def sparse_autoencoder(
     Dictionary weights are saved as a reusable artifact; learned weights can
     retain training information and are excluded from default run exports.
     """
+    metric = prepare_metric(metric) if metric is not None else None
     if mode not in ("topk", "l1"):
         raise ValueError("mode must be topk or l1")
     if loss_fn is None and metric is None:
