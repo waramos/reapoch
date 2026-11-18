@@ -237,6 +237,18 @@ checkpoint `rng_state.xpu` list contains one CPU RNG tensor per device; it is
 captured only when a model parameter or buffer is on XPU. No schema change is
 needed for these optional descriptor and metric keys.
 
+Pre-flight adds optional events only, without changing the run schema or files.
+`preflight` holds a `report`, optionally with `mode`, `cpu_pass_bytes` and
+`sources.system`. `preflight_refused` holds the failing `resources` and recorded
+`suggestions`; it means the model was stopped before moving to the GPU.
+New `preflight_comparison` events use `estimated_allocator_bytes`,
+`measured_peak_bytes`, `allocator_measured_to_estimated_ratio` and `source`,
+excluding context on both sides. Legacy `estimated_bytes` and
+`measured_to_estimated_ratio` are absent in new events. Optional `card` gives
+`measured_peak_bytes`, `estimated_low_bytes`, `estimated_high_bytes` (including
+context) and the measurement `source`. Old readers ignore these optional fields;
+new text readers still accept legacy comparisons. See docs/json.md for details.
+
 ### Scalar line format
 
 ```json
@@ -247,6 +259,29 @@ needed for these optional descriptor and metric keys.
 - Metric keys use `/` for grouping, which the dashboard turns into chart sections.
 - NaN and infinities are written as the strings `"NaN"`, `"Infinity"`, `"-Infinity"`, since JSON has no literals for them. The first occurrence per key also writes a `nonfinite_metric` event.
 - Writers buffer and flush at most once per second. Readers ignore a trailing partial line, which is what a crash leaves behind.
+
+### Machine stops and checkpoint durability
+
+Checkpoint saves and derived tensor artifacts (`analysis/activations.py` and
+`analysis/sae.py`) sync the temporary file through a writable handle before
+renaming it, then sync the directory on POSIX before hashing and recording the
+manifest entry. Windows skips directory sync. Unsupported sync operations warn
+once per manager and saving continues; durability then depends on the file system.
+A process crash cannot expose a partially written temporary file at its final
+name; surviving a machine stop additionally depends on successful sync and the
+storage honouring it. Metric and log writes are not synced on every write.
+
+On reopening, checkpoints whose size differs from the manifest are excluded
+from resume selection and retention, but left on disk as evidence. Older entries
+without a size remain eligible. The optional `checkpoint_damaged` event has
+`file`, `step`, `recorded_size` and `size_found`; old readers ignore this event.
+The manager's `damaged()` entries retain the original manifest fields and add
+`size_found`. Equal-size corruption still needs `tt verify`'s hash check.
+
+Linux AMD telemetry reads labelled edge, junction and memory sensors as
+`gpu/temp_c`, `gpu/temp_hotspot_c` and `gpu/temp_mem_c` (degrees Celsius), matching
+Windows. Without labels, `temp1_input` supplies `gpu/temp_c`. Unreadable sensors
+are omitted. These optional sample keys require no schema version change.
 
 ### Single writer rule
 
@@ -680,6 +715,8 @@ With `--cuts`, `tt sweep` runs a search in the foreground (`launcher/sweep.py`; 
 - **The search holds the queue worker's lock** (`queue.worker_lock`), so it, a second search and `tt queue run` exclude each other.
 - **The record is the only state.** `sweeps/<name>.json` (`schema` 1, `kind` `search`) is rewritten atomically after every run: the candidates with their settings, run ids, and `value`, `step`, `epochs`, `rank` and `kept` at each cut, the final value, the confirmation runs, the seconds spent and the notes printed. A search in the state `out_of_time` or `stopped` is continued from it; `done` and `failed` are final. Like a waiting job's file, the record of a search that can still go on holds the real command and the working directory; in a final state the command is stored with credential values replaced and the directory is dropped.
 - **Time.** `--within` sets a deadline. A timer writes an epoch stop request for the run that is training when it passes, so the run ends at a checkpoint and resumes later.
+Search record optional keys (section 11): `cut_window` is the positive integer count of metric values averaged at cuts, default 1 for older records. Each candidate cut optionally holds `score`, the ranking mean, alongside the unchanged last `value`; readers fall back to `value`. Noise records optionally hold the redacted `config` used for measurement. Per-seed values in `evaluations[].values` supply matching windowed spreads. These additions retain schema 1 and older records remain readable.
+
 - **Noise.** `tt sweep noise` stores the spread of a metric between runs that differ only in their seed (`kind` `noise`). The report sets each cut's margin against it. The arithmetic of noise, cuts, forecast and report is `store/search.py`, which starts nothing.
 - **Optuna is an adapter, not a dependency** (`launcher/sweep_optuna.py`). It is imported on use from the Python that runs `tt`. For each batch a study is rebuilt in memory from the record, so nothing of Optuna's is stored and its pruners are not used.
 
@@ -866,6 +903,10 @@ Linux CI is set up from the first milestone for everything that needs no GPU, so
 ---
 
 ## 18. Repository layout and packaging
+
+`torch/preflight.py` performs CPU-only training memory accounts;
+`launcher/preflight_cli.py` launches `analysis/preflight_runner.py` in the project
+environment through the analysis-spec standard. Reports use existing events only.
 
 ```
 training-tracker/

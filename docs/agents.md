@@ -75,6 +75,7 @@ or log entry, or launch/control a training run do not require `--yes`.
 | `tt verify` | No | Read-only |
 | `tt repro` | No | Read-only |
 | `tt analyses` | No | Read-only |
+| `tt preflight` | No | CPU estimate from a trusted local analysis spec; no run changes |
 | `tt agent path` | No | Read-only |
 | `tt config show` | No | Read-only |
 | `tt config path` | No | Read-only |

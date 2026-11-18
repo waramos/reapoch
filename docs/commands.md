@@ -580,3 +580,62 @@ linked files, linked directories (including links within the destination), or pa
 that resolve outside the destination; `--force` does not bypass this check.
 
 `tt agent install` copies only into the directory named by `--to`, stamps each installed `SKILL.md` with the installed `tt` version as a trailing comment, and refuses to overwrite a differing file unless `--force` is given. It never modifies `AGENTS.md` or agent settings files; instead it prints a short snippet you can paste if you wish.
+
+## Pre-flight
+
+`tt preflight --spec analysis_spec.py --batch-size 32 [--eval-batch-size N] [--precision fp32|amp]
+[--optimizer NAME] [--backend NAME] [--env ENV] [--like RUN] [key=value ...] [--json]` builds the analysis
+spec on the CPU in the training environment and reports GPU memory, RAM and checkpoint disk
+estimates. It needs no `--yes`. Exit 0 includes tight and unknown accounts; exit 9 means a
+resource does not fit. `--backend cpu` checks system memory and disk; GPU memory is
+`not used` and cannot block CPU training. Memory counts retained storage once, the
+batch, backward working memory and a GPU context allowance. With `--eval-batch-size N`,
+a CPU no-gradient evaluation pass adds a live-storage account; the larger of
+training and evaluation decides the verdict. Evaluation shortfalls give a separate
+largest evaluation batch suggestion. See [preflight.md](preflight.md) for assumptions and script use.
+
+Pre-flight also accepts `--like RUN`, using the recorded configuration before
+`key=value` overrides. Capacities are read before hiding the GPU from the CPU spec.
+Missing settings and invalid options use exit 2 (a usage error document with `--json`).
+
+### A pulled run's checkpoints
+
+`tt pull` copies checkpoints only with `--checkpoints`. For a run that was pulled,
+`tt verify` therefore does not call a recorded checkpoint missing when it is not here:
+it says how many were not copied and where they still are, and the run verifies as ok
+if nothing else is wrong. With `--json` the names are under `not_pulled`, beside
+`pulled_from`. For a run recorded on this machine, a missing checkpoint is still a problem.
+
+### Records after a machine stop
+
+`tt verify` reports each JSON-lines record file with an unreadable end, including
+its byte count and that a machine stopping while writing leaves this evidence.
+If the checkpoint manifest has such a tail, a recorded but missing checkpoint
+may have been removed by retention with its deletion line lost. Unrecorded
+checkpoint files are listed with their sizes. Size mismatches show the actual
+and recorded sizes before hashing; equal-size changes still fail the hash check.
+The JSON result shape and exit codes remain unchanged.
+
+`tt diagnose` adds sourced completion facts for stale runs (or failed runs with
+no exit code) whose record tails contain NUL bytes: the machine itself stopped
+through power loss, freeze or reset. A partial JSON line alone is not described
+as a machine stop. Its declared-metric checkpoint fact identifies size-damaged
+files and names the nearest intact checkpoint. It loads no checkpoint.
+Linux AMD samples include junction (`gpu/temp_hotspot_c`) and memory
+(`gpu/temp_mem_c`) temperatures when labelled sensors can be read.
+
+`tt sweep` and `tt sweep plan` accept `--cut-window N` (positive integer, default 1): rank cuts on the mean of the last N recorded metric values. The plan accepts `--audit N` and includes the epochs needed to continue candidates dropped at the first cut. Its pace comes from the named reference run; changes to model or data size can change it. `tt ls` TIME excludes pauses when complete training-stretch events exist; JSON `duration_s` remains wall-clock time.
+
+For a stale run (recorded as running, with its process gone), the duration shown is
+from its start to its last write, not to now. `tt show` and `tt diagnose` also say how
+long ago that write was; the tables of `tt ls` and `tt status` show the duration alone.
+The last write is read from the same files as the staleness check. Running, finished,
+failed and stopped runs are unchanged.
+If no activity file remains, the existing duration is shown. With no recorded
+start, the approximate duration is unknown. Future timestamps give a zero age.
+For an imported failed run without captured logs or a recorded traceback,
+`tt diagnose` explains that the bundle lacks output: export with
+`tt export --include-logs` on the original machine to include it. The recorded
+failure type and message are still shown. Linux AMD fan RPM is read from
+`fan1_input`; missing or unreadable readings are omitted and a reported zero is kept.
+These changes are covered with synthetic run files and fake sysfs, without hardware.

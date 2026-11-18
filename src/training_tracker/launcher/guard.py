@@ -101,6 +101,7 @@ NO_YES = frozenset(
         "verify",
         "repro",
         "analyses",
+        "preflight",
         "remote ls",
     }
 )

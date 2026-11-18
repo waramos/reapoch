@@ -28,10 +28,12 @@ from torch.utils.data import DataLoader, TensorDataset
 
 import training_tracker as tt
 from training_tracker.torch import load_checkpoint, save_checkpoint, select_device
+from training_tracker.torch.preflight import check, compare
 
 DEFAULTS = {
     "lr": 1e-3,
     "batch_size": 128,
+    "eval_batch_size": 512,
     "epochs": 3,
     "latent_dim": 8,
     "hidden": 400,
@@ -158,11 +160,30 @@ def main() -> None:
     loader = DataLoader(
         TensorDataset(train), batch_size=cfg.batch_size, shuffle=True, num_workers=cfg.num_workers
     )
-    test_loader = DataLoader(TensorDataset(test), batch_size=512)
+    test_loader = DataLoader(TensorDataset(test), batch_size=int(cfg.eval_batch_size))
 
-    model = VAE(cfg.latent_dim, cfg.hidden).to(device)
-    optimizer = torch.optim.Adam(model.parameters(), lr=cfg.lr)
+    model = VAE(cfg.latent_dim, cfg.hidden)
+    with torch.random.fork_rng(devices=[]):
+        sample_batch = next(iter(DataLoader(loader.dataset, batch_size=min(2, cfg.batch_size))))
+
+    def sample_loss(model, x):
+        logits, mu, log_var = model(x)
+        return vae_loss(logits, x, mu, log_var, cfg.beta)[0]
+
     run.checkpoints.configure(keep_last=cfg.keep_checkpoints, best_metric="val/loss", mode="min")
+    report = check(
+        run,
+        model,
+        sample_batch,
+        batch_size=cfg.batch_size,
+        eval_batch_size=test_loader.batch_size,
+        optimizer="adam",
+        loss_fn=lambda m, b: sample_loss(m, b[0]),
+        loader=loader,
+        precision="fp32",
+    )
+    model = model.to(device)
+    optimizer = torch.optim.Adam(model.parameters(), lr=cfg.lr)
     # What the numbers mean, so `tt ls`, `tt show` and `tt compare` can name the best epoch.
     run.declare_task("generative modelling")
     run.declare_metric("val/loss", "min", split="val", primary=True, reduction="mean per image")
@@ -228,6 +249,8 @@ def main() -> None:
             f"epoch {epoch + 1}/{cfg.epochs}  val/loss {metrics['val/loss']:.3f}  "
             f"{metrics['perf/samples_per_s']:.0f} samples/s"
         )
+    if report is not None:
+        compare(run, report)
     run.finish()
 
 

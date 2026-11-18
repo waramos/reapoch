@@ -317,3 +317,76 @@ unverified or failed), `labels` and `carbon_table`; each object in `runs` additi
 includes `run_id`, `name`, `statements`, `hints` and `model_card`. Errors (missing or
 ambiguous runs, unknown countries, bad numbers, usage errors) follow the
 [read-command error contract](#errors).
+
+## Pre-flight
+
+`tt preflight --spec analysis_spec.py --batch-size 32 --json` prints one strict JSON document
+using the read-command serializer. `target` is `gpu` or `cpu`. Fields include `parts`, `sources`, `activations` (sample
+sizes, measured bytes, fixed and per-example bytes), `low_bytes`, `high_bytes`, `hardware`,
+`data`, `checkpoint_bytes`, `checkpoint_retention`, `resources`, `biggest_part`, `confidence`,
+`uncertainty` and `suggestions`. Resource entries contain `status`, `needed_low_bytes`,
+`needed_high_bytes`, `free_bytes` and `margin_bytes`. Missing capacities and ratios are null,
+with status `unknown`; no NaN or Infinity is emitted. Exit 9 means at least one resource
+does not fit; 0 also includes tight or unknown results. Script checks record the same account
+inside a `preflight` event. New `preflight_comparison` events carry `estimated_allocator_bytes`,
+`measured_peak_bytes` (allocator peak), and `allocator_measured_to_estimated_ratio`
+(null for a missing peak or zero estimate). Both sides exclude context. They omit
+legacy `estimated_bytes` and `measured_to_estimated_ratio`, whose old meanings
+included context only in the estimate. Optional `card` holds `measured_peak_bytes`,
+`estimated_low_bytes`, `estimated_high_bytes`, and `source` (`gpu/vram_used_mb`,
+preferred when present, otherwise `proc/vram_mb`). These estimates include context;
+whole-card samples can include other processes. `source` describes the allocator
+comparison. No new run file.
+
+Parts are `weights`, `gradients`, `optimizer`, `batch`, `activations_retained`,
+`backward_working` and `gpu_context` (zero for CPU training). `allocator_bytes` excludes
+context; `low_bytes` adds context and `high_bytes` adds context after multiplying the
+allocator account by `high_factor` (1.3). `fits_share` is 0.85. `activations` also gives
+`largest_tensor_bytes`, `working_copies` and `source`; storages are counted once.
+`fixed_bytes` and `bytes_per_example` describe the fitted account. `largest_batch_size`
+is the largest batch whose target memory verdict is fits (including known resident data
+on CPU), capped at the known positive number of data examples; zero when none
+fits, null when capacity or growth is unknown.
+CPU training sets the GPU status to `not used`; this status never causes exit 9.
+
+Pre-flight reports also include `training` (`parts`, `allocator_bytes`, `low_bytes`,
+`high_bytes`), `evaluation` (null when no evaluation batch is supplied),
+`deciding_phase` (`training` or `evaluation`, training on ties), and
+`largest_eval_batch_size` (null without evaluation or known capacity/growth).
+The evaluation account has `batch_size`, `sample_sizes`, `measured_live_bytes`,
+`fixed`, `each`, `parts`, `allocator_bytes`, `low_bytes` and `high_bytes`.
+Its parts are `weights`, `optimizer` (existing state retained on device), `batch`,
+`activations_live`, `forward_working` (one largest storage), and `gpu_context`.
+The top-level allocator/low/high describe the larger phase; top-level `parts`,
+`fixed_bytes`, `bytes_per_example` and `largest_batch_size` remain training values.
+The GPU resource verdict uses the larger phase. CPU targets use that larger
+allocator account in system memory. `largest_eval_batch_size` is not capped by the
+training dataset size; it describes the largest evaluation batch whose high
+estimate fits the target budget (including known resident data for CPU targets).
+
+
+A `diagnose` completion fact may have `id: "machine_stop"`, with the usual `text`
+and `source` fields, when an unreadable record tail includes NUL bytes. No new
+top-level fields are added. Checkpoint events may include `checkpoint_damaged`
+with `file`, `step`, `recorded_size` and `size_found`.
+
+Search records optionally hold `cut_window` (default 1 when absent) and a `score` on each candidate cut, the mean used for ranking; `value` remains the last metric value. Noise records optionally hold `config`, the redacted configuration measured. Search report JSON retains its existing numeric keys and includes the seed-noise qualification and audit coverage in `sentences`. Run listing JSON retains wall-clock `duration_s`; the text TIME column uses training stretches when available.
+
+Stale runs optionally include `last_write_at` (Unix seconds, or null when no
+activity file exists) in ls/show summaries, status run rows and diagnose completion.
+It uses the same most recent file modification time as the staleness check
+(system metrics, scalar metrics, status.json and stdout.log). Existing `duration_s`
+and status `elapsed_s` keep their wall-clock meanings; text estimates the duration
+from start to last write, clamped to zero, and gives the age of that write.
+
+Pre-flight reports optionally include `cpu_pass_bytes` (largest measured CPU
+sample account: gradients, retained storage, backward working space and sample
+batch), `sources.system`, and `mode` (`error` or `warn` for script checks).
+GPU-target system memory uses a 2 GiB process allowance, weights, `cpu_pass_bytes`,
+two requested batch copies and known resident data, multiplied by 1.3 for high.
+CPU targets retain the full allocator account plus resident data.
+`preflight_refused` events contain `resources` (only those that do not fit) and
+`suggestions` copied from the report. Diagnose completion facts may have IDs
+`preflight` (resource and verdict fields), `preflight_refused` or `preflight_oom`
+(with suggestions). All retain `text` and `source`. Missing settings and invalid
+pre-flight arguments return usage exit 2 and the standard error document with `--json`.

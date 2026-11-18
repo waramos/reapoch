@@ -46,7 +46,7 @@ from ..store.energy import configured_energy_settings, run_energy
 from ..store.layout import TERMINAL_STATES
 from ..store.read_output import SafeStream, safe_text
 from ..store.reader import run_process_alive
-from ..store.summary import summarize
+from ..store.summary import stale_duration_text, summarize, training_duration
 from ..store.usage import PARTS, run_usage
 from . import detach, envspec
 from .demo_cli import OVERVIEW, env_label, print_hint
@@ -724,7 +724,8 @@ def cmd_ls(args: argparse.Namespace) -> int:
             backend_label(info, short=True),
             info["last_step"] if info["last_step"] is not None else "-",
             _headline_metric(reader),
-            _fmt_duration(info["duration_s"]),
+            stale_duration_text(info, _fmt_duration, short=True)
+            or _fmt_duration(training_duration(reader, info["duration_s"])),
             ",".join(f.replace("_", "-") for f in info["flags"]),
         ]
         for reader, info in shown
@@ -842,9 +843,8 @@ def _show_text(
     print(
         f"  project      {info['project']}" + (f"  group {info['group']}" if info["group"] else "")
     )
-    print(
-        f"  started      {_fmt_time(info['started_at'])}   ran {_fmt_duration(info['duration_s'])}"
-    )
+    duration = stale_duration_text(info, _fmt_duration) or _fmt_duration(info["duration_s"])
+    print(f"  started      {_fmt_time(info['started_at'])}   ran {duration}")
     print(f"  directory    {reader.paths.root}")
     result_text = primary_result_text(reader)
     if result_text:
@@ -855,7 +855,10 @@ def _show_text(
         print(f"  prediction   {info['prediction']}")
     if info["failure"]:
         failure = info["failure"]
-        print(f"  failure      {failure.get('type')}: {failure.get('message')}")
+        message = str(failure.get("message"))
+        if len(message) > 300:
+            message = message[:297].rpartition(" ")[0] + "..."
+        print(f"  failure      {failure.get('type')}: {message}")
 
     print("\nbackend")
     print(f"  status       {backend_label(info)}")
@@ -939,9 +942,41 @@ def _show_text(
         print("\nevents")
         from itertools import groupby
 
-        groups = [list(group) for _, group in groupby(notable, key=lambda e: e.get("type"))]
+        preflight_events = {"preflight", "preflight_refused", "preflight_comparison"}
+        groups = []
+        for kind, group in groupby(notable, key=lambda e: e.get("type")):
+            events = list(group)
+            groups.extend([[event] for event in events] if kind in preflight_events else [events])
         for group in groups[-15:]:
             event = group[-1]
+            kind = event.get("type")
+            if kind in preflight_events:
+                if kind == "preflight":
+                    report = event.get("report", {})
+                    summary = "; ".join(
+                        f"{key}: {value.get('status')}"
+                        for key, value in report.get("resources", {}).items()
+                    )
+                elif kind == "preflight_refused":
+                    summary = "stopped before moving the model to the GPU; " + "; ".join(
+                        event.get("resources", {})
+                    )
+                else:
+                    predicted = event.get("estimated_allocator_bytes", event.get("estimated_bytes"))
+                    basis = "allocator" if "estimated_allocator_bytes" in event else "low estimate"
+                    summary = (
+                        f"{basis} predicted {predicted} bytes; "
+                        f"measured {event.get('measured_peak_bytes')} bytes"
+                    )
+                    if event.get("card"):
+                        card = event["card"]
+                        summary += (
+                            f"; card predicted {card.get('estimated_low_bytes')}–"
+                            f"{card.get('estimated_high_bytes')} bytes; "
+                            f"measured {card.get('measured_peak_bytes')} bytes"
+                        )
+                print(f"  {_fmt_time(event.get('t'))}  {kind}  {summary}")
+                continue
             if len(group) > 1:
                 steps = [e["step"] for e in group if e.get("step") is not None]
                 span = f", steps {steps[0]}–{steps[-1]}" if steps else ""
@@ -2313,6 +2348,7 @@ def build_parser() -> argparse.ArgumentParser:
         energy_cli,
         env_cli,
         gc_cli,
+        preflight_cli,
         project_cli,
         queue_cli,
         read_cli,
@@ -2337,6 +2373,7 @@ def build_parser() -> argparse.ArgumentParser:
     sweep_cli.register(sub)
     registry_cli.register(sub)
     trace_cli.register(sub)
+    preflight_cli.register(sub)
     for action in getattr(sub, "_choices_actions", ()):
         if action.dest == "analyses":
             action.help = "results of model analyses, if any were run"
@@ -2467,7 +2504,9 @@ def main(argv: list[str] | None = None) -> int:
         except (AttributeError, ValueError):
             pass
     words = list(sys.argv[1:] if argv is None else argv)
-    covered = bool(words) and (words[0] in COVERED or _is_detach_json(words))
+    covered = bool(words) and (
+        words[0] in COVERED or words[0] == "preflight" or _is_detach_json(words)
+    )
     try:
         if not words:
             print(OVERVIEW, end="")

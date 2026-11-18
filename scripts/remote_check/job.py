@@ -1349,6 +1349,10 @@ def main() -> int:
     env["TT_PROJECT_DIR"] = ""
     env["PYTHONUNBUFFERED"] = "1"
     env["TT_STRICT_DEVICE"] = "1"
+    # The examples run the pre-flight memory check. This job is here to find out what a
+    # machine does, so the check reports (its estimate comes back in the bundles) and never
+    # stops a training: its figures have not been compared with every kind of machine.
+    env.setdefault("TT_PREFLIGHT", "warn")
     os.environ["TT_HOME"] = str(tt_home)
     os.environ["TT_CONFIG_DIR"] = str(tt_config)
     os.environ["TT_PROJECT_DIR"] = ""

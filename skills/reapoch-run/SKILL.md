@@ -35,6 +35,8 @@ tt run --detach --json --backend cpu -- python train.py
 
 Take `id` from the JSON (`{"id": "...", "supervisor_pid": ..., "supervisor_log": "..."}`; if it fails to start, stdout has an `error` object and no `id`), then watch it with `tt wait ID` and `tt logs ID --follow`. `--detach` takes a single `--backend` and implies `--quiet`; stop it with `tt stop ID`, not Ctrl+C.
 
+- **Check that it fits before a run on a GPU.** When the project has an analysis spec, `tt preflight --spec analysis_spec.py --batch-size N --like BASELINE_RUN --json` estimates on the CPU whether the training fits the GPU, host memory and disk, and starts nothing. Exit code 9 means a resource does not fit, and the report says what would (a smaller batch size, for example). Do not launch a run it says does not fit: tell the user what it says. It is an estimate, compared with a few dozen real runs on one card (`docs/preflight.md`). A script that calls the check itself stops in the same case before it uses the GPU, and `tt diagnose` then says the run was refused, not that it crashed.
+
 - **Commit first.** Commit the change, with every new file added, so that `git status` shows nothing. A run from a tree with uncommitted or untracked files is recorded as dirty, and `tt repro` cannot vouch for it.
 
 - **One change in each run**, against a baseline you name. Keep the data, the seed and the budget (epochs, model size) of the baseline, unless the budget is the change. A change that only logs more, such as the metric for each kind of image, may ride along. When a second run builds on the first, name the first as its baseline and say in the question that it is two changes from the original.

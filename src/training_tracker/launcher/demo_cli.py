@@ -40,7 +40,7 @@ Share and keep
 
 Understand and reproduce
   analyses  results of model analyses, if any were run
-  trace verify repro analyze promote models models-rm
+  trace verify repro analyze preflight promote models models-rm
 
 Set up
   env project config energy home reindex validate agent
