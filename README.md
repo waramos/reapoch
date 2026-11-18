@@ -27,9 +27,12 @@ pip install -e .            # SDK and tt CLI only (zero dependencies; no tt serv
 pip install -e ".[server]"  # adds FastAPI and uvicorn for tt serve
 ```
 
+Three commands give a real result, with no GPU and no download: install as above, then `pixi run tt demo` to train and record a tiny model, then `pixi run tt serve` to see it in the dashboard (without pixi, drop `pixi run`).
+The [tutorial](docs/tutorial.md) walks through the first ten minutes.
+
 ## One script, two environments
 
-The SDK (`training_tracker`) uses only the Python standard library (3.11+), so the launcher makes it importable in any training environment without modifying that environment. A complete example with checkpoints and resume is in [examples/mnist_vae/train.py](examples/mnist_vae/train.py).
+The SDK (`training_tracker`) uses only the Python standard library (3.11+), so the launcher makes it importable in any training environment without modifying that environment. Optional callbacks in `training_tracker.integrations` also track Transformers `Trainer` and Lightning runs without replacing their loops. A complete example with checkpoints and resume is in [examples/mnist_vae/train.py](examples/mnist_vae/train.py).
 
 ```python
 import torch
@@ -80,7 +83,7 @@ rocm = { venv = "~/venvs/example" }
 cpu  = { pixi = "cpu", manifest = "~/projects/workspace/pixi.toml" }
 ```
 
-On Windows, a path such as `D:/venvs/example` works the same way, and `directml` (`torch-directml`) is available as a Windows-only backend.
+On Windows, a path such as `D:/venvs/example` works the same way, and `directml` (`torch-directml`) is available as a Windows-only backend. Built-in backends support AMD ROCm, NVIDIA CUDA, DirectML, Apple MPS, Intel XPU (untested on hardware) and CPU.
 
 Then run the same script on each. `--` separates the launcher's flags from the command:
 
@@ -176,24 +179,47 @@ The `metrics (last value)` rows compare final logged metrics (`train/loss`) acro
 - `tt serve [--host 127.0.0.1] [--port 8765] [--no-browser] [--allow-actions]`: start the local dashboard at `http://127.0.0.1:8765` (requires the `server` extra or the default `pixi` environment).
 - `tt report <run...> [-o PATH]`: write a self-contained HTML report and a Markdown companion.
 - `tt export <run> [-o PATH] [--checkpoints] [--include-packages] [--include-logs] [--include-patch] [--keep-local]`: pack a run into a shareable `.ttrun.zip` bundle (`tt import <bundle>` imports it).
+- `tt metrics`, `tt logs`, `tt wait`, `tt status` and `tt home`: inspect metric histories, captured logs and tracebacks, completion state and active work on the terminal or as strict `--json`.
+- `tt energy <run...>`: integrate recorded `gpu/power_w` telemetry to estimate GPU energy, electricity cost and grid carbon emissions.
 
 ## What does not work yet
 
 Reapoch was built and tested on one Windows 11 machine with a Radeon RX 5700 XT. The short list is below; [docs/limits.md](docs/limits.md) says what was and was not tested for each.
 
 - **Linux has run on one local machine and one rented GPU:** Ubuntu with kernel 7.0 and a Radeon RX 5700 XT (CPU training, and GPU training on AMD's TheRock nightly, in a venv made by hand and in one made by `tt env create --torch rocm --gpu-target gfx1010`; AMD's stable release fails on that card), and a Google Colab T4 under CUDA. CUDA on Windows and on other NVIDIA cards is untested.
-- **`tt env create` has run one real install**: ROCm on Windows with uv, on one card. The other builds and tools are planned from their projects' documentation and have not been run.
+- **`tt env create` has run four real PyTorch installs (and one `--set analysis`)**, all with uv: ROCm on Windows, CPU on Ubuntu, and AMD's ROCm build on Ubuntu twice (stable and nightly). Every other build and tool is planned from its project's documentation and has not been run.
 - **GPU sensors are tested on one AMD card and one NVIDIA card.** Temperature, power, fan and clocks are read on Windows for AMD cards and on Windows and Linux for NVIDIA cards. The Windows AMD path ran on one RX 5700 XT at idle. The Linux AMD path read temperature, power, VRAM and utilisation on the same card, idle and under load. The NVIDIA probe's readings agreed with `nvidia-smi` on one Colab T4; on Windows it is tested against fake libraries only.
 - **Apple Silicon (MPS) is written and not yet run on a Mac.** The backend and the macOS probes are tested against fakes only.
+- **Intel XPU (`xpu`) is tested against fakes only** and has never run on an Intel GPU. A check kit for someone who owns one is in `scripts/remote_check/`.
+- **Agent mode (`TT_AGENT=1`), its launch lock and its budgets are tested with stand-in commands on Linux**, never with a real GPU job, and not on Windows.
 - **ONNX export and Trainer mixed precision are tested on CPU only.**
+- **Transformers and Lightning callbacks are tested on Linux CPU only** (Transformers 5.23.0 and Lightning 2.6.6); GPU, Windows, macOS, multi-process runs, PEFT and `pytorch_lightning` are untested.
+- **Read commands (`tt metrics`, `tt logs`, `tt wait`, `tt status`) are tested and run by hand on Linux**, and not yet run by hand on Windows.
+- **`tt energy` measures the GPU only**, checked against five recorded Linux and Colab runs; it has not been used on Intel, Apple or Windows machines.
 - **A search with cuts has run on one model, on a CPU.** `tt sweep --cuts` trains candidates in stages and says how far its answer can be trusted; its sampling is a grid, random, or Optuna when that is installed. It has not run on a GPU.
 - **Model analyses are exercised on small models**, and cost scales with model and data size (`--option max_batches=N`, `--option points=N`).
 - **`tt repro` does not start the training environment** to inspect its installed packages.
 - **One GPU, one machine to start runs from**: no multi-GPU orchestration or remote authentication. Runs on other machines can be pulled in live with `tt pull` (SSH or Colab); starting them remotely is planned.
 
+## Stability
+
+Reapoch is at `0.1.0` (`0.x`), so any part of the public surface may change between minor versions (`0.1` to `0.2`). The public surface is the `tt` commands and options, the `--json` schemas of [docs/json.md](docs/json.md), the read-command exit codes, the SDK and local API calls of [docs/api.md](docs/api.md), and the run directory format of [ARCHITECTURE.md section 6](ARCHITECTURE.md#6-run-directory-specification).
+
+Within `0.x`, the project promises that:
+
+- Notable and breaking changes are listed in [CHANGELOG.md](CHANGELOG.md).
+- The run directory format carries a `schema_version` (`run.json`), and old runs stay readable.
+- Keys in `--json` output are not renamed or removed within a minor version (new keys may appear).
+- Before a `tt` command or option is removed, it is marked deprecated in its `--help` output and in [CHANGELOG.md](CHANGELOG.md) for one minor version.
+
+See [docs/stability.md](docs/stability.md) for the full policy.
+
 ## Documentation
 
 - [docs/commands.md](docs/commands.md): CLI reference, queue and sweeps, model registry, cleanup, Trainer, ONNX export, analyses, lineage, and development checks.
+- [docs/json.md](docs/json.md): Read-command `--json` schemas (`metrics`, `logs`, `wait`, `status`, `home`, `ls`, `show`, `compare`) and error documents.
+- [docs/energy.md](docs/energy.md): Estimating GPU energy, electricity cost and grid carbon emissions with `tt energy` and `[energy]` settings.
+- [docs/integrations.md](docs/integrations.md): Callbacks for Transformers `Trainer` and Lightning, what they record, and what has been run.
 - [docs/search.md](docs/search.md): Searching for hyperparameters with `tt sweep --cuts`: seed noise first, cuts and resumes, a plan from measured pace, a report of what the cuts cost, Optuna as an option.
 - [docs/analysis-spec.md](docs/analysis-spec.md): The file that tells `tt analyze` how to rebuild a model: one function, ready-made factories for common tasks, and `--check`.
 - [docs/configuration.md](docs/configuration.md): Layered settings (`config.toml`, `tt.toml`, `tt.local.toml`), machine-setting approval, `[capture]` switches, and `tt gc`.
@@ -203,8 +229,13 @@ Reapoch was built and tested on one Windows 11 machine with a Radeon RX 5700 XT.
 - [docs/api.md](docs/api.md): Local HTTP API endpoints, schemas, and browser request guards for `tt serve`.
 - [docs/remote.md](docs/remote.md): Pulling runs from other machines (`tt remote`, `tt pull`), and the plan for starting them there.
 - [docs/remote-check.md](docs/remote-check.md): Checking Reapoch on another machine: a rented Colab GPU or your own Linux machine, in one command, with the evidence brought back.
-- [skills/](skills/): Two skills for coding agents that use Reapoch, a first version: `reapoch-read` reads and diagnoses runs, `reapoch-run` starts and changes them. Copy the folders into your agent's skills directory.
+- [docs/stability.md](docs/stability.md): Public surface, `0.x` compatibility promises, and deprecation rules.
+- [docs/agents.md](docs/agents.md): Agent mode: which commands need `--yes`, one GPU job at a time, and budgets for searches and queues.
+- [skills/](skills/): Two skills for coding agents that use Reapoch, a first version: `reapoch-read` reads and diagnoses runs, `reapoch-run` starts and changes them. Install them into your agent's skills directory with `tt agent install --to PATH` (`tt agent path` prints where the packaged skills live).
 - [ARCHITECTURE.md](ARCHITECTURE.md): System design, run directory format, backend interface, telemetry probes, and milestone status.
+- [CONTRIBUTING.md](CONTRIBUTING.md): Development setup, `pixi` checks, rules for changes, and pull-request conventions.
+- [SECURITY.md](SECURITY.md): Supported versions, private vulnerability reporting, and trust boundaries.
+- [CHANGELOG.md](CHANGELOG.md): Release notes for `0.1.0`.
 
 ## Licence
 

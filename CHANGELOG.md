@@ -1,0 +1,97 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## [Unreleased]
+
+## [0.1.0] - unreleased
+
+First public release of Reapoch (package `reapoch`, import `training_tracker`, CLI `tt`).
+
+### Recording a run
+
+- `tt.init`, `run.log`, `run.log_artifact`, `run.event`, `run.timed`, `run.phase`, `run.checkpoints`, `run.dataset`, `run.data_selection`, `run.should_stop`, and `run.finish` record runs to local files using only the Python standard library, with an optional `Trainer` (`training_tracker.trainer`) and `export_onnx` fidelity check.
+- `tt run` launches a script in its backend environment, overrides config with `key=value`, captures `stdout.log` and `stderr.log`, samples system and GPU telemetry, and records provenance, fallback events, and final state.
+- `tt stop` (`--at epoch`, `--cancel`) asks a run to stop at a step or epoch boundary, which the `Trainer` and a script that checks `run.should_stop` honour, and `tt resume` continues it as one series; `SIGTERM` and `SIGHUP` stop runs on POSIX like Ctrl+C.
+- A run records its seed, a question, a prediction and a baseline declared before it starts (`tt run --question --predict --baseline`), and the models, checkpoints and parent runs it was declared to start from.
+- `tt run --detach` (`--json`) starts a run in a background session that outlives the terminal or SSH connection and writes supervisor messages to `supervisor.log`.
+- `tt demo` runs a plain-Python logistic-regression training (`training_tracker.demo`) in project `demo` with `key=value` overrides, and [docs/tutorial.md](docs/tutorial.md) walks through a ten-minute introduction.
+- `run.declare_metric` and `run.declare_task` record metric directions, splits, reductions, units and primary metrics in `declarations.json` so `tt ls`, `tt show`, `tt compare` and `tt diagnose` report best values without guessing from metric names.
+- Optional `TrackerCallback` classes in `training_tracker.integrations.transformers` and `training_tracker.integrations.lightning` record config, metrics, checkpoint events, exceptions and stop requests without changing training loops.
+- `examples/finetune_text/` fine-tunes a sentence-embedding model and a small language model on arXiv titles and abstracts through the Transformers callback, with a `--tiny` mode that needs no download.
+- `tt ls`, `tt show`, `tt validate`, `tt tag`, `tt log-entry`, and `tt home` (`--path`, `--json`) list, inspect, validate, annotate, and draft experiment-log entries for runs.
+- `tt metrics`, `tt logs` (`--traceback`, `--follow`), `tt wait`, and `tt status` read metric histories, bounded output/tracebacks, completion states and live work using shared exit codes (0–7, 130) and a strict `--json` contract ([docs/json.md](docs/json.md)).
+- `tt diagnose` (`--json`) reports evidence-backed facts across completion, non-finite numbers, backend status, declared metrics, validation, curve changes and step time without guessing or running code.
+- `tt ls` says how many runs it left out, `tt rm` refuses a run that is still running and takes `--dry-run`, every subcommand's help ends with an example, a mistyped option gets a "did you mean", and JSON error documents carry a `hint` or `candidates` where the tool knows them.
+- `tt energy` (`--json`) integrates recorded `gpu/power_w` telemetry to estimate GPU energy, optional entered rest-of-machine power and electricity cost, and grid carbon from `[energy]` settings or the bundled Ember table ([docs/energy.md](docs/energy.md)).
+- `tt show` and `tt compare` include a run's energy, labelled as the GPU's draw while the run was alive when the run itself ran on the CPU, and `tt compare` gives energy per unit of improvement when the runs share a declared primary metric.
+- `tt queue add`, `tt queue ls`, `tt queue run`, `tt queue rm`, `tt queue stop`, and `tt queue clear` queue and execute jobs one at a time.
+- `tt trace`, `tt verify`, `tt repro`, `tt promote`, `tt models`, and `tt models-rm` trace lineage, verify file hashes, check reproducibility, and manage registered models.
+
+### Environments and backends
+
+- `select_device` and `tt doctor` (`--smoke`) select among `rocm`, `cuda`, `directml`, `mps`, and `cpu`, check numerical parity and mixed-precision speed against CPU, and flag fallbacks or unsupported GPU builds.
+- Added the Intel `xpu` backend and `--torch xpu` environment preset for Linux and Windows, tested against fakes only (not run on an Intel GPU). On XPU a gradient scaler is created only when the card reports float64 support.
+- `scripts/remote_check/intel.sh` and `intel.ps1` are a check kit for someone who owns an Intel GPU, like the one for Macs; it has run against fake tools only.
+- `tt env tools`, `tt env create` (`--tool`, `--torch`, `--gpu-target`, `--set analysis`, `--register-as`, `--dry-run`), `tt env list`, `tt env check`, `tt env remove` (`--delete`), and `tt project new` create and check environments for `uv`, `pixi`, `venv`, `conda`, and `mamba`.
+- `tt config` (`show`, `path`, `get`, `set`, `unset`, `init`, `validate`, `trust`, `untrust`) manages layered `config.toml`, `tt.toml`, and `tt.local.toml` settings and approves local machine settings.
+
+### Comparing runs
+
+- `tt compare` lists differences across config, code, data, environment, hardware, and backend alongside metrics, cautions, and per-backend step timings.
+- `tt compare <run> --same` finds runs sharing named fields (`project`, `group`, `config`, `code`, `data`, `environment`, `hardware`, `backend`, or `config.KEY`), and `trash:<name>` compares a run with a trashed copy.
+- `tt report` writes self-contained HTML reports with inline SVG charts and Markdown companions.
+
+### Search
+
+- `tt sweep` queues `--grid` or `--random` sweeps, and with `--cuts` runs foreground successive-halving searches with epoch budgets (`run.should_stop(at="epoch", epoch=...)`), `--within` deadlines, `--space` ranges, `--audit`, and optional `--sampler optuna`.
+- `tt sweep noise`, `tt sweep plan`, `tt sweep report`, `tt sweep continue`, and `tt sweep ls` measure seed spread, forecast time and disk use, compare cut margins against noise, and continue paused searches.
+- `ShareSampler`, `stratified_subset`, and `constant_with_cooldown` in `training_tracker.torch.data` provide per-epoch data shares, recorded subsets, and cut-friendly schedules.
+
+### Analyses
+
+- `tt analyze` (`--check`, `--what`, `--spec`, `--checkpoint`, `--option`) and `tt analyses` run and inspect 27 analyses covering loss landscapes and sharpness, attribution and SHAP (`gradient_shap`, `kernel_shap`, `deep_shap`), representations (`cka`, `probe`, `embedding`, `ssl`, `latent`), hidden units (`ablation`, `dead_units`, `sparse_autoencoder`), and interventions over time (`activation_patching`, `attribution_patching`, `steering`, `timeline`, `m_phate`).
+- `training_tracker.analysis.spec` provides `build(request)` factories (`classification`, `segmentation`, `regression`, `supervised`) that record what the spec chose, alongside shared data passes, stacked landscape evaluation, `ActivationRecorder`, and `GradientMonitor`.
+
+### The dashboard
+
+- `tt serve` (`--host`, `--port`, `--no-browser`, `--allow-actions`) and `tt reindex` serve the local dashboard on `127.0.0.1:8765` with a SQLite index and live server-sent events.
+- Pages cover Runs, Run detail, Compare, Hardware, Queue, Models, Environments (plan and copyable command by default, or execution with `--allow-actions`), and Settings (appearance only).
+
+### Remote machines
+
+- `tt remote add`, `tt remote ls`, and `tt remote rm` configure `ssh://` and `colab://` remotes using the user's own `ssh` client (`BatchMode=yes`) and a standard-library remote agent.
+- `tt pull` (`--follow`, `--run`, `--checkpoints`) copies new runs and appended bytes incrementally into the local store and marks pulled runs as untrusted.
+- `scripts/remote_check/` (`job.py`, `colab.sh`, `colab.ps1`, `mac.sh`) checks Reapoch end to end on another machine and brings back bundles and diagnostics.
+
+### Storage
+
+- `[checkpoints]` (`keep_last`, `best_metric`, `mode`, `keep_every`, `keep_improved`) enforces checkpoint retention during training.
+- `tt storage` (`--saves`, `--checkpoint-size`, `--keep-last`, `--keep-every`, `--keep-improved`) splits a run's disk usage by part and forecasts storage for longer runs.
+- `tt rm`, `tt restore` (`--force`, `--allow-changed`), and `tt gc` (`--apply`) move deleted runs to a sealed, journalled trash under a file lock and reclaim space from old checkpoints and expired trash entries (dry run by default).
+
+### Agents
+
+- Agent mode (`TT_AGENT=1`, [docs/agents.md](docs/agents.md)): commands that delete, overwrite, run a spec or reach another machine need `--yes`; a requested backend that is unavailable is an error; one GPU job runs at a time; `tt sweep` and `tt queue run` take `--max-runs` and `--max-minutes`; runs that came from elsewhere are marked in JSON. `tt stop RUN --kill` ends a run that ignores stop requests.
+- `skills/reapoch-read` and `skills/reapoch-run` provide read-only run diagnosis and user-approved execution guidance for coding agents using `tt`, shipped inside the wheel and installed into a chosen directory with `tt agent install --to PATH [--dry-run] [--force]` (`tt agent path` prints the packaged location; each installed `SKILL.md` is stamped with the `tt` version).
+
+### Documentation and packaging
+
+- Added the stability policy ([docs/stability.md](docs/stability.md) and [README.md](README.md#stability)) defining the public surface, `0.x` compatibility promises, and the one-minor-version deprecation rule.
+- Derived package metadata version from `training_tracker.__version__`, added a PyPI package description ([docs/pypi.md](docs/pypi.md)), added a clean-venv wheel smoke job on Linux and Windows to CI, and split building from trusted publishing (PyPI and manual-dispatch TestPyPI) in `.github/workflows/publish.yml`.
+
+### Privacy
+
+- Runs stay in the local store (`0700` directory permissions on POSIX) with allow-listed environment variables and `<redacted>` scrubbing of credential-shaped arguments and config values.
+- `[capture]` settings, `tt export`, `tt show --json` and the dashboard API omit or shorten machine-identifying paths and local details; `tt import` keeps what a bundle holds apart from its launch and process details; while `scripts/scan_secrets.py` (`pixi run --frozen secrets`, `secrets-history`) scans the working tree and history for secrets.
+
+### Known limits
+
+See [docs/limits.md](docs/limits.md) for the full list of what has been tested and what has not. The main limits in this release are:
+
+- **Narrow real-hardware coverage:** tested mainly on Windows 11 and Ubuntu Linux with one Radeon RX 5700 XT (ROCm nightly on Linux) and one Google Colab Tesla T4 (CUDA); CUDA on Windows and other NVIDIA or AMD cards are untested, and Apple Silicon (`mps`) and macOS probes have run against fakes only.
+- **Partial real-world coverage for environments, search, and analyses:** `tt env create` has run four real PyTorch installs (and one `--set analysis`) with `uv` only (`conda` and `mamba` are untested); `tt sweep --cuts` has run one real model search on CPU only; and analyses have been exercised on small models (MNIST VAE and nuclei U-Net).
+- **Limited real-host testing for `tt pull` and the trash:** `tt pull --follow` has run against a local store and Colab SSH, not a real `ssh://` host; `tt rm` and `tt restore` have run by hand on Linux only, while Windows file-locking behaviour is covered only by automated tests ([docs/windows-check.md](docs/windows-check.md)).
+- **One GPU on one local machine:** no multi-GPU orchestration, no dashboard authentication, and starting runs remotely (`tt run --on`) is not yet built.

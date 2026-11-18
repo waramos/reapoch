@@ -129,7 +129,16 @@ run.finish()
 5. **The record.** Open `sweeps\w1.json` in the store: lines end in `\n`, there is no `cwd` key, and the command holds no local path beyond the script's own name as it was typed.
 6. **Noise.** `tt sweep noise --seeds 3 --metric val/score --as n1 -- python search.py`: three runs, and a spread of 0.001 at every epoch.
 
-## 8. On the GPU, only when asked
+## 8. Read commands, energy and XPU planning
+
+1. **Metric histories (`tt metrics`).** On a finished run from section 7 (`w1`), run `tt metrics <run>`, `tt metrics <run> val/score --tail 3`, and `tt metrics <run> --json`. Expected: summary table, bounded points, and valid UTF-8 JSON on stdout.
+2. **Captured output (`tt logs`).** On a run started with `tt run`, run `tt logs <run>`. On a failing script, run `tt logs <run> --traceback` and check that the innermost user frame names the Windows script path. While `slow.py` is running in another console, run `tt logs <run> --follow`: expected is live lines as they arrive, exiting with the wait code (`0` on finish, `6` on stop, `5` on failure).
+3. **Waiting (`tt wait`).** Start `slow.py` in one console and run `tt wait <run> --timeout 3` in a second console (expected exit code `7`), then stop `slow.py` while `tt wait <run>` is waiting (expected exit code `6`).
+4. **Active work (`tt status`).** While `slow.py` is running (and with a queued job if any), run `tt status` and `tt status --json`. Expected: the active run with elapsed time, `pid`, `alive`, and queue worker/waiting status.
+5. **Energy (`tt energy`).** On a finished run without `gpu/power_w`, run `tt energy <run>`: expected `not measured` rather than zero. On a recorded run with `gpu/power_w` telemetry, run `tt energy <run> --other-watts 120 --price 0.25 --currency GBP --country GBR` and `--json`.
+6. **Intel XPU plan (`tt env create --torch xpu`).** Run `tt env create intel --tool uv --python 3.12 --torch xpu --dry-run`. Check that the plan it prints is right; do not install it unless the machine has an Intel GPU.
+
+## 9. On the GPU, only when asked
 
 These start work on the GPU. Do not run them unless the owner asked for it in the same session.
 
