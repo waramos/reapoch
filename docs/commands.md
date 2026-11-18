@@ -170,12 +170,12 @@ A registered version is a copy of the checkpoint plus a record of where it came 
 ## Start a project
 
 ```bash
-tt project new DIR                                   # create tt.toml, train.py and .gitignore (never replaces existing files)
+tt project new DIR                                   # create tt.toml, train.py, .gitignore and AGENTS.md (never replaces existing files)
 tt project new DIR --name my-proj --git              # set the project name and initialise a git repository
 tt project new DIR --tool uv --torch cpu             # also create an environment inside DIR
 ```
 
-`tt project new` takes `--name`, `--git`, `--env-name`, and the environment options of `tt env create` (`--tool`, `--python`, `--torch`, `--gpu-target`, `--with`, `--set`, `--index-url`, `--register-as`, `--global` or `--local`, and `--dry-run`); those environment options require `--tool`. See [environments.md](environments.md).
+`tt project new` takes `--name`, `--git`, `--env-name`, `--no-agents-md`, and the environment options of `tt env create` (`--tool`, `--python`, `--torch`, `--gpu-target`, `--with`, `--set`, `--index-url`, `--register-as`, `--global` or `--local`, and `--dry-run`); those environment options require `--tool`. See [environments.md](environments.md).
 
 ## Remove a run and bring it back
 
@@ -279,6 +279,8 @@ With no `--what`, every analysis that applies is run. On a CPU that takes long f
 The same functions can be called from a training script (`from training_tracker.analysis.landscape import plane_2d`). For health monitoring during training, `GradientMonitor` logs per-layer gradient and weight norms and flags non-finite gradients; it works as a Trainer callback or by calling `monitor.observe()` after `loss.backward()`.
 
 The Hessian-based figures need a backend that can differentiate twice. Where it cannot, they are recorded as unavailable and the first-order sharpness is still reported.
+
+Segmentation factories judge interventions by per-image Dice against true masks (higher is better), falling back to mean foreground probability without targets. Ablation ranks absolute changes and keeps their sign; a thresholded mask has no gradient, so attribution patching is given the same formula on the probabilities (soft Dice). Older stored results retain their foreground-share description and should not be compared as Dice.
 
 Analyses that read the same data share one pass of the model over it: `representation` with `cka`, `probe` with `embedding`, and `top_examples`, `dead_units` and `ablation` for all their layers. On the nuclei U-Net that took those six analyses from 116 s to 37 s on the CPU.
 
@@ -570,6 +572,7 @@ See [energy.md](energy.md) for how GPU draw on CPU or unverified runs is labelle
 
 ```bash
 tt agent path                           # print where the packaged skill folders live
+tt agent template                       # print a project AGENTS.md training contract
 tt agent install --to PATH              # copy reapoch-read and reapoch-run into PATH
 tt agent install --to PATH --dry-run    # show what would be written without writing
 tt agent install --to PATH --force      # overwrite existing files that differ
@@ -579,7 +582,7 @@ tt agent install --to PATH --force      # overwrite existing files that differ
 linked files, linked directories (including links within the destination), or paths
 that resolve outside the destination; `--force` does not bypass this check.
 
-`tt agent install` copies only into the directory named by `--to`, stamps each installed `SKILL.md` with the installed `tt` version as a trailing comment, and refuses to overwrite a differing file unless `--force` is given. It never modifies `AGENTS.md` or agent settings files; instead it prints a short snippet you can paste if you wish.
+`tt agent install` copies only into the directory named by `--to`, stamps each installed `SKILL.md` with the installed `tt` version as a trailing comment, and refuses to overwrite a differing file unless `--force` is given. It never modifies `AGENTS.md` or agent settings files; instead it prints a short snippet you can paste if you wish and points to `tt agent template`. This command prints a full template to stdout and writes nothing. `tt project new` writes that same template as `AGENTS.md`, preserving any existing file; `--no-agents-md` omits it and `--dry-run` lists it without writing. Fill in its training contract with the user before interpreting results.
 
 ## Pre-flight
 
@@ -624,7 +627,7 @@ files and names the nearest intact checkpoint. It loads no checkpoint.
 Linux AMD samples include junction (`gpu/temp_hotspot_c`) and memory
 (`gpu/temp_mem_c`) temperatures when labelled sensors can be read.
 
-`tt sweep` and `tt sweep plan` accept `--cut-window N` (positive integer, default 1): rank cuts on the mean of the last N recorded metric values. The plan accepts `--audit N` and includes the epochs needed to continue candidates dropped at the first cut. Its pace comes from the named reference run; changes to model or data size can change it. `tt ls` TIME excludes pauses when complete training-stretch events exist; JSON `duration_s` remains wall-clock time.
+`tt sweep` and `tt sweep plan` accept `--cut-window N` (positive integer, default 3): rank cuts on the mean of the last N recorded metric values. The plan accepts `--audit N` and includes the epochs needed to continue candidates dropped at the first cut. Its pace comes from the named reference run; changes to model or data size can change it. `tt ls` TIME excludes pauses when complete training-stretch events exist; JSON `duration_s` remains wall-clock time.
 
 For a stale run (recorded as running, with its process gone), the duration shown is
 from its start to its last write, not to now. `tt show` and `tt diagnose` also say how
@@ -639,3 +642,5 @@ For an imported failed run without captured logs or a recorded traceback,
 failure type and message are still shown. Linux AMD fan RPM is read from
 `fan1_input`; missing or unreadable readings are omitted and a reported zero is kept.
 These changes are covered with synthetic run files and fake sysfs, without hardware.
+
+Energy output (`tt energy`, and energy lines in `tt show` and `tt compare`) names its recorded sensor and remains GPU only, not wall power. `tt energy` lists continued training stages. `tt sweep report NAME [--json]` includes candidate energy, training/audit/confirmation totals, reusable noise separately, configured electricity cost and carbon, and an explicitly labelled estimate of energy saved by cuts. See [energy.md](energy.md) and [search.md](search.md).

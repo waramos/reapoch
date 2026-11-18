@@ -226,6 +226,7 @@ See [docs/stability.md](docs/stability.md) for the full policy.
 - [docs/configuration.md](docs/configuration.md): Layered settings (`config.toml`, `tt.toml`, `tt.local.toml`), machine-setting approval, `[capture]` switches, and `tt gc`.
 - [docs/environments.md](docs/environments.md): Backend environment mapping, `tt doctor --smoke`, `tt env`, and `tt project new`.
 - [docs/privacy.md](docs/privacy.md): What runs record locally, what `tt export` and the API strip, credential redaction, and secret scanning.
+- [docs/compatibility.md](docs/compatibility.md): Which cards and builds have trained, from evidence brought back, and which builds do not work.
 - [docs/limits.md](docs/limits.md): What has been tested and what has not, in full.
 - [docs/api.md](docs/api.md): Local HTTP API endpoints, schemas, and browser request guards for `tt serve`.
 - [docs/remote.md](docs/remote.md): Pulling runs from other machines (`tt remote`, `tt pull`), and the plan for starting them there.

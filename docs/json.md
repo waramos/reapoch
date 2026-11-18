@@ -390,3 +390,9 @@ CPU targets retain the full allocator account plus resident data.
 `preflight` (resource and verdict fields), `preflight_refused` or `preflight_oom`
 (with suggestions). All retain `text` and `source`. Missing settings and invalid
 pre-flight arguments return usage exit 2 and the standard error document with `--json`.
+
+### Optional energy additions
+
+Run energy objects in `tt energy`, `tt show` and `tt compare` add `sensor` (a display name, `not recorded` for old samples, `none` for no samples) and `stages`. Each stage has `started_at`, `ended_at` (Unix seconds), `joules`, `kwh`, `seconds_covered` and `sensor`; an empty list means no complete stage history. Existing fields are retained. System sample records optionally add `sensor`, the probe name that supplied `gpu/power_w`.
+
+`tt sweep report --json` adds `report.energy`: `candidates` (candidate ID and GPU integration account), `training`, `audit`, `confirmation`, `noise`, `total`, `candidates_measured`, `candidates_count`, `audit_split_complete` (false when an audit split lacks events or metric timestamps), `account` (the usual energy/cost/carbon calculation and caveats), and `saved_estimate` (`kwh`, contributing `candidates`, `sensor`). Group accounts contain `measured`, `runs_measured`, `runs`, `sensor`, `joules`, `kwh`, `seconds_covered`. Unmeasured energy is null. Noise is excluded from total. No existing search-record fields change; energy is derived on reading.

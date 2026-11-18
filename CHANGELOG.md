@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [0.1.0] - unreleased
 
+- Name energy sensors, account for continued training stages, and report search energy, cost, carbon and estimated energy saved by cuts.
+
+- Include a project AGENTS.md training contract, expose `tt agent template`, and check diagnosis facts against eight synthetic CPU runs.
+
 First public release of Reapoch (package `reapoch`, import `training_tracker`, CLI `tt`).
 
 ### Recording a run
@@ -54,11 +58,12 @@ First public release of Reapoch (package `reapoch`, import `training_tracker`, C
 - `tt sweep` queues `--grid` or `--random` sweeps, and with `--cuts` runs foreground successive-halving searches with epoch budgets (`run.should_stop(at="epoch", epoch=...)`), `--within` deadlines, `--space` ranges, `--audit`, and optional `--sampler optuna`.
 - `tt sweep noise`, `tt sweep plan`, `tt sweep report`, `tt sweep continue`, and `tt sweep ls` measure seed spread, forecast time and disk use, compare cut margins against noise, and continue paused searches.
 - `ShareSampler`, `stratified_subset`, and `constant_with_cooldown` in `training_tracker.torch.data` provide per-epoch data shares, recorded subsets, and cut-friendly schedules.
-- `tt sweep --cut-window N` ranks a cut on the mean of each candidate's last N values (default 1). The report words a cut as "clear of seed noise at this epoch", says where the noise was measured and which cuts the audit covers, and `tt sweep plan` says which run its pace comes from and counts the audit. `tt ls` shows a continued candidate's training time without the time it waited.
+- `tt sweep --cut-window N` ranks a cut on the mean of each candidate's last N values (default 3; 1 ranks on the epoch of the cut alone). The report words a cut as "clear of seed noise at this epoch", says where the noise was measured and which cuts the audit covers, and `tt sweep plan` says which run its pace comes from and counts the audit. `tt ls` shows a continued candidate's training time without the time it waited.
 
 ### Analyses
 
 - `tt analyze` (`--check`, `--what`, `--spec`, `--checkpoint`, `--option`) and `tt analyses` run and inspect 27 analyses covering loss landscapes and sharpness, attribution and SHAP (`gradient_shap`, `kernel_shap`, `deep_shap`), representations (`cka`, `probe`, `embedding`, `ssl`, `latent`), hidden units (`ablation`, `dead_units`, `sparse_autoencoder`), and interventions over time (`activation_patching`, `attribution_patching`, `steering`, `timeline`, `m_phate`).
+- Analysis metrics may receive their batch; segmentation interventions default to per-image Dice against true masks, with the original foreground-share fallback without targets.
 - `training_tracker.analysis.spec` provides `build(request)` factories (`classification`, `segmentation`, `regression`, `supervised`) that record what the spec chose, alongside shared data passes, stacked landscape evaluation, `ActivationRecorder`, and `GradientMonitor`.
 
 ### The dashboard
