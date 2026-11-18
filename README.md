@@ -181,6 +181,7 @@ The `metrics (last value)` rows compare final logged metrics (`train/loss`) acro
 - `tt export <run> [-o PATH] [--checkpoints] [--include-packages] [--include-logs] [--include-patch] [--keep-local]`: pack a run into a shareable `.ttrun.zip` bundle (`tt import <bundle>` imports it).
 - `tt metrics`, `tt logs`, `tt wait`, `tt status` and `tt home`: inspect metric histories, captured logs and tracebacks, completion state and active work on the terminal or as strict `--json`.
 - `tt energy <run...>`: integrate recorded `gpu/power_w` telemetry to estimate GPU energy, electricity cost and grid carbon emissions.
+- `tt price`: the day's electricity price from a source you name (off until you do), fetched once a day and used for cost. [`examples/experiment_loop/`](examples/experiment_loop/README.md) is a search that stops when a budget of energy or money is used up.
 
 ## What does not work yet
 

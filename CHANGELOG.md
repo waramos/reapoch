@@ -8,6 +8,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [0.1.0] - unreleased
 
+- A live electricity price, off unless you name a source: `energy.price_source` takes a zone or tariff of Energy-Charts (European bidding zones), Energinet (Denmark and neighbours), Octopus Agile (Great Britain) or CAISO (California), none of which needs a key. It is fetched once a day, kept in the store, and applied to a run interval by interval; `energy.price_adder_per_kwh` adds your own figure for delivery, fees and taxes; `tt price` shows the day. A wholesale price is labelled as one wherever it appears.
+- `examples/experiment_loop/`: a search that changes one setting at a time, decides across seeds, and stops when a budget in Wh or in money is used up, driven through the command line.
+- A run's energy counts the part of a pair of power samples that lies inside a training stretch. Pairs that reached past the start or the end were left out, which measured a run of a few seconds as nothing.
+- The dashboard's analysis tab opens with every result closed, as a list of headings; a result's charts are built when it is first opened.
+
 - Name energy sensors, account for continued training stages, and report search energy, cost, carbon and estimated energy saved by cuts.
 
 - Include a project AGENTS.md training contract, expose `tt agent template`, and check diagnosis facts against eight synthetic CPU runs.
