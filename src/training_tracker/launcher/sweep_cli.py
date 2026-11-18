@@ -357,6 +357,10 @@ def _print_report(record: dict[str, Any]) -> None:
         f"{cli.fmt_energy(estimate['kwh'])}."
     )
     account = energy["account"]
+    if account.get("live_price"):
+        from ..store.prices import describe
+
+        print(describe(account["live_price"]))
     if account["cost"] is not None:
         print(f"Electricity cost: {cli.fmt_cost(account['cost'], account['currency'])}")
     if account["co2e_g"] is not None:

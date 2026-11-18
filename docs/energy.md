@@ -1,6 +1,6 @@
 # Energy, electricity cost and carbon
 
-`tt energy RUN [RUN ...]` estimates GPU energy, electricity cost and grid carbon emissions from what a run already records, with no network calls and no location lookup.
+`tt energy RUN [RUN ...]` estimates GPU energy, electricity cost and grid carbon emissions from what a run already records, with no location lookup. Network access is off unless you explicitly name a live price source.
 
 What has been run: the automated tests, and on 2026-11-17 the command against five runs recorded earlier on a Radeon RX 5700 XT and a Colab Tesla T4, where it gave the same GPU energy as integrating the samples by hand (0.0103 and 0.0088 kWh for two 10-epoch runs on the Radeon; 0.0040 to 0.0041 kWh for three 20-epoch runs on the T4). Not run: a machine with an Intel GPU, an Apple machine, Windows.
 
@@ -23,6 +23,67 @@ If you set `energy.other_watts` (or pass `--other-watts`), `tt energy` adds `oth
 ## Electricity cost
 
 If you set `energy.price_per_kwh` (or pass `--price`), `tt energy` multiplies the accounted kWh (GPU energy, plus entered rest-of-machine energy when set) by that tariff, labelled with `energy.currency` (`--currency`). A cloud or hardware rental fee is not an electricity cost.
+
+## A live price
+
+Instead of a price you type in, `tt` can use a published price that changes through the day. Nothing is fetched unless you name a source, and you name your own zone or tariff: the tool never works out where the machine is.
+
+```sh
+tt config set energy.price_source energinet:DK1
+tt price
+```
+
+```text
+Energinet, DK1, 2026-11-18 (UTC): wholesale day-ahead price (not what a household pays: delivery, fees and taxes are not in it)
+  mean      0.1592 EUR/kWh  (lowest 0.0953, highest 0.2170, 96 intervals)
+  now       0.2096 EUR/kWh
+  for cost  0.1592 EUR/kWh on average; a run is priced interval by interval
+Fetched 2026-11-18 16:32 UTC. The day is complete and is not fetched again.
+CC BY 4.0; Source: Energinet (www.energidataservice.dk)
+```
+
+### The four sources
+
+None needs a key or an account.
+
+| `energy.price_source` | Covers | What kind of price | Intervals | Licence or attribution |
+|---|---|---|---|---|
+| `energy-charts:ZONE`, such as `DE-LU`, `FR`, `AT`, `NL`, `SE3`, `NO1` | European bidding zones (Fraunhofer ISE's Energy-Charts) | wholesale day-ahead, EUR | 15 minutes or an hour | The service states it for each zone in its answer; `tt` keeps and prints it. For Germany it is CC BY 4.0, Bundesnetzagentur, SMARD.de. Some zones are for private use only. |
+| `energinet:AREA`, such as `DK1`, `DK2`, `SE3`, `SE4`, `NO2`, `DE` | Denmark and its neighbours (Energinet, the Danish grid operator) | wholesale day-ahead, EUR | 15 minutes | CC BY 4.0; Source: Energinet (www.energidataservice.dk) |
+| `octopus-agile:PRODUCT:REGION`, such as `AGILE-24-10-01:A` | Great Britain: one supplier's Agile tariff, by region letter (A to P without I and O) | a retail tariff's unit rate, GBP | 30 minutes | Octopus Energy's public product API. No licence for passing the data on was found, so `tt` fetches it for you and does not redistribute it. |
+| `caiso:NODE`, such as `TH_NP15_GEN-APND`, `TH_SP15_GEN-APND` | California (the grid operator's OASIS service): a trading hub or any pricing node | wholesale day-ahead, USD | an hour | Source: CAISO OASIS. The same caution about passing the data on applies. |
+
+**A wholesale price is not a bill.** Three of the four are what electricity traded for the day before, without delivery, network fees, levies or taxes: a household usually pays two to four times as much. It can be negative, and a negative price is kept, so a cost can be negative. It is still useful: it moves with the hour, so it shows when a training is cheap to run. The Octopus price is a real tariff's unit rate, without the daily standing charge. On 2026-11-18 the service's figures with and without VAT were equal in all 48 half-hours fetched, so check it against a bill before relying on the tax.
+
+To get closer to what you pay, enter what is added to each kWh:
+
+```sh
+tt config set energy.price_adder_per_kwh 0.12
+```
+
+It is added to every fetched price, in that price's currency, and each account says "plus the 0.12 per kWh you entered". It is your figure, not a measurement.
+
+### How a run is priced
+
+Cost is the energy of each stretch between two power samples times the price of the interval it falls in, summed, and not the run's energy times a daily mean. A training that runs through a cheap hour and an expensive one is priced for each. The rest-of-machine figure, when set, is priced the same way. Where a sample falls in no published interval, the day's mean is used, and the account says how much of the energy was priced by interval. The account also gives the mean price applied, the days and when each was fetched, and the attribution.
+
+`energy.price_per_kwh` is still used when no source is set. With a source set it is the fallback for a day with no published price, and the account says the entered price was used. If the fallback is in another currency than the fetched price, or there is none, the cost is not computed and the account says why. `energy.currency` is ignored for a fetched price, which brings its own. `tt energy --price` uses the entered price for that call and leaves the source alone. A source that is mistyped in the settings is reported in the account and does not stop a command.
+
+### When a price is fetched
+
+- **Never**, unless `energy.price_source` is set (or `tt price --source` is given for one call).
+- **Once for a day**, when a command first needs that day: `tt price`, or a cost in `tt energy`, `tt show`, `tt compare` or `tt sweep report` for a run with power samples on that day. A day whose every interval is on record is never fetched again. Days are UTC days.
+- **Again after six hours** for a day the provider had only partly published. A UTC day's last hours belong to the next market day in Europe, which is published around 13:00 local time, so a morning fetch of today is followed by one more in the afternoon. A day and a half after a day has ended, what the provider has is taken as final.
+- **Again after an hour** when the attempt failed, so that being offline does not make every command wait. A provider that answers, long after a day, that it has nothing for it is asked once a day at most.
+- **Not at all** with `TT_OFFLINE=1` (also `true`, `yes`, `on`): the cache is used, and `tt price --refresh` does not fetch.
+
+A fetch prints one line on stderr, such as `fetched the price of 2026-11-18 from Energinet`. A failed one prints why, and the command goes on with the fallback: a command that reads a run never fails because a price could not be had. A request waits 20 seconds at most, an answer over 2 MB is refused, and a provider that asks for a pause of more than five seconds is not waited for.
+
+Prices are kept in the store under `cache/prices/`, one JSON file for each source (named by a hash of the source), written atomically, with a lock so that two commands do not fetch the same day twice. Each day holds its intervals (UTC start and end in Unix seconds, price per kWh, currency), when it was fetched, the provider, the kind of price, the licence text and whether it is complete; a failed attempt holds the time and the reason. Deleting the folder loses nothing but the prices.
+
+`tt price` shows a day: `--date YYYY-MM-DD` for another day, `--source PROVIDER:ZONE` to look without changing settings, `--refresh` to fetch now, `--json` for the document in [json.md](json.md#price). An unknown provider or a malformed zone is a usage error that lists the providers. When no price can be had it says why, for example `tt price: CAISO OASIS answered: 1000 No data returned for the specified selection.`
+
+What a fetch sends is in [privacy.md](privacy.md). [limits.md](limits.md) says which of this has run against the real services.
 
 ## Energy in `tt show` and `tt compare`
 
@@ -62,4 +123,4 @@ Any of these can be overridden for a single call with `--other-watts`, `--price`
 
 Energy output names the recorded sensor: NVML (NVIDIA), the amdgpu hwmon power file on Linux, or ADL on Windows. `metrics/system.jsonl` now has an optional `sensor` probe name on power samples. Older samples say `not recorded`; the backend is never used to guess it. No samples means `none`. All figures remain **GPU only, not wall power**.
 
-`tt energy` also lists stages from complete `run_start`, `resume` and `run_end` event histories. Only pairs of samples inside the same stretch are integrated, so stages sum to the run total. Incomplete histories retain the previous whole-sample integration and return an empty stages list. Sampling stops with the process, so normally there are no samples during a stopped run's wait. Event boundaries can exclude waiting samples; power alone cannot distinguish training from other GPU work. Intervals crossing stage boundaries are excluded, without extrapolating to the boundaries.
+`tt energy` also lists stages from complete `run_start`, `resume` and `run_end` event histories. Energy is counted inside those stretches only, so stages sum to the run total. A pair of samples that reaches past the start or the end of a stretch counts for the part inside it, with the power between the two samples taken as a straight line; nothing is extrapolated beyond the first or the last sample, so the second or so before the first reading is time not covered. (Until 2026-11-18 such a pair was left out whole, which lost up to one sampling interval at each end of a stretch and measured a run of a few seconds as nothing.) Incomplete histories retain the whole-sample integration and return an empty stages list. Sampling stops with the process, so normally there are no samples during a stopped run's wait. Power alone cannot distinguish training from other GPU work.

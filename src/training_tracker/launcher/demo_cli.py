@@ -43,7 +43,7 @@ Understand and reproduce
   trace verify repro analyze preflight promote models models-rm
 
 Set up
-  env project config energy home reindex validate agent
+  env project config energy price home reindex validate agent
 
 Run `tt COMMAND -h` for the details of one command, `tt -h` for the full list.
 """

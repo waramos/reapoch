@@ -926,7 +926,14 @@ def search_energy(record: dict[str, Any], noise: dict[str, Any] | None = None) -
 
     # Candidate totals already include the audit, so count each run once.
     combined = total([*candidates, *groups["confirmation"]])
+    combined["_price_samples"] = [
+        sample
+        for item in [*candidates, *groups["confirmation"]]
+        for sample in item.get("_price_samples", [])
+    ]
     account = energy_account(combined, **configured_energy_settings())
+    for item in [combined, *candidates, *groups["confirmation"], *groups["noise"]]:
+        item.pop("_price_samples", None)
     return {
         "candidates": candidates,
         **{name: total(items) for name, items in groups.items()},

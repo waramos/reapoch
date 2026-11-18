@@ -811,6 +811,10 @@ def _show_energy(energy: dict[str, Any]) -> None:
             f"({labels['other_energy']}, {energy['other_power_w']:g} W)"
         )
         print(f"  total        {fmt_energy(energy['total_energy_kwh'])} ({labels['total_energy']})")
+    if energy.get("live_price"):
+        from ..store.prices import describe
+
+        print("  price        " + describe(energy["live_price"]).removeprefix("Price: "))
     if energy["cost"] is not None:
         print(f"  cost         {fmt_cost(energy['cost'], energy['currency'])} ({labels['cost']})")
     if energy["emissions_g_co2e"] is not None:
@@ -1279,6 +1283,15 @@ def cmd_compare(args: argparse.Namespace) -> int:
         rows += [[label, *epi_cells]]
 
     print(_table(["", *ids], rows))
+    from ..store.prices import describe_runs
+
+    for line in describe_runs(
+        [
+            (run["id"], energy.get("live_price"))
+            for run, energy in zip(result["runs"], energies, strict=True)
+        ]
+    ):
+        print(line)
     if epi["reason"]:
         print(f"energy per unit of improvement: {epi['reason']}")
     if any_unclaimed:
@@ -2365,6 +2378,9 @@ def build_parser() -> argparse.ArgumentParser:
     config_cli.register(sub)
     demo_cli.register(sub)
     energy_cli.register(sub)
+    from . import price_cli
+
+    price_cli.register(sub)
     env_cli.register(sub)
     gc_cli.register(sub)
     storage_cli.register(sub)
@@ -2385,7 +2401,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 # Commands that print text a run recorded, and so print it with control characters escaped.
 READS = frozenset(
-    {"ls", "show", "metrics", "compare", "status", "wait", "logs", "diagnose", "energy"}
+    {"ls", "show", "metrics", "compare", "status", "wait", "logs", "diagnose", "energy", "price"}
 )
 
 
@@ -2507,7 +2523,10 @@ def main(argv: list[str] | None = None) -> int:
             pass
     words = list(sys.argv[1:] if argv is None else argv)
     covered = bool(words) and (
-        words[0] in COVERED or words[0] == "preflight" or _is_detach_json(words)
+        words[0] in COVERED
+        or words[0] == "price"
+        or words[0] == "preflight"
+        or _is_detach_json(words)
     )
     try:
         if not words:

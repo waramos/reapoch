@@ -402,6 +402,8 @@ def test_bad_energy_settings_warn_and_are_ignored(
     )
     loaded = settings.load(refresh=True, quiet=True)
     assert loaded.get("energy") == {
+        "price_source": "",
+        "price_adder_per_kwh": None,
         "other_watts": None,
         "price_per_kwh": None,
         "currency": "",
@@ -905,6 +907,26 @@ def test_sensor_and_stages(isolated, source, label):
     assert result["joules"] == 400
     assert [s["joules"] for s in result["stages"]] == [200, 200]
     assert sum(s["kwh"] for s in result["stages"]) == result["kwh"]
+
+
+def test_a_sample_pair_across_the_edge_of_a_stretch_counts_for_the_part_inside(isolated):
+    # The sampler is read every two seconds, and a training of a few seconds starts and ends
+    # between two readings. Leaving such pairs out measured a three-second run as nothing.
+    samples = [{"t": t, "m": {"gpu/power_w": w}} for t, w in [(0, 100), (2, 200), (4, 100)]]
+    reader = _write_run(isolated, "short", samples)
+    reader.paths.events.write_text(
+        "".join(
+            json.dumps({"type": kind, "t": t}) + "\n"
+            for kind, t in [("run_start", 1), ("run_end", 3)]
+        ),
+        encoding="utf-8",
+    )
+    result = gpu_energy(reader)
+    # From 1 s to 2 s the line runs from 150 W to 200 W, and from 2 s to 3 s back to 150 W.
+    assert result["joules"] == pytest.approx(350)
+    assert result["seconds_covered"] == pytest.approx(2)
+    assert [s["joules"] for s in result["stages"]] == [pytest.approx(350)]
+    assert result["stages"][0]["seconds_covered"] == pytest.approx(2)
 
 
 def test_sampler_records_power_source():

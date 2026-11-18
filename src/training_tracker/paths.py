@@ -38,6 +38,11 @@ def cache_dir(home: Path | None = None) -> Path:
     return (home or tt_home()) / "cache"
 
 
+def prices_dir(home: Path | None = None) -> Path:
+    """The optional daily electricity price cache."""
+    return cache_dir(home) / "prices"
+
+
 def capabilities_dir(home: Path | None = None) -> Path:
     return (home or tt_home()) / "capabilities"
 

@@ -41,7 +41,11 @@ def fmt_energy(kwh: float | None) -> str:
 def fmt_cost(cost: float | None, currency: str | None) -> str:
     if cost is None:
         return "-"
-    amount = f"{cost:.4f}" if 0 < cost < 1 else f"{cost:.2f}"
+    if 0 < abs(cost) < 0.001:
+        # A short run costs thousandths of a cent: keep two digits that mean something.
+        amount = f"{cost:.{1 - math.floor(math.log10(abs(cost)))}f}"
+    else:
+        amount = f"{cost:.4f}" if 0 < abs(cost) < 1 else f"{cost:.2f}"
     return f"{amount} {currency}".strip() if currency else amount
 
 
@@ -101,6 +105,8 @@ def _resolve_settings(args: argparse.Namespace) -> dict[str, dict[str, Any]]:
         country = _text(None, "country")
 
     return {
+        "price_source": _text("" if args.price is not None else None, "price_source"),
+        "price_adder_per_kwh": _num(None, "price_adder_per_kwh"),
         "other_watts": other_watts,
         "price_per_kwh": price_per_kwh,
         "currency": currency,
@@ -183,6 +189,8 @@ def cmd_energy(args: argparse.Namespace) -> int:
         try:
             account = energy_account(
                 gpu,
+                price_source=resolved["price_source"]["value"] or "",
+                price_adder_per_kwh=resolved["price_adder_per_kwh"]["value"],
                 other_watts=resolved["other_watts"]["value"],
                 price_per_kwh=resolved["price_per_kwh"]["value"],
                 currency=resolved["currency"]["value"],
@@ -204,7 +212,7 @@ def cmd_energy(args: argparse.Namespace) -> int:
         return 0
 
     show_other = resolved["other_watts"]["value"] is not None
-    show_cost = resolved["price_per_kwh"]["value"] is not None
+    show_cost = any(entry["cost"] is not None for _, _, entry in entries)
     show_carbon = entries[0][1]["g_co2e_per_kwh"] is not None
 
     any_measured = any(entry["measured"] for _, _, entry in entries)
@@ -303,6 +311,13 @@ def cmd_energy(args: argparse.Namespace) -> int:
                 "the tool cannot tell whether the run used the GPU (backend not verified)."
             )
 
+    from ..store.prices import describe_runs
+
+    for line in describe_runs(
+        [(reader.id, account.get("live_price")) for reader, account, _ in entries]
+    ):
+        print(line)
+
     sample_account = entries[0][1]
     statements = sample_account["statements"]
     any_other = any(entry["other_energy_kwh"] is not None for _, _, entry in entries)
@@ -318,7 +333,7 @@ def cmd_energy(args: argparse.Namespace) -> int:
         entered_bits: list[str] = []
         if any_other:
             entered_bits.append(f"rest-of-machine power ({resolved['other_watts']['value']:g} W)")
-        if any_cost:
+        if any_cost and not resolved["price_source"]["value"]:
             curr = f" {resolved['currency']['value']}" if resolved["currency"]["value"] else ""
             entered_bits.append(
                 f"electricity price ({resolved['price_per_kwh']['value']:g}{curr}/kWh)"

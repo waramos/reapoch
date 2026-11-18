@@ -644,3 +644,15 @@ failure type and message are still shown. Linux AMD fan RPM is read from
 These changes are covered with synthetic run files and fake sysfs, without hardware.
 
 Energy output (`tt energy`, and energy lines in `tt show` and `tt compare`) names its recorded sensor and remains GPU only, not wall power. `tt energy` lists continued training stages. `tt sweep report NAME [--json]` includes candidate energy, training/audit/confirmation totals, reusable noise separately, configured electricity cost and carbon, and an explicitly labelled estimate of energy saved by cuts. See [energy.md](energy.md) and [search.md](search.md).
+
+## The day's electricity price
+
+```sh
+tt price                                      # today, from the source in energy.price_source
+tt price --date 2026-11-18                    # another day (days are UTC days)
+tt price --source caiso:TH_NP15_GEN-APND      # look at a source without changing settings
+tt price --refresh                            # fetch again now
+tt price --json
+```
+
+`tt price` shows a day of the price that costs are worked out with: its mean, lowest and highest, the price in force now, what kind of price it is, where it came from and when it was fetched. It fetches nothing unless a source is named, fetches a day once and keeps it, and changes nothing but that cache, so it needs no `--yes`. With no source set it says how to set one and exits 0. An unknown provider, a malformed zone or a malformed date is a usage error (exit 2); a day for which no price can be had is an error (exit 1) that says why. With `TT_OFFLINE=1` nothing is fetched, `--refresh` included. [energy.md](energy.md#a-live-price) has the sources, what each price is and is not, and how a run is priced.

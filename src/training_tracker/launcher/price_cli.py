@@ -1,0 +1,111 @@
+"""Inspect an explicitly configured electricity price."""
+
+from __future__ import annotations
+
+import argparse
+import statistics
+import time
+from datetime import UTC, date, datetime
+from typing import Any
+
+from .. import settings
+from ..store.prices import PROVIDERS, get_day, source_parts
+from .read_cli import ReadError, json_document
+
+_GUIDANCE = (
+    "No price source is set. Use tt config set energy.price_source PROVIDER:ZONE.\n"
+    "Examples: energy-charts:DE-LU; energinet:DK1; "
+    "octopus-agile:AGILE-24-10-01:A; caiso:TH_NP15_GEN-APND.\n"
+    "Choose your own zone or tariff; tt never works out a location."
+)
+
+
+def cmd_price(args: argparse.Namespace) -> int:
+    cfg = settings.load().section("energy")
+    source = args.source if args.source is not None else cfg.get("price_source", "")
+    try:
+        day = date.fromisoformat(args.date) if args.date else datetime.now(UTC).date()
+        if args.date and day.isoformat() != args.date:
+            raise ValueError("date must be YYYY-MM-DD")
+        if source:
+            source_parts(source)
+    except ValueError as exc:
+        raise ReadError(f"tt price: {exc}") from None
+    if not source:
+        print(json_document({"source": None, "message": _GUIDANCE}) if args.json else _GUIDANCE)
+        return 0
+    try:
+        entry = get_day(source, day, refresh=args.refresh, required=True)
+    except ValueError as exc:
+        raise ReadError(f"tt price: {exc}.", "error", 1) from None
+    values = [r[2] for r in entry["intervals"]]
+    current = next((r[2] for r in entry["intervals"] if r[0] <= time.time() < r[1]), None)
+    adder = cfg.get("price_adder_per_kwh")
+    provider, zone = source_parts(source)
+    payload = {
+        **entry,
+        "date": day.isoformat(),
+        "zone": zone,
+        "mean_per_kwh": statistics.mean(values),
+        "lowest_per_kwh": min(values),
+        "highest_per_kwh": max(values),
+        "current_per_kwh": current,
+        "currency": entry["intervals"][0][3],
+        "adder_per_kwh": adder,
+        "cost_price_per_kwh": statistics.mean(values) + (adder or 0),
+        "current_cost_price_per_kwh": current + (adder or 0) if current is not None else None,
+    }
+    if args.json:
+        print(json_document(payload))
+        return 0
+    unit = f"{payload['currency']}/kWh"
+    print(f"{PROVIDERS[provider]['name']}, {zone}, {day} (UTC): {entry['kind']}")
+    print(
+        f"  mean      {payload['mean_per_kwh']:.4f} {unit}  "
+        f"(lowest {min(values):.4f}, highest {max(values):.4f}, {len(values)} intervals)"
+    )
+    if current is not None:
+        print(f"  now       {current:.4f} {unit}")
+    if adder is not None:
+        print(f"  you add   {adder:.4f} {unit}  (energy.price_adder_per_kwh)")
+    print(
+        f"  for cost  {payload['cost_price_per_kwh']:.4f} {unit} on average; "
+        "a run is priced interval by interval"
+    )
+    fetched = datetime.fromtimestamp(entry["fetched_at"], UTC).strftime("%Y-%m-%d %H:%M UTC")
+    print(
+        f"Fetched {fetched}. "
+        + (
+            "The day is complete and is not fetched again."
+            if entry["complete"]
+            else "The day is not complete yet; it is asked for again later."
+        )
+    )
+    print(entry["licence"])
+    return 0
+
+
+def register(sub: Any) -> None:
+    parser = sub.add_parser(
+        "price",
+        help="the day's electricity price from the source you named, used for cost",
+        description=(
+            "Show a day's electricity price from the source named in energy.price_source: "
+            "its mean, lowest and highest, the price now, what kind of price it is and where "
+            "it came from. It is fetched at most once a day and kept; nothing is fetched "
+            "unless a source is named."
+        ),
+        epilog=(
+            "examples:\n"
+            "  tt config set energy.price_source energinet:DK1\n"
+            "  tt price\n"
+            "  tt price --source caiso:TH_NP15_GEN-APND --date 2026-11-18"
+        ),
+    )
+    parser.add_argument("--date", metavar="YYYY-MM-DD", help="UTC day (default: today)")
+    parser.add_argument("--source", metavar="PROVIDER:ZONE", help="source for this call only")
+    parser.add_argument(
+        "--refresh", action="store_true", help="fetch again now (unless TT_OFFLINE)"
+    )
+    parser.add_argument("--json", action="store_true", help="print strict JSON")
+    parser.set_defaults(func=cmd_price)

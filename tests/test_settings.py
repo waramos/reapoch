@@ -612,6 +612,8 @@ def test_keys_and_machine_keys(env):
         "gc.trash_days",
         "energy.other_watts",
         "energy.price_per_kwh",
+        "energy.price_source",
+        "energy.price_adder_per_kwh",
         "energy.currency",
         "energy.country",
         "energy.g_co2e_per_kwh",

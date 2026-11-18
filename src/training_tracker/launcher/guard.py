@@ -86,6 +86,7 @@ NO_YES = frozenset(
         "config validate",
         "demo",
         "energy",
+        "price",
         "env tools",
         "env list",
         "env check",
