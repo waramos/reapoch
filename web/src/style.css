@@ -578,7 +578,10 @@ svg.icon { width: 1.1em; height: 1.1em; stroke-width: 1.75; flex: none; vertical
   }
 }
 
-.analysis-index { display: flex; flex-wrap: wrap; gap: 6px 16px; margin: 12px 0; font-size: 13px; }
-.analysis-report > summary { cursor: pointer; margin-bottom: 8px; }
+/* Closed sections sit close together, so the page reads as a list of headings. */
+.analysis-report { scroll-margin-top: 16px; margin: 0; border-bottom: 1px solid var(--border); }
+.analysis-report > summary { cursor: pointer; padding: 10px 4px; }
+.analysis-report > summary:hover { background: var(--panel); }
 .analysis-report > summary h2 { display: inline; margin-right: 12px; }
-.analysis-report { scroll-margin-top: 16px; }
+.analysis-report[open] { padding-bottom: var(--section-gap); }
+.analysis-report[open] > summary { margin-bottom: 8px; }

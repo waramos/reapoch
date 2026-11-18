@@ -6,7 +6,7 @@ import {
   WarningCircle,
   WarningTriangle,
 } from "iconoir-react";
-import { memo, useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState, type ReactNode } from "react";
 import { api, type AnalysisRecord, type Lineage, type LineageNode, type ReproResult, useFetch, type VerifyResult } from "./api";
 import { isSafeKey, ReportView } from "./Blocks";
 import { Chart, type Line } from "./Chart";
@@ -554,6 +554,32 @@ const KIND_TITLES: Record<string, string> = {
   report: "Report",
 };
 
+// One analysis result. It starts closed, so that the page opens as a list of what was
+// analysed and the reader chooses where to look; its charts are built the first time it opens.
+export function ReportSection({ id, heading, meta, children }: {
+  id: string;
+  heading: string;
+  meta: ReactNode;
+  children: ReactNode;
+}) {
+  const [seen, setSeen] = useState(false);
+  return (
+    <details
+      id={id}
+      className="section analysis-report"
+      onToggle={(event) => {
+        if (event.currentTarget.open) setSeen(true);
+      }}
+    >
+      <summary>
+        <h2>{heading}</h2>
+        <span className="muted small">{meta}</span>
+      </summary>
+      {seen && children}
+    </details>
+  );
+}
+
 export const AnalysisTab = memo(function AnalysisTab({ id, theme }: { id: string; theme: string }) {
   const list = useFetch(() => api.analyses(id), [id]);
   const reports = useRef<HTMLDivElement>(null);
@@ -590,19 +616,6 @@ export const AnalysisTab = memo(function AnalysisTab({ id, theme }: { id: string
           Collapse all
         </button>
       </div>
-      <nav className="analysis-index" aria-label="Analysis reports">
-        {records.map((record, index) => record && (
-          <a key={index} href={`#analysis-report-${index}`} onClick={(event) => {
-            event.preventDefault();
-            const target = reports.current?.querySelector<HTMLDetailsElement>(`#analysis-report-${index}`);
-            if (target) {
-              target.open = true;
-              target.scrollIntoView({ block: "start" });
-              target.querySelector("summary")?.focus();
-            }
-          }}>{record.title || KIND_TITLES[record.kind] || record.name}</a>
-        ))}
-      </nav>
       {records.map((record, index) => {
         if (!record || typeof record !== "object") return null;
         const kind = typeof record.kind === "string" ? record.kind : "unknown";
@@ -632,14 +645,17 @@ export const AnalysisTab = memo(function AnalysisTab({ id, theme }: { id: string
             ? title || KIND_TITLES[kind] || "Report"
             : `${KIND_TITLES[kind] ?? kind}${method}`;
         return (
-          <details key={name} id={`analysis-report-${index}`} className="section analysis-report" open>
-            <summary>
-              <h2>{heading}</h2>
-              <span className="muted small">
+          <ReportSection
+            key={name}
+            id={`analysis-report-${index}`}
+            heading={heading}
+            meta={
+              <>
                 {name} · step {step} · {backend}
                 {seconds !== null && ` · ${seconds.toFixed(1)} s`} · {fmtTime(created)}
-              </span>
-            </summary>
+              </>
+            }
+          >
             <ErrorBoundary
               fallback={
                 <div className="notice small muted">
@@ -649,7 +665,7 @@ export const AnalysisTab = memo(function AnalysisTab({ id, theme }: { id: string
             >
               <Result id={id} record={record} theme={theme} />
             </ErrorBoundary>
-          </details>
+          </ReportSection>
         );
       })}
     </div>
