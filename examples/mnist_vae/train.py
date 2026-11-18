@@ -163,6 +163,9 @@ def main() -> None:
     model = VAE(cfg.latent_dim, cfg.hidden).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=cfg.lr)
     run.checkpoints.configure(keep_last=cfg.keep_checkpoints, best_metric="val/loss", mode="min")
+    # What the numbers mean, so `tt ls`, `tt show` and `tt compare` can name the best epoch.
+    run.declare_task("generative modelling")
+    run.declare_metric("val/loss", "min", split="val", primary=True, reduction="mean per image")
 
     if cfg.init_from and not run.resumed:
         # Declaring the starting point is what lets `tt trace` follow a model

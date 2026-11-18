@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from .._util import sha256_text
 from ..sdk.config import flatten
 from .control import read_stop
+from .declarations import best as best_declared
+from .declarations import load as load_declarations
+from .energy import configured_energy_settings, run_energy
 from .reader import RunReader
 from .shareable import shareable_name
 
@@ -16,7 +20,8 @@ _MISSING = None
 # run will never rewrite, so rows cached in the index are computed again.
 # 2: the `failed` backend status and the backend hazard flags.
 # 3: `remote`, the remote a pulled run came from.
-SUMMARY_VERSION = 4
+# 5: `untrusted_text` and `untrusted_source` for imported/pulled runs.
+SUMMARY_VERSION = 5
 
 
 def current_backend(provenance: dict[str, Any]) -> dict[str, Any]:
@@ -86,6 +91,12 @@ def _pulled_from(reader: RunReader) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
+def _failure_summary(failure: Any) -> Any:
+    if isinstance(failure, dict) and "traceback" in failure:
+        return {key: value for key, value in failure.items() if key != "traceback"}
+    return failure
+
+
 def summarize(reader: RunReader) -> dict[str, Any]:
     """The fields of a run that every listing and comparison needs.
 
@@ -131,7 +142,8 @@ def summarize(reader: RunReader) -> dict[str, Any]:
             )
         }
     )
-    return {
+    source = reader.untrusted_source()
+    summary = {
         "summary_version": SUMMARY_VERSION,
         "id": reader.id,
         "name": meta.get("name"),
@@ -147,7 +159,8 @@ def summarize(reader: RunReader) -> dict[str, Any]:
         "ended_at": ended,
         "duration_s": (ended - started) if started and ended else None,
         "exit_code": status.get("exit_code"),
-        "failure": status.get("failure"),
+        # The traceback stays in status.json: listings and the index need only the summary.
+        "failure": _failure_summary(status.get("failure")),
         "last_step": status.get("last_step"),
         "peaks": peaks,
         "question": meta.get("question"),
@@ -172,6 +185,10 @@ def summarize(reader: RunReader) -> dict[str, Any]:
         "dirty": code.get("dirty"),
         "flags": flags,
     }
+    if source is not None:
+        summary["untrusted_text"] = True
+        summary["untrusted_source"] = source
+    return summary
 
 
 def timing_breakdown(reader: RunReader) -> dict[str, Any]:
@@ -575,6 +592,343 @@ def _shares(
     return not any(row["differs"] for row in provenance_rows[field])
 
 
+_ELIGIBLE_BEST_STATES = ("finished", "stopped")
+
+
+def _exclusion_reason(reader: RunReader, state: str) -> dict[str, str]:
+    """Machine-readable kind and plain-English reason for leaving a run out of best_run."""
+    if state == "failed":
+        return {"run": reader.id, "kind": "failed", "reason": "run failed"}
+    if state == "stale":
+        recorded = reader.status().get("state")
+        reason = (
+            "never started (no live process)"
+            if recorded == "created"
+            else "recorded as running with no live process"
+        )
+        return {"run": reader.id, "kind": "stale", "reason": reason}
+    if state == "running":
+        return {"run": reader.id, "kind": "running", "reason": "run is still running"}
+    if state == "created":
+        return {"run": reader.id, "kind": "created", "reason": "run has not finished"}
+    return {"run": reader.id, "kind": "not_finished", "reason": f"run state is {state}"}
+
+
+def _state_cautions(summaries: list[dict[str, Any]]) -> list[dict[str, str]]:
+    """Caution when a compared run was stopped on request and did not finish."""
+    return [
+        {
+            "run": summary["id"],
+            "section": "state",
+            "kind": "stopped",
+            "text": "This run was stopped on request and did not run to its end.",
+        }
+        for summary in summaries
+        if summary["state"] == "stopped"
+    ]
+
+
+def _declared_comparison(
+    readers: list[RunReader],
+    states: list[str] | None = None,
+) -> tuple[dict[str, Any], list[dict[str, str]]]:
+    """Build the `declared` comparison block and cautions for disagreements or gaps."""
+    if states is None:
+        states = [reader.state() for reader in readers]
+    decls = [load_declarations(reader) for reader in readers]
+    tasks = [d["task"] for d in decls]
+    primaries = [d["primary"] for d in decls]
+    cautions: list[dict[str, str]] = []
+    all_ids = ", ".join(reader.id for reader in readers)
+
+    if _differing(tasks):
+        labels = ", ".join(
+            f"{reader.id}: {task or 'undeclared'}"
+            for reader, task in zip(readers, tasks, strict=True)
+        )
+        cautions.append(
+            {
+                "run": all_ids,
+                "section": "declared",
+                "kind": "task_differs",
+                "text": f"Runs declare different tasks ({labels}).",
+            }
+        )
+    if _differing(primaries):
+        labels = ", ".join(
+            f"{reader.id}: {primary or 'undeclared'}"
+            for reader, primary in zip(readers, primaries, strict=True)
+        )
+        cautions.append(
+            {
+                "run": all_ids,
+                "section": "declared",
+                "kind": "primary_differs",
+                "text": f"Runs declare different primary metrics ({labels}).",
+            }
+        )
+
+    excluded = [
+        _exclusion_reason(reader, state)
+        for reader, state in zip(readers, states, strict=True)
+        if state not in _ELIGIBLE_BEST_STATES
+    ]
+
+    metric_block: dict[str, dict[str, Any]] = {}
+    for key in sorted({name for d in decls for name in d["metrics"]}):
+        directions = [
+            d["metrics"][key]["direction"] if key in d["metrics"] else None for d in decls
+        ]
+        sources = [d["metrics"][key]["source"] if key in d["metrics"] else None for d in decls]
+        splits = [d["metrics"][key]["split"] if key in d["metrics"] else None for d in decls]
+        reductions = [
+            d["metrics"][key]["reduction"] or None if key in d["metrics"] else None for d in decls
+        ]
+        bests: list[dict[str, Any] | None] = []
+        for reader, direction in zip(readers, directions, strict=True):
+            if direction is None:
+                bests.append(None)
+                continue
+            found = best_declared(reader, key)
+            bests.append(
+                {"value": found["value"], "step": found["step"]} if found is not None else None
+            )
+
+        non_null_dirs = {d for d in directions if d is not None}
+        non_null_splits = {s for s in splits if s is not None}
+        non_null_reductions = {r for r in reductions if r is not None}
+        split_conflict = len(non_null_splits) > 1
+        reduction_conflict = len(non_null_reductions) > 1
+
+        best_run: str | None = None
+        if (
+            len(directions) > 0
+            and len(non_null_dirs) == 1
+            and None not in directions
+            and not split_conflict
+            and not reduction_conflict
+        ):
+            direction = directions[0]
+            candidates = [
+                (entry["value"], reader.id)
+                for reader, state, entry in zip(readers, states, bests, strict=True)
+                if entry is not None and state in _ELIGIBLE_BEST_STATES
+            ]
+            if candidates:
+                pick = min if direction == "min" else max
+                best_run = pick(candidates, key=lambda pair: pair[0])[1]
+
+        if len(non_null_dirs) > 1:
+            labels = ", ".join(
+                f"{reader.id}: {d or 'undeclared'}"
+                for reader, d in zip(readers, directions, strict=True)
+            )
+            cautions.append(
+                {
+                    "run": all_ids,
+                    "section": "declared",
+                    "kind": "direction_conflict",
+                    "text": f"Runs declare different directions for {key} ({labels}).",
+                }
+            )
+        elif None in directions:
+            missing = [
+                reader.id for reader, d in zip(readers, directions, strict=True) if d is None
+            ]
+            cautions.append(
+                {
+                    "run": ", ".join(missing),
+                    "section": "declared",
+                    "kind": "undeclared_metric",
+                    "text": (
+                        f"Metric {key} has a declared direction for some runs, "
+                        f"but not {', '.join(missing)}."
+                    ),
+                }
+            )
+
+        if split_conflict:
+            labels = ", ".join(
+                f"{reader.id}: {s or 'undeclared'}"
+                for reader, s in zip(readers, splits, strict=True)
+            )
+            cautions.append(
+                {
+                    "run": all_ids,
+                    "section": "declared",
+                    "kind": "split_differs",
+                    "text": f"Runs declare different splits for {key} ({labels}).",
+                }
+            )
+
+        if reduction_conflict:
+            labels = ", ".join(
+                f"{reader.id}: {r or 'undeclared'}"
+                for reader, r in zip(readers, reductions, strict=True)
+            )
+            cautions.append(
+                {
+                    "run": all_ids,
+                    "section": "declared",
+                    "kind": "reduction_differs",
+                    "text": f"Runs declare different reductions for {key} ({labels}).",
+                }
+            )
+
+        metric_block[key] = {
+            "directions": directions,
+            "sources": sources,
+            "splits": splits,
+            "reductions": reductions,
+            "best": bests,
+            "best_run": best_run,
+            "excluded": list(excluded),
+        }
+
+    return {"task": tasks, "primary": primaries, "metrics": metric_block}, cautions
+
+
+def _energy_cautions(
+    readers: list[RunReader], energies: list[dict[str, Any]]
+) -> list[dict[str, str]]:
+    cautions: list[dict[str, str]] = []
+    measured = [e["measured"] for e in energies]
+    if any(measured) and not all(measured):
+        missing = [r.id for r, e in zip(readers, energies, strict=True) if not e["measured"]]
+        cautions.append(
+            {
+                "run": ", ".join(missing),
+                "section": "energy",
+                "kind": "unmeasured_energy",
+                "text": (
+                    f"GPU energy was measured for some runs, but not {', '.join(missing)}, "
+                    "so their energy cannot be compared."
+                ),
+            }
+        )
+    for reader, energy in zip(readers, energies, strict=True):
+        if not energy["measured"]:
+            continue
+        if energy["used_gpu"] is False:
+            cautions.append(
+                {
+                    "run": reader.id,
+                    "section": "energy",
+                    "kind": "gpu_unused",
+                    "text": (
+                        "The GPU energy figure is the GPU's draw while the run was alive; "
+                        "the run itself did not use the GPU."
+                    ),
+                }
+            )
+        elif energy["used_gpu"] is None:
+            cautions.append(
+                {
+                    "run": reader.id,
+                    "section": "energy",
+                    "kind": "gpu_usage_unknown",
+                    "text": (
+                        "The GPU energy figure is the GPU's draw while the run was alive; "
+                        "the tool cannot tell whether the run used the GPU."
+                    ),
+                }
+            )
+    return cautions
+
+
+def _energy_per_improvement(
+    readers: list[RunReader],
+    summaries_by_run: list[dict[str, dict[str, float]]],
+    declared: dict[str, Any],
+    energies: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """GPU energy divided by primary-metric improvement when every run shares metric and mode."""
+    n = len(readers)
+    primaries = declared["primary"]
+    empty = [None] * n
+    if not any(primaries):
+        return {
+            "metric": None,
+            "direction": None,
+            "reason": "not shown (no run declares a primary metric)",
+            "improvement": empty,
+            "gpu_kwh_per_unit": empty,
+        }
+    if any(p is None for p in primaries):
+        return {
+            "metric": None,
+            "direction": None,
+            "reason": "not shown (not all runs declare a primary metric)",
+            "improvement": empty,
+            "gpu_kwh_per_unit": empty,
+        }
+    if len(set(primaries)) != 1:
+        return {
+            "metric": None,
+            "direction": None,
+            "reason": "not shown (runs declare different primary metrics)",
+            "improvement": empty,
+            "gpu_kwh_per_unit": empty,
+        }
+
+    primary = primaries[0]
+    entry = declared["metrics"].get(primary)
+    directions = entry["directions"] if entry else [None] * n
+    if any(d is None for d in directions):
+        return {
+            "metric": primary,
+            "direction": None,
+            "reason": f"not shown (not all runs declare a direction for {primary})",
+            "improvement": empty,
+            "gpu_kwh_per_unit": empty,
+        }
+    if len(set(directions)) != 1 or directions[0] not in ("min", "max"):
+        return {
+            "metric": primary,
+            "direction": None,
+            "reason": f"not shown (runs declare different directions for {primary})",
+            "improvement": empty,
+            "gpu_kwh_per_unit": empty,
+        }
+
+    direction = directions[0]
+    improvements: list[float | None] = []
+    per_unit: list[float | None] = []
+    for summary_map, best, energy in zip(summaries_by_run, entry["best"], energies, strict=True):
+        metric_summary = summary_map.get(primary)
+        first = metric_summary.get("first") if metric_summary else None
+        imp: float | None = None
+        if (
+            first is not None
+            and not isinstance(first, bool)
+            and isinstance(first, (int, float))
+            and math.isfinite(first)
+            and best is not None
+            and math.isfinite(best["value"])
+        ):
+            imp = (first - best["value"]) if direction == "min" else (best["value"] - first)
+        improvements.append(imp)
+        kwh = energy["gpu_energy_kwh"] if energy["measured"] else None
+        per_unit.append(
+            (kwh / imp) if (kwh is not None and imp is not None and imp > 0.0) else None
+        )
+
+    reason: str | None = None
+    if all(v is None for v in per_unit):
+        if not any(e["measured"] for e in energies):
+            reason = "not shown (GPU energy was not measured)"
+        else:
+            reason = f"not shown (no measured run improved on {primary})"
+
+    return {
+        "metric": primary,
+        "direction": direction,
+        "reason": reason,
+        "improvement": improvements,
+        "gpu_kwh_per_unit": per_unit,
+    }
+
+
 def compare(readers: list[RunReader]) -> dict[str, Any]:
     """Side-by-side comparison of two or more runs.
 
@@ -593,16 +947,32 @@ def compare(readers: list[RunReader]) -> dict[str, Any]:
     metrics = [
         {"key": key, "values": [s.get(key) for s in summaries_by_run]} for key in metric_keys
     ]
-    return {
+    declared, declared_cautions = _declared_comparison(readers, [s["state"] for s in summaries])
+    energy_cfg = configured_energy_settings()
+    energies = [run_energy(r, **energy_cfg, strict_country=False) for r in readers]
+    energy_cautions = _energy_cautions(readers, energies)
+    epi = _energy_per_improvement(readers, summaries_by_run, declared, energies)
+    result = {
         "runs": summaries,
         "config": config_rows,
         "provenance": provenance_rows,
         "what_changed": what_changed,
         "cautions": (
-            _backend_cautions(summaries)
+            _state_cautions(summaries)
+            + _backend_cautions(summaries)
             + _provenance_cautions(readers, provenances)
             + _history_cautions(readers)
+            + declared_cautions
+            + energy_cautions
         ),
         "metrics": metrics,
+        "declared": declared,
         "timing": [timing_breakdown(r) for r in readers],
+        "energy": energies,
+        "energy_per_improvement": epi,
     }
+    untrusted_sources = [s for r in readers if (s := r.untrusted_source()) is not None]
+    if untrusted_sources:
+        result["untrusted_text"] = True
+        result["untrusted_source"] = ", ".join(dict.fromkeys(untrusted_sources))
+    return result

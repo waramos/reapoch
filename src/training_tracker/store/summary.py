@@ -15,7 +15,8 @@ def summarize(reader: RunReader) -> dict[str, Any]:
     if row["state"] not in TERMINAL_STATES:
         points = reader.scalars()
         if points:
-            row["last_step"] = points[-1].get("step", row["last_step"])
+            step = points[-1].get("step", row["last_step"])
+            row["last_step"] = step if isinstance(step, int) else row["last_step"]
         if row["started_at"] is not None:
             row["duration_s"] = max(0.0, time.time() - row["started_at"])
     return row

@@ -83,7 +83,7 @@ The type comes from the extension alone, never from the file's content. An `<img
 
 Responses are what people screenshot and paste into issues, so they leave out what identifies the machine. Only the responses are affected: the files in the run directory are not changed.
 
-The rules for single fields are the ones `tt export` applies to a bundle. Both use `training_tracker/store/shareable.py`, so a field is treated the same way in a response and in an exported run. Responses and default exports both have `environment.package_count` in place of the package list; an export includes the list only with `--include-packages`. A response keeps `failure.stderr`, the end of the run's error output, which an export leaves out together with the logs; here it goes through the free-text rules below, like the log itself.
+The rules for single fields are the ones `tt export` applies to a bundle. Both use `training_tracker/store/shareable.py`, so a field is treated the same way in a response and in an exported run. Responses and default exports both have `environment.package_count` in place of the package list; an export includes the list only with `--include-packages`. A response keeps `failure.stderr`, the end of the run's error output, and `failure.traceback`, the traceback the SDK recorded, which an export leaves out together with the logs; here it goes through the free-text rules below, like the log itself.
 
 Fields that are never sent:
 
@@ -136,7 +136,7 @@ Returned by the run list and embedded in run detail and live `run` messages.
 | `state` | string | `created`, `running`, `finished`, `failed`, `stopped`, `stale` |
 | `stop_requested` | string or null | Pending control-file request: `step`, `epoch`, or null. Updated when a request is replaced or cancelled. |
 | `exit_code` | number or null | |
-| `failure` | object or null | `{type, message, stderr?}` |
+| `failure` | object or null | `{type, message, stderr?, traceback?}` |
 | `last_step` | number or null | |
 | `peaks` | object | Maxima of observed `proc/vram_mb`, `gpu/vram_used_mb`, `proc/rss_mb`, `gpu/torch_peak_mb`, `gpu/temp_c`, `gpu/temp_hotspot_c`, `gpu/power_w`; absent keys were not read. A run that used the CPU only has no `gpu/` key here: those readings are the machine's, such as a desktop drawing on the card, and stay in the system series |
 | `question`, `prediction`, `baseline` | string or null | |
@@ -294,8 +294,20 @@ All times are seconds. Top-level figures include only the current backend and fr
   "config": [{key, values: any[], differs: boolean}],
   "provenance": {section: [{key, values: any[], differs: boolean}]},   // sections: code, data, environment, hardware, backend
   "metrics": [{key, values: ({last, last_step, count, min?, max?, mean?} | null)[]}],
+  "declared": {
+    "task": (string | null)[],
+    "primary": (string | null)[],
+    "metrics": {
+      key: {
+        "directions": ("min" | "max" | null)[],
+        "sources": ("declared" | "checkpoint policy" | null)[],
+        "best": ({value: number, step: integer} | null)[],
+        "best_run": string | null
+      }
+    }
+  },
   "timing": Breakdown[],
-  "cautions": [{run: string, section: "backend"|"timing"|"code"|"data", kind: string, text: string}]
+  "cautions": [{run: string, section: "backend"|"timing"|"code"|"data"|"declared", kind: string, text: string}]
 }
 ```
 
@@ -508,3 +520,44 @@ Memory keys use bytes / 1024², retaining the existing MB display label. NVML al
 `GET /api/runs/{id}/system` returns `{series, metadata}`, where `metadata` maps each series key to `{label, unit}`. Run detail provides the same metadata for its `system_keys`. Unknown keys retain their key as label and an empty unit. The existing series layout is unchanged. The current frontend still uses fixed chart groups and suffix-based peak units rather than reading `system_metadata`, and omits less common keys such as voltages, fan RPM and regulator temperatures.
 
 Source precedence, selection limits and CUDA mask handling are described in [architecture section 9](../ARCHITECTURE.md#9-telemetry-and-step-time-breakdown).
+
+## Metric and task declarations
+
+A training script can declare what its metrics mean and what kind of task the run performs, so readers never have to guess direction from a metric's name:
+
+- `run.declare_metric(name, direction, *, split=None, primary=False, reduction=None, unit=None)`: `direction` is `"min"` or `"max"` and `split` is `"train"`, `"val"`, `"test"` or `None` (anything else raises `ValueError`). `primary=True` marks the headline metric and replaces any earlier primary. `reduction` and `unit` are short free text truncated to 200 characters. Changing a metric's direction later takes effect and writes a `metric_redeclared` event with the previous and new directions.
+- `run.declare_task(task)`: short free text such as `"classification"`, `"regression"`, `"segmentation"`, `"language-model"` or `"embedding"`, truncated to 80 characters.
+
+Both may be called at any time and more than once; repeating the same declaration changes nothing.
+
+```python
+# Segmentation run
+run.declare_task("segmentation")
+run.declare_metric(
+    "val/dice", "max", split="val", primary=True, reduction="mean over slices", unit="%"
+)
+
+# Regression run
+run.declare_task("regression")
+run.declare_metric("val/mae", "min", split="val", primary=True, unit="mm")
+```
+
+`tt ls` shows the best value of the primary metric, `tt show` lists each declared metric with its best value and step, `tt compare` sets the runs' best values side by side, and `tt diagnose` reports first, best and last values, whether a checkpoint exists at the best step, and curve numbers. The built-in `Trainer` declares its monitored metric (`monitor`, with `mode`) as the primary one; the Transformers callback declares its losses and its `metric_for_best_model` ([integrations.md](integrations.md)). `store/reader.py` has `RunReader.declarations()` and `RunReader.best(name)` as thin calls into `store/declarations.py`.
+
+When nothing is declared, no `declarations.json` file is written. Readers treat undeclared metrics as having an unknown direction and return no best value or step for them, except when the run recorded a checkpoint policy with `best_metric` and `mode` (which supplies that metric with source `"checkpoint policy"`).
+
+Declarations are saved atomically to `declarations.json` in the run directory (and reloaded on resume), read by `training_tracker.store.declarations` (`load` and `best`), and included in run comparisons (`store/compare.py` under `declared`, with cautions when runs disagree on direction, `primary` or `task`, or when only some runs declare a metric).
+
+## Training library callbacks
+
+Optional `TrackerCallback` classes in `training_tracker.integrations.transformers`
+and `training_tracker.integrations.lightning` connect Trainer/Lightning fits to
+the SDK and the same run data served here. They accept `project` and `name`.
+See [Training library callbacks](integrations.md) for usage, metric names,
+ownership, coarse wall-time measurements, stop polling and verification limits.
+
+Metric and task declarations are merged with the current `declarations.json` under
+the store's file lock. Independent processes declaring different metrics or a
+task preserve each other's declarations; a later declaration of the same field
+takes precedence. The single-writer rule for scalar logs and other run files
+still applies. No run-file keys or schema versions change.
