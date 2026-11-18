@@ -613,7 +613,7 @@ def _warnings(
             f"Python {python} is older than Reapoch supports (3.11): a script in "
             "this environment will not be able to import it."
         )
-    if torch in ("cuda", "rocm"):
+    if torch in ("cuda", "rocm", "xpu"):
         warning = presets.hardware_warning(torch, machine.find_gpu())
         if warning:
             found.append(warning)

@@ -157,6 +157,7 @@ def _linux_info(
                     named
                     or _read_first(device / "product_name")
                     or _pci_name(vendor.removeprefix("0x"), device_id.removeprefix("0x"), pci_paths)
+                    or (f"Intel GPU ({info['gpu_pci_id']})" if vendor == "0x8086" else "")
                     or info["gpu_pci_id"]
                 )
                 # Unknown is not zero: a card that reports no size gets none.

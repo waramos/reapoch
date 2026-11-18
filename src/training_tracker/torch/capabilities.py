@@ -194,8 +194,13 @@ def cache_key(backend_name: str, description: dict[str, Any], framework: str) ->
     ]
     # Only when set, so that the keys of every other backend stay what they were
     # and nothing is probed again for no reason.
-    if description.get("mps_fallback_env") is not None:
-        parts.append(f"mps_fallback={description['mps_fallback_env']}")
+    for key, label in (
+        ("mps_fallback_env", "mps_fallback"),
+        ("xpu_fallback_env", "xpu_fallback"),
+        ("xpu_debug_fallback_env", "xpu_debug_fallback"),
+    ):
+        if description.get(key) is not None:
+            parts.append(f"{label}={description[key]}")
     return sha256_text("|".join(parts))[:16]
 
 

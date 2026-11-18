@@ -20,6 +20,7 @@ import torch
 
 from .. import backends as _backends
 from ..backends.cuda import rocm_warnings
+from ..backends.xpu import xpu_has_fp64
 from . import select_device
 from .capabilities import probe, probe_compile
 
@@ -127,6 +128,18 @@ def _amp_benchmark(info, steps: int = 20, warmup: int = 5) -> dict:  # noqa: ANN
         if enabled and device_type in ("cuda", "mps"):
             scaler, scaler_reason = _make_scaler(device_type)
             scaler_used = scaler is not None
+        elif enabled and device_type == "xpu":
+            fp64 = xpu_has_fp64(device, getattr(info, "details", None))
+            if fp64 is True:
+                scaler, scaler_reason = _make_scaler("xpu")
+                scaler_used = scaler is not None
+            else:
+                scaler_used = False
+                scaler_reason = (
+                    "XPU device does not support float64"
+                    if fp64 is False
+                    else "XPU float64 support is unknown"
+                )
         for index in range(warmup + steps):
             if index == warmup:
                 info.synchronize()
@@ -252,6 +265,8 @@ def run_smoke(backend: str | None, compile_probe: bool = False) -> dict:
 
     def synchronize():
         info.synchronize()
+        if getattr(info._backend, "_sync_failed", False):
+            return False, "torch.xpu.synchronize failed"
         return True, "real primitive" if info._backend.has_sync else "device-to-host copy"
 
     check("matmul_parity", matmul)
@@ -276,7 +291,7 @@ def run_smoke(backend: str | None, compile_probe: bool = False) -> dict:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Smoke-test a compute backend")
-    parser.add_argument("--backend", default=None, help="rocm, cuda, directml, mps or cpu")
+    parser.add_argument("--backend", default=None, help="rocm, cuda, xpu, directml, mps or cpu")
     parser.add_argument("--probe-compile", action="store_true")
     args = parser.parse_args(argv)
     result = run_smoke(args.backend, args.probe_compile)

@@ -355,7 +355,266 @@ def _terminate_proc(proc: subprocess.Popen[str]) -> None:
             proc.wait()
 
 
-def _step_machine_info(results_dir: Path, env: dict[str, str]) -> tuple[str, bool]:
+_TORCH_PROBE = """import json, os
+from collections.abc import Mapping
+
+def _xpu_probe(torch):
+    xpu = getattr(torch, "xpu", None)
+    if xpu is None:
+        return {
+            "xpu_present": False,
+            "xpu_available": False,
+            "xpu_fallback_env": os.environ.get("PYTORCH_ENABLE_XPU_FALLBACK"),
+            "xpu_debug_fallback_env": os.environ.get("PYTORCH_DEBUG_XPU_FALLBACK"),
+            "xpu_mem_get_info": {"values": None, "error": "torch.xpu is missing"},
+            "xpu_get_device_properties": {"kind": "missing", "fields": []},
+        }
+    out = {
+        "xpu_present": True,
+        "xpu_fallback_env": os.environ.get("PYTORCH_ENABLE_XPU_FALLBACK"),
+        "xpu_debug_fallback_env": os.environ.get("PYTORCH_DEBUG_XPU_FALLBACK"),
+    }
+    try:
+        xpu_avail = bool(xpu.is_available())
+    except Exception as exc:
+        xpu_avail = False
+        out["xpu_available_error"] = f"{type(exc).__name__}: {exc}"
+    out["xpu_available"] = xpu_avail
+    if not xpu_avail:
+        out["xpu_mem_get_info"] = {"values": None, "error": "torch.xpu.is_available() is False"}
+        out["xpu_get_device_properties"] = {"kind": "unavailable", "fields": []}
+        return out
+    try:
+        out["xpu_device_name"] = xpu.get_device_name(0)
+    except Exception as exc:
+        out["xpu_device_name_error"] = f"{type(exc).__name__}: {exc}"
+    try:
+        props = xpu.get_device_properties(0)
+        if isinstance(props, Mapping):
+            kind = "mapping"
+            fields = sorted(str(k) for k in props.keys())
+            def read(attr):
+                return props.get(attr)
+        elif props is not None:
+            kind = "object"
+            fields = sorted(name for name in dir(props) if not name.startswith("_"))
+            def read(attr):
+                return getattr(props, attr, None)
+        else:
+            kind = "none"
+            fields = []
+            def read(attr):
+                return None
+        out["xpu_get_device_properties"] = {
+            "kind": kind,
+            "type_name": type(props).__name__,
+            "fields": fields,
+        }
+        driver_ver = read("driver_version")
+        if driver_ver is not None:
+            out["xpu_driver_version"] = driver_ver
+        total_mem = read("total_memory")
+        if total_mem is not None:
+            out["xpu_vram_total_mb"] = total_mem / (1024 ** 2)
+        has_fp64 = read("has_fp64")
+        if has_fp64 is not None:
+            out["xpu_has_fp64"] = bool(has_fp64)
+        has_fp16 = read("has_fp16")
+        if has_fp16 is not None:
+            out["xpu_has_fp16"] = bool(has_fp16)
+    except Exception as exc:
+        out["xpu_get_device_properties"] = {
+            "kind": "error",
+            "fields": [],
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+    try:
+        free, total = xpu.mem_get_info(0)
+        out["xpu_mem_get_info"] = {
+            "values": [free, total],
+            "free_mb": free / (1024 ** 2),
+            "total_mb": total / (1024 ** 2),
+            "error": None,
+        }
+    except Exception as exc:
+        out["xpu_mem_get_info"] = {"values": None, "error": f"{type(exc).__name__}: {exc}"}
+    return out
+
+try:
+    import torch
+    avail = bool(torch.cuda.is_available())
+    mps = getattr(getattr(torch, "backends", None), "mps", None)
+    info = {
+        "installed": True,
+        "version": torch.__version__,
+        "cuda_version": getattr(getattr(torch, "version", None), "cuda", None),
+        "cuda_available": avail,
+        "mps_built": bool(mps.is_built()) if mps is not None else False,
+        "mps_available": bool(mps.is_available()) if mps is not None else False,
+        "mps_fallback_env": os.environ.get("PYTORCH_ENABLE_MPS_FALLBACK"),
+        "device_name": torch.cuda.get_device_name(0) if avail else None,
+        **_xpu_probe(torch),
+    }
+except Exception as exc:
+    info = {"installed": False, "error": repr(exc)}
+print(json.dumps(info, indent=2))
+"""
+
+_XPU_SMOKE_PROBE = """import json, warnings
+
+captured = []
+_orig_showwarning = warnings.showwarning
+
+def _capture_warning(message, category, filename, lineno, file=None, line=None):
+    captured.append({
+        "message": str(message),
+        "category": getattr(category, "__name__", str(category)),
+        "filename": str(filename),
+        "lineno": int(lineno),
+    })
+    _orig_showwarning(message, category, filename, lineno, file, line)
+
+warnings.showwarning = _capture_warning
+warnings.simplefilter("always")
+
+payload = {"all_warnings": captured, "fallback_warnings": []}
+try:
+    import torch
+    try:
+        scaler = torch.amp.GradScaler("xpu")
+        enabled = bool(scaler.is_enabled())
+        payload["direct_grad_scaler"] = {
+            "created": True,
+            "enabled": enabled,
+            "reason": "enabled" if enabled else "GradScaler('xpu').is_enabled() returned False",
+        }
+    except Exception as exc:
+        payload["direct_grad_scaler"] = {
+            "created": False,
+            "enabled": False,
+            "reason": f"{type(exc).__name__}: {exc}",
+        }
+    from training_tracker.torch.smoke import run_smoke
+    payload["smoke"] = run_smoke("xpu")
+except Exception as exc:
+    payload["error"] = f"{type(exc).__name__}: {exc}"
+finally:
+    warnings.showwarning = _orig_showwarning
+
+payload["fallback_warnings"] = [
+    entry["message"]
+    for entry in captured
+    if "fallback" in entry["message"].lower() or "fall back" in entry["message"].lower()
+]
+print(json.dumps(payload, default=str))
+"""
+
+
+def _read_sysfs_one_value(path: Path) -> tuple[bool, str | None, str | None]:
+    """Read at most one trimmed value from a sysfs sensor file."""
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            raw = handle.read(4096)
+    except OSError as exc:
+        return False, None, f"{type(exc).__name__}: {exc}"
+    lines = raw.splitlines()
+    return True, (lines[0].strip() if lines else ""), None
+
+
+def _probe_intel_hwmon(sys_root: Path = Path("/sys")) -> dict[str, Any]:
+    """List Intel DRM card hwmon files and read at most one value per file."""
+    drm = sys_root / "class" / "drm"
+    cards: list[dict[str, Any]] = []
+    sensors: list[dict[str, Any]] = []
+    if not drm.is_dir():
+        return {"platform": sys.platform, "cards": cards, "sensors": sensors}
+    for card in sorted(drm.glob("card*")):
+        # Connectors look like card0-DP-1 and are not GPU devices.
+        if "-" in card.name:
+            continue
+        device = card / "device"
+        if not device.is_dir():
+            continue
+        ok_v, vendor, _ = _read_sysfs_one_value(device / "vendor")
+        if not ok_v or (vendor or "").lower() != "0x8086":
+            continue
+        ok_c, pci_class, _ = _read_sysfs_one_value(device / "class")
+        if ok_c and pci_class and not pci_class.lower().startswith("0x03"):
+            continue
+        hwmon_root = device / "hwmon"
+        has_hwmon = hwmon_root.is_dir()
+        cards.append(
+            {
+                "card": card.name,
+                "vendor": vendor,
+                "class": pci_class,
+                "has_hwmon": has_hwmon,
+            }
+        )
+        if not has_hwmon:
+            continue
+        for hwmon_dir in sorted(hwmon_root.glob("hwmon*")):
+            if not hwmon_dir.is_dir():
+                continue
+            try:
+                children = sorted(hwmon_dir.iterdir())
+            except OSError as exc:
+                sensors.append(
+                    {
+                        "card": card.name,
+                        "hwmon": hwmon_dir.name,
+                        "path": str(hwmon_dir),
+                        "name": hwmon_dir.name,
+                        "readable": False,
+                        "value": None,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
+                )
+                continue
+            for item in children:
+                if item.is_dir():
+                    continue
+                readable, value, error = _read_sysfs_one_value(item)
+                sensors.append(
+                    {
+                        "card": card.name,
+                        "hwmon": hwmon_dir.name,
+                        "path": str(item),
+                        "name": item.name,
+                        "readable": readable,
+                        "value": value,
+                        "error": error,
+                    }
+                )
+    return {"platform": sys.platform, "cards": cards, "sensors": sensors}
+
+
+def _parse_json_lines(lines: list[str]) -> dict[str, Any] | None:
+    text = "\n".join(lines).strip()
+    if text:
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                return parsed
+        except ValueError:
+            pass
+    for line in reversed(lines):
+        try:
+            parsed = json.loads(line)
+            if isinstance(parsed, dict):
+                return parsed
+        except ValueError:
+            continue
+    return None
+
+
+def _step_machine_info(
+    results_dir: Path,
+    env: dict[str, str],
+    backend: str | None = None,
+    *,
+    sys_root: Path = Path("/sys"),
+) -> tuple[str, bool]:
     chunks = [
         f"python_executable: {_python_exe()}",
         f"python_version: {sys.version.replace(chr(10), ' ')}",
@@ -377,33 +636,53 @@ def _step_machine_info(results_dir: Path, env: dict[str, str]) -> tuple[str, boo
             else "nvidia-smi not found on PATH"
         )
 
-    torch_probe = (
-        "import json\n"
-        "try:\n"
-        "    import torch\n"
-        "    avail = bool(torch.cuda.is_available())\n"
-        "    info = {\n"
-        "        'installed': True,\n"
-        "        'version': torch.__version__,\n"
-        "        'cuda_version': torch.version.cuda,\n"
-        "        'cuda_available': avail,\n"
-        "        'mps_built': bool(torch.backends.mps.is_built()),\n"
-        "        'mps_available': bool(torch.backends.mps.is_available()),\n"
-        "        'mps_fallback_env': __import__('os').environ.get('PYTORCH_ENABLE_MPS_FALLBACK'),\n"
-        "        'device_name': torch.cuda.get_device_name(0) if avail else None,\n"
-        "    }\n"
-        "except Exception as exc:\n"
-        "    info = {'installed': False, 'error': repr(exc)}\n"
-        "print(json.dumps(info, indent=2))\n"
-    )
     chunks.append("\n--- torch ---")
-    rc, lines = _stream_command([_python_exe(), "-c", torch_probe], env=env, label="torch check")
+    rc, lines = _stream_command([_python_exe(), "-c", _TORCH_PROBE], env=env, label="torch check")
     chunks.extend(lines)
     if rc != 0:
         raise StepFailure(
             "child process failed while inspecting torch",
             exit_code=rc,
             tail=lines[-TAIL_LINE_LIMIT:],
+        )
+
+    torch_info = _parse_json_lines(lines) or {}
+    if backend == "xpu" or torch_info.get("xpu_available"):
+        xpu_machine = {
+            "xpu_available": torch_info.get("xpu_available"),
+            "xpu_available_error": torch_info.get("xpu_available_error"),
+            "device_name": torch_info.get("xpu_device_name"),
+            "device_name_error": torch_info.get("xpu_device_name_error"),
+            "driver_version": torch_info.get("xpu_driver_version"),
+            "has_fp64": torch_info.get("xpu_has_fp64"),
+            "has_fp16": torch_info.get("xpu_has_fp16"),
+            "vram_total_mb": torch_info.get("xpu_vram_total_mb"),
+            "xpu_fallback_env": torch_info.get("xpu_fallback_env"),
+            "xpu_debug_fallback_env": torch_info.get("xpu_debug_fallback_env"),
+            "mem_get_info": torch_info.get("xpu_mem_get_info"),
+            "get_device_properties": torch_info.get("xpu_get_device_properties"),
+        }
+        (results_dir / "xpu_machine.json").write_text(
+            json.dumps(xpu_machine, indent=2) + "\n", encoding="utf-8"
+        )
+
+    if sys.platform.startswith("linux"):
+        hwmon_info = _probe_intel_hwmon(sys_root)
+        if backend == "xpu" or hwmon_info["cards"] or hwmon_info["sensors"]:
+            chunks.append("\n--- intel hwmon ---")
+            chunks.append(json.dumps(hwmon_info, indent=2))
+            (results_dir / "intel_hwmon.json").write_text(
+                json.dumps(hwmon_info, indent=2) + "\n", encoding="utf-8"
+            )
+    elif backend == "xpu":
+        hwmon_info = {
+            "platform": sys.platform,
+            "cards": [],
+            "sensors": [],
+            "note": "Linux hwmon sysfs is only present on Linux",
+        }
+        (results_dir / "intel_hwmon.json").write_text(
+            json.dumps(hwmon_info, indent=2) + "\n", encoding="utf-8"
         )
 
     out_path = results_dir / "machine.txt"
@@ -549,6 +828,70 @@ def _step_probes(results_dir: Path, env: dict[str, str]) -> tuple[str, bool]:
     return f"doctor ok; compared {compared_count} NVML metrics", False
 
 
+def _read_cached_smoke(backend: str, env: dict[str, str]) -> dict[str, Any] | None:
+    tt_home = env.get("TT_HOME")
+    if not tt_home:
+        return None
+    smoke_json = Path(tt_home) / "cache" / f"smoke-{backend}.json"
+    if not smoke_json.is_file():
+        return None
+    try:
+        parsed = json.loads(smoke_json.read_text(encoding="utf-8"))
+        return parsed if isinstance(parsed, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _record_xpu_smoke(results_dir: Path, env: dict[str, str]) -> None:
+    cached_smoke = _read_cached_smoke("xpu", env)
+    probe_rc, probe_lines = _stream_command(
+        [_python_exe(), "-c", _XPU_SMOKE_PROBE],
+        env=env,
+        label="xpu smoke probe",
+        echo=False,
+    )
+    probe_data = _parse_json_lines(probe_lines)
+    if probe_data is None:
+        probe_data = {
+            "error": f"xpu smoke probe returned non-JSON output (exit {probe_rc})",
+            "tail": probe_lines[-TAIL_LINE_LIMIT:],
+            "fallback_warnings": [],
+            "all_warnings": [],
+        }
+    smoke_report = cached_smoke or (
+        probe_data.get("smoke") if isinstance(probe_data.get("smoke"), dict) else {}
+    )
+    amp = smoke_report.get("amp") if isinstance(smoke_report.get("amp"), dict) else {}
+    scaler_created = amp["grad_scaler"] if "grad_scaler" in amp else None
+    if amp.get("grad_scaler_reason"):
+        scaler_why = str(amp["grad_scaler_reason"])
+    elif scaler_created is True:
+        scaler_why = "smoke amp_benchmark created and enabled GradScaler"
+    elif scaler_created is False:
+        scaler_why = (
+            "smoke amp_benchmark reported grad_scaler=False with grad_scaler_reason=None "
+            "(GradScaler is not enabled for xpu in smoke.py)"
+        )
+    elif amp.get("supported") is False:
+        scaler_why = str(amp.get("reason") or "amp unsupported")
+    else:
+        scaler_why = "smoke amp report unavailable"
+
+    payload = {
+        "grad_scaler_created": scaler_created,
+        "grad_scaler_why": scaler_why,
+        "smoke_amp": amp,
+        "direct_grad_scaler_probe": probe_data.get("direct_grad_scaler"),
+        "fallback_warnings": probe_data.get("fallback_warnings", []),
+        "all_warnings": probe_data.get("all_warnings", []),
+        "probe_error": probe_data.get("error"),
+        "smoke_report": smoke_report,
+    }
+    (results_dir / "xpu_smoke.json").write_text(
+        json.dumps(payload, indent=2) + "\n", encoding="utf-8"
+    )
+
+
 def _step_smoke(cfg: CheckConfig, results_dir: Path, env: dict[str, str]) -> tuple[str, bool]:
     rc, lines = _stream_command(
         _tt_cmd("doctor", "--smoke", "--backend", cfg.backend),
@@ -556,6 +899,8 @@ def _step_smoke(cfg: CheckConfig, results_dir: Path, env: dict[str, str]) -> tup
         label="tt doctor --smoke",
     )
     (results_dir / "smoke.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    if cfg.backend == "xpu":
+        _record_xpu_smoke(results_dir, env)
     if rc:
         raise StepFailure(
             f"smoke test failed ({cfg.backend})", exit_code=rc, tail=lines[-TAIL_LINE_LIMIT:]
@@ -1019,7 +1364,7 @@ def main() -> int:
     created_runs: list[str] = []
     nuclei_dir: Path | None = None
 
-    _run_step(steps, "1_machine_info", lambda: _step_machine_info(results_dir, env))
+    _run_step(steps, "1_machine_info", lambda: _step_machine_info(results_dir, env, cfg.backend))
     _run_step(steps, "2_install_and_version", lambda: _step_install_wheel(cfg, env))
     _run_step(steps, "3_probes_and_nvml", lambda: _step_probes(results_dir, env))
     _run_step(steps, "4_smoke_test", lambda: _step_smoke(cfg, results_dir, env))

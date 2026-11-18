@@ -96,7 +96,11 @@ def _show_fallback_warning(message, category, filename, lineno, file=None, line=
         current = active_run()
         seen = _fallback_seen.get(current) if current is not None else None
         if seen is not None and not current._finished:
-            if "fall back to run on the CPU" in text or "fallback to CPU" in text:
+            if (
+                "fall back to run on the CPU" in text
+                or "fallback to CPU" in text
+                or "fallback from xpu to cpu" in text.lower()
+            ):
                 match = _FALLBACK_OP.search(text)
                 op = match.group(1) if match else "unknown"
                 if op not in seen:
@@ -151,7 +155,7 @@ def select_device(
     The request comes from, in order: the `backend` argument, the `TT_BACKEND`
     variable (set by `tt run --backend`), then `backend` in the run config.
     With no request, the machine's preference list is used, then the built-in
-    order `rocm, cuda, directml, mps, cpu`.
+    order `rocm, cuda, xpu, directml, mps, cpu`.
 
     If the requested backend is unavailable, another is used and the run
     records a `backend_fallback` event. With `strict` it raises instead.
@@ -262,9 +266,10 @@ def save_checkpoint(
     `step` is the number of completed steps. Tensors are moved to the CPU first,
     so a checkpoint written under one backend resumes under another.
     Also captures an optional gradient scaler and global RNG state by default:
-    Python, torch CPU, initialized CUDA/ROCm and XPU generators, available MPS,
-    and NumPy's global generator only if NumPy is already imported. Independent
-    generators, data-loader workers and sampler state are not captured.
+    Python, torch CPU, initialised CUDA/ROCm generators, XPU generators used by
+    the model, available MPS, and NumPy's global generator only if NumPy is
+    already imported. Independent generators, data-loader workers and sampler
+    state are not captured.
 
     Keep `extra` to tensors and plain Python values (numbers, strings, lists,
     dicts). `load_checkpoint` reads the file back without unpickling arbitrary
@@ -283,9 +288,20 @@ def save_checkpoint(
 
         rng: dict[str, Any] = {"python": random.getstate(), "torch_cpu": torch.get_rng_state()}
         for name in ("cuda", "xpu", "mps"):
+            # Reading XPU state initialises the device, even in an otherwise CPU run.
+            if name == "xpu" and not any(
+                tensor.device.type == "xpu" for tensor in (*model.parameters(), *model.buffers())
+            ):
+                continue
             backend = getattr(torch, name, None)
             try:
                 if backend is None or not backend.is_available():
+                    continue
+                if name == "xpu":
+                    rng[name] = [
+                        _to_cpu(backend.get_rng_state(index))
+                        for index in range(backend.device_count())
+                    ]
                     continue
                 if hasattr(backend, "is_initialized") and not backend.is_initialized():
                     continue

@@ -153,13 +153,18 @@ def test_accelerator_generator_states_round_trip_when_supported(store, monkeypat
     restored = {}
     fake = SimpleNamespace(
         is_available=lambda: True,
-        is_initialized=lambda: True,
-        get_rng_state_all=lambda: saved,
+        get_rng_state=lambda index: saved[index],
         device_count=lambda: 2,
         set_rng_state=lambda state, index: restored.update({index: state}),
     )
     monkeypatch.setattr(torch, "xpu", fake, raising=False)
-    path = save_checkpoint(run, 0, trainer.model)
+    # CPU models must not initialise XPU merely to save a checkpoint.
+    model = SimpleNamespace(
+        state_dict=trainer.model.state_dict,
+        parameters=lambda: iter([SimpleNamespace(device=SimpleNamespace(type="xpu"))]),
+        buffers=lambda: iter([]),
+    )
+    path = save_checkpoint(run, 0, model)
     load_checkpoint(path, restore_rng=True)
     assert all(torch.equal(restored[i], value) for i, value in enumerate(saved))
     run.finish()

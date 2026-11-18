@@ -86,8 +86,13 @@ def test_unavailable_backend_falls_back_and_is_flagged(store, capsys):
 
 def test_strict_mode_raises_instead_of_falling_back(store, monkeypatch):
     run = tt.init(project="p", argv=[])
-    with pytest.raises(BackendUnavailable):
+    with pytest.raises(BackendUnavailable) as exc_info:
         select_device(run, backend="directml", strict=True, probe=False)
+    assert "available: cpu" in str(exc_info.value) and "\n" not in str(exc_info.value)
+    with pytest.raises(KeyError) as key_info:
+        select_device(run, backend="quantum", strict=True, probe=False)
+    assert "unknown backend 'quantum'" in str(key_info.value)
+    assert "available in this environment: cpu" in str(key_info.value)
     monkeypatch.setenv("TT_BACKEND", "directml")
     monkeypatch.setenv("TT_STRICT_DEVICE", "1")
     with pytest.raises(BackendUnavailable):

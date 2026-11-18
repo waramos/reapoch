@@ -818,7 +818,14 @@ def test_a_shell_reads_the_pasted_text_as_exactly_these_arguments(tmp_path):
 def test_every_preset_is_listed_on_every_platform_with_a_reason_when_it_does_not_apply():
     for platform in ("win32", "linux", "darwin"):
         listed = presets_for(platform)
-        assert [preset["name"] for preset in listed] == ["none", "cpu", "cuda", "rocm", "directml"]
+        assert [preset["name"] for preset in listed] == [
+            "none",
+            "cpu",
+            "cuda",
+            "rocm",
+            "xpu",
+            "directml",
+        ]
         for preset in listed:
             assert set(preset) == {
                 "name",
@@ -855,8 +862,8 @@ def test_every_preset_is_listed_on_every_platform_with_a_reason_when_it_does_not
         for platform in ("win32", "linux", "darwin")
     }
     assert available == {
-        "win32": ["none", "cpu", "cuda", "rocm", "directml"],
-        "linux": ["none", "cpu", "cuda", "rocm"],
+        "win32": ["none", "cpu", "cuda", "rocm", "xpu", "directml"],
+        "linux": ["none", "cpu", "cuda", "rocm", "xpu"],
         "darwin": ["none", "cpu"],
     }
 
