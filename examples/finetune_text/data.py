@@ -7,6 +7,7 @@ PyTorch, Transformers, or Datasets installed.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import random
@@ -20,10 +21,19 @@ from pathlib import Path
 from typing import Any
 
 ARXIV_API_URL = "https://export.arxiv.org/api/query"
-ARXIV_DEFAULT_QUERY = (
-    "cat:math.* OR cat:physics.* OR cat:quant-ph OR cat:hep-th "
-    "OR cat:cond-mat.* OR cat:astro-ph.* OR cat:gr-qc OR cat:math-ph"
+ARXIV_DEFAULT_QUERIES = (
+    "cat:math.*",
+    "cat:physics.*",
+    "cat:quant-ph",
+    "cat:hep-th",
+    "cat:cond-mat.*",
+    "cat:astro-ph.*",
+    "cat:gr-qc",
+    "cat:math-ph",
 )
+ARXIV_DEFAULT_QUERY = " OR ".join(ARXIV_DEFAULT_QUERIES)
+# Observed on the arXiv API: start=9990&max_results=5 returns 200, whereas start=10000 returns 500.
+ARXIV_MAX_RESULTS_PER_QUERY = 10000
 # arXiv API Terms of Use require at most one request every 3 seconds on one connection.
 ARXIV_MIN_INTERVAL_S = 3.1
 ARXIV_CACHE_NAME = "arxiv_math_physics.jsonl"
@@ -126,7 +136,9 @@ def _http_get(
                 raise
             delay = max(limiter.min_interval_s, 3.0 * (2**attempt))
             sleep_fn(delay)
-        except urllib.error.URLError:
+        except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException):
+            # A read that times out part-way is a bare TimeoutError, not a URLError; a
+            # connection dropped while the body arrives is one of the other two.
             if attempt == max_retries:
                 raise
             delay = max(limiter.min_interval_s, 3.0 * (2**attempt))
@@ -134,10 +146,20 @@ def _http_get(
     raise RuntimeError("unreachable")  # pragma: no cover
 
 
+def _normalize_arxiv_queries(query: str | Iterable[str]) -> list[str]:
+    if isinstance(query, str):
+        queries = [query]
+    else:
+        queries = list(query)
+    if not queries or any(not isinstance(item, str) or not item.strip() for item in queries):
+        raise ValueError("query must be a non-empty string or an iterable of non-empty strings")
+    return queries
+
+
 def fetch_arxiv_records(
     num_records: int = 12000,
     *,
-    query: str = ARXIV_DEFAULT_QUERY,
+    query: str | Iterable[str] = ARXIV_DEFAULT_QUERIES,
     page_size: int = 1000,
     min_interval_s: float = ARXIV_MIN_INTERVAL_S,
     urlopen: Callable[..., Any] = urllib.request.urlopen,
@@ -150,54 +172,70 @@ def fetch_arxiv_records(
         raise ValueError("num_records must be positive")
     if page_size <= 0:
         raise ValueError("page_size must be positive")
+    queries = _normalize_arxiv_queries(query)
 
     limiter = RateLimiter(min_interval_s, sleep_fn=sleep_fn, clock_fn=clock_fn)
     records: list[dict[str, str]] = []
     seen_ids: set[str] = set()
     seen_titles: set[str] = set()
     seen_abstracts: set[str] = set()
-    start = 0
+    active_queries: list[tuple[str, int]] = [(single_query, 0) for single_query in queries]
 
-    # arXiv caps paged search results at 30,000 items per query.
-    while len(records) < num_records and start < 30000:
-        batch_size = min(page_size, 30000 - start)
-        params = urllib.parse.urlencode(
-            {
-                "search_query": query,
-                "start": start,
-                "max_results": batch_size,
-                "sortBy": "submittedDate",
-                "sortOrder": "descending",
-            }
-        )
-        payload = _http_get(
-            f"{ARXIV_API_URL}?{params}",
-            limiter=limiter,
-            urlopen=urlopen,
-            sleep_fn=sleep_fn,
-            max_retries=max_retries,
-        )
-        page = parse_arxiv_atom(payload)
-        if not page:
-            break
-        for item in page:
-            title_key = item["title"].casefold()
-            abstract_key = item["abstract"].casefold()
-            item_id = item["id"]
-            if (
-                (item_id and item_id in seen_ids)
-                or (title_key in seen_titles)
-                or (abstract_key in seen_abstracts)
-            ):
-                continue
-            if item_id:
-                seen_ids.add(item_id)
-            seen_titles.add(title_key)
-            seen_abstracts.add(abstract_key)
-            records.append(item)
+    while len(records) < num_records and active_queries:
+        next_active: list[tuple[str, int]] = []
+        for single_query, start in active_queries:
             if len(records) >= num_records:
                 break
-        start += batch_size
+            batch_size = min(page_size, ARXIV_MAX_RESULTS_PER_QUERY - start)
+            params = urllib.parse.urlencode(
+                {
+                    "search_query": single_query,
+                    "start": start,
+                    "max_results": batch_size,
+                    "sortBy": "submittedDate",
+                    "sortOrder": "descending",
+                }
+            )
+            payload = _http_get(
+                f"{ARXIV_API_URL}?{params}",
+                limiter=limiter,
+                urlopen=urlopen,
+                sleep_fn=sleep_fn,
+                max_retries=max_retries,
+            )
+            page = parse_arxiv_atom(payload)
+            if not page:
+                continue
+            for item in page:
+                title_key = item["title"].casefold()
+                abstract_key = item["abstract"].casefold()
+                item_id = item["id"]
+                if (
+                    (item_id and item_id in seen_ids)
+                    or (title_key in seen_titles)
+                    or (abstract_key in seen_abstracts)
+                ):
+                    continue
+                if item_id:
+                    seen_ids.add(item_id)
+                seen_titles.add(title_key)
+                seen_abstracts.add(abstract_key)
+                records.append(item)
+                if len(records) >= num_records:
+                    break
+            next_start = start + batch_size
+            if next_start < ARXIV_MAX_RESULTS_PER_QUERY:
+                next_active.append((single_query, next_start))
+        active_queries = next_active
+
+    if len(records) < num_records:
+        query_label = "query" if len(queries) == 1 else "queries"
+        raise ValueError(
+            f"arXiv returned {len(records)} unique records across {len(queries)} {query_label}, "
+            f"fewer than the {num_records} requested (arXiv serves at most "
+            f"{ARXIV_MAX_RESULTS_PER_QUERY:,} results for one query). "
+            "Request fewer records or pass more queries."
+        )
     return records
 
 
