@@ -950,7 +950,9 @@ def test_pixi_creates_its_manifest_in_a_real_project_directory(tmp_path):
     # Removing it leaves the project alone: train.py is the user's, so the manifest stays too.
     removal = remove("real-pixi", delete=True)
     assert removal.deleted == [str(work / ".tt-env.json")]
-    assert removal.left == [f"{work / 'pixi.toml'}: the directory also holds train.py, tt.toml"]
+    assert removal.left == [
+        f"{work / 'pixi.toml'}: the directory also holds AGENTS.md, train.py, tt.toml"
+    ]
     assert (work / "train.py").is_file() and (work / "pixi.toml").is_file()
 
 

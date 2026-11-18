@@ -565,28 +565,32 @@ def test_a_project_is_scaffolded_before_its_environment_is_created():
         "uv", "none", "linux", location="/home/you/work/demo/.venv", project=project
     )
     steps = plan(request, tools_for("linux"))
-    assert [(step.kind, step.path or list(step.argv)) for step in steps[:6]] == [
+    assert [(step.kind, step.path or list(step.argv)) for step in steps[:7]] == [
         ("mkdir", "/home/you/work/demo"),
         ("write", "/home/you/work/demo/tt.toml"),
         ("write", "/home/you/work/demo/train.py"),
         ("write", "/home/you/work/demo/.gitignore"),
+        ("write", "/home/you/work/demo/AGENTS.md"),
         ("run", ["/usr/bin/git", "init", "/home/you/work/demo"]),
         ("run", ["/opt/bin/uv", "venv", "/home/you/work/demo/.venv", "--python", "3.12"]),
     ]
     # Not in the project either: it may be a directory that arrived from elsewhere.
     assert {step.cwd for step in steps} == {None}
-    assert steps[:5] == project_steps(project, "linux")
+    assert steps[:6] == project_steps(project, "linux")
 
 
 def test_the_files_of_a_new_project():
     project = Project('the "best" one', "D:\\ml\\best")
-    mkdir, toml, train, ignore = project_steps(project, "win32")
+    mkdir, toml, train, ignore, agents = project_steps(project, "win32")
     assert mkdir == Step("mkdir", "Create the project directory", path="D:\\ml\\best")
-    assert (toml.path, train.path, ignore.path) == (
+    assert (toml.path, train.path, ignore.path, agents.path) == (
         "D:\\ml\\best\\tt.toml",
         "D:\\ml\\best\\train.py",
         "D:\\ml\\best\\.gitignore",
+        "D:\\ml\\best\\AGENTS.md",
     )
+    # AGENTS.md: what `tt agent template` prints, with the contract for the person to fill in.
+    assert agents.text == scaffold.AGENTS_MD and "Training contract" in agents.text
     # tt.toml: the commented starter file, with only the name set, and valid as a project file.
     data = tomllib.loads(toml.text)
     assert data == {"project": 'the "best" one'}
@@ -603,10 +607,10 @@ def test_the_files_of_a_new_project():
 
 
 def test_files_that_are_already_in_the_project_are_not_written():
-    project = Project("demo", "/home/you/demo", skip=("train.py", ".gitignore"))
+    project = Project("demo", "/home/you/demo", skip=("train.py", ".gitignore", "AGENTS.md"))
     steps = project_steps(project, "linux")
     assert [step.path for step in steps] == ["/home/you/demo", "/home/you/demo/tt.toml"]
-    assert scaffold.FILES == ("tt.toml", "train.py", ".gitignore")
+    assert scaffold.FILES == ("tt.toml", "train.py", ".gitignore", "AGENTS.md")
 
 
 # --- showing a plan ---------------------------------------------------------------------

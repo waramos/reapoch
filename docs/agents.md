@@ -77,6 +77,7 @@ or log entry, or launch/control a training run do not require `--yes`.
 | `tt analyses` | No | Read-only |
 | `tt preflight` | No | CPU estimate from a trusted local analysis spec; no run changes |
 | `tt agent path` | No | Read-only |
+| `tt agent template` | No | Prints project instructions to stdout only |
 | `tt config show` | No | Read-only |
 | `tt config path` | No | Read-only |
 | `tt config get` | No | Read-only |
@@ -152,3 +153,34 @@ Runs imported from bundles (`tt import`) or pulled from remote machines
 | `7` | `tt wait`: timed out |
 | `8` | Refused by an agent-mode guardrail (missing `--yes`, missing `--max-runs` / `--max-minutes`, or active GPU `launch.lock`) |
 | `130` | Interrupted (Ctrl+C) |
+
+## A project's training contract
+
+`tt project new DIR` includes an `AGENTS.md` template unless `--no-agents-md` is
+set. It never replaces existing instructions, and `--dry-run` lists the file
+without writing it. For an existing project, `tt agent template` prints the same
+template to stdout; redirect it to `AGENTS.md` only when you intend to create or
+replace that file. Fill in the training contract with the user: data splits,
+metric direction, target transforms, schedule, baseline, checkpoint and seed
+policy are project knowledge that the run record cannot supply.
+
+## Eight runs as an acceptance test
+
+The eight CPU runs in `tests/test_flawed_runs.py`, made by
+`tests/fixtures/flawed_runs/train.py`, are the tool's own acceptance test for
+“can an agent tell what went wrong from the command line?”. They use synthetic
+data in a temporary store, with hardware and provenance collection faked and
+telemetry disabled. The tests inspect diagnosis facts, never demand a verdict.
+The shared test settings reduce training and validation sizes and input dimensions;
+these are CPU checks, not evidence about any GPU backend.
+
+| Name | Settings | The truth |
+|---|---|---|
+| a | Defaults | Healthy classifier; validation accuracy rises to about 0.75. |
+| b | `lr=8.0` | Learning rate far too high; near chance with high loss and no NaN. |
+| c | `train_size=96 hidden=512 epochs=80 label_noise=0.35 lr=0.1` | Severe overfit; training accuracy reaches 1.0 and validation loss rises from an early minimum. |
+| d | `lr=0.000001` | No learning; loss stays flat. |
+| e | `data_delay_ms=25 epochs=6` | Slow data loading, otherwise healthy. |
+| f | `break_at_epoch=4` | Training crashes with RuntimeError: shapes cannot be multiplied. |
+| g | `task=regression target_scale=2000 lr=0.01` | Loss overflows to NaN in the first epoch. |
+| h | `task=regression target_scale=1.0 lr=0.01` | Healthy regression; validation MAE falls. |

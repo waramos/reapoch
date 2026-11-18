@@ -1,6 +1,6 @@
-"""`tt project new`: a directory with a tt.toml, a train.py and a .gitignore.
+"""`tt project new`: a directory with tt.toml, train.py, .gitignore and AGENTS.md.
 
-    tt project new DIR                        the three files
+    tt project new DIR                        the project files
     tt project new DIR --tool uv --torch cpu  and an environment inside the directory
 
 With `--tool` the environment is created exactly as `tt env create` would, in
@@ -44,7 +44,7 @@ def _project_only(args: argparse.Namespace) -> int:
         )
     machine = envs.this_machine()
     project, problems, warnings = envs.validate_project(
-        args.directory, args.name, args.git, machine
+        args.directory, args.name, args.git, machine, agents_md=not args.no_agents_md
     )
     if project is None:
         env_cli.refuse("tt project new", problems)
@@ -82,7 +82,7 @@ def cmd_new(args: argparse.Namespace) -> int:
     data.update(
         name=args.env_name or re.sub(r"[^A-Za-z0-9._-]", "-", name),
         path=args.directory,
-        project={"name": name, "git": args.git},
+        project={"name": name, "git": args.git, "agents_md": not args.no_agents_md},
     )
     return env_cli.create(data, args.dry_run, "tt project new", yes=args.yes)
 
@@ -98,12 +98,13 @@ def register(sub: Any) -> None:
     actions = parser.add_subparsers(dest="action", required=True)
     p = actions.add_parser(
         "new",
-        help="create a directory with tt.toml, train.py and .gitignore, optionally an environment",
+        help="create project files, optionally an environment",
         description=(
             "Create a project: the directory if it is not there, a tt.toml with the "
             "project's name, a small instrumented train.py that runs without PyTorch, and a "
             ".gitignore that lists tt.local.toml and the environment directories. A file that "
-            "is already there is never replaced. With --tool an environment is created "
+            "is already there is never replaced. An AGENTS.md training contract is included "
+            "unless --no-agents-md is given. With --tool an environment is created "
             "inside the directory as `tt env create` would."
         ),
         epilog=(
@@ -112,6 +113,9 @@ def register(sub: Any) -> None:
     )
     p.add_argument("directory", metavar="DIR", help="the project directory")
     p.add_argument("--name", help="the project's name; default: the directory's name")
+    p.add_argument(
+        "--no-agents-md", action="store_true", help="omit the project AGENTS.md template"
+    )
     p.add_argument("--git", action="store_true", help="also start a git repository there")
     p.add_argument(
         "--env-name",

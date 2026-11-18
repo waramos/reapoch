@@ -79,6 +79,7 @@ NO_YES = frozenset(
         "report",
         "log-entry",
         "agent path",
+        "agent template",
         "config show",
         "config path",
         "config get",

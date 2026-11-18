@@ -513,19 +513,21 @@ def test_check_reports_an_environment_that_cannot_start(work, capsys):
 # --- tt project new ---------------------------------------------------------------------
 
 
-def test_project_new_writes_three_files_and_replaces_nothing(work, bin_dir, capsys):
+def test_project_new_writes_project_files_and_replaces_nothing(work, bin_dir, capsys):
     assert main(["project", "new", "vae", "--dry-run"]) == 0
     lines = capsys.readouterr().out.splitlines()
     assert lines[0] == f"# create the directory {work / 'vae'}"
-    assert len(lines) == 4
-    for line, name in zip(lines[1:], ("tt.toml", "train.py", ".gitignore"), strict=True):
+    assert len(lines) == 5
+    for line, name in zip(lines[1:4], ("tt.toml", "train.py", ".gitignore"), strict=True):
         assert line.startswith(f"# write {work / 'vae' / name}: ")
+    assert "AGENTS.md" in lines[4]
     assert not (work / "vae").exists(), "a dry run creates nothing"
 
     assert main(["project", "new", "vae"]) == 0
     assert _tilde(f"Created project vae in {work / 'vae'}") in capsys.readouterr().out
     assert sorted(entry.name for entry in (work / "vae").iterdir()) == [
         ".gitignore",
+        "AGENTS.md",
         "train.py",
         "tt.toml",
     ]
