@@ -507,10 +507,10 @@ Comment lines (starting with `:`) are sent every 15 seconds to keep the connecti
 | `gpu/mps_driver_allocated_mb` | MPS driver allocated memory, MB (Apple Silicon) |
 | `gpu/temp_c` | GPU temperature, °C; edge temperature for AMD (Windows ADL or Linux sysfs), GPU sensor for NVIDIA (NVML, Windows/Linux) |
 | `gpu/power_w` | W; AMD ASIC power via ADL or Linux hwmon power; NVML GPU plus associated circuitry (instantaneous or averaged, depending on generation) |
-| `gpu/temp_hotspot_c`, `gpu/temp_mem_c` | Hotspot and memory temperature, °C (Windows AMD ADL) |
+| `gpu/temp_hotspot_c`, `gpu/temp_mem_c` | Hotspot (junction) and memory temperature, °C (AMD: ADL on Windows, sysfs on Linux) |
 | `gpu/temp_vrvddc_c`, `gpu/temp_vrmvdd_c`, `gpu/temp_vrsoc_c` | VDDC, MVDD and SoC regulator temperatures, °C (Windows AMD ADL) |
 | `gpu/temp_vrmvdd0_c`, `gpu/temp_vrmvdd1_c` | MVDD0 and MVDD1 regulator temperatures, °C (Windows AMD ADL) |
-| `gpu/fan_rpm` | Fan RPM (Windows AMD ADL only) |
+| `gpu/fan_rpm` | Fan RPM (AMD: ADL on Windows, hwmon fan1_input on Linux) |
 | `gpu/fan_pct` | Fan speed percentage (ADL or NVML) |
 | `gpu/clock_mhz`, `gpu/mem_clock_mhz` | Graphics and memory clocks, MHz (ADL or NVML) |
 | `gpu/gfx_voltage_mv`, `gpu/mem_voltage_mv`, `gpu/soc_voltage_mv` | Graphics, memory and SoC voltage, mV (Windows AMD ADL) |
@@ -526,6 +526,7 @@ Source precedence, selection limits and CUDA mask handling are described in [arc
 A training script can declare what its metrics mean and what kind of task the run performs, so readers never have to guess direction from a metric's name:
 
 - `run.declare_metric(name, direction, *, split=None, primary=False, reduction=None, unit=None)`: `direction` is `"min"` or `"max"` and `split` is `"train"`, `"val"`, `"test"` or `None` (anything else raises `ValueError`). `primary=True` marks the headline metric and replaces any earlier primary. `reduction` and `unit` are short free text truncated to 200 characters. Changing a metric's direction later takes effect and writes a `metric_redeclared` event with the previous and new directions.
+- `run.declarations`: read-only property returning a copy of what `declarations.json` holds (`metrics` keyed by metric name, `primary` naming the primary metric or `None`, `task`, and `schema`).
 - `run.declare_task(task)`: short free text such as `"classification"`, `"regression"`, `"segmentation"`, `"language-model"` or `"embedding"`, truncated to 80 characters.
 
 Both may be called at any time and more than once; repeating the same declaration changes nothing.

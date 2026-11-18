@@ -29,6 +29,11 @@ First public release of Reapoch (package `reapoch`, import `training_tracker`, C
 - `tt show` and `tt compare` include a run's energy, labelled as the GPU's draw while the run was alive when the run itself ran on the CPU, and `tt compare` gives energy per unit of improvement when the runs share a declared primary metric.
 - `tt queue add`, `tt queue ls`, `tt queue run`, `tt queue rm`, `tt queue stop`, and `tt queue clear` queue and execute jobs one at a time.
 - `tt trace`, `tt verify`, `tt repro`, `tt promote`, `tt models`, and `tt models-rm` trace lineage, verify file hashes, check reproducibility, and manage registered models.
+- A pre-flight memory check (`training_tracker.torch.preflight`: `check`, `estimate`, `compare`; and `tt preflight --spec`, with `--like RUN` and `--eval-batch-size N`) runs a small forward and backward pass on the CPU, estimates what training and evaluation will need on the GPU, in host memory and on disk, and refuses a training that cannot fit, once, with an account of where the memory goes and what batch size would fit. It records the estimate, a refusal and the measured peak (`preflight`, `preflight_refused`, `preflight_comparison`), and `tt show` and `tt diagnose` report them. `TT_PREFLIGHT=warn` warns instead and `off` skips it. The three examples call it. Compared with 54 real trainings on one card: see [docs/preflight.md](docs/preflight.md).
+- A checkpoint is forced to disk before it is recorded. A resume skips a checkpoint whose size differs from its record and says so (`checkpoint_damaged`). `tt verify` and `tt diagnose` say what a machine that stopped while writing left behind, and `tt verify` reports the checkpoints of a pulled run as not copied instead of missing.
+- A stale run's duration ends at its last write; `tt diagnose` says when an imported run's output is missing because the bundle left it out.
+- On Linux the AMD probe records junction and memory temperature and fan speed beside the edge temperature, and a run keeps their peaks.
+- The Transformers callback declares a metric when it first logs it and leaves a script's own declarations alone (`run.declarations`), and keeps a backend record the script already checked. Model and tokenizer settings such as `pad_token_id` and `token_dropout` are no longer hidden as credentials.
 
 ### Environments and backends
 
@@ -49,6 +54,7 @@ First public release of Reapoch (package `reapoch`, import `training_tracker`, C
 - `tt sweep` queues `--grid` or `--random` sweeps, and with `--cuts` runs foreground successive-halving searches with epoch budgets (`run.should_stop(at="epoch", epoch=...)`), `--within` deadlines, `--space` ranges, `--audit`, and optional `--sampler optuna`.
 - `tt sweep noise`, `tt sweep plan`, `tt sweep report`, `tt sweep continue`, and `tt sweep ls` measure seed spread, forecast time and disk use, compare cut margins against noise, and continue paused searches.
 - `ShareSampler`, `stratified_subset`, and `constant_with_cooldown` in `training_tracker.torch.data` provide per-epoch data shares, recorded subsets, and cut-friendly schedules.
+- `tt sweep --cut-window N` ranks a cut on the mean of each candidate's last N values (default 1). The report words a cut as "clear of seed noise at this epoch", says where the noise was measured and which cuts the audit covers, and `tt sweep plan` says which run its pace comes from and counts the audit. `tt ls` shows a continued candidate's training time without the time it waited.
 
 ### Analyses
 

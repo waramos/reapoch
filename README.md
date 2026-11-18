@@ -219,6 +219,7 @@ See [docs/stability.md](docs/stability.md) for the full policy.
 - [docs/commands.md](docs/commands.md): CLI reference, queue and sweeps, model registry, cleanup, Trainer, ONNX export, analyses, lineage, and development checks.
 - [docs/json.md](docs/json.md): Read-command `--json` schemas (`metrics`, `logs`, `wait`, `status`, `home`, `ls`, `show`, `compare`) and error documents.
 - [docs/energy.md](docs/energy.md): Estimating GPU energy, electricity cost and grid carbon emissions with `tt energy` and `[energy]` settings.
+- [docs/preflight.md](docs/preflight.md): The pre-flight memory check: an estimate, made on the CPU before a training starts, of whether it fits the GPU, host memory and disk; how to read its report; and how it compared with real runs.
 - [docs/integrations.md](docs/integrations.md): Callbacks for Transformers `Trainer` and Lightning, what they record, and what has been run.
 - [docs/search.md](docs/search.md): Searching for hyperparameters with `tt sweep --cuts`: seed noise first, cuts and resumes, a plan from measured pace, a report of what the cuts cost, Optuna as an option.
 - [docs/analysis-spec.md](docs/analysis-spec.md): The file that tells `tt analyze` how to rebuild a model: one function, ready-made factories for common tasks, and `--check`.

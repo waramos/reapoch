@@ -30,14 +30,15 @@ Known limits:
 - **GPU sensors are tested on one AMD card and one Linux NVIDIA card.** On Windows, an AMD card's temperature, power, fan speed and clocks are read through the driver's library; that ran on a Radeon RX 5700 XT at idle, not under load. The Linux AMD sensor path read temperature, power, VRAM and utilisation on one Radeon RX 5700 XT, on Ubuntu with kernel 7.0, with the GPU idle during CPU training, and recorded peaks of 99 W and 54 °C during the 2-epoch ROCm MNIST VAE run. On Linux, the NVIDIA NVML probe ran on one Colab Tesla T4 (driver 580.82.07): after fixing it to call `nvmlDeviceGetMemoryInfo_v2` where available (v1 had reported 447 MB reserved on an idle card where `nvidia-smi` reported 0), its idle `tt doctor` readings for VRAM in use (0 against 0), total memory (15360.0 MB), utilisation, temperature and power agreed with `nvidia-smi`. The NVIDIA probe on Windows remains tested against fake libraries only. With two cards in one machine the sensors may come from a different card than the one training; the probe records which adapter it chose.
 - **ONNX export is tested on CPU only**, with ONNX Runtime's CPU provider. It needs the `onnx` and `onnxruntime` packages in the training environment.
 - **Mixed precision in the Trainer is untested on a GPU.** The code path is exercised on CPU only.
-- **A search with cuts has run on one model, on a CPU, and nowhere on a GPU.** What is tested, and how:
+- **Searches with cuts have run on a CPU and a GPU.** What is tested, and how:
   - The arithmetic (the spread between seeds, which candidates a cut keeps, the forecast, the report) has unit tests against hand-computed values.
   - The search itself is tested end to end by starting real processes of a small script that needs no PyTorch: candidates stop at a cut and resume in the same run, a failed candidate is passed over, the time allowance pauses a search and `continue` goes on with it, an audit trains a cut candidate on, and a script that does not report its epoch stops the search on its first candidate.
   - The Trainer and the nuclei example are tested under an epoch budget on the CPU. With `schedule=constant_cooldown` a run of the example stopped at epoch 2 has the validation losses of a full run's first two epochs, to six digits.
   - One real search ran, on the nuclei U-Net (16 base channels, 6 epochs, `schedule=constant_cooldown`) on an 8-core CPU: three seeds for the noise, then four learning rates (3e-4, 1e-3, 3e-3, 1e-2) cut at epochs 2 and 4, keeping 2 and then 1, and the winner again on one more seed. Each candidate stopped at its cut and resumed in the same run; the winner's curve is one series of six evaluations over three launches. The plan forecast 21m06s from one run's pace and the search took 20m54s: 20 epochs of training in place of the 30 that the four candidates and the repeat would have taken in full. What it found is a caution, not a tuning result. Both cuts were inside the seed noise (a margin of 0.003 against a spread of 0.037 at epoch 2, and 0.009 against 0.016 at epoch 4), and the report said so. The winner (3e-3) scored 0.8827 and 0.8851 on two seeds; 1e-3, which the first cut dropped, had scored 0.8813, 0.8835 and 0.8825 in the noise runs. That difference is under what two runs differ by on their seeds alone at that epoch (0.003): on this model, over this range, the learning rate did not matter by the end, and the search could not have shown otherwise.
   - The noise table was computed from six runs already in the store (two settings of the nuclei U-Net, three seeds each, 8 epochs on a CPU): the spread of the validation Dice was 0.23 after epoch 1 and 0.001 at epoch 8.
   - Optuna is tested through a stand-in in the automated tests, because the tests install nothing. By hand, Optuna 5.1.0 proposed 12 candidates in three batches for the small script, and the unit test that hands real Optuna a finished, a cut and a failed trial passed. No search with Optuna has run on a real model. Its sampler needs a few dozen trials before it does better than random; that claim is the literature's and was not measured here.
-  - Not tested at all: a search on a GPU, a search under mixed precision, more than a dozen candidates on a real model, and `--within` on a script whose epochs take longer than the allowance. On Windows a search has run in CI's automated tests only: [windows-check.md](windows-check.md) lists what to try by hand.
+  - Not tested at all: a search under mixed precision, more than a dozen candidates on a real model, and `--within` on a script whose epochs take longer than the allowance. On Windows a search has run in CI's automated tests only: [windows-check.md](windows-check.md) lists what to try by hand.
+  - On a real GPU: one search of eight candidates (24 epochs, cuts at 6 and 12, noise from five seeds at one configuration), in which the one cut called clear dropped the eventual best; and the whole grid trained to the end for six seeds, from which the ways of ranking at a cut were compared afterwards ([search.md](search.md) has the table). `--cut-window` itself has run in automated tests only, with recorded curves, temporary stores and a small script; no search has been run with a window above 1 on a real model.
 - **What a search cannot know.** A candidate that was cut was not shown to be worse at the end; only an audited one was trained on. The same validation data chooses the winner and scores it. The spread between seeds is measured on one configuration and from few runs, and the output says how rough it is. A script whose learning-rate schedule is tied to the full length of training is ranked at a cut before it has been annealed: the search can say when the rate was still rising at the first cut, and cannot say more.
 - **Step budgets and recorded subsets have run in tests and in one tiny training.** `ShareSampler` (a fresh share of the data each epoch) and `stratified_subset` have unit tests, and the nuclei example trained two epochs on half of 16 images in a test. Whether shorter epochs rank candidates as full ones do was not measured: that is the claim of a paper (arXiv:2305.18424), not a finding here.
 - **The smoke test trains two small models, and no more.** `tt doctor --smoke` compares a matrix product, a convolution, the training of a small fully connected model and, since 2026-11-16, of a small convolutional model with batch normalisation on 64 by 64 images, with the CPU. The last was added because a build passed everything else and failed there. It does not try attention, recurrent layers, 3-D convolutions or any other kernel a model may need.
@@ -98,3 +99,60 @@ Known limits:
 - **`tt demo` and `tt diagnose`.** Covered by automated tests, and run by hand on Linux on the CPU on 2026-11-17. Not run on Windows. The demo reports its own backend as `cpu`; nothing checks it, and its record says "reported, not checked".
 - **`tt agent install`, and the package as built.** Covered by automated tests. On 2026-11-17 the wheel was built from the working tree, checked with `twine check`, installed into a clean Python 3.12 environment on Linux, and `tt --version`, `tt demo`, `tt agent path` and `tt agent install` were run from it. Not done: an upload to TestPyPI or PyPI, an install on Windows or macOS, and a run of the new CI job (it runs when the change is pushed).
 - **`examples/finetune_text/`.** Run on Linux on the CPU only, on 2026-11-17: `--tiny` for both tasks, and each task once at a small size with the real models and data (all-MiniLM-L6-v2 on 800 arXiv pairs for 20 steps; SmolLM2-135M for 6 optimiser steps). Its README has the numbers. Not run: the default sizes, any GPU, Colab, Windows, macOS.
+
+## Pre-flight estimates
+
+The pre-flight memory check is tested with CPU models (linear, convolutional, embedding,
+frozen, sparse-output, custom autograd, deep graphs, skip connections) and synthetic
+versions of the nuclei U-Net and VAE examples. Capacities, probe readings and launcher
+environments are stand-ins. The nuclei example's first-step loss is identical with the
+check on and off.
+On real hardware: on 2026-11-18 the check ran before 54 trainings on a 16 GB NVIDIA T4
+(U-Nets, a ResNet-18 through Lightning, a small MLP, two transformers), many sized around
+the card's limit. Every training it said fits trained (19 of 19); 4 of 12 it called tight
+ran out of memory; none of the 13 that ran out of memory had the verdict fits. The
+allocator's measured peak was 0.80 to 1.51 times the estimate, depending on the model.
+The same day's runs showed four defects (host memory judged with the GPU's figure,
+the command hiding the card from itself, a refusal printed twice, evaluation not
+estimated), which were then corrected. See [preflight.md](preflight.md) for the tables.
+The corrected check was then run again on the T4: the two trainings it had refused for
+host memory went ahead and trained; `tt preflight` gave a GPU verdict and a largest batch;
+a refusal was printed once and `tt diagnose` said the run was stopped before the GPU was
+used. The host-memory figure was within 0.73 to 1.03 of the process's peak in 13 runs. The
+evaluation estimate has been compared at four widths of one U-Net (measured over estimated
+0.83 to 0.85 at three, 1.44 at the fourth) and is the least certain figure; at the edge, the two trainings it said would not fit in
+evaluation ran out of memory there, and the one it called tight ran.
+Not yet compared with a real run: cards under ROCm beyond three recorded U-Net runs; MPS,
+XPU and DirectML; Windows; more than one GPU; the evaluation estimate for anything but a
+U-Net.
+
+- **A machine that stops while a run is writing (2026-11-17).** A desktop with an AMD
+  card on Linux froze during a ROCm training and was restarted by force. Its run
+  directory came back with two empty checkpoint files under their final names, a
+  checkpoint manifest whose last 471 bytes had never been written (the entry for the
+  newest save and two removals by the retention rule were lost), and the last 16 seconds
+  of events, samples and captured output missing. The run was shown as stale, which is
+  right. Three things were wrong and are fixed. A resume would have loaded an empty
+  checkpoint. `tt verify` reported the removed checkpoints as missing and did not say that
+  the record had been cut short. `tt diagnose` named the empty checkpoint as the nearest
+  to the best step.
+  - What holds now: a checkpoint, and a tensor artifact an analysis saves, is forced to
+    disk before it is recorded, and on POSIX its directory entry too. A checkpoint whose
+    size differs from the recorded size is skipped on resume and reported
+    (`checkpoint_damaged`). `tt verify` and `tt diagnose` say what a machine stop left
+    behind.
+  - How it was tested: with a stand-in for `fsync` (including one that refuses), files
+    damaged by hand, and then against a copy of that real damaged run. On the copy,
+    verify listed the three unreadable ends, the file the manifest does not know and the
+    empty checkpoint; diagnose said the machine itself had stopped and named the nearest
+    intact checkpoint; the checkpoint manager chose that one.
+  - Not tested: cutting power, Windows (where a directory entry cannot be forced to
+    disk), and a real file system that refuses to sync.
+  - Still lost by design: the samples and log lines of the last seconds before a machine
+    stops, because metric files are not forced to disk on every write. A damaged
+    checkpoint of exactly the recorded size is found only by `tt verify`, which hashes.
+- **Junction and memory temperature on Linux (AMD).** The Linux probe now records
+  `gpu/temp_hotspot_c` and `gpu/temp_mem_c` beside the edge temperature, and a run keeps
+  their peaks. Tested against a fake sysfs tree, and read once from a Radeon RX 5700 XT
+  at idle. No run has recorded them under load yet. `tt energy` reads `gpu/power_w` only,
+  so the new names do not change it.
