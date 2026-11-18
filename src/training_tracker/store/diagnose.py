@@ -16,14 +16,14 @@ import math
 import socket
 from typing import Any
 
-from .._util import pid_alive, read_jsonl
+from .._util import pid_alive, read_jsonl, unreadable_jsonl_tail
 from .compare import timing_breakdown
 from .declarations import best as best_declared
 from .declarations import load as load_declarations
 from .read_output import frame_info, read_logs, recorded_traceback, traceback_info
 from .reader import RunReader
 from .retention import saves
-from .summary import summarize
+from .summary import stale_duration_text, summarize
 
 SCHEMA = 1
 MESSAGE_LIMIT = 300
@@ -143,6 +143,92 @@ def _failure_location(reader: RunReader) -> tuple[str, str, dict] | None:
     return None
 
 
+def _nul_log_tail(path) -> int:
+    """Count trailing unwritten NUL bytes in a captured text log."""
+    count = 0
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(0, 2)
+            position = handle.tell()
+            while position:
+                size = min(position, 8192)
+                position -= size
+                handle.seek(position)
+                block = handle.read(size)
+                trailing = len(block) - len(block.rstrip(b"\x00"))
+                count += trailing
+                if trailing != size:
+                    break
+    except OSError:
+        pass
+    return count
+
+
+def _memory_size(value):
+    if value is None:
+        return "unknown"
+    for unit, scale in (("GiB", 1024**3), ("MiB", 1024**2), ("KiB", 1024)):
+        if value >= scale:
+            return f"{value / scale:.1f} {unit}"
+    return f"{value:g} bytes"
+
+
+def _preflight_facts(reader, failure):
+    events = reader.events()
+    checks = [event for event in events if event.get("type") == "preflight"]
+    if not checks:
+        return []
+    report = checks[-1].get("report", {})
+    facts = []
+    for key, resource in report.get("resources", {}).items():
+        verdict = resource.get("status")
+        if verdict not in {"fits", "tight", "does not fit"}:
+            continue
+        text = (
+            f"Pre-flight {key}: {verdict}; needed "
+            f"{_memory_size(resource.get('needed_low_bytes'))} to "
+            f"{_memory_size(resource.get('needed_high_bytes'))}, "
+            f"{_memory_size(resource.get('free_bytes'))} free."
+        )
+        facts.append(_fact("preflight", text, "events.jsonl", resource=key, **resource))
+    refused = [event for event in events if event.get("type") == "preflight_refused"]
+    legacy_refusal = isinstance(failure, dict) and failure.get("type") == "PreflightError"
+    if refused or legacy_refusal:
+        suggestions = (refused[-1] if refused else report).get("suggestions", [])
+        facts.append(
+            _fact(
+                "preflight_refused",
+                "The run was stopped by the pre-flight check before the model "
+                "was moved to the GPU. " + " ".join(data(item, 2000) for item in suggestions),
+                "events.jsonl" if refused else "events.jsonl; status.json",
+                suggestions=suggestions,
+            )
+        )
+    elif isinstance(failure, dict):
+        message = (str(failure.get("type", "")) + " " + str(failure.get("message", ""))).lower()
+        oom = "outofmemory" in message or "out of memory" in message or "oom" in message
+        tight = any(
+            resource.get("status") == "tight" for resource in report.get("resources", {}).values()
+        )
+        if oom and (tight or report.get("mode") == "warn"):
+            suggestions = report.get("suggestions", [])
+            facts.append(
+                _fact(
+                    "preflight_oom",
+                    "The run failed with an out-of-memory error after the pre-flight check "
+                    + (
+                        "was allowed through under TT_PREFLIGHT=warn. "
+                        if report.get("mode") == "warn"
+                        else "called memory tight. "
+                    )
+                    + " ".join(data(item, 2000) for item in suggestions),
+                    "events.jsonl; status.json",
+                    suggestions=suggestions,
+                )
+            )
+    return facts
+
+
 def _completion(reader: RunReader, info: dict[str, Any]) -> dict[str, Any]:
     facts: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
@@ -157,7 +243,7 @@ def _completion(reader: RunReader, info: dict[str, Any]) -> dict[str, Any]:
     elif state in ("failed", "finished", "stopped"):
         parts.append("no exit code recorded")
     if duration is not None:
-        parts.append(f"ran {seconds(duration)}")
+        parts.append(f"ran {stale_duration_text(info, seconds) or seconds(duration)}")
     facts.append(
         _fact(
             "state",
@@ -189,6 +275,37 @@ def _completion(reader: RunReader, info: dict[str, Any]) -> dict[str, Any]:
                 last_activity=reader.last_activity() or None,
             )
         )
+
+    if state == "stale" or (state == "failed" and exit_code is None):
+        paths = [
+            reader.paths.checkpoint_manifest,
+            reader.paths.events,
+            *sorted((reader.paths.root / "metrics").glob("*.jsonl")),
+            reader.paths.root / "stdout.log",
+            reader.paths.root / "stderr.log",
+        ]
+        for path in paths:
+            count = _nul_log_tail(path) if path.suffix == ".log" else unreadable_jsonl_tail(path)
+            if not count:
+                continue
+            with open(path, "rb") as handle:
+                handle.seek(-count, 2)
+                has_nul = False
+                while block := handle.read(8192):
+                    if b"\x00" in block:
+                        has_nul = True
+                        break
+            if has_nul:
+                source = path.relative_to(reader.paths.root).as_posix()
+                facts.append(
+                    _fact(
+                        "machine_stop",
+                        f"The last {count} bytes of {data(source)} were never written: the machine "
+                        "itself stopped (power loss, freeze or reset), "
+                        "not only the training process.",
+                        source,
+                    )
+                )
 
     request = _stop_request(reader, info)
     if request is not None:
@@ -248,6 +365,12 @@ def _completion(reader: RunReader, info: dict[str, Any]) -> dict[str, Any]:
                 else "the output was not captured (the script was probably not started with "
                 "`tt run`) and the run recorded no traceback"
             )
+            if not captured and reader.is_imported():
+                reason = (
+                    "the run was imported from a bundle that does not hold its output; "
+                    "`tt export --include-logs` on the machine it ran on includes it; "
+                    "the run recorded no traceback"
+                )
             skipped.append(_skip("completion.failure_location", reason))
         else:
             _, source, shown = located
@@ -273,6 +396,7 @@ def _completion(reader: RunReader, info: dict[str, Any]) -> dict[str, Any]:
                     "the standard library, an installed package or a string."
                 )
             facts.append(_fact("failure_location", text, source, frame=frame, frame_basis=basis))
+    facts.extend(_preflight_facts(reader, failure))
     facts.append(
         _fact(
             "note",
@@ -287,6 +411,7 @@ def _completion(reader: RunReader, info: dict[str, Any]) -> dict[str, Any]:
         exit_code=exit_code,
         duration_s=duration,
         failure=failure_info,
+        **({"last_write_at": info["last_write_at"]} if "last_write_at" in info else {}),
         failed=failed,
     )
 
@@ -448,7 +573,8 @@ def _checkpoint_check(
     directory = reader.paths.checkpoints_dir
 
     def on_disk(entry: dict[str, Any]) -> bool:
-        return (directory / entry["file"]).exists()
+        path = directory / entry["file"]
+        return path.is_file() and ("size" not in entry or path.stat().st_size == entry["size"])
 
     here = [e for e in live if e.get("step") == step]
     if here and any(on_disk(e) for e in here):
@@ -466,7 +592,15 @@ def _checkpoint_check(
     nearest = min(
         present, key=lambda e: (abs(e.get("step", 0) - step), e.get("step", 0)), default=None
     )
-    if here:
+    damaged = [e for e in live if (directory / e["file"]).is_file() and not on_disk(e)]
+    if here and here[0] in damaged:
+        entry = here[0]
+        size = (directory / entry["file"]).stat().st_size
+        text = (
+            f"The checkpoint {data(entry['file'])} is damaged: "
+            f"{size} bytes, recorded as {entry['size']}."
+        )
+    elif here:
         text = (
             f"The checkpoint at step {step}, {data(here[0]['file'])}, is listed in the "
             "manifest but is not on disk."
@@ -480,6 +614,16 @@ def _checkpoint_check(
         text = f"No checkpoint was saved at step {step}."
     else:
         text = f"No checkpoint exists at step {step}: the run recorded no checkpoints."
+    candidates = [e for e in live if (directory / e["file"]).is_file()]
+    candidate = min(
+        candidates, key=lambda e: (abs(e.get("step", 0) - step), e.get("step", 0)), default=None
+    )
+    if candidate in damaged and candidate not in here:
+        size = (directory / candidate["file"]).stat().st_size
+        text += (
+            f" The checkpoint {data(candidate['file'])} is damaged: "
+            f"{size} bytes, recorded as {candidate['size']}."
+        )
     if nearest is not None:
         nearest_step = nearest.get("step")
         text += f" The nearest one is at step {nearest_step}: {data(nearest['file'])}."
@@ -490,7 +634,7 @@ def _checkpoint_check(
             if at_nearest:
                 text += f" At that step, {data(primary)} was {num(at_nearest[-1])}."
     elif history:
-        text += " No checkpoint file remains."
+        text += " No intact checkpoint file remains."
     return {
         "text": text,
         "source": source,

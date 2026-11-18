@@ -25,7 +25,7 @@ from typing import Any
 
 import torch
 
-from .._util import now, private_mkdir, read_jsonl, safe_join
+from .._util import durable_replace, now, private_mkdir, read_jsonl, safe_join, warn
 from ..sdk.callbacks import Callback
 from ..store.writer import JsonlWriter
 from . import to_device
@@ -134,6 +134,7 @@ class ActivationRecorder(Callback):
         self.inputs = inputs[: int(max_samples)].detach().cpu().clone()
         self.max_units = int(max_units)
         self.probe = _checksum(self.inputs)
+        self._sync_warned = False
         self._index = JsonlWriter(self.run_dir / DIRECTORY / "index.jsonl")
         _, earlier = read_history(self.run_dir)
         if earlier:
@@ -174,7 +175,10 @@ class ActivationRecorder(Callback):
         temporary = directory / f".{name}.{os.getpid()}.tmp"
         try:
             torch.save(stored, temporary)
-            os.replace(temporary, final)
+            error = durable_replace(temporary, final)
+            if error is not None and not self._sync_warned:
+                self._sync_warned = True
+                warn(f"artifact sync failed; may not survive a power cut: {error}")
         finally:
             temporary.unlink(missing_ok=True)
         self._index.write(

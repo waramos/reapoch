@@ -195,3 +195,56 @@ def test_nonexistent_sysfs_root(tmp_path: Path) -> None:
     probe = LinuxAmdGpuProbe(tmp_path / "does-not-exist")
     assert probe.available() is False
     assert probe.sample() == {}
+
+
+def test_linux_amd_labelled_temperatures(tmp_path):
+    dev = tmp_path / "card0" / "device"
+    _write(dev / "vendor", "0x1002\n")
+    hwmon = dev / "hwmon" / "hwmon0"
+    for number, label, value in (
+        (1, "mem", "78000"),
+        (2, "edge", "65000"),
+        (3, "junction", "91000"),
+        (4, "other", "999000"),
+    ):
+        _write(hwmon / f"temp{number}_label", label)
+        _write(hwmon / f"temp{number}_input", value)
+    probe = LinuxAmdGpuProbe(tmp_path)
+    assert probe.sample() == {"gpu/temp_c": 65, "gpu/temp_hotspot_c": 91, "gpu/temp_mem_c": 78}
+    (hwmon / "temp3_input").unlink()
+    assert "gpu/temp_hotspot_c" not in probe.sample()
+    _write(hwmon / "temp1_input", "unreadable")
+    assert "gpu/temp_mem_c" not in probe.sample()
+
+
+def test_linux_amd_labels_without_an_edge_sensor_fall_back_to_the_first(tmp_path):
+    dev = tmp_path / "card0" / "device"
+    _write(dev / "vendor", "0x1002\n")
+    hwmon = dev / "hwmon" / "hwmon0"
+    _write(hwmon / "temp1_label", "junction")
+    _write(hwmon / "temp1_input", "70000")
+    assert LinuxAmdGpuProbe(tmp_path).sample() == {"gpu/temp_c": 70, "gpu/temp_hotspot_c": 70}
+
+
+@pytest.mark.parametrize("reading", ["1234", "0", "invalid", None, "unreadable"])
+def test_linux_amd_fan(tmp_path, monkeypatch, reading):
+    dev = tmp_path / "card0" / "device"
+    _write(dev / "vendor", "0x1002")
+    fan = dev / "hwmon" / "hwmon0" / "fan1_input"
+    fan.parent.mkdir(parents=True)
+    if reading is not None:
+        _write(fan, reading)
+    if reading == "unreadable":
+        original = Path.read_text
+
+        def read_text(path, *args, **kwargs):
+            if path == fan:
+                raise PermissionError("unreadable sensor")
+            return original(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", read_text)
+    sample = LinuxAmdGpuProbe(tmp_path).sample()
+    if reading in ("1234", "0"):
+        assert sample["gpu/fan_rpm"] == float(reading)
+    else:
+        assert "gpu/fan_rpm" not in sample

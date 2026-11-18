@@ -76,9 +76,26 @@ class LinuxAmdGpuProbe(Probe):
             if total is not None:
                 out["gpu/vram_total_mb"] = total / _MB
             for hwmon in sorted((dev / "hwmon").glob("hwmon*")):
-                temp = _read_int(hwmon / "temp1_input")
-                if temp is not None and "gpu/temp_c" not in out:
-                    out["gpu/temp_c"] = temp / 1000.0
+                labels = list(hwmon.glob("temp*_label"))
+                sensors = {
+                    "edge": "gpu/temp_c",
+                    "junction": "gpu/temp_hotspot_c",
+                    "mem": "gpu/temp_mem_c",
+                }
+                for label in labels:
+                    key = sensors.get(_read_text(label))
+                    temp = _read_int(label.with_name(label.name.replace("_label", "_input")))
+                    if key is not None and temp is not None and key not in out:
+                        out[key] = temp / 1000.0
+                # Older kernels write no labels, and a label set may name no edge sensor:
+                # the first sensor is the card's temperature in both cases.
+                if "gpu/temp_c" not in out:
+                    temp = _read_int(hwmon / "temp1_input")
+                    if temp is not None:
+                        out["gpu/temp_c"] = temp / 1000.0
+                fan = _read_int(hwmon / "fan1_input")
+                if fan is not None and "gpu/fan_rpm" not in out:
+                    out["gpu/fan_rpm"] = float(fan)
                 power = _read_int(hwmon / "power1_average")
                 if power is None:
                     power = _read_int(hwmon / "power1_input")

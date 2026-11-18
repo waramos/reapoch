@@ -16,7 +16,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from .._util import now, private_mkdir, read_jsonl, safe_join, sha256_file, warn
+from .._util import durable_replace, now, private_mkdir, read_jsonl, safe_join, sha256_file, warn
 from ..store import retention
 from ..store.writer import JsonlWriter
 
@@ -77,7 +77,25 @@ class CheckpointManager:
         # Every save the manifest records, deleted ones included: which save was the Nth and
         # which improved on the ones before it is read from this.
         self._history: list[dict[str, Any]] = retention.saves(read_jsonl(self.manifest_path))
+        self._damaged: list[dict[str, Any]] = []
         self._entries: list[dict[str, Any]] = self._load()
+        self._sync_warned = False
+        for entry in self._damaged:
+            latest = self.latest()
+            continuation = latest.name if latest else "no intact checkpoint"
+            warn(
+                f"checkpoint {entry['file']} is {entry['size_found']} bytes, recorded as "
+                f"{entry['size']}: skipped (the machine may have stopped while it was being "
+                f"written); continuing from {continuation}"
+            )
+            if self._on_event is not None:
+                self._on_event(
+                    "checkpoint_damaged",
+                    file=entry["file"],
+                    step=entry.get("step"),
+                    recorded_size=entry["size"],
+                    size_found=entry["size_found"],
+                )
         self._recorded_policy: dict[str, Any] | None = None
         self._recency_warned = any(
             r.get("recency_warning") for r in read_jsonl(self.manifest_path) if isinstance(r, dict)
@@ -124,7 +142,21 @@ class CheckpointManager:
             path = safe_join(self.directory, record.get("file"))
             if path is not None and path.is_file():
                 entries[record["file"]] = record
-        return sorted(entries.values(), key=lambda r: (r.get("step", 0), r.get("t", 0.0)))
+        intact = []
+        for entry in entries.values():
+            path = safe_join(self.directory, entry["file"])
+            if path is None:
+                continue
+            size = path.stat().st_size
+            if "size" in entry and size != entry["size"]:
+                self._damaged.append({**entry, "size_found": size})
+            else:
+                intact.append(entry)
+        return sorted(intact, key=lambda r: (r.get("step", 0), r.get("t", 0.0)))
+
+    def damaged(self) -> list[dict[str, Any]]:
+        """Recorded checkpoints excluded because their sizes differ, with size_found."""
+        return list(self._damaged)
 
     def entries(self) -> list[dict[str, Any]]:
         """Existing checkpoints, oldest first."""
@@ -163,7 +195,9 @@ class CheckpointManager:
         """Write a checkpoint for `step` and apply the retention policy.
 
         The file is written under a temporary name and renamed into place, so
-        a crash never leaves a truncated file under the final name.
+        a process crash leaves no truncated file under the final name. File data
+        and, on POSIX, the directory entry are synced before recording the save
+        to protect against a machine stop where the file system supports it.
         """
         default_saver, default_suffix = _default_saver()
         saver = saver or default_saver
@@ -174,7 +208,10 @@ class CheckpointManager:
         tmp = self.directory / f".{name}.{os.getpid()}.tmp"
         try:
             saver(state, tmp)
-            _replace(tmp, final)
+            error = durable_replace(tmp, final, _replace)
+            if error is not None and not self._sync_warned:
+                self._sync_warned = True
+                warn(f"checkpoint sync failed; may not survive a power cut: {error}")
         except BaseException:
             tmp.unlink(missing_ok=True)
             raise

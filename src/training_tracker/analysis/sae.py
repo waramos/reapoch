@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import math
-import os
 import time
 from collections.abc import Callable, Iterable
 from typing import Any
 
 import torch
 
-from .._util import private_mkdir, safe_join
+from .._util import durable_replace, private_mkdir, safe_join, warn
 from ..store.analysis import unique_name
 from . import Context, Sink, Skip, require, timer, to_device
 from . import batch_size as example_count
@@ -328,7 +327,10 @@ def sparse_autoencoder(
                     },
                     temporary,
                 )
-                os.replace(temporary, target)
+                error = durable_replace(temporary, target)
+                if error is not None and not getattr(sink, "_sync_warned", False):
+                    sink._sync_warned = True
+                    warn(f"artifact sync failed; may not survive a power cut: {error}")
             finally:
                 temporary.unlink(missing_ok=True)
         notes.append(

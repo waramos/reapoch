@@ -197,6 +197,27 @@ def _resolves_inside(base: Path, candidate: Path) -> bool:
     return resolved != root and resolved.is_relative_to(root)
 
 
+def durable_replace(tmp: Path, final: Path, replace=None) -> OSError | None:
+    """Sync file data and rename, then sync the POSIX directory; return sync failures."""
+    error = None
+    try:
+        with open(tmp, "r+b") as handle:
+            os.fsync(handle.fileno())
+    except OSError as exc:
+        error = exc
+    (replace or os.replace)(tmp, final)
+    if os.name != "nt":
+        try:
+            descriptor = os.open(final.parent, os.O_RDONLY)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+        except OSError as exc:
+            error = exc
+    return error
+
+
 def atomic_write_text(path: Path, text: str, retries: int = 40, delay: float = 0.05) -> None:
     """Write to a temporary file, then rename over the target.
 
@@ -248,6 +269,39 @@ def read_jsonl_from(path: Path, offset: int = 0) -> tuple[list[Any], int]:
         except ValueError:
             continue
     return records, offset + end + 1
+
+
+def unreadable_jsonl_tail(path: Path) -> int:
+    """Count trailing bytes after the last complete parseable JSON line.
+
+    Scan backwards in blocks, stopping at the first valid line rather than
+    reading the run's whole history.
+    """
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(0, 2)
+            end = position = handle.tell()
+            pending = b""
+            while position:
+                size = min(position, 8192)
+                position -= size
+                handle.seek(position)
+                pending = handle.read(size) + pending
+                lines = pending.split(b"\n")
+                offset = position + len(pending)
+                for index in range(len(lines) - 2, -1, -1):
+                    offset -= len(lines[index + 1]) + 1
+                    if index == 0 and position:
+                        break
+                    try:
+                        json.loads(lines[index])
+                    except (ValueError, UnicodeDecodeError):
+                        continue
+                    return end - (offset + 1)
+                pending = lines[0] if len(lines) > 1 else pending
+            return end
+    except OSError:
+        return 0
 
 
 def read_jsonl(path: Path) -> list[Any]:

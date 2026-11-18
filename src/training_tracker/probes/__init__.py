@@ -141,6 +141,7 @@ class Sampler:
             "gpu/torch_peak_mb",
             "gpu/temp_c",
             "gpu/temp_hotspot_c",
+            "gpu/temp_mem_c",
             "gpu/power_w",
         ):
             if key in reading:

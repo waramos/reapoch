@@ -91,6 +91,7 @@ def sensor_run(store, monkeypatch):
         {
             "gpu/temp_c": 50.0,
             "gpu/temp_hotspot_c": 65.0,
+            "gpu/temp_mem_c": 80.0,
             "gpu/power_w": 75.0,
             "gpu/clock_mhz": 1200.0,
         },
@@ -111,7 +112,12 @@ def sensor_run(store, monkeypatch):
 
 def test_sensor_peaks_persist_and_have_units_in_show_and_both_reports(sensor_run, capsys):
     peaks = sensor_run.status()["peaks"]
-    assert peaks == {"gpu/temp_c": 50.0, "gpu/temp_hotspot_c": 70.0, "gpu/power_w": 75.0}
+    assert peaks == {
+        "gpu/temp_c": 50.0,
+        "gpu/temp_hotspot_c": 70.0,
+        "gpu/temp_mem_c": 80.0,
+        "gpu/power_w": 75.0,
+    }
     assert main(["show", sensor_run.id]) == 0
     show = capsys.readouterr().out
     html = build_html([sensor_run], "test")
