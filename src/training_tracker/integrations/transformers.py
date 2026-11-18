@@ -35,26 +35,57 @@ def _name(key):
 class TrackerCallback(_Tracker, TrainerCallback):
     """Track the world-zero Trainer process without owning its training loop."""
 
-    def _declare(self, args):
+    def __init__(self, project=None, name=None):
+        super().__init__(project=project, name=name)
+        self._declared = set()
+
+    def _declare(self, args, metrics):
         """Say which way the losses and the chosen best-model metric improve.
 
         A loss falls by definition. Any other metric's direction is the user's
         own `greater_is_better`, which Transformers fills in when it was left
         unset and a metric was named; with no metric named nothing is guessed.
+        Each metric is declared once, when its first value is written, and a
+        declaration the script already made on the run wins.
         """
-        run = self.run
-        run.declare_metric("train/loss", "min", split="train")
-        run.declare_metric("eval/loss", "min", split="val")
+        candidates = {
+            "train/loss": ("min", "train", False),
+            "eval/loss": ("min", "val", False),
+        }
         chosen = getattr(args, "metric_for_best_model", None)
         greater = getattr(args, "greater_is_better", None)
         if isinstance(chosen, str) and chosen and isinstance(greater, bool):
             # Transformers looks the metric up as `eval_<name>` unless it has the prefix.
             raw = chosen if chosen.startswith("eval_") else f"eval_{chosen}"
-            run.declare_metric(_name(raw), "max" if greater else "min", split="val", primary=True)
+            candidates[_name(raw)] = ("max" if greater else "min", "val", True)
+
+        pending = [
+            (name, spec)
+            for name, spec in candidates.items()
+            if name in metrics and name not in self._declared
+        ]
+        if not pending:
+            return
+        existing = self.run.declarations
+        declared_metrics = existing["metrics"]
+        has_primary = existing["primary"] is not None
+        for name, (direction, split, want_primary) in pending:
+            self._declared.add(name)
+            if name in declared_metrics:
+                continue
+            self.run.declare_metric(
+                name,
+                direction,
+                split=split,
+                primary=want_primary and not has_primary,
+            )
+            if want_primary and not has_primary:
+                has_primary = True
 
     def on_train_begin(self, args, state, control, **kwargs):
         if state.is_world_process_zero:
             self._close_unfinished()
+            self._declared = set()
             with self._guard():
                 model = kwargs["model"]
                 arguments = (
@@ -68,9 +99,6 @@ class TrackerCallback(_Tracker, TrainerCallback):
                         "peft": _bounded(getattr(model, "peft_config", {})),
                     },
                 )
-            with self._guard():
-                if self.run is not None:
-                    self._declare(args)
         return control
 
     def on_log(self, args, state, control, logs=None, **kwargs):
@@ -81,6 +109,7 @@ class TrackerCallback(_Tracker, TrainerCallback):
                 }
                 if metrics:
                     self.run.log(metrics, step=state.global_step)
+                    self._declare(args, metrics)
         return control
 
     def on_step_begin(self, args, state, control, **kwargs):

@@ -41,15 +41,20 @@ it would land on the last step's own loss); `num_input_tokens_seen` becomes
 `train_tokens_per_second`, recorded as `train/tokens_per_second`; the callback adds
 no token rate of its own.
 
-The callback declares what it knows (`run.declare_metric`; [api.md](api.md#metric-and-task-declarations)):
-`train/loss` (min, split `train`) and `eval/loss` (min, split `val`). When the training
-arguments name `metric_for_best_model`, that metric is declared as the primary one, under
-the name the callback records it as (`eval_accuracy` and `accuracy` both become
+The callback declares each metric it knows once, when it writes the first value for it,
+never before (`run.declare_metric`; [api.md](api.md#metric-and-task-declarations)):
+`train/loss` (min, split `train`) on the first training log that holds it, `eval/loss`
+(min, split `val`) on the first evaluation log that holds it, and the metric named by
+`metric_for_best_model` when its first value arrives, as the primary metric under the
+name the callback records it as (`eval_accuracy` and `accuracy` both become
 `eval/accuracy`), with the direction `greater_is_better` gives (`max` when true, `min`
 when false) and split `val`. Transformers fills `greater_is_better` in when only the
-metric was named; if it is still unset nothing is declared as primary. With the
-declarations, `tt ls`, `tt show`, `tt compare` and `tt diagnose` can name the best
-evaluation.
+metric was named; if it is still unset nothing is declared as primary. The script's own
+declarations win: if the run already has a declaration for a metric, the callback leaves
+it alone, and if the run already has a primary metric, the callback does not replace it.
+A training that fails before its first log or never evaluates leaves no unused
+declarations behind. With the declarations that are made, `tt ls`, `tt show`,
+`tt compare` and `tt diagnose` can name the best evaluation.
 
 Saving records an `external_checkpoint` event with the step and the conventional
 `output_dir/checkpoint-N` directory. Custom checkpoint layouts are not detected.

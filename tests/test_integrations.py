@@ -433,7 +433,7 @@ def test_observed_devices(libraries, monkeypatch, devices, hip, expected):
     ],
 )
 def test_transformers_declares_losses_and_the_best_model_metric(
-    libraries, tmp_path, metric, greater, primary, direction
+    libraries, tmp_path, monkeypatch, metric, greater, primary, direction
 ):
     from training_tracker.store import RunReader
 
@@ -447,15 +447,139 @@ def test_transformers_declares_losses_and_the_best_model_metric(
         greater_is_better=greater,
     )
     state = NS(is_world_process_zero=True, global_step=0, num_input_tokens_seen=0)
-    callback.on_train_begin(args, state, NS(should_training_stop=False), model=model())
+    control = NS(should_training_stop=False)
+    callback.on_train_begin(args, state, control, model=model())
+
+    assert not callback.run.paths.declarations_json.exists()
+    assert RunReader(callback.run.dir).declarations()["metrics"] == {}
+
+    declared_calls = []
+    real_declare = callback.run.declare_metric
+
+    def spy_declare(name, *a, **kw):
+        declared_calls.append(name)
+        return real_declare(name, *a, **kw)
+
+    monkeypatch.setattr(callback.run, "declare_metric", spy_declare)
+
+    state.global_step = 1
+    callback.on_log(args, state, control, logs={"loss": 1.5})
+    callback.on_log(args, state, control, logs={"loss": 1.2})
     declared = RunReader(callback.run.dir).declarations()
+    assert list(declared["metrics"]) == ["train/loss"]
     assert declared["metrics"]["train/loss"]["direction"] == "min"
     assert declared["metrics"]["train/loss"]["split"] == "train"
+    assert declared["primary"] is None
+
+    eval_logs = {"eval_loss": 0.9, "eval_accuracy": 0.8, "eval_f1": 0.7, "eval_rouge": 0.6}
+    callback.on_log(args, state, control, logs=eval_logs)
+    callback.on_log(args, state, control, logs=eval_logs)
+    declared = RunReader(callback.run.dir).declarations()
+    assert declared["metrics"]["eval/loss"]["direction"] == "min"
     assert declared["metrics"]["eval/loss"]["split"] == "val"
     assert declared["primary"] == primary
     if primary:
         assert declared["metrics"][primary]["direction"] == direction
         assert declared["metrics"][primary]["split"] == "val"
+    else:
+        assert set(declared["metrics"]) == {"train/loss", "eval/loss"}
+    assert len(declared_calls) == len(set(declared_calls))
+
+
+def test_transformers_training_without_eval_declares_no_eval_loss(libraries, tmp_path):
+    from training_tracker.store import RunReader
+
+    callback = importlib.import_module(
+        "training_tracker.integrations.transformers"
+    ).TrackerCallback("demo")
+    args = NS(
+        output_dir=str(tmp_path),
+        to_sanitized_dict=lambda: {},
+        metric_for_best_model="f1",
+        greater_is_better=True,
+    )
+    state = NS(is_world_process_zero=True, global_step=0, num_input_tokens_seen=0)
+    control = NS(should_training_stop=False)
+    callback.on_train_begin(args, state, control, model=model())
+    run_dir = callback.run.dir
+    state.global_step = 1
+    callback.on_log(args, state, control, logs={"loss": 2.0})
+    state.global_step = 2
+    callback.on_log(args, state, control, logs={"loss": 1.0})
+    callback.on_log(args, state, control, logs={"train_loss": 1.5})
+    callback.on_train_end(args, state, control)
+
+    declared = RunReader(run_dir).declarations()
+    assert list(declared["metrics"]) == ["train/loss"]
+    assert "eval/loss" not in declared["metrics"]
+    assert declared["primary"] is None
+
+
+def test_transformers_failure_before_first_log_declares_nothing(libraries, tmp_path):
+    from training_tracker.store import RunReader
+
+    callback = importlib.import_module(
+        "training_tracker.integrations.transformers"
+    ).TrackerCallback("demo")
+    args = NS(
+        output_dir=str(tmp_path),
+        to_sanitized_dict=lambda: {},
+        metric_for_best_model="loss",
+        greater_is_better=False,
+    )
+    state = NS(is_world_process_zero=True, global_step=0, num_input_tokens_seen=0)
+    control = NS(should_training_stop=False)
+    callback.on_train_begin(args, state, control, model=model())
+    failed_run = callback.run
+    callback.on_step_begin(args, state, control)
+    callback.on_log(args, state, control, logs={"note": "skip"})
+
+    assert not failed_run.paths.declarations_json.exists()
+    assert failed_run.declarations["metrics"] == {}
+    assert failed_run.declarations["primary"] is None
+
+    # A subsequent training closes the failed run without adding declarations to it.
+    callback.on_train_begin(args, state, control, model=model())
+    assert not failed_run.paths.declarations_json.exists()
+    assert RunReader(failed_run.dir).declarations()["metrics"] == {}
+
+
+def test_transformers_respects_script_declarations_and_primary(libraries, tmp_path):
+    from training_tracker.store import RunReader
+
+    run = tt.init(project="demo", argv=[])
+    run.declare_metric("val/score", "max", split="val", primary=True)
+    run.declare_metric("eval/loss", "max", split="val")
+
+    snapshot = run.declarations
+    snapshot["primary"] = "other"
+    snapshot["metrics"]["eval/loss"]["direction"] = "min"
+    assert run.declarations["primary"] == "val/score"
+    assert run.declarations["metrics"]["eval/loss"]["direction"] == "max"
+
+    callback = importlib.import_module(
+        "training_tracker.integrations.transformers"
+    ).TrackerCallback("demo")
+    args = NS(
+        output_dir=str(tmp_path),
+        to_sanitized_dict=lambda: {},
+        metric_for_best_model="f1",
+        greater_is_better=True,
+    )
+    state = NS(is_world_process_zero=True, global_step=1, num_input_tokens_seen=0)
+    control = NS(should_training_stop=False)
+    callback.on_train_begin(args, state, control, model=model())
+    callback.on_log(args, state, control, logs={"loss": 1.0})
+    callback.on_log(args, state, control, logs={"eval_loss": 0.5, "eval_f1": 0.8})
+
+    declared = RunReader(run.dir).declarations()
+    assert declared["primary"] == "val/score"
+    assert declared["metrics"]["eval/loss"]["direction"] == "max"
+    assert declared["metrics"]["train/loss"]["direction"] == "min"
+    assert declared["metrics"]["eval/f1"]["direction"] == "max"
+    events = read_jsonl(run.dir / "events.jsonl")
+    assert not [e for e in events if e["type"] == "metric_redeclared"]
+    run.finish()
 
 
 def test_lightning_declares_nothing(libraries):
@@ -612,3 +736,27 @@ def test_lightning_ckpt_path_starts_new_run_at_global_step(libraries):
         (7, {"train/loss": 0.4}),
     ]
     assert len(list_runs()) == 2
+
+
+def test_a_backend_the_script_registered_is_not_registered_again(libraries, tmp_path):
+    # The script chose its device and had it checked before the training began.
+    run = tt.init(project="demo", argv=[])
+    run.register_backend({"backend": "cpu", "framework": "fake", "status": "verified"})
+    callback = importlib.import_module(
+        "training_tracker.integrations.transformers"
+    ).TrackerCallback("demo")
+    args = NS(output_dir=str(tmp_path), to_sanitized_dict=lambda: {})
+    state = NS(is_world_process_zero=True, global_step=0)
+    callback.on_train_begin(args, state, NS(should_training_stop=False), model=model())
+    assert libraries == []
+    assert read_json(run.dir / "provenance.json")["backend"]["status"] == "verified"
+    run.finish()
+
+
+def test_a_worker_stand_in_run_has_real_declarations():
+    """The callback reads `run.declarations`; in a worker that must be a value, not a no-op."""
+    from training_tracker.sdk.run import NullRun
+
+    declared = NullRun().declarations
+    assert declared["metrics"] == {}
+    assert declared["primary"] is None

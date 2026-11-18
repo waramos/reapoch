@@ -141,6 +141,11 @@ class NullRun:
             raise ValueError("stop point must be step or epoch")
         return False
 
+    @property
+    def declarations(self) -> dict[str, Any]:
+        """Nothing is declared in a worker: a value, not the no-op the other names get."""
+        return _empty_declarations()
+
     def __getattr__(self, name: str) -> Callable[..., None]:
         return lambda *args, **kwargs: None
 
@@ -208,6 +213,11 @@ class Run:
         self._flusher: threading.Thread | None = None
 
     # --- identity ------------------------------------------------------------
+
+    @property
+    def backend_name(self) -> str | None:
+        """The backend this run has registered so far, or None before any was."""
+        return self._backend_name
 
     @property
     def id(self) -> str:
@@ -310,6 +320,11 @@ class Run:
         except OSError as exc:
             warn(f"could not write declarations: {exc!r}")
             return False
+
+    @property
+    def declarations(self) -> dict[str, Any]:
+        """Copy of the metric and task declarations recorded for this run."""
+        return _read_declarations(self.paths.declarations_json)
 
     def declare_metric(
         self,

@@ -96,7 +96,10 @@ class _Tracker:
             # torch-directml presents its device under PyTorch's private-use slot.
             backend = {"privateuseone": "directml"}.get(backend, backend)
             # A device with no backend, such as "meta", stays in the config as it is.
-            if backend in backends.names():
+            # A script that already chose its device, and had it checked, keeps that record:
+            # registering again without a check would turn "verified" into "reported".
+            already = getattr(self.run, "backend_name", None) == backend
+            if backend in backends.names() and not already:
                 select_device(
                     self.run, backend=backend, index=device.index or 0, strict=True, probe=False
                 )

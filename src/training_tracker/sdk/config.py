@@ -41,11 +41,17 @@ _SECRET_WORDS = frozenset(
 _SECRET_ENDINGS = ("password", "passwd", "passphrase", "secret", "credential", "apikey")
 # These words name a credential too, except beside a word that makes the name
 # a measurement: `max_tokens` and `session_length` are ordinary settings.
-_AMBIGUOUS_WORDS = frozenset({"tokens", "session", "sessions"})
-_AMBIGUOUS_ENDING = "token"
+_AMBIGUOUS_WORDS = frozenset({"session", "sessions"})
+_TOKEN_WORDS = frozenset({"tokens"})
+_TOKEN_ENDING = "token"
 _MEASURE_WORDS = frozenset(
     "max min num n count total len length size limit budget per dim timeout ttl".split()
 )
+# A tokenizer's vocabulary and a model's hyperparameters are named with the same
+# word as a credential (`pad_token`, `pad_token_id`, `token_dropout`), so a
+# token word counts as a credential only when the words around it still fit one.
+_TOKEN_VOCAB_WORDS = frozenset("pad mask eos bos cls sep unk special".split())
+_TOKEN_VALUE_WORDS = frozenset("value val string str text file path".split())
 # `api_key`, `access_key`, `private_key`: a credential however short its value.
 _KEY_QUALIFIERS = frozenset({"api", "access", "private"})
 # Any other name that ends in the word `key` (`wandb_key`, `key`) is a
@@ -69,6 +75,17 @@ _SECRET_VALUE = re.compile(
 )
 
 
+def _is_token_credential(words: list[str]) -> bool:
+    for index, word in enumerate(words):
+        if word not in _TOKEN_WORDS and not word.endswith(_TOKEN_ENDING):
+            continue
+        if index > 0 and words[index - 1] in _TOKEN_VOCAB_WORDS:
+            continue
+        if all(after in _TOKEN_VALUE_WORDS for after in words[index + 1 :]):
+            return True
+    return False
+
+
 def _segment_strength(words: list[str]) -> int:
     if any(word in _SECRET_WORDS or word.endswith(_SECRET_ENDINGS) for word in words):
         return _SECRET
@@ -77,8 +94,8 @@ def _segment_strength(words: list[str]) -> int:
             return _SECRET
         if first in ("connection", "conn") and second in ("string", "str"):
             return _SECRET
-    if not _MEASURE_WORDS.intersection(words) and any(
-        word in _AMBIGUOUS_WORDS or word.endswith(_AMBIGUOUS_ENDING) for word in words
+    if not _MEASURE_WORDS.intersection(words) and (
+        any(word in _AMBIGUOUS_WORDS for word in words) or _is_token_credential(words)
     ):
         return _SECRET
     if words and words[-1] == "key":
