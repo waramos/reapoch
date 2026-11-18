@@ -57,3 +57,9 @@ tt config set energy.g_co2e_per_kwh 180
 ```
 
 Any of these can be overridden for a single call with `--other-watts`, `--price`, `--currency`, `--country` and `--intensity`. `--json` writes strict JSON with unrounded numbers (with units in the key names), provenance labels (`measured`, `entered`, `table`), `used_gpu` (`true`, `false` or `null`), the settings sources (`option` or `configuration`) and a `model_card` block. On errors, `tt energy --json` follows the read-command JSON error contract ([json.md](json.md#errors)).
+
+## Sensors and continued runs
+
+Energy output names the recorded sensor: NVML (NVIDIA), the amdgpu hwmon power file on Linux, or ADL on Windows. `metrics/system.jsonl` now has an optional `sensor` probe name on power samples. Older samples say `not recorded`; the backend is never used to guess it. No samples means `none`. All figures remain **GPU only, not wall power**.
+
+`tt energy` also lists stages from complete `run_start`, `resume` and `run_end` event histories. Only pairs of samples inside the same stretch are integrated, so stages sum to the run total. Incomplete histories retain the previous whole-sample integration and return an empty stages list. Sampling stops with the process, so normally there are no samples during a stopped run's wait. Event boundaries can exclude waiting samples; power alone cannot distinguish training from other GPU work. Intervals crossing stage boundaries are excluded, without extrapolating to the boundaries.

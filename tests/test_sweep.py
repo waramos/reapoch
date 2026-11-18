@@ -99,7 +99,9 @@ def rates(*values):
 
 
 def test_a_search_cuts_resumes_the_best_and_trains_the_winner_again(script):
-    make(script, rates(0.1, 0.2, 0.3, 0.4), confirm_seeds=2)
+    # A window of one, so that the values below are those of the cut's own epoch: this test
+    # is about cutting and resuming, and the window has tests of its own.
+    make(script, rates(0.1, 0.2, 0.3, 0.4), confirm_seeds=2, cut_window=1)
     record, said = go()
     assert record["state"] == "done"
     one, two, three, four = record["candidates"]
@@ -646,3 +648,16 @@ def test_report_marks_second_cut_as_unaudited():
 def test_command_validates_window(script, value):
     with pytest.raises(SystemExit):
         cli(["sweep", "--grid", "lr=0.2", "--cuts", "2", "--cut-window", value, "--", *script])
+
+
+def test_the_default_cut_window_is_three(script):
+    """A cut ranks on the last three epochs unless told otherwise; an old record means one."""
+    assert sweep.DEFAULT_CUT_WINDOW == 3
+    record = make(script, rates(0.2, 0.3), cuts=(2, 4))
+    assert record["cut_window"] == 3
+    # The command gives the same default, and only an option that was given needs --cuts.
+    parser = argparse.ArgumentParser()
+    sweep_cli.register(parser.add_subparsers(dest="cmd"))
+    assert parser.parse_args(["sweep", "--grid", "lr=0.2"]).cut_window is None
+    with pytest.raises(SystemExit, match="--cut-window needs --cuts"):
+        cli(["sweep", "--grid", "lr=0.2", "--cut-window", "3", "--", *script])

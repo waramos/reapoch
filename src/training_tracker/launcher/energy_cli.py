@@ -258,9 +258,19 @@ def cmd_energy(args: argparse.Namespace) -> int:
             row.append(fmt_cost(entry["cost"], entry["currency"]))
         if show_carbon:
             row.append(fmt_co2e(entry["emissions_g_co2e"]))
+        row[1] += f" (sensor: {entry['sensor']}; GPU only, not wall power)"
         rows.append(row)
 
     print(_table(headers, rows))
+    for reader, _, entry in entries:
+        # A run that was never stopped and continued has one stretch, which is the total.
+        if len(entry["stages"]) < 2:
+            continue
+        for index, stage in enumerate(entry["stages"], 1):
+            print(
+                f"{reader.id} stage {index}: {fmt_energy(stage['kwh'])} "
+                f"(sensor: {stage['sensor']}; GPU only, not wall power)"
+            )
     print()
     for run_id, reason, samples, duration_s in unmeasured:
         if samples < 2:

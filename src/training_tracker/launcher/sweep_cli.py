@@ -199,7 +199,7 @@ def _plan(
     except ValueError as exc:
         raise SystemExit(f"tt sweep: {exc}") from None
     plan = search.forecast(work, pace, epochs, max(1, pace["checkpoints_kept"] or 3))
-    plan["cut_window"] = args.cut_window
+    plan["cut_window"] = args.cut_window or sweeps.DEFAULT_CUT_WINDOW
     config = reference.config()
     keys = {key for text in (args.grid or args.space or []) for key in [text.split("=", 1)[0]]}
     plan["pace_settings"] = {key: config[key] for key in sorted(keys) if key in config}
@@ -282,6 +282,7 @@ def _print_report(record: dict[str, Any]) -> None:
     cli = _cli()
     record = sweeps.shown(record)
     summary = sweeps.report(record, _noise_of(record))
+    sensors = {e["sensor"] for e in summary["energy"]["candidates"] if e["measured"]}
     cuts = record["cuts"]
     where = ", ".join(str(cut) for cut in cuts) or "none"
     print(
@@ -315,9 +316,24 @@ def _print_report(record: dict[str, Any]) -> None:
             row.append(
                 cli._fmt_number(final["value"]) + (" (audit)" if candidate.get("audit") else "")
             )
+        energy = next(
+            e for e in summary["energy"]["candidates"] if e["candidate"] == candidate["id"]
+        )
+        # The sensor is named once under the table, unless candidates differ in it.
+        row.append(
+            (cli.fmt_energy(energy["kwh"]) if energy["measured"] else "not measured")
+            + (f" ({energy['sensor']})" if len(sensors) > 1 else "")
+        )
         row.append(candidate.get("run") or "-")
         rows.append(row)
-    headers = ["#", "CHANGES", *[f"EPOCH {cut} (PLACE)" for cut in cuts], "END", "RUN"]
+    headers = [
+        "#",
+        "CHANGES",
+        *[f"EPOCH {cut} (PLACE)" for cut in cuts],
+        "END",
+        "GPU ENERGY",
+        "RUN",
+    ]
     print(cli._table(headers, rows))
     for entry in record.get("confirm") or []:
         value = "failed" if entry.get("value") is None else cli._fmt_number(entry["value"])
@@ -326,6 +342,42 @@ def _print_report(record: dict[str, Any]) -> None:
             f"{value}  {entry.get('run') or ''}"
         )
     print()
+    energy = summary["energy"]
+    print(
+        f"GPU energy (GPU only, not wall power; sensor: {energy['total']['sensor']}), "
+        f"for {energy['candidates_measured']} of {energy['candidates_count']} candidates:"
+    )
+    for name in ("training", "audit", "confirmation", "total", "noise"):
+        value = energy[name]
+        figure = cli.fmt_energy(value["kwh"]) if value["measured"] else "not measured"
+        print(f"  {name + ':':<14} {figure}")
+    estimate = energy["saved_estimate"]
+    print(
+        "Cuts saved (estimate from each candidate's pace before the cut): "
+        f"{cli.fmt_energy(estimate['kwh'])}."
+    )
+    account = energy["account"]
+    if account["cost"] is not None:
+        print(f"Electricity cost: {cli.fmt_cost(account['cost'], account['currency'])}")
+    if account["co2e_g"] is not None:
+        print(f"Carbon: {cli.fmt_co2e(account['co2e_g'])} CO2e")
+    statements = account["statements"]
+    if energy["total"]["measured"]:
+        print(statements["measured"])
+    if account["other_kwh"] is not None:
+        print(statements["other_watts"])
+    if account["co2e_g"] is not None:
+        if statements["carbon_source"]:
+            print(statements["carbon_source"])
+        print(statements["carbon_caveat"])
+    if account["cost"] is not None:
+        print(statements["cost_caveat"])
+    if not energy["audit_split_complete"]:
+        print(
+            "Audit split unavailable: missing stretch events or cut timestamps; "
+            "its measured energy remains in training and in the total."
+        )
+    print("Noise measurement is reusable and excluded from the total.")
     for sentence in summary["sentences"]:
         print(sentence)
     if not record.get("noise") and cuts:
@@ -683,7 +735,7 @@ def _sweep(args: argparse.Namespace) -> int:
             confirm_seeds=args.confirm_seeds,
             seed_key=args.seed_key,
             audit=args.audit,
-            cut_window=args.cut_window,
+            cut_window=args.cut_window or sweeps.DEFAULT_CUT_WINDOW,
             noise=args.noise,
             sampler=sampler,
         )
@@ -704,7 +756,7 @@ def _queue_grid(args: argparse.Namespace, combos: list[dict[str, str]]) -> int:
     from .queue_cli import _run_worker
 
     cli = _cli()
-    if args.cut_window != 1:
+    if args.cut_window is not None:
         raise SystemExit("tt sweep: --cut-window needs --cuts")
     for name in ("metric", "keep", "within", "noise", "like", "audit"):
         if getattr(args, name):
@@ -794,9 +846,10 @@ def register(sub: Any) -> None:
     p.add_argument(
         "--cut-window",
         type=_positive_int,
-        default=1,
+        default=None,
         metavar="N",
-        help="rank cuts by the mean of the last N metric values (default 1)",
+        help="rank cuts by the mean of each candidate's last N metric values (default 3; "
+        "1 ranks on the epoch of the cut alone)",
     )
     p.add_argument("--metric", help="what candidates are judged by; default: best_metric")
     p.add_argument("--mode", choices=("min", "max"), help="default: [checkpoints] mode")

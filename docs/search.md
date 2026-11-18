@@ -92,6 +92,7 @@ When it does not fit, the plan says how many candidates would. The disk figure i
 | `--space KEY=KIND:...` | A range to draw from: `float:LOW:HIGH`, `log:LOW:HIGH` (uniform in the logarithm, for rates), `int:LOW:HIGH`, `choice:A,B`. With `--random N`, or `--sampler optuna` |
 | `--cuts E1,E2` | The epochs at which candidates are compared. This is what makes the sweep a search |
 | `--keep K1,K2` | How many continue after each cut. Default: the best third each time, rounded up |
+| `--cut-window N` | Rank a cut on the mean of each candidate's last N values; default 3. `1` ranks on the epoch of the cut alone |
 | `--metric`, `--mode` | What candidates are judged by, and whether larger (`max`) or smaller (`min`) is better. Default: the project's `[checkpoints] best_metric` and `mode`. A metric named here needs its `--mode` too: the project's direction is for the project's metric, and a Dice ranked like a loss would keep the worst candidates |
 | `--confirm-seeds N` | Train the best candidate again from the start on N new seeds. Default 2; 0 for none |
 | `--audit N` | Also train on, to the end, the N best candidates that the first cut dropped |
@@ -185,7 +186,7 @@ The record stays in this store. `tt export` and `tt pull` carry a search's runs 
 
 See [limits.md](limits.md) for the full statement. In short: the arithmetic is unit-tested; the search is tested end to end by starting real processes of a small script (cuts, resumes, failures, the time allowance, the audit, Optuna through a stand-in); the Trainer and the nuclei example are tested under a budget on the CPU; and one real search of the nuclei U-Net ran on a CPU. The GPU search described above was supplied as evidence; Windows searches have run only in automated tests.
 
-`--cut-window N` ranks each cut by the mean of the last N recorded metric values up to that cut (fewer if unavailable); N must be at least 1 and defaults to 1. The plan accepts and shows it without changing the forecast. With noise, the spread is computed over each seed's mean over the same window, rather than averaging epoch spreads. The report names that choice. A gap described as “clear of seed noise at this epoch” says nothing about whether the order holds at the end; noise was measured at one configuration. The report identifies the first cut as the audit's scope and says when nothing dropped at a cut was trained on.
+`--cut-window N` ranks each cut by the mean of the last N recorded metric values up to that cut (fewer if unavailable); N must be at least 1 and defaults to 3: one epoch's validation score moves more than candidates differ, and the comparison below found a single epoch never the better rule. `--cut-window 1` ranks on the epoch of the cut alone, as a search recorded before the window existed did. The plan accepts and shows it without changing the forecast. With noise, the spread is computed over each seed's mean over the same window, rather than averaging epoch spreads. The report names that choice. A gap described as “clear of seed noise at this epoch” says nothing about whether the order holds at the end; noise was measured at one configuration. The report identifies the first cut as the audit's scope and says when nothing dropped at a cut was trained on.
 
 The plan accepts `--audit N` and counts the remaining epochs of up to N candidates dropped at the first cut. It names the pace run and its settings for keys the candidates vary; changing model or data size can change the pace. It does not combine timings from different configurations. In `tt ls`, TIME excludes waiting between complete recorded training stretches; JSON `duration_s` remains wall-clock time, and incomplete event histories fall back to that figure.
 
@@ -195,10 +196,18 @@ To find out how a cut should rank, all eight candidates were then trained to the
 
 | Ranking at a cut | Cuts 6 and 12: best found, mean regret | Cuts 4 and 8 | One cut at 8 |
 |---|---|---|---|
-| the value at the cut (`--cut-window 1`, the default) | 1 of 6, 0.0014 | 3 of 6, 0.0008 | 3 of 6, 0.0008 |
+| the value at the cut (`--cut-window 1`) | 1 of 6, 0.0014 | 3 of 6, 0.0008 | 3 of 6, 0.0008 |
 | mean of the last 2 | 2 of 6, 0.0012 | 5 of 6, 0.0004 | 4 of 6, 0.0007 |
-| mean of the last 3 | 3 of 6, 0.0009 | 4 of 6, 0.0007 | 4 of 6, 0.0007 |
+| mean of the last 3 (the default) | 3 of 6, 0.0009 | 4 of 6, 0.0007 | 4 of 6, 0.0007 |
 | mean of the last 5 | 3 of 6, 0.0009 | 2 of 6, 0.0014 | 5 of 6, 0.0003 |
 | best value so far (not an option of the tool) | 4 of 6, 0.0004 | 5 of 6, 0.0004 | 4 of 6, 0.0005 |
 
 A random pick of the eight gives up 0.0041, and one run's final value moves by about 0.0016 from seed to seed. So every rule is far better than chance, every difference between rules is smaller than the seed-to-seed spread, and six seeds show only weakly (1.5 to 2 standard errors) that a window of 2 or 3 beats a single epoch. A window of 5 was the worst rule when the cuts came early. One model, one data set, one grid.
+
+### Energy in the report
+
+Each candidate has GPU energy summed over its recorded training stretches, or `not measured`. The report names the sensors and shows how many candidates the total covers. Search training, audit continuations and confirmation seeds are shown separately; reusable noise measurement energy is shown beside them and excluded from the total. The total counts each candidate run once. Missing power samples contribute no measured energy, so partial coverage is not a forecast of the missing runs.
+
+Audit energy is separated using complete stretch events after the dropped epoch's metric timestamp. With missing events or metric timestamps, its split is unavailable; the candidate's measured energy remains in training and the total. The report works directly from local files, including old search records. `[energy]` settings apply to total electricity cost and carbon as for `tt energy`, including entered rest-of-machine watts. GPU energy excludes the CPU, cooling, power losses and telemetry gaps, and may include unrelated GPU work.
+
+Cuts saved is an **estimate from each candidate's pace before the cut**: its measured GPU energy divided by completed epochs, multiplied by configured full epochs minus completed epochs. Only candidates actually dropped with known counts and measured energy contribute; audited epochs already trained are not counted as saved. Changed power or epoch duration later in training can make this estimate wrong. These additions were checked with artificial samples and fake probes only.

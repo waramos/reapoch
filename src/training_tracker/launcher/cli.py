@@ -781,6 +781,7 @@ def cmd_show(args: argparse.Namespace) -> int:
 
 
 def _show_energy(energy: dict[str, Any]) -> None:
+    print(f"\nSensor: {energy['sensor']}; GPU only, not wall power")
     if not energy["measured"]:
         if energy["samples_count"] == 0:
             print("\nenergy: not measured (no gpu/power_w samples)")
@@ -792,7 +793,7 @@ def _show_energy(energy: dict[str, Any]) -> None:
     cov = energy["coverage_ratio"]
     cov_text = f"{cov * 100:.1f}% of run covered" if cov is not None else "coverage unknown"
     labels = energy["labels"]
-    gpu_text = fmt_energy(energy["gpu_energy_kwh"])
+    gpu_text = fmt_energy(energy["gpu_energy_kwh"]) + f" (sensor: {energy['sensor']})"
     if energy["used_gpu"] is True:
         print(f"  gpu          {gpu_text} ({labels['gpu_energy']}, {cov_text})")
     else:
@@ -1261,6 +1262,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
                 return f"{text} (GPU unknown)"
         return text
 
+    rows += [["sensor (GPU only, not wall power)", *[e["sensor"] for e in energies]]]
     rows += [[gpu_row_label, *[_gpu_cell(e) for e in energies]]]
     if any(e["total_energy_kwh"] is not None for e in energies):
         rows += [["total energy", *[fmt_energy(e["total_energy_kwh"]) for e in energies]]]

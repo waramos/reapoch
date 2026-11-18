@@ -83,6 +83,14 @@ class _Budget:
 # --- the record -----------------------------------------------------------------------
 
 
+# A cut ranks each candidate on the mean of its last few values, not on the one epoch at
+# the cut: one epoch's validation score moves more than the candidates differ. Six seeds of
+# a whole grid, compared afterwards, found a single epoch never the better rule and a
+# window of five the worst when cuts come early (docs/search.md). A record made before the
+# window existed has none, and is read as 1.
+DEFAULT_CUT_WINDOW = 3
+
+
 def _path(sweep_id: str) -> Path:
     return sweeps_dir() / f"{sweep_id}.json"
 
@@ -157,7 +165,7 @@ def create(
     confirm_seeds: int = 0,
     seed_key: str = "seed",
     audit: int = 0,
-    cut_window: int = 1,
+    cut_window: int = DEFAULT_CUT_WINDOW,
     noise: str | None = None,
     sampler: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -809,4 +817,127 @@ def report(record: dict[str, Any], measured: dict[str, Any] | None = None) -> di
         ):
             notes.append(f"Nothing dropped at the cut at epoch {epoch} was trained on.")
     sentences[:0] = notes
+    result["energy"] = search_energy(record, measured)
     return result
+
+
+def search_energy(record: dict[str, Any], noise: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Account for search runs from local files, keeping reusable noise separate."""
+    from ..store.energy import configured_energy_settings, energy_account, gpu_energy
+
+    candidates = []
+    groups: dict[str, list[dict[str, Any]]] = {
+        "training": [],
+        "audit": [],
+        "confirmation": [],
+        "noise": [],
+    }
+    saved = 0.0
+    saved_count = 0
+    saved_sensors: set[str] = set()
+    audit_split_complete = True
+    for candidate in record["candidates"]:
+        reader = RunReader(runs_dir() / (candidate.get("run") or "missing"))
+        gpu = gpu_energy(reader)
+        candidates.append({"candidate": candidate["id"], **gpu})
+        training = dict(gpu)
+        audit = dict(gpu)
+        dropped = {}
+        boundary = None
+        if candidate.get("audit") and gpu["measured"]:
+            # Audit resumes after the last dropped cut; events identify the boundary.
+            dropped = next((c for c in candidate["cuts"] if c.get("kept") is False), {})
+            epoch = dropped.get("epochs")
+            points = search.evaluations(reader, record["metric"])
+            boundary = (
+                points[epoch - 1][1]
+                if isinstance(epoch, int) and 0 < epoch <= len(points)
+                else None
+            )
+            stages = gpu["stages"]
+            if boundary is not None and stages:
+                audit["joules"] = sum(s["joules"] for s in stages if s["started_at"] > boundary)
+                audit["kwh"] = audit["joules"] / 3_600_000
+                for part, is_audit in ((audit, True), (training, False)):
+                    part["sensor"] = (
+                        ", ".join(
+                            sorted(
+                                {
+                                    s["sensor"]
+                                    for s in stages
+                                    if (s["started_at"] > boundary) == is_audit
+                                }
+                            )
+                        )
+                        or "none"
+                    )
+                audit["seconds_covered"] = sum(
+                    s["seconds_covered"] for s in stages if s["started_at"] > boundary
+                )
+                training["seconds_covered"] -= audit["seconds_covered"]
+                training["joules"] -= audit["joules"]
+                training["kwh"] -= audit["kwh"]
+                groups["audit"].append(audit)
+            else:
+                audit_split_complete = False
+                groups["audit"].append({**audit, "measured": False})
+        groups["training"].append(training)
+        entries = [*candidate.get("cuts", []), candidate.get("final") or {}]
+        completed = max(
+            [e.get("epochs") or 0 for e in entries] + [reader.status().get("epochs") or 0]
+        )
+        pace_epochs = completed
+        pace_kwh = gpu["kwh"]
+        if candidate.get("audit"):
+            pace_epochs = dropped.get("epochs") or 0
+            pace_kwh = training["kwh"] if boundary is not None and gpu["stages"] else None
+        full = reader.config().get("epochs")
+        if (
+            gpu["measured"]
+            and completed
+            and pace_epochs
+            and pace_kwh is not None
+            and isinstance(full, int)
+            and full > completed
+            and any(c.get("kept") is False for c in candidate["cuts"])
+        ):
+            saved += pace_kwh / pace_epochs * (full - completed)
+            saved_count += 1
+            saved_sensors.add(training["sensor"])
+    for name, entries in (
+        ("confirmation", record.get("confirm", [])),
+        ("noise", (noise or {}).get("runs", [])),
+    ):
+        for entry in entries:
+            run_id = entry.get("run") if isinstance(entry, dict) else entry
+            groups[name].append(gpu_energy(RunReader(runs_dir() / (run_id or "missing"))))
+
+    def total(items: list[dict[str, Any]]) -> dict[str, Any]:
+        measured = [item for item in items if item["measured"]]
+        return {
+            "measured": bool(measured),
+            "runs_measured": len(measured),
+            "runs": len(items),
+            "sensor": ", ".join(sorted({item["sensor"] for item in measured or items})) or "none",
+            "kwh": sum(item["kwh"] for item in measured) if measured else None,
+            "joules": sum(item["joules"] for item in measured) if measured else None,
+            "seconds_covered": sum(item["seconds_covered"] or 0 for item in measured),
+        }
+
+    # Candidate totals already include the audit, so count each run once.
+    combined = total([*candidates, *groups["confirmation"]])
+    account = energy_account(combined, **configured_energy_settings())
+    return {
+        "candidates": candidates,
+        **{name: total(items) for name, items in groups.items()},
+        "total": combined,
+        "audit_split_complete": audit_split_complete,
+        "account": account,
+        "candidates_measured": sum(c["measured"] for c in candidates),
+        "candidates_count": len(candidates),
+        "saved_estimate": {
+            "kwh": saved if saved_count else None,
+            "candidates": saved_count,
+            "sensor": ", ".join(sorted(saved_sensors)) or "none",
+        },
+    }

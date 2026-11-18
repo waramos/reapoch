@@ -876,3 +876,210 @@ def test_a_very_small_energy_is_not_printed_as_zero() -> None:
     assert fmt_energy(0.0000275) == "0.0275 Wh"
     assert fmt_energy(0.0103) == "0.0103 kWh (10.3 Wh)"
     assert fmt_energy(0.25) == "0.250 kWh"
+
+
+@pytest.mark.parametrize(
+    "source, label",
+    [
+        ("gpu_nvml", "NVML (NVIDIA)"),
+        ("gpu_linux_amd", "amdgpu hwmon power file (Linux)"),
+        ("gpu_adl", "ADL (Windows)"),
+        (None, "not recorded"),
+    ],
+)
+def test_sensor_and_stages(isolated, source, label):
+    samples = [
+        {"t": t, "m": {"gpu/power_w": 100}, **({"sensor": source} if source else {})}
+        for t in range(11)
+    ]
+    reader = _write_run(isolated, "stages", samples)
+    reader.paths.events.write_text(
+        "".join(
+            json.dumps({"type": kind, "t": t}) + "\n"
+            for kind, t in [("run_start", 0), ("run_end", 2), ("resume", 8), ("run_end", 10)]
+        ),
+        encoding="utf-8",
+    )
+    result = gpu_energy(reader)
+    assert result["sensor"] == label
+    assert result["joules"] == 400
+    assert [s["joules"] for s in result["stages"]] == [200, 200]
+    assert sum(s["kwh"] for s in result["stages"]) == result["kwh"]
+
+
+def test_sampler_records_power_source():
+    from training_tracker.probes import Sampler
+
+    class FakeProbe:
+        name = "gpu_nvml"
+
+        def available(self):
+            return True
+
+        def sample(self, pid):
+            return {"gpu/power_w": 100}
+
+    records = []
+    sampler = Sampler(records.append)
+    sampler.probes = [FakeProbe()]
+    sampler._tick()
+    assert records[0]["sensor"] == "gpu_nvml"
+
+
+def test_search_energy_old_record_and_saved_estimate(isolated):
+    from training_tracker.launcher.sweep import search_energy
+
+    reader = _write_run(
+        isolated,
+        "cut",
+        [{"t": t, "m": {"gpu/power_w": 100}, "sensor": "gpu_nvml"} for t in range(11)],
+    )
+    reader.paths.config_json.write_text(json.dumps({"epochs": 6}), encoding="utf-8")
+    record = {
+        "metric": "score",
+        "candidates": [
+            {"id": 1, "run": "cut", "cuts": [{"kept": False, "epochs": 2}]},
+            {"id": 2, "run": "missing", "cuts": []},
+        ],
+    }
+    result = search_energy(record, {"runs": ["cut"]})
+    assert result["candidates"][0]["joules"] == 1000
+    assert result["candidates"][1]["sensor"] == "none"
+    assert result["total"]["joules"] == 1000
+    assert result["noise"]["joules"] == 1000
+    assert result["candidates_measured"] == 1
+    assert result["saved_estimate"]["kwh"] == pytest.approx(2000 / 3_600_000)
+
+
+def test_search_audit_confirmation_cost_and_cli(isolated, capsys):
+    from training_tracker.launcher import sweep, sweep_cli
+
+    reader = _write_run(
+        isolated,
+        "audit",
+        [{"t": t, "m": {"gpu/power_w": 100}, "sensor": "gpu_nvml"} for t in range(11)],
+    )
+    reader.paths.config_json.write_text('{"epochs": 4}', encoding="utf-8")
+    reader.paths.events.write_text(
+        "".join(
+            json.dumps({"type": kind, "t": t}) + "\n"
+            for kind, t in [("run_start", 0), ("run_end", 2), ("resume", 8), ("run_end", 10)]
+        ),
+        encoding="utf-8",
+    )
+    reader.paths.scalars.write_text(
+        "".join(
+            json.dumps({"step": i, "t": t, "m": {"score": i / 10}}) + "\n"
+            for i, t in enumerate([1, 2, 9, 10], 1)
+        ),
+        encoding="utf-8",
+    )
+    _write_run(
+        isolated,
+        "confirm",
+        [{"t": t, "m": {"gpu/power_w": 100}, "sensor": "gpu_adl"} for t in range(11)],
+    )
+    cfg = settings.global_config_path()
+    cfg.parent.mkdir(parents=True, exist_ok=True)
+    cfg.write_text(
+        "[energy]\nprice_per_kwh = 0.25\ng_co2e_per_kwh = 200\n"
+        'currency = "GBP"\nother_watts = 100\n',
+        encoding="utf-8",
+    )
+    settings._forget()
+    record = {
+        "schema": 1,
+        "id": "legacy",
+        "kind": "search",
+        "state": "done",
+        "metric": "score",
+        "mode": "max",
+        "cuts": [2],
+        "seed_key": "seed",
+        "candidates": [
+            {
+                "id": 1,
+                "params": {},
+                "run": "audit",
+                "audit": True,
+                "cuts": [{"epochs": 2, "value": 0.2, "kept": False}],
+                "final": {"epochs": 4, "value": 0.4},
+            }
+        ],
+        "confirm": [{"candidate": 1, "seed": 1, "run": "confirm", "value": 0.4}],
+    }
+    result = sweep.report(record)["energy"]
+    assert result["training"]["joules"] == 200
+    assert result["audit"]["joules"] == 200
+    assert result["confirmation"]["joules"] == 1000
+    assert result["total"]["joules"] == 1400
+    assert result["account"]["cost"] == pytest.approx(2800 / 3_600_000 * 0.25)
+    assert result["account"]["co2e_g"] == pytest.approx(2800 / 3_600_000 * 200)
+    assert result["saved_estimate"]["candidates"] == 0
+    sweep.save(record)
+    assert sweep_cli._report(["legacy", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["report"]["energy"]["total"]["joules"] == 1400
+    assert sweep_cli._report(["legacy"]) == 0
+    text = capsys.readouterr().out
+    assert "NVML (NVIDIA)" in text and "ADL (Windows)" in text
+    assert "for 1 of 1 candidates" in text
+    assert "GPU only, not wall power" in text
+    assert "estimate from each candidate's pace before the cut" in text
+    assert "yearly average" in text and "rental or cloud fee" in text
+
+
+@pytest.mark.parametrize("command", ["energy", "show", "compare"])
+def test_energy_commands_name_sensor_in_text_and_json(isolated, capsys, command):
+    reader = _write_rich_run(
+        isolated,
+        "20261117-100000-sens",
+        [{"t": t, "m": {"gpu/power_w": 100}, "sensor": "gpu_nvml"} for t in range(11)],
+        backend=_gpu_backend(),
+    )
+    argv = [command, reader.id]
+    if command == "compare":
+        argv.append(reader.id)
+    assert main(argv) == 0
+    text = capsys.readouterr().out
+    assert "NVML (NVIDIA)" in text
+    assert "GPU only, not wall power" in text
+    assert main([*argv, "--json"]) == 0
+    assert "NVML (NVIDIA)" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "events", [[], [("resume", 8)], [("run_end", 10)], [("run_start", 0), ("resume", 8)]]
+)
+def test_energy_incomplete_history_keeps_legacy_integration(isolated, events):
+    reader = _write_run(
+        isolated, "incomplete", [{"t": t, "m": {"gpu/power_w": 100}} for t in range(11)]
+    )
+    reader.paths.events.write_text(
+        "".join(json.dumps({"type": kind, "t": t}) + "\n" for kind, t in events), encoding="utf-8"
+    )
+    result = gpu_energy(reader)
+    assert result["stages"] == []
+    assert result["joules"] == 1000
+
+
+def test_audit_split_without_events_is_explicit(isolated):
+    from training_tracker.launcher.sweep import search_energy
+
+    _write_run(isolated, "legacy-audit", [{"t": t, "m": {"gpu/power_w": 100}} for t in range(11)])
+    result = search_energy(
+        {
+            "metric": "score",
+            "candidates": [
+                {
+                    "id": 1,
+                    "audit": True,
+                    "run": "legacy-audit",
+                    "cuts": [{"kept": False, "epochs": 2}],
+                },
+                {"id": 2, "audit": True, "cuts": []},
+            ],
+        }
+    )
+    assert result["audit_split_complete"] is False
+    assert result["audit"]["kwh"] is None
+    assert result["total"]["joules"] == result["training"]["joules"] == 1000

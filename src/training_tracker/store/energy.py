@@ -85,10 +85,53 @@ def _validate_non_negative(name: str, value: float | None) -> float | None:
     return number
 
 
+def training_stages(reader: RunReader) -> list[tuple[float, float]]:
+    """Read complete training stretches, falling back when their history is incomplete."""
+    stages = []
+    start = None
+    for event in reader.events():
+        kind = event.get("type")
+        if kind not in ("run_start", "resume", "run_end"):
+            continue
+        stamp = event.get("t")
+        if (
+            isinstance(stamp, bool)
+            or not isinstance(stamp, (int, float))
+            or not math.isfinite(stamp)
+        ):
+            return []
+        if kind in ("run_start", "resume"):
+            if start is not None:
+                return []
+            start = stamp
+        else:
+            if start is None or stamp < start:
+                return []
+            stages.append((start, stamp))
+            start = None
+    if start is not None:
+        if reader.state() != "running":
+            return []
+        import time
+
+        stages.append((start, max(start, time.time())))
+    return stages
+
+
+_SENSOR_NAMES = {
+    "gpu_nvml": "NVML (NVIDIA)",
+    "gpu_linux_amd": "amdgpu hwmon power file (Linux)",
+    "gpu_adl": "ADL (Windows)",
+}
+
+
 def gpu_energy(reader: RunReader) -> dict[str, Any]:
     """Integrate `gpu/power_w` in `metrics/system.jsonl` using the trapezoid rule."""
     records = reader.system()
     samples: list[tuple[float, float]] = []
+    sensors: set[str] = set()
+    sample_sensors: list[tuple[float, str]] = []
+    stretches = training_stages(reader)
     for record in records:
         if not isinstance(record, dict):
             continue
@@ -106,6 +149,10 @@ def gpu_energy(reader: RunReader) -> dict[str, Any]:
         if not math.isfinite(w) or w < 0.0:
             continue
         samples.append((t, w))
+        source = record.get("sensor", "not recorded")
+        label = _SENSOR_NAMES.get(source, source) if isinstance(source, str) else "not recorded"
+        sensors.add(label)
+        sample_sensors.append((t, label))
 
     if len(samples) < 2:
         if not records:
@@ -115,6 +162,8 @@ def gpu_energy(reader: RunReader) -> dict[str, Any]:
         else:
             reason = "only one gpu/power_w sample was recorded; at least two are needed"
         return {
+            "sensor": ", ".join(sorted(sensors)) if sensors else "none",
+            "stages": [],
             "measured": False,
             "status": "not measured",
             "reason": reason,
@@ -137,13 +186,22 @@ def gpu_energy(reader: RunReader) -> dict[str, Any]:
     joules = 0.0
     seconds_covered = 0.0
     seconds_not_covered = 0.0
+    stage_joules = [0.0 for _ in stretches]
+    stage_seconds = [0.0 for _ in stretches]
     for (t0, w0), (t1, w1) in itertools.pairwise(samples):
+        stage = next((i for i, (a, b) in enumerate(stretches) if a <= t0 <= t1 <= b), None)
+        if stretches and stage is None:
+            continue
         dt = t1 - t0
         if dt > gap_limit:
             seconds_not_covered += dt
         else:
             seconds_covered += dt
-            joules += 0.5 * (w0 + w1) * dt
+            amount = 0.5 * (w0 + w1) * dt
+            joules += amount
+            if stage is not None:
+                stage_joules[stage] += amount
+                stage_seconds[stage] += dt
 
     peak_watts = max(w for _, w in samples)
     mean_watts = (
@@ -152,6 +210,19 @@ def gpu_energy(reader: RunReader) -> dict[str, Any]:
         else sum(w for _, w in samples) / len(samples)
     )
     return {
+        "sensor": ", ".join(sorted(sensors)),
+        "stages": [
+            {
+                "started_at": a,
+                "ended_at": b,
+                "joules": j,
+                "kwh": j / _JOULES_PER_KWH,
+                "sensor": ", ".join(sorted({label for t, label in sample_sensors if a <= t <= b}))
+                or "none",
+                "seconds_covered": seconds,
+            }
+            for (a, b), j, seconds in zip(stretches, stage_joules, stage_seconds, strict=True)
+        ],
         "measured": True,
         "status": "measured",
         "reason": None,
@@ -393,6 +464,8 @@ def account_payload(
 ) -> dict[str, Any]:
     """Flatten a run's energy account into the unrounded JSON schema."""
     return {
+        "sensor": gpu.get("sensor", "not recorded"),
+        "stages": gpu.get("stages", []),
         "measured": gpu["measured"],
         "status": gpu["status"],
         "reason": gpu["reason"],
