@@ -12,6 +12,7 @@ import sys
 from typing import Any
 
 from ..store import registry
+from .guard import AGENT_REFUSAL_CODE, agent_mode, require_yes
 
 
 def _backend(model: dict) -> str:
@@ -118,12 +119,15 @@ def cmd_models_rm(args: argparse.Namespace) -> int:
     try:
         # Look up first so an unknown name or version is reported before the --yes check.
         registry.get_model(args.name, args.version)
-        if not args.yes:
-            what = (
-                f"{args.name} v{args.version}"
-                if args.version is not None
-                else (f"every version of {args.name}")
-            )
+        what = (
+            f"{args.name} v{args.version}"
+            if args.version is not None
+            else (f"every version of {args.name}")
+        )
+        if agent_mode():
+            if not require_yes(args, "tt models-rm", f"delete {what}"):
+                return AGENT_REFUSAL_CODE
+        elif not args.yes:
             print(f"tt models-rm: refusing to delete {what} without --yes", file=sys.stderr)
             return 1
         removed = registry.remove_model(args.name, args.version)
@@ -135,7 +139,11 @@ def cmd_models_rm(args: argparse.Namespace) -> int:
 
 def register(sub: Any) -> None:
     """Add the registry commands to the subparsers object from `build_parser()`."""
-    p = sub.add_parser("promote", help="register a run's checkpoint as a named model version")
+    p = sub.add_parser(
+        "promote",
+        help="register a run's checkpoint as a named model version",
+        epilog="example:\n  tt promote latest --as mnist-vae --metric val/loss",
+    )
     p.add_argument("run")
     p.add_argument("--as", dest="name", required=True, metavar="NAME", help="model name")
     p.add_argument(
@@ -148,12 +156,20 @@ def register(sub: Any) -> None:
     p.add_argument("--note", default="", help="free-text note stored with the version")
     p.set_defaults(func=cmd_promote)
 
-    p = sub.add_parser("models", help="list registered models, or the versions of one")
+    p = sub.add_parser(
+        "models",
+        help="list registered models, or the versions of one",
+        epilog="examples:\n  tt models\n  tt models mnist-vae",
+    )
     p.add_argument("name", nargs="?")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_models)
 
-    p = sub.add_parser("models-rm", help="delete a model version, or every version")
+    p = sub.add_parser(
+        "models-rm",
+        help="delete a model version, or every version",
+        epilog="example:\n  tt models-rm mnist-vae --version 1 --yes",
+    )
     p.add_argument("name")
     p.add_argument("--version", type=int)
     p.add_argument("--yes", action="store_true", help="confirm the deletion")

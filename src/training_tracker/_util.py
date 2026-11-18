@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -314,6 +315,21 @@ def own_process_group() -> dict[str, Any]:
     return {"start_new_session": True}
 
 
+def detached_process() -> dict[str, Any]:
+    """Arguments for `subprocess.Popen` that detach a child from this terminal.
+
+    On POSIX the child gets a session of its own, so it has no controlling
+    terminal and a hang-up sent when the terminal or SSH connection closes never
+    reaches it. On Windows it gets a hidden console of its own, not this one, and
+    its own process group, so closing this console does not end it. (A process
+    with no console at all would make every console program it starts open a
+    window.) The caller still has to give it null standard input.
+    """
+    if sys.platform == "win32":
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
+    return {"start_new_session": True}
+
+
 def _taskkill() -> str:
     """Windows' own taskkill by its full path.
 
@@ -322,6 +338,118 @@ def _taskkill() -> str:
     """
     root = os.environ.get("SystemRoot") or os.environ.get("windir") or "C:\\Windows"
     return os.path.join(root, "System32", "taskkill.exe")
+
+
+@contextmanager
+def windows_kill_event(pid: int, *, create: bool = False):
+    """A local event lets even a supervisor without a console receive a kill request."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateEventW.restype = wintypes.HANDLE
+    kernel.CreateEventW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel.OpenEventW.restype = wintypes.HANDLE
+    kernel.OpenEventW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel.SetEvent.argtypes = [wintypes.HANDLE]
+    kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    name = f"Local\\reapoch-kill-{pid}"
+    handle = (
+        kernel.CreateEventW(None, False, False, name)
+        if create
+        else kernel.OpenEventW(0x0002, False, name)
+    )
+    if not handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        yield kernel, handle
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def request_supervisor_kill(pid: int) -> None:
+    """Notify the supervisor; POSIX supervisors escalate on a repeated signal."""
+    if sys.platform.startswith("linux"):
+        # A dead supervisor may remain unreaped; signalling it succeeds but does nothing.
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+            if stat.rsplit(")", 1)[1].split()[0] == "Z":
+                raise ProcessLookupError(pid)
+        except FileNotFoundError:
+            raise ProcessLookupError(pid) from None
+    if sys.platform == "win32":
+        with windows_kill_event(pid) as (kernel, handle):
+            if not kernel.SetEvent(handle):
+                raise OSError("could not notify the supervisor")
+    else:
+        os.kill(pid, signal.SIGTERM)
+
+
+def kill_pid_tree(pid: int) -> None:
+    """End a recorded process and its descendants without signalling the caller's group."""
+    if sys.platform == "win32":
+        result = subprocess.run(
+            [_taskkill(), "/PID", str(pid), "/T", "/F"], capture_output=True, timeout=30
+        )
+        if result.returncode and pid_alive(pid):
+            raise OSError("could not end the run's process tree")
+        deadline = time.monotonic() + 10
+        while pid_alive(pid):
+            if time.monotonic() >= deadline:
+                raise OSError("the run's process has not ended")
+            time.sleep(0.05)
+        return
+    # An SDK-only run need not lead a session; killing its group could kill unrelated work.
+    # Freeze the root first so it cannot keep creating children during termination.
+    try:
+        os.kill(pid, signal.SIGSTOP)
+    except ProcessLookupError:
+        return
+    try:
+        result = subprocess.run(
+            ["ps", "-A", "-o", "pid=,ppid="],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+        )
+        children: dict[int, list[int]] = {}
+        for line in result.stdout.splitlines():
+            child, parent = map(int, line.split())
+            children.setdefault(parent, []).append(child)
+        tree = [pid]
+        for parent in tree:
+            tree.extend(children.get(parent, []))
+        for child in reversed(tree):
+            try:
+                os.kill(child, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+    except BaseException:
+        try:
+            os.kill(pid, signal.SIGCONT)
+        except ProcessLookupError:
+            pass
+        raise
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        result = subprocess.run(
+            ["ps", "-A", "-o", "pid=,stat="],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+        )
+        live = {
+            int(fields[0])
+            for line in result.stdout.splitlines()
+            if (fields := line.split()) and not fields[1].startswith("Z")
+        }
+        if not live.intersection(tree):
+            return
+        time.sleep(0.05)
+    raise OSError("the run's process tree has not ended")
 
 
 def kill_process_tree(proc: subprocess.Popen, grace: float = 10.0) -> None:
@@ -337,6 +465,12 @@ def kill_process_tree(proc: subprocess.Popen, grace: float = 10.0) -> None:
             )
         except (OSError, subprocess.SubprocessError):
             proc.kill()
+        # Wait as the POSIX branch does, so the caller can remove files the
+        # process held open. Not run on Windows here.
+        try:
+            proc.wait(timeout=grace)
+        except subprocess.TimeoutExpired:
+            pass
         return
 
     try:

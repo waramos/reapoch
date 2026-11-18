@@ -18,6 +18,8 @@ ssh -L 8765:127.0.0.1:8765 you@remote-host
 
 Then open `http://127.0.0.1:8765` locally. The server on the remote machine still listens on its own loopback address only; the tunnel is the only way in, and SSH is what authenticates you. To the server a tunnelled request looks like a local one, so nothing about the tracker has to change for this.
 
+**Train over SSH without `tmux`.** `tt run --detach -- python train.py` on the remote machine starts the run in a background session of its own and returns at once, so the run goes on when the SSH connection closes. `tt logs ID --follow`, `tt wait ID` and `tt stop ID` work from any later connection. See [commands.md](commands.md#run-in-the-background).
+
 **Pull runs home, live or finished.** `tt remote add` and `tt pull`, step 2 below. A Colab session is reached through `colab ssh`, so hosted Colab notebooks count as SSH remotes. [commands.md](commands.md#follow-runs-on-another-machine) has the commands.
 
 **Bring a finished run home by hand.** `tt export` on the remote machine, copy the bundle, `tt import` locally. An imported run is marked as such and nothing it recorded is ever executed here. To import a newer bundle of a run that is in the store already, add `--force`: the new copy replaces the old one, which moves to the store's `trash` folder and is deleted by `tt gc` after `trash_days` (30 by default). Until then `tt compare <run> trash:<name>` sets the two copies side by side, and `tt restore <name> --force` swaps them back. This is also the path for machines no transport reaches, such as a Kaggle notebook.

@@ -1,0 +1,309 @@
+"""Explicit force stops against temporary stores and ordinary Python processes."""
+
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from training_tracker._util import (
+    atomic_write_json,
+    kill_pid_tree,
+    own_process_group,
+    pid_alive,
+)
+from training_tracker.launcher import cli
+from training_tracker.launcher.read_cli import pending_stop_note
+from training_tracker.store import RunReader
+from training_tracker.store.control import request_stop
+
+
+@pytest.fixture
+def kill_store(tmp_path, monkeypatch):
+    home = tmp_path / "store"
+    monkeypatch.setenv("TT_HOME", str(home))
+    monkeypatch.setenv("PYTHONPATH", cli._sdk_path())
+    for key in ("TT_RUN_DIR", "TT_SUPERVISED", "TT_RESUME", "TT_RESUME_FROM"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.chdir(tmp_path)
+    (home / "cache").mkdir(parents=True)
+    atomic_write_json(home / "cache" / "hardware.json", {"_cached_at": time.time(), "cpu": "fake"})
+    (Path(os.environ["TT_CONFIG_DIR"]) / "config.toml").write_text(
+        "[capture]\ntelemetry = false\nhost_details = false\ngit_patch = false\npackages = false\n",
+        encoding="utf-8",
+    )
+    return home
+
+
+def until(check, timeout=30):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if value := check():
+            return value
+        time.sleep(0.05)
+    raise AssertionError("timed out waiting for the process")
+
+
+def running(pid):
+    # The sandbox's init may leave an exited orphan as a zombie.
+    if sys.platform.startswith("linux"):
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+            if stat.rsplit(")", 1)[1].split()[0] == "Z":
+                return False
+        except FileNotFoundError:
+            return False
+    return pid_alive(pid)
+
+
+@pytest.mark.parametrize("mode", ["supervised", "detached", "sdk", "orphan", "plain"])
+def test_kill_ignoring_run_and_child(kill_store, tmp_path, capsys, mode):
+    ready = tmp_path / "ready.json"
+    script = tmp_path / "train.py"
+    init = (
+        "import training_tracker as tt\nrun = tt.init(project='test', argv=[])\nrun_id = run.id\n"
+        if mode != "plain"
+        else "run_id = Path(os.environ['TT_RUN_DIR']).name\n"
+    )
+    script.write_text(
+        "import json, os, subprocess, sys, time\nfrom pathlib import Path\n"
+        + init
+        + "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+        + "Path('ready.json').write_text(json.dumps({'id': run_id, 'pid': os.getpid(), "
+        "'child': child.pid}), encoding='utf-8')\n"
+        "while True: time.sleep(0.05)\n",
+        encoding="utf-8",
+    )
+    proc = None
+    pids = []
+    supervisor_pid = None
+    try:
+        if mode == "detached":
+            assert (
+                cli.main(
+                    ["run", "--detach", "--project", "test", "--", sys.executable, str(script)]
+                )
+                == 0
+            )
+            root = next((kill_store / "runs").iterdir())
+            supervisor_pid = RunReader(root).status().get("supervisor_pid")
+        else:
+            command = [sys.executable, str(script)]
+            if mode != "sdk":
+                command = [
+                    sys.executable,
+                    "-m",
+                    "training_tracker.launcher.cli",
+                    "run",
+                    "--quiet",
+                    "--project",
+                    "test",
+                    "--",
+                    *command,
+                ]
+            proc = subprocess.Popen(
+                command,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                **({} if mode == "sdk" else own_process_group()),
+            )
+        until(ready.exists)
+        data = json.loads(ready.read_text(encoding="utf-8"))
+        pids = [data["pid"], data["child"]]
+        reader = RunReader(kill_store / "runs" / data["id"])
+        until(lambda: reader.status().get("pid") == data["pid"])
+        supervisor_pid = reader.status().get("supervisor_pid")
+        if mode == "orphan":
+            proc.kill()
+            if sys.platform.startswith("linux"):
+                until(lambda: not running(proc.pid))
+            else:
+                proc.wait(timeout=10)
+        assert cli.main(["stop", reader.id]) == 0
+        assert all(running(pid) for pid in pids)
+        capsys.readouterr()
+        assert cli.main(["stop", reader.id, "--kill"]) == 0
+        assert f"{reader.id} stopped" in capsys.readouterr().out
+        until(lambda: all(not running(pid) for pid in pids))
+        assert reader.status()["state"] == "stopped"
+        assert reader.status()["forced_stop"] is True
+        assert reader.status().get("failure") is None
+        assert reader.status()["ended_at"]
+        if proc is not None:
+            proc.wait(timeout=15)
+        assert cli.main(["stop", reader.id, "--kill"]) == 0
+        assert "already ended (stopped)" in capsys.readouterr().out
+    finally:
+        if not pids and ready.exists():
+            data = json.loads(ready.read_text(encoding="utf-8"))
+            pids = [data["pid"], data["child"]]
+        for pid in reversed(pids):
+            if running(pid):
+                kill_pid_tree(pid)
+        if proc is not None:
+            if proc.poll() is None:
+                kill_pid_tree(proc.pid)
+            proc.wait(timeout=10)
+        elif supervisor_pid and running(supervisor_pid):
+            kill_pid_tree(supervisor_pid)
+
+
+def record(home, **status):
+    reader = RunReader(home / "runs" / "test-run")
+    reader.paths.ensure()
+    atomic_write_json(reader.paths.run_json, {"id": reader.id, "name": "test", "project": "test"})
+    atomic_write_json(reader.paths.status_json, status)
+    return reader
+
+
+@pytest.mark.parametrize("key", ["pid", "supervisor_pid"])
+def test_kill_refuses_reused_pid(kill_store, monkeypatch, capsys, key):
+    reader = record(kill_store, state="running", started_at=1, **{key: 12345})
+    monkeypatch.setattr(cli, "pid_alive", lambda pid: pid == 12345)
+    monkeypatch.setattr("training_tracker.store.reader.pid_alive", lambda pid: pid == 12345)
+    monkeypatch.setattr("training_tracker.store.reader.process_started", lambda pid: 100)
+    monkeypatch.setattr(cli, "kill_pid_tree", lambda pid: pytest.fail("signalled a reused PID"))
+    monkeypatch.setattr(
+        cli, "request_supervisor_kill", lambda pid: pytest.fail("signalled a reused PID")
+    )
+    assert cli.main(["stop", reader.id, "--kill"]) == 1
+    assert "belongs to another process" in capsys.readouterr().err
+    assert not reader.paths.stop_file.exists()
+    assert reader.status()["state"] == "running"
+
+
+@pytest.mark.parametrize("state", ["finished", "failed", "stopped"])
+def test_kill_already_ended(kill_store, capsys, state):
+    reader = record(kill_store, state=state)
+    assert cli.main(["stop", reader.id, "--kill"]) == 0
+    assert f"already ended ({state})" in capsys.readouterr().out
+    assert not reader.paths.stop_file.exists()
+
+
+@pytest.mark.parametrize(
+    "kind,age,alive,state,expected",
+    [
+        ("step", 61, True, "running", True),
+        ("step", 59, True, "running", False),
+        ("epoch", 61, True, "running", False),
+        ("step", 61, False, "running", False),
+        ("step", 61, True, "stopped", False),
+    ],
+)
+def test_pending_stop_note(kill_store, monkeypatch, capsys, kind, age, alive, state, expected):
+    reader = record(kill_store, state=state, started_at=time.time(), pid=12345)
+    monkeypatch.setattr("training_tracker.launcher.read_cli.process_alive", lambda status: alive)
+    request_stop(reader.paths.stop_file, kind)
+    stamp = time.time() - age
+    os.utime(reader.paths.stop_file, (stamp, stamp))
+    hint = f"tt stop {reader.id} --kill"
+    assert (pending_stop_note(reader) is not None) is expected
+    for command in ("show", "status"):
+        assert cli.main([command, reader.id] if command == "show" else [command]) == 0
+        assert (hint in capsys.readouterr().out) is expected
+
+
+def test_kill_options_are_exclusive(kill_store):
+    for flags in (["--cancel"], ["--at", "epoch"]):
+        with pytest.raises(SystemExit):
+            cli.main(["stop", "test-run", "--kill", *flags])
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"), reason="start-time reader needs Linux /proc"
+)
+def test_kill_leaves_another_live_process_untouched(kill_store, capsys):
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+    try:
+        reader = record(kill_store, state="running", pid=proc.pid, started_at=time.time() - 100)
+        assert cli.main(["stop", reader.id, "--kill"]) == 1
+        assert "belongs to another process" in capsys.readouterr().err
+        assert proc.poll() is None
+    finally:
+        proc.kill()
+        proc.wait(timeout=10)
+
+
+def test_kill_refuses_remote_record(kill_store, monkeypatch, capsys):
+    reader = record(kill_store, state="running", pid=12345, host="other-host")
+    monkeypatch.setattr("socket.gethostname", lambda: "local-host")
+    monkeypatch.setattr(cli, "kill_pid_tree", lambda pid: pytest.fail("signalled a remote PID"))
+    assert cli.main(["stop", reader.id, "--kill"]) == 1
+    assert "another host" in capsys.readouterr().err
+    assert not reader.paths.stop_file.exists()
+
+
+def test_failed_direct_kill_does_not_finalise_record(kill_store, monkeypatch):
+    reader = record(kill_store, state="running", pid=12345)
+    monkeypatch.setattr(cli, "pid_alive", lambda pid: pid == 12345)
+    monkeypatch.setattr(cli, "run_process_alive", lambda pid, status: pid == 12345)
+
+    def denied(pid):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(cli, "kill_pid_tree", denied)
+    assert cli.main(["stop", reader.id, "--kill"]) != 0
+    assert reader.status()["state"] == "running"
+
+
+@pytest.mark.parametrize("create", [False, True])
+def test_windows_kill_notification_handles_are_closed(monkeypatch, create):
+    import ctypes
+    from types import SimpleNamespace
+
+    from training_tracker import _util
+
+    calls = []
+
+    def function(name, result):
+        def call(*args):
+            calls.append((name, args))
+            return result
+
+        return call
+
+    kernel = SimpleNamespace(
+        **{
+            name: function(name, 123 if name in ("CreateEventW", "OpenEventW") else 1)
+            for name in (
+                "CreateEventW",
+                "OpenEventW",
+                "SetEvent",
+                "WaitForSingleObject",
+                "CloseHandle",
+            )
+        }
+    )
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *a, **kw: kernel, raising=False)
+    monkeypatch.setattr(_util, "sys", SimpleNamespace(platform="win32"))
+    if create:
+        with _util.windows_kill_event(42, create=True) as (api, handle):
+            assert api is kernel and handle == 123
+        assert calls[0] == ("CreateEventW", (None, False, False, "Local\\reapoch-kill-42"))
+    else:
+        _util.request_supervisor_kill(42)
+        assert calls[0] == ("OpenEventW", (2, False, "Local\\reapoch-kill-42"))
+        assert calls[1] == ("SetEvent", (123,))
+    assert calls[-1] == ("CloseHandle", (123,))
+
+
+def test_windows_direct_kill_uses_taskkill_tree(monkeypatch):
+    from types import SimpleNamespace
+
+    from training_tracker import _util
+
+    monkeypatch.setattr(_util, "sys", SimpleNamespace(platform="win32"))
+    calls = []
+
+    def taskkill(command, **kwargs):
+        calls.append(command)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(_util.subprocess, "run", taskkill)
+    monkeypatch.setattr(_util, "pid_alive", lambda pid: False)
+    _util.kill_pid_tree(42)
+    assert calls == [[_util._taskkill(), "/PID", "42", "/T", "/F"]]

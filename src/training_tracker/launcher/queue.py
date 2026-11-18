@@ -12,6 +12,7 @@ import os
 import random
 import socket
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -22,8 +23,11 @@ from .. import settings
 from .._util import atomic_write_json, new_run_id, now, pid_alive, private_mkdir, read_json
 from ..paths import ensure_store, queue_dir, runs_dir
 from ..sdk.config import redact, redact_argv
+from ..store.control import request_stop as request_run_stop
 from ..store.layout import TERMINAL_STATES as RUN_TERMINAL_STATES
+from ..store.layout import RunPaths
 from ..store.shareable import shareable_argv, shareable_launch
+from .guard import LaunchLockedError
 from .supervisor import LaunchRequest, launch
 
 TERMINAL_STATES = frozenset({"done", "failed", "stopped", "cancelled"})
@@ -288,7 +292,13 @@ def _recover_crashed() -> None:
         _save(job)
 
 
-def _run_job(job: dict[str, Any], echo: bool) -> dict[str, Any]:
+def _run_job(
+    job: dict[str, Any],
+    echo: bool,
+    *,
+    deadline: float | None = None,
+    max_minutes_hit: threading.Event | None = None,
+) -> dict[str, Any]:
     run_id = new_run_id()
     # Taken before the file is rewritten: saving a running job replaces the
     # command in it with the redacted form, and this is the one to execute.
@@ -299,20 +309,46 @@ def _run_job(job: dict[str, Any], echo: bool) -> dict[str, Any]:
     job["run_id"] = run_id
     _save(job)  # before launching, so the dashboard can link the job to its run
     previous = os.getcwd()
+    timer: threading.Timer | None = None
+    if deadline is not None:
+        stop_file = RunPaths(runs_dir() / run_id).stop_file
+
+        def _hit_budget() -> None:
+            if max_minutes_hit is not None:
+                max_minutes_hit.set()
+            request_run_stop(stop_file, "step")
+
+        timer = threading.Timer(max(0.0, deadline - time.monotonic()), _hit_budget)
+        timer.daemon = True
     try:
         request = LaunchRequest.from_dict(recorded_request)
         request.echo = echo
         request.run_id = run_id
+        if timer is not None:
+
+            def started() -> None:
+                timer.interval = max(0.0, deadline - time.monotonic())
+                timer.start()
+
+            request.on_started = started
         os.chdir(cwd)
         result = launch(request)
         job["run_id"] = result.run_id
         job["run_state"] = result.state
         job["exit_code"] = result.exit_code
         job["state"] = _JOB_STATE.get(result.state, "failed")
+    except LaunchLockedError:
+        job["state"] = "queued"
+        job["started_at"] = None
+        job["run_id"] = None
+        _save(job)
+        raise
     except Exception as exc:  # one bad job must not stop the queue
         job["state"] = "failed"
         job["note"] = f"{type(exc).__name__}: {exc}"
     finally:
+        if timer is not None:
+            timer.cancel()
         try:
             os.chdir(previous)
         except OSError:
@@ -328,6 +364,10 @@ def run_worker(
     echo: bool = True,
     poll: float = 1.0,
     on_start: Callable[[dict[str, Any], int], None] | None = None,
+    *,
+    max_runs: int | None = None,
+    max_minutes: float | None = None,
+    on_limit: Callable[[str], None] | None = None,
 ) -> list[dict[str, Any]]:
     """Run queued jobs one at a time, oldest first; returns the jobs it ran.
 
@@ -336,6 +376,8 @@ def run_worker(
     """
     lock = _acquire_lock()
     ran: list[dict[str, Any]] = []
+    deadline = time.monotonic() + max_minutes * 60.0 if max_minutes is not None else None
+    max_minutes_hit = threading.Event()
     try:
         _recover_crashed()
         idle_since: float | None = None
@@ -345,6 +387,14 @@ def run_worker(
                 break
             if max_jobs is not None and len(ran) >= max_jobs:
                 break
+            if max_runs is not None and len(ran) >= max_runs:
+                if on_limit is not None:
+                    on_limit("max_runs")
+                break
+            if deadline is not None and (max_minutes_hit.is_set() or time.monotonic() >= deadline):
+                if on_limit is not None:
+                    on_limit("max_minutes")
+                break
             queued = list_jobs({"queued"})
             if not queued:
                 if keep_alive <= 0:
@@ -352,7 +402,12 @@ def run_worker(
                 if idle_since is None:
                     idle_since = time.monotonic()
                 remaining = keep_alive - (time.monotonic() - idle_since)
+                if deadline is not None:
+                    remaining = min(remaining, max(0.0, deadline - time.monotonic()))
                 if remaining <= 0:
+                    if deadline is not None and time.monotonic() >= deadline:
+                        if on_limit is not None:
+                            on_limit("max_minutes")
                     break
                 time.sleep(min(poll, remaining))
                 continue
@@ -360,7 +415,11 @@ def run_worker(
             job = queued[0]
             if on_start is not None:
                 on_start(job, len(queued) - 1)
-            ran.append(_run_job(job, echo))
+            ran.append(_run_job(job, echo, deadline=deadline, max_minutes_hit=max_minutes_hit))
+            if max_minutes_hit.is_set() or (deadline is not None and time.monotonic() >= deadline):
+                if on_limit is not None:
+                    on_limit("max_minutes")
+                break
             if job.get("run_state") == "stopped":
                 break  # a human stopped it; do not start the next one
     finally:

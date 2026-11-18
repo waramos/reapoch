@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import math
+import os
 import socket
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -12,9 +14,56 @@ from .._util import decode_number, pid_alive, read_json, read_jsonl, safe_join
 from ..paths import runs_dir
 from .layout import RunPaths
 
-# A run that says "running" but has written nothing for this long, and whose
-# process is gone, is reported as stale.
+# With no certain local process check, this idle timeout determines whether
+# a run still recorded as running is stale.
 STALE_AFTER_S = 60.0
+# A run that says "created" has a supervisor that is about to start it. With no
+# live process and no activity for this long, it is not going to start.
+CREATED_AFTER_S = 120.0
+# Where a process's start time and the run's recorded start can differ without
+# the process being another one: the clock's steps and the file's rounding.
+START_TOLERANCE_S = 5.0
+
+
+def _number(value: Any) -> float | None:
+    """A finite number, else None; a record can hold null or text where one belongs."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value) if math.isfinite(value) else None
+
+
+def process_started(pid: int) -> float | None:
+    """When the process with this id started, in Unix seconds, or None if it cannot be told.
+
+    Only Linux is read, from `/proc`; elsewhere the answer is None and the
+    caller keeps to whether the process exists.
+    """
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        stat = Path(f"/proc/{int(pid)}/stat").read_text(encoding="utf-8", errors="replace")
+        # The name in the second field may hold spaces and brackets; the rest is fixed.
+        ticks = int(stat.rsplit(")", 1)[1].split()[19])
+        uptime = float(Path("/proc/uptime").read_text(encoding="utf-8").split()[0])
+        return time.time() - (uptime - ticks / os.sysconf("SC_CLK_TCK"))
+    except (OSError, ValueError, IndexError, KeyError):
+        return None
+
+
+def run_process_alive(pid: Any, status: dict) -> bool:
+    """Whether this process exists and is the one the run recorded, not a later one with its id.
+
+    A run's first session records `started_at` just after its process began, so
+    a process that began later than that reuses the id. A resumed run keeps the
+    first session's `started_at`, so it cannot be told this way.
+    """
+    if not isinstance(pid, int) or isinstance(pid, bool) or not pid_alive(pid):
+        return False
+    started = _number(status.get("started_at"))
+    if started is None or status.get("resumes"):
+        return True
+    began = process_started(pid)
+    return began is None or began <= started + START_TOLERANCE_S
 
 
 def drop_superseded(points: list[dict], events: list[dict]) -> list[dict]:
@@ -32,22 +81,29 @@ def drop_superseded(points: list[dict], events: list[dict]) -> list[dict]:
     `checkpoint_t`; for them every earlier point at step N or later is dropped,
     as it always was.
     """
-    resumes = [e for e in events if e.get("type") == "resume" and "from_step" in e]
+    resumes = [
+        e
+        for e in events
+        if isinstance(e, dict)
+        and e.get("type") == "resume"
+        and _number(e.get("from_step")) is not None
+    ]
     if not resumes:
         return points
     kept = points
     for resume in resumes:
-        cut_time, cut_step = resume.get("t", 0.0), resume["from_step"]
+        cut_time, cut_step = _number(resume.get("t")) or 0.0, resume["from_step"]
+        checkpoint_t = _number(resume.get("checkpoint_t"))
         kept = [
             p
             for p in kept
             if not (
-                p.get("t", 0.0) < cut_time
-                and p.get("step", 0) >= cut_step
+                (_number(p.get("t")) or 0.0) < cut_time
+                and (_number(p.get("step")) or 0) >= cut_step
                 and not (
-                    "checkpoint_t" in resume
-                    and p.get("step", 0) == cut_step
-                    and p.get("t", 0.0) <= resume["checkpoint_t"]
+                    checkpoint_t is not None
+                    and (_number(p.get("step")) or 0) == cut_step
+                    and (_number(p.get("t")) or 0.0) <= checkpoint_t
                 )
             )
         ]
@@ -63,6 +119,11 @@ def _object(path: Path) -> dict[str, Any]:
     """
     data = read_json(path, {})
     return data if isinstance(data, dict) else {}
+
+
+def _records(path: Path) -> list[dict]:
+    """The JSON lines of a file that are objects; any other line is skipped."""
+    return [r for r in read_jsonl(path) if isinstance(r, dict)]
 
 
 class RunReader:
@@ -89,6 +150,25 @@ class RunReader:
         """
         launch = self.launch()
         return isinstance(launch, dict) and bool(launch.get("imported"))
+
+    def untrusted_source(self) -> str | None:
+        """Where an imported or pulled run came from, or None for a local run."""
+        if not self.is_imported():
+            return None
+        launch = self.launch()
+        pulled = launch.get("pulled_from")
+        if isinstance(pulled, str) and pulled:
+            return f"remote:{pulled}"
+        bundle = launch.get("imported_from")
+        if isinstance(bundle, str) and bundle:
+            return f"bundle:{bundle}"
+        for event in reversed(self.events()):
+            if event.get("type") == "imported":
+                name = event.get("bundle")
+                if isinstance(name, str) and name:
+                    return f"bundle:{name}"
+                return "bundle"
+        return "imported"
 
     def meta(self) -> dict[str, Any]:
         """`run.json`, falling back to what the launcher recorded.
@@ -139,34 +219,53 @@ class RunReader:
         """The stored state, or `stale` if a running run has clearly died."""
         status = self.status()
         state = status.get("state", "created")
-        if state != "running":
+        if state not in ("running", "created"):
             return state
-        if time.time() - self.last_activity() < STALE_AFTER_S:
+        host = status.get("host")
+        pids = [status.get("pid"), status.get("supervisor_pid")]
+        if state == "running" and (not host or host == socket.gethostname()) and any(pids):
+            if not any(run_process_alive(pid, status) for pid in pids if pid):
+                return "stale"
+        latest = self.last_activity()
+        if state == "created":
+            # A run still being set up may have no status yet; its launch record counts.
+            for path in (self.paths.launch_json, self.paths.run_json):
+                try:
+                    latest = max(latest, path.stat().st_mtime)
+                except OSError:
+                    continue
+        # A clock that stepped back leaves a modification time in the future. That
+        # says nothing about activity, so it must not stand in for it.
+        age = time.time() - latest
+        if 0 <= age < (STALE_AFTER_S if state == "running" else CREATED_AFTER_S):
             return state
         host = status.get("host")
         if host and host != socket.gethostname():
             return "stale"  # cannot check a PID on another machine
         pids = [status.get("pid"), status.get("supervisor_pid")]
-        if any(pid_alive(pid) for pid in pids if pid):
+        if any(run_process_alive(pid, status) for pid in pids if pid):
             return state
         return "stale"
 
     # --- time series ---------------------------------------------------------
 
     def events(self) -> list[dict]:
-        return read_jsonl(self.paths.events)
+        return _records(self.paths.events)
 
     def scalars(self) -> list[dict]:
         """Scalar records in file order, with superseded points removed."""
-        return drop_superseded(read_jsonl(self.paths.scalars), self.events())
+        return drop_superseded(_records(self.paths.scalars), self.events())
 
     def series(self, keys: list[str] | None = None) -> dict[str, list[tuple[int, float, float]]]:
         """`{key: [(step, t, value), ...]}` with non-finite values decoded."""
         wanted = set(keys) if keys else None
         out: dict[str, list[tuple[int, float, float]]] = {}
         for record in self.scalars():
-            step, t = record.get("step", 0), record.get("t", 0.0)
-            for key, raw in (record.get("m") or {}).items():
+            step, t = record.get("step", 0), _number(record.get("t")) or 0.0
+            if isinstance(step, bool) or not isinstance(step, int):
+                continue  # a point with no step cannot be placed on a curve
+            metrics = record.get("m")
+            for key, raw in (metrics if isinstance(metrics, dict) else {}).items():
                 if wanted is not None and key not in wanted:
                     continue
                 value = decode_number(raw)
@@ -175,27 +274,44 @@ class RunReader:
         return out
 
     def summary(self) -> dict[str, dict[str, float]]:
-        """Last, min, max, mean and count per metric, over finite values."""
+        """Endpoints, finite extrema and mean, and counts per metric."""
         out: dict[str, dict[str, float]] = {}
         for key, points in self.series().items():
-            finite = [v for _, _, v in points if math.isfinite(v)]
+            finite = [p for p in points if math.isfinite(p[2])]
             entry: dict[str, float] = {
+                "first": points[0][2],
+                "first_step": points[0][0],
+                "nonfinite": len(points) - len(finite),
                 "last": points[-1][2],
                 "last_step": points[-1][0],
                 "count": len(points),
             }
             if finite:
-                entry["min"] = min(finite)
-                entry["max"] = max(finite)
-                entry["mean"] = sum(finite) / len(finite)
+                low = min(finite, key=lambda p: p[2])
+                high = max(finite, key=lambda p: p[2])
+                entry.update(min=low[2], min_step=low[0], max=high[2], max_step=high[0])
+                entry["mean"] = sum(p[2] / len(finite) for p in finite)
             out[key] = entry
         return out
 
+    def declarations(self) -> dict[str, Any]:
+        """What the run declared about its task and metrics; see `store/declarations.py`."""
+        # Imported here because that module imports this one.
+        from .declarations import load
+
+        return load(self)
+
+    def best(self, name: str) -> dict[str, Any] | None:
+        """The best finite value and step of a metric with a declared direction, else None."""
+        from .declarations import best
+
+        return best(self, name)
+
     def system(self) -> list[dict]:
-        return read_jsonl(self.paths.system)
+        return _records(self.paths.system)
 
     def timing(self) -> list[dict]:
-        return read_jsonl(self.paths.timing)
+        return _records(self.paths.timing)
 
     # --- manifests and annotations -------------------------------------------
 
@@ -232,16 +348,16 @@ class RunReader:
         meta = self.meta()
         tags = list(meta.get("tags") or [])
         note, archived = "", False
-        for record in read_jsonl(self.paths.annotations):
-            if "tags" in record:
+        for record in _records(self.paths.annotations):
+            if isinstance(record.get("tags"), list):
                 tags = list(record["tags"])
-            for tag in record.get("add_tags", []):
+            for tag in record.get("add_tags") or []:
                 if tag not in tags:
                     tags.append(tag)
-            for tag in record.get("remove_tags", []):
+            for tag in record.get("remove_tags") or []:
                 if tag in tags:
                     tags.remove(tag)
-            if "note" in record:
+            if isinstance(record.get("note"), str):
                 note = record["note"]
             if "archived" in record:
                 archived = bool(record["archived"])
@@ -285,6 +401,30 @@ def list_runs(home: Path | None = None, project: str | None = None) -> list[RunR
     return sorted(runs, key=order)
 
 
+class RunNotFound(LookupError):
+    """No run, or no copy of one, matches the reference."""
+
+    def __init__(self, message: str, *, hint: str | None = "tt ls") -> None:
+        super().__init__(message)
+        self.hint = hint
+
+
+class RunAmbiguous(LookupError):
+    """More than one run matches the reference."""
+
+    def __init__(self, message: str, *, candidates: list[str] | None = None) -> None:
+        super().__init__(message)
+        self.candidates = list(candidates) if candidates else []
+
+
+class MetricNotFound(LookupError):
+    """No metric of the run matches the name or pattern."""
+
+    def __init__(self, message: str, *, candidates: list[str] | None = None) -> None:
+        super().__init__(message)
+        self.candidates = list(candidates) if candidates else []
+
+
 def find_run(ref: str, home: Path | None = None) -> RunReader:
     """Resolve a run by `latest`, exact id, unique id prefix or suffix, or unique name.
 
@@ -294,7 +434,7 @@ def find_run(ref: str, home: Path | None = None) -> RunReader:
     """
     runs = list_runs(home)
     if not runs:
-        raise LookupError("the store has no runs")
+        raise RunNotFound("the store has no runs")
     if ref in ("latest", "last", "-1"):
         return runs[-1]
     exact = [r for r in runs if r.id == ref]
@@ -304,8 +444,8 @@ def find_run(ref: str, home: Path | None = None) -> RunReader:
     if not matches:
         matches = [r for r in runs if r.meta().get("name") == ref]
     if not matches:
-        raise LookupError(f"no run matches {ref!r}")
+        raise RunNotFound(f"no run matches {ref!r}")
     if len(matches) > 1:
         ids = ", ".join(r.id for r in matches[:5])
-        raise LookupError(f"{ref!r} is ambiguous: {ids}")
+        raise RunAmbiguous(f"{ref!r} is ambiguous: {ids}", candidates=[r.id for r in matches])
     return matches[0]

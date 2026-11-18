@@ -13,14 +13,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
-from .. import envs
+from .. import envs, settings
 from .._util import warn
 from ..envs import presets, registry
 from ..envs.model import Request, Step
+from .guard import AGENT_REFUSAL_CODE, require_yes
 
 
 def refuse(command: str, problems: list[str]) -> None:
@@ -105,6 +108,11 @@ def add_environment_arguments(parser: argparse.ArgumentParser, tool_required: bo
         action="store_true",
         help="print the commands that would run, one per line, and run nothing",
     )
+    parser.add_argument(
+        "--yes",
+        action="store_true",
+        help="confirm running environment tools and changing configuration in agent mode",
+    )
 
 
 def request_fields(args: argparse.Namespace) -> dict[str, Any]:
@@ -159,7 +167,7 @@ def _summary(request: Request) -> str:
     return "\n".join(lines)
 
 
-def create(data: dict[str, Any], dry_run: bool, command: str) -> int:
+def create(data: dict[str, Any], dry_run: bool, command: str, *, yes: bool = False) -> int:
     """Validate a request, then print or run its plan. Shared with `tt project new`."""
     from .cli import _tilde
 
@@ -182,6 +190,12 @@ def create(data: dict[str, Any], dry_run: bool, command: str) -> int:
         refuse(command, problems)
     for warning in request.warnings:
         warn(_tilde(warning))
+    if not dry_run and not require_yes(
+        argparse.Namespace(yes=yes),
+        command,
+        f"create environment {request.name} with {request.tool} in {_tilde(request.location)}",
+    ):
+        return AGENT_REFUSAL_CODE
     try:
         result = carry_out(envs.plan(request, machine.tools), request.platform, dry_run)
     except KeyboardInterrupt:
@@ -246,7 +260,7 @@ def cmd_tools(args: argparse.Namespace) -> int:
 def cmd_create(args: argparse.Namespace) -> int:
     data = request_fields(args)
     data.update(name=args.name, path=args.path, in_store=args.in_store)
-    return create(data, args.dry_run, "tt env create")
+    return create(data, args.dry_run, "tt env create", yes=args.yes)
 
 
 def _when(created: float | None) -> str:
@@ -313,10 +327,152 @@ _CACHE_CLEANERS = {
 }
 
 
+_BYTES_UNITS = ("B", "KB", "MB", "GB", "TB")
+
+
+def _format_bytes(count: int) -> str:
+    if count < 1024:
+        return f"{count} bytes"
+    value = float(count)
+    for unit in _BYTES_UNITS:
+        if value < 1024 or unit == _BYTES_UNITS[-1]:
+            return f"{value:.1f} {unit} ({count} bytes)"
+        value /= 1024
+    return f"{count} bytes"
+
+
+def _planned_unset(entry: Any, effective: settings.Settings) -> list[str]:
+    target = registry._spec(entry, Path.cwd())
+    done = []
+    for layer in effective.layers:
+        values = effective.by_layer.get(layer.name, {})
+        entries = values.get("backends", {}).get("environments", {})
+        for backend, value in entries.items():
+            if registry._same(target, registry._spec(value, layer.path.parent)):
+                done.append(f"backends.environments.{backend} ({layer.name})")
+    return done
+
+
+def _planned_delete(
+    name: str, found: envs.Found, recorded: dict[str, dict[str, Any]]
+) -> tuple[list[tuple[str, int]], list[str], bool]:
+    """Return `([(path, bytes), ...], left_notes, missing)` without modifying disk."""
+    from ..store import gc
+
+    if not found.managed or found.record is None:
+        raise envs.Refused(
+            f"{name} was set up by hand, not created by the tracker, so its directory is "
+            "never deleted. Without --delete it is taken out of the settings only"
+        )
+    record = recorded.get(found.name)
+    if record is None:
+        raise envs.Refused(f"no environment named {found.name} is recorded, so nothing is deleted")
+    directory = Path(record["path"])
+    if registry._lstat(directory) is None:
+        return [], [], True
+    if not registry.is_real_directory(directory):
+        raise envs.Refused(
+            f"{directory} is a link or a junction, not a directory; it is not deleted"
+        )
+    if not registry._same_path(os.path.realpath(directory), str(directory)):
+        raise envs.Refused(f"{directory} is now reached through a link or a junction; not deleted")
+    marker = registry.read_marker(directory)
+    if marker is None:
+        raise envs.Refused(
+            f"{directory} has no {envs.MARKER_FILE} written by the tracker, so nothing shows that "
+            "the tracker created it; it is not deleted"
+        )
+    if marker.get("name") != found.name or marker.get("tool") != record["tool"]:
+        raise envs.Refused(
+            f"the {envs.MARKER_FILE} in {directory} names another environment or tool; not deleted"
+        )
+    if record["tool"] != "pixi":
+        return [(str(directory), gc.tree_size(directory))], [], False
+
+    deleted: list[tuple[str, int]] = []
+    left: list[str] = []
+    environment = directory / ".pixi"
+    if registry.is_real_directory(environment):
+        deleted.append((str(environment), gc.tree_size(environment)))
+    elif registry._lstat(environment) is not None:
+        left.append(f"{environment}: it is a link, not a directory")
+    created = marker.get("created_files")
+    created = created if isinstance(created, list) else []
+    others = sorted(entry for entry in os.listdir(directory) if entry not in registry._PIXI_OWN)
+    for manifest in registry._PIXI_MANIFESTS:
+        path = directory / manifest
+        info = registry._lstat(path)
+        if info is None:
+            continue
+        if manifest not in created:
+            left.append(f"{path}: it was there before the environment was created")
+        elif others:
+            left.append(f"{path}: the directory also holds {', '.join(others[:5])}")
+        elif registry._is_plain_file(path):
+            deleted.append((str(path), info.st_size))
+        else:
+            left.append(f"{path}: it is not a plain file")
+    marker_path = directory / envs.MARKER_FILE
+    marker_info = registry._lstat(marker_path)
+    deleted.append((str(marker_path), marker_info.st_size if marker_info is not None else 0))
+    return deleted, left, False
+
+
+def _dry_run_remove(args: argparse.Namespace, recorded: dict[str, dict[str, Any]]) -> int:
+    from .cli import _tilde
+
+    effective = settings.load(refresh=True, quiet=True)
+    found = envs.find(args.name, effective)
+    if found is None:
+        raise SystemExit(f"tt env remove: no environment or backend is called {args.name}")
+    deleted: list[tuple[str, int]] = []
+    left: list[str] = []
+    missing = False
+    if args.delete:
+        try:
+            deleted, left, missing = _planned_delete(args.name, found, recorded)
+        except ValueError as exc:
+            raise SystemExit(_tilde(f"tt env remove: {exc}")) from None
+    forgotten = found.managed and registry.unusable() is None and found.name in recorded
+    unset = _planned_unset(found.entry, effective)
+
+    if found.name != args.name:
+        print(f"{args.name} is the environment {found.name}.")
+    if forgotten:
+        print(f"Would forget the environment {found.name}.")
+    for key in unset:
+        print(f"Would remove the setting {key}.")
+    for path, _ in deleted:
+        print(_tilde(f"Would delete {path}"))
+    if args.delete and not missing:
+        freed = sum(size for _, size in deleted)
+        print(f"Would free {_format_bytes(freed)}.")
+        cleaner = _CACHE_CLEANERS.get((recorded.get(found.name) or {}).get("tool"))
+        if deleted and cleaner:
+            print(
+                "Its packages may still take space in the cache they were installed from; "
+                f"`{cleaner}` empties that cache."
+            )
+    for note in left:
+        print(_tilde(f"Would leave {note}"))
+    if missing:
+        print("Its directory was gone already.")
+    if not (forgotten or unset or deleted):
+        print("Nothing would change.")
+    return 0
+
+
 def cmd_remove(args: argparse.Namespace) -> int:
     from .cli import _tilde
 
     recorded = registry.read()
+    if args.dry_run:
+        return _dry_run_remove(args, recorded)
+    would_do = f"forget environment {args.name}" + (
+        " and delete its directory" if args.delete else ""
+    )
+    if not require_yes(args, "tt env remove", would_do):
+        return AGENT_REFUSAL_CODE
     try:
         removal = envs.remove(args.name, delete=args.delete)
     except (LookupError, ValueError) as exc:
@@ -366,10 +522,15 @@ def register(sub: Any) -> None:
             "installed into it: the launcher makes it importable. docs/environments.md has "
             "the details."
         ),
+        epilog=("examples:\n  tt env tools\n  tt env create train-cpu --tool uv --torch cpu"),
     )
     actions = parser.add_subparsers(dest="action", required=True)
 
-    p = actions.add_parser("tools", help="which tools are installed, and the PyTorch builds")
+    p = actions.add_parser(
+        "tools",
+        help="which tools are installed, and the PyTorch builds",
+        epilog="example:\n  tt env tools",
+    )
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_tools)
 
@@ -381,6 +542,7 @@ def register(sub: Any) -> None:
             "(.venv for uv and venv, the project directory itself for pixi, .conda for conda "
             "and mamba), and outside a project, or with --in-store, to envs/NAME in the store."
         ),
+        epilog="example:\n  tt env create train-cpu --tool uv --torch cpu --dry-run",
     )
     p.add_argument("name", metavar="NAME", help="what the tracker calls the environment")
     where = p.add_mutually_exclusive_group()
@@ -395,12 +557,18 @@ def register(sub: Any) -> None:
     add_environment_arguments(p, tool_required=True)
     p.set_defaults(func=cmd_create)
 
-    p = actions.add_parser("list", help="the environments the settings know")
+    p = actions.add_parser(
+        "list",
+        help="the environments the settings know",
+        epilog="example:\n  tt env list",
+    )
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_list)
 
     p = actions.add_parser(
-        "check", help="start an environment's interpreter and report Python, torch and backend"
+        "check",
+        help="start an environment's interpreter and report Python, torch and backend",
+        epilog="example:\n  tt env check train-cpu",
     )
     p.add_argument("name", metavar="NAME", help="an environment, or a backend that has one")
     p.set_defaults(func=cmd_check)
@@ -408,6 +576,9 @@ def register(sub: Any) -> None:
     p = actions.add_parser(
         "remove",
         help="forget an environment; --delete also removes the directory the tracker created",
+        epilog=(
+            "examples:\n  tt env remove train-cpu --dry-run\n  tt env remove train-cpu --delete"
+        ),
     )
     p.add_argument("name", metavar="NAME", help="an environment, or a backend that has one")
     p.add_argument(
@@ -415,4 +586,10 @@ def register(sub: Any) -> None:
         action="store_true",
         help="also delete the directory, if the tracker created it and its marker is in it",
     )
+    p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="print what would be forgotten or deleted, and change nothing",
+    )
+    p.add_argument("--yes", action="store_true", help="confirm removal in agent mode")
     p.set_defaults(func=cmd_remove)

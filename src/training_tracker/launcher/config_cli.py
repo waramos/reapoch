@@ -12,6 +12,7 @@ from .. import settings
 from .._util import private_mkdir, run_git
 from ..sdk.config import flatten, parse_value
 from . import envspec
+from .guard import AGENT_REFUSAL_CODE, require_yes
 
 
 def _root() -> Path:
@@ -198,6 +199,12 @@ def cmd_config(args: argparse.Namespace) -> int:
             local = settings.find_local_file()
             root = local.parent if local is not None else _root()
             if action == "trust":
+                if not require_yes(
+                    args,
+                    "tt config trust",
+                    f"trust machine settings in {_tilde(root / settings.LOCAL_FILE)}",
+                ):
+                    return AGENT_REFUSAL_CODE
                 if settings.trust_project(root):
                     print(
                         f"Approved this project directory. Its {settings.LOCAL_FILE}, as long as "
@@ -208,6 +215,12 @@ def cmd_config(args: argparse.Namespace) -> int:
                 else:
                     print("This project directory is already approved.")
             else:
+                if not require_yes(
+                    args,
+                    "tt config untrust",
+                    f"withdraw approval of machine settings for {_tilde(root)}",
+                ):
+                    return AGENT_REFUSAL_CODE
                 if settings.untrust_project(root):
                     print("Withdrew approval of this project's machine settings.")
                 else:
@@ -223,17 +236,40 @@ def cmd_config(args: argparse.Namespace) -> int:
             kind, path = _target(args, key)
             if action == "set":
                 value = _value(key, args.value)
+                approval_needed(kind, path, key)
+                if settings.is_machine_key(key) and not require_yes(
+                    args,
+                    "tt config set",
+                    f"set machine setting {key} in {_tilde(path)}",
+                ):
+                    return AGENT_REFUSAL_CODE
                 write_setting(kind, path, key, value)
                 print(f"{key} = {_display(value)}")
             elif action == "unset":
+                if settings.is_machine_key(key) and not require_yes(
+                    args,
+                    "tt config unset",
+                    f"unset machine setting {key} in {_tilde(path)}",
+                ):
+                    return AGENT_REFUSAL_CODE
                 if not settings.unset_value(path, key):
                     print(f"{key} was not set in the {kind} settings file.")
             else:
                 if kind == "local" and settings._git_tracks(path):
                     raise ValueError("tt.local.toml is tracked; untrack it before initializing")
+                created = not path.exists()
+                if (
+                    kind == "local"
+                    and created
+                    and not require_yes(
+                        args,
+                        "tt config init --local",
+                        f"create and trust {_tilde(path)}",
+                    )
+                ):
+                    return AGENT_REFUSAL_CODE
                 if kind == "local":
                     _ignore_local(path.parent)
-                created = not path.exists()
                 if created:
                     private_mkdir(path.parent)
                     with path.open("x", encoding="utf-8", newline="\n") as handle:
@@ -264,11 +300,28 @@ def cmd_config(args: argparse.Namespace) -> int:
     return 0
 
 
+_CONFIG_EXAMPLES = {
+    "show": "example:\n  tt config show --origin",
+    "path": "example:\n  tt config path",
+    "get": "example:\n  tt config get store",
+    "set": "example:\n  tt config set energy.country GBR",
+    "unset": "example:\n  tt config unset energy.country",
+    "init": "example:\n  tt config init --project",
+    "validate": "example:\n  tt config validate",
+    "trust": "example:\n  tt config trust",
+    "untrust": "example:\n  tt config untrust",
+}
+
+
 def register(sub: Any) -> None:
-    parser = sub.add_parser("config", help="inspect and edit layered settings")
+    parser = sub.add_parser(
+        "config",
+        help="inspect and edit layered settings",
+        epilog="examples:\n  tt config show\n  tt config set energy.country GBR",
+    )
     actions = parser.add_subparsers(dest="action", required=True)
     for name in ("show", "path", "get", "set", "unset", "init", "validate", "trust", "untrust"):
-        p = actions.add_parser(name)
+        p = actions.add_parser(name, epilog=_CONFIG_EXAMPLES[name])
         p.set_defaults(func=cmd_config)
         if name == "show":
             p.add_argument("--json", action="store_true")
@@ -281,3 +334,9 @@ def register(sub: Any) -> None:
             group = p.add_mutually_exclusive_group()
             for kind in ("global", "project", "local"):
                 group.add_argument("--" + kind, dest="target", action="store_const", const=kind)
+        if name in ("set", "unset", "init", "trust", "untrust"):
+            p.add_argument(
+                "--yes",
+                action="store_true",
+                help="confirm changing machine configuration in agent mode",
+            )

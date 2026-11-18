@@ -267,6 +267,10 @@ def test_a_crafted_creation_time_does_not_stop_commands(store, created, capsys):
     assert {reader.id for reader in list_runs()} == {good.id, crafted.id}
     assert find_run(good.id).id == good.id
     assert main(["ls"]) == 0 and good.id in capsys.readouterr().out
+    # The finished fake represents a writer that has exited.
+    status = crafted.status()
+    status.update(pid=None, supervisor_pid=None)
+    crafted.paths.status_json.write_text(json.dumps(status), encoding="utf-8")
     assert main(["rm", crafted.id]) == 0
     assert [reader.id for reader in list_runs()] == [good.id]
 

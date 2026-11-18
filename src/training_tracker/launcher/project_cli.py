@@ -18,6 +18,7 @@ from typing import Any
 from .. import envs
 from .._util import warn
 from . import env_cli
+from .guard import AGENT_REFUSAL_CODE, require_yes
 
 # The options that describe an environment and so mean nothing without --tool.
 _NEED_TOOL = {
@@ -49,6 +50,16 @@ def _project_only(args: argparse.Namespace) -> int:
         env_cli.refuse("tt project new", problems)
     for warning in warnings:
         warn(_tilde(warning))
+    if (
+        args.git
+        and not args.dry_run
+        and not require_yes(
+            args,
+            "tt project new --git",
+            f"create project {project.name} and run git init in {_tilde(project.directory)}",
+        )
+    ):
+        return AGENT_REFUSAL_CODE
     steps = envs.project_steps(project, machine.platform)
     result = env_cli.carry_out(steps, machine.platform, args.dry_run)
     if result is None:
@@ -73,11 +84,17 @@ def cmd_new(args: argparse.Namespace) -> int:
         path=args.directory,
         project={"name": name, "git": args.git},
     )
-    return env_cli.create(data, args.dry_run, "tt project new")
+    return env_cli.create(data, args.dry_run, "tt project new", yes=args.yes)
 
 
 def register(sub: Any) -> None:
-    parser = sub.add_parser("project", help="start a new project directory")
+    parser = sub.add_parser(
+        "project",
+        help="start a new project directory",
+        epilog=(
+            "examples:\n  tt project new my-proj\n  tt project new my-proj --tool uv --torch cpu"
+        ),
+    )
     actions = parser.add_subparsers(dest="action", required=True)
     p = actions.add_parser(
         "new",
@@ -88,6 +105,9 @@ def register(sub: Any) -> None:
             ".gitignore that lists tt.local.toml and the environment directories. A file that "
             "is already there is never replaced. With --tool an environment is created "
             "inside the directory as `tt env create` would."
+        ),
+        epilog=(
+            "examples:\n  tt project new my-proj\n  tt project new my-proj --name my-proj --git"
         ),
     )
     p.add_argument("directory", metavar="DIR", help="the project directory")

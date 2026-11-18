@@ -17,6 +17,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -30,6 +31,7 @@ from .._util import (
     now,
     own_process_group,
     read_json,
+    windows_kill_event,
 )
 from ..paths import runs_dir, tt_home
 from ..probes import Sampler
@@ -40,6 +42,7 @@ from ..store.layout import SCHEMA_VERSION, TERMINAL_STATES, RunPaths
 from ..store.shareable import shareable_argv, shareable_launch, shareable_text
 from ..store.writer import JsonlWriter
 from .envspec import EnvSpec, build
+from .guard import agent_mode, launch_lock, record_launch_child
 
 # Seconds a run gets to exit by itself after a stop request before it is killed.
 STOP_GRACE_S = 60.0
@@ -83,6 +86,9 @@ class LaunchRequest:
     # search that trains its candidates in stages. The script has to say which epoch it
     # has completed: `run.should_stop(at="epoch", epoch=...)`, which the Trainer does.
     epoch_budget: int | None = None
+    # Called once, after the command has started. `tt run --detach` uses it to tell
+    # the terminal that the run exists; a command that cannot start never calls it.
+    on_started: Callable[[], None] | None = None
 
     _SAVED = (
         "command",
@@ -186,6 +192,9 @@ def launch(request: LaunchRequest) -> LaunchResult:
         if sys.platform != "win32" and threading.current_thread() is threading.main_thread():
             for signum in (signal.SIGTERM, signal.SIGHUP):
                 previous[signum] = signal.signal(signum, received)
+        if sys.platform == "win32":
+            with windows_kill_event(os.getpid(), create=True) as event:
+                return _launch(request, pending, event)
         return _launch(request, pending)
     finally:
         for signum, handler in previous.items():
@@ -194,19 +203,48 @@ def launch(request: LaunchRequest) -> LaunchResult:
             signal.signal(signum, handler if handler is not None else signal.SIG_DFL)
 
 
-def _launch(request: LaunchRequest, pending: list[int]) -> LaunchResult:
+def _launch(request: LaunchRequest, pending: list[int], kill_event=None) -> LaunchResult:
     effective = settings.load()
     capture_settings = effective.section("capture")
     if request.telemetry_interval is not None:
         capture_settings["telemetry_interval"] = request.telemetry_interval
-    strict_device = (
-        effective.get("run.strict_device")
-        if request.strict_device is None
-        else request.strict_device
-    )
+    if agent_mode():
+        strict_device = True
+    else:
+        strict_device = (
+            effective.get("run.strict_device")
+            if request.strict_device is None
+            else request.strict_device
+        )
     project = request.project or effective.get("project") or Path.cwd().name
     resuming = request.resume_dir is not None
     root = Path(request.resume_dir) if resuming else runs_dir() / (request.run_id or new_run_id())
+    effective_backend = request.backend or os.environ.get("TT_BACKEND")
+    with launch_lock(root.name, effective_backend):
+        return _launch_locked(
+            request,
+            pending,
+            effective,
+            capture_settings,
+            strict_device,
+            project,
+            resuming,
+            root,
+            kill_event,
+        )
+
+
+def _launch_locked(
+    request: LaunchRequest,
+    pending: list[int],
+    effective: settings.Settings,
+    capture_settings: dict[str, Any],
+    strict_device: bool,
+    project: str,
+    resuming: bool,
+    root: Path,
+    kill_event=None,
+) -> LaunchResult:
     paths = RunPaths(root)
     paths.ensure()
     settings.register_project(project, effective)
@@ -321,154 +359,194 @@ def _launch(request: LaunchRequest, pending: list[int]) -> LaunchResult:
         )
         return LaunchResult(paths.run_id, paths.root, "failed", None)
 
-    out_tail: list[bytes] = []
-    err_tail: list[bytes] = []
-    hidden = _hidden_in_output(request.command)
-    echo_out, echo_err = (sys.stdout.buffer, sys.stderr.buffer) if request.echo else (None, None)
-    pumps = [
-        threading.Thread(
-            target=_pump,
-            args=(
-                proc.stdout,
-                paths.stdout if capture_settings["stdout"] else None,
-                echo_out,
-                out_tail,
-                hidden,
-                not capture_settings["host_details"],
-            ),
-            daemon=True,
-        ),
-        threading.Thread(
-            target=_pump,
-            args=(
-                proc.stderr,
-                paths.stderr if capture_settings["stdout"] else None,
-                echo_err,
-                err_tail,
-                hidden,
-                not capture_settings["host_details"],
-            ),
-            daemon=True,
-        ),
-    ]
-    for pump in pumps:
-        pump.start()
+    try:
+        # The child's process id goes into the record at once, so that a run whose script never
+        # calls the SDK can still be found and ended.
+        status = read_json(paths.status_json, {}) or {}
+        if status.get("pid") == previous.get("pid"):
+            status["pid"] = proc.pid
+        if not resuming:
+            status["started_at"] = now()
+        atomic_write_json(paths.status_json, status)
 
-    tracked: dict[str, int | None] = {"pid": None}
+        record_launch_child(paths.run_id, proc.pid)
+        if request.on_started is not None:
+            request.on_started()
 
-    def training_pid() -> int | None:
-        # Under `pixi run` the direct child is pixi, not Python. The SDK writes
-        # its own PID to status.json, which is the one to measure.
-        if tracked["pid"] is None:
-            pid = (read_json(paths.status_json, {}) or {}).get("pid")
-            if pid and pid != os.getpid():
-                tracked["pid"] = pid
-        return tracked["pid"] or proc.pid
-
-    sampler = None
-    if capture_settings["telemetry"]:
-        sampler = Sampler(
-            system.write, pid=training_pid, interval=capture_settings["telemetry_interval"]
+        out_tail: list[bytes] = []
+        err_tail: list[bytes] = []
+        hidden = _hidden_in_output(request.command)
+        echo_out, echo_err = (
+            (sys.stdout.buffer, sys.stderr.buffer) if request.echo else (None, None)
         )
-        sampler.start()
+        pumps = [
+            threading.Thread(
+                target=_pump,
+                args=(
+                    proc.stdout,
+                    paths.stdout if capture_settings["stdout"] else None,
+                    echo_out,
+                    out_tail,
+                    hidden,
+                    not capture_settings["host_details"],
+                ),
+                daemon=True,
+            ),
+            threading.Thread(
+                target=_pump,
+                args=(
+                    proc.stderr,
+                    paths.stderr if capture_settings["stdout"] else None,
+                    echo_err,
+                    err_tail,
+                    hidden,
+                    not capture_settings["host_details"],
+                ),
+                daemon=True,
+            ),
+        ]
+        for pump in pumps:
+            pump.start()
 
-    step_stop_seen_at: float | None = None
-    forced = False
-    interrupts = 0
-    while True:
-        try:
-            proc.wait(timeout=0.5)
-            if not pending:
-                break
-        except subprocess.TimeoutExpired:
-            pass
-        except KeyboardInterrupt:
-            pending.append(signal.SIGINT)
-        while pending:
-            signum = pending.pop(0)
-            events.write({"t": now(), "type": "stop_signal", "signal": signal.Signals(signum).name})
-            interrupts += 1
-            if interrupts == 1:
-                request_stop(paths.stop_file, "step")
+        tracked: dict[str, int | None] = {"pid": None}
+
+        def training_pid() -> int | None:
+            # Under `pixi run` the direct child is pixi, not Python. The SDK writes
+            # its own PID to status.json, which is the one to measure.
+            if tracked["pid"] is None:
+                pid = (read_json(paths.status_json, {}) or {}).get("pid")
+                if pid and pid != os.getpid():
+                    tracked["pid"] = pid
+            return tracked["pid"] or proc.pid
+
+        sampler = None
+        if capture_settings["telemetry"]:
+            sampler = Sampler(
+                system.write, pid=training_pid, interval=capture_settings["telemetry_interval"]
+            )
+            sampler.start()
+
+        step_stop_seen_at: float | None = None
+        forced = False
+        interrupts = 0
+        while True:
+            if kill_event is not None:
+                kernel, handle = kill_event
+                if kernel.WaitForSingleObject(handle, 0) == 0:
+                    pending.extend([signal.SIGTERM, signal.SIGTERM])
+            try:
+                proc.wait(timeout=0.5)
+                if not pending:
+                    break
+            except subprocess.TimeoutExpired:
+                pass
+            except KeyboardInterrupt:
+                pending.append(signal.SIGINT)
+            while pending:
+                signum = pending.pop(0)
+                events.write(
+                    {"t": now(), "type": "stop_signal", "signal": signal.Signals(signum).name}
+                )
+                interrupts += 1
+                if interrupts == 1:
+                    request_stop(paths.stop_file, "step")
+                    if step_stop_seen_at is None:
+                        step_stop_seen_at = time.monotonic()
+                    try:
+                        print(
+                            "\n[tt] stop requested; waiting for the run to finish its step "
+                            "(Ctrl+C again to kill it)",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                    except (OSError, ValueError):
+                        pass  # the terminal that sent a hang-up is gone; carry on stopping
+                else:
+                    forced = True
+                    kill_process_tree(proc, grace=KILL_GRACE_S)
+            # Only step stops start the force-kill timer; epoch stops wait indefinitely.
+            if read_stop(paths.stop_file) == "step":
                 if step_stop_seen_at is None:
                     step_stop_seen_at = time.monotonic()
-                try:
-                    print(
-                        "\n[tt] stop requested; waiting for the run to finish its step "
-                        "(Ctrl+C again to kill it)",
-                        file=sys.stderr,
-                        flush=True,
-                    )
-                except (OSError, ValueError):
-                    pass  # the terminal that sent a hang-up is gone; carry on stopping
             else:
-                forced = True
-                kill_process_tree(proc, grace=KILL_GRACE_S)
-        # Only step stops start the force-kill timer; epoch stops wait indefinitely.
-        if read_stop(paths.stop_file) == "step":
-            if step_stop_seen_at is None:
-                step_stop_seen_at = time.monotonic()
+                step_stop_seen_at = None
+            if step_stop_seen_at is not None and not forced:
+                if time.monotonic() - step_stop_seen_at > request.stop_grace:
+                    forced = True
+                    events.write({"t": now(), "type": "stop_forced", "after_s": request.stop_grace})
+                    kill_process_tree(proc, grace=KILL_GRACE_S)
+
+        for pump in pumps:
+            pump.join(timeout=5.0)
+        if sampler is not None:
+            sampler.stop()
+        exit_code = proc.returncode
+
+        status = read_json(paths.status_json, {}) or {}
+        sdk_state = status.get("state")
+        stop_seen = read_stop(paths.stop_file) is not None
+        failure = status.get("failure")
+        if forced:
+            state = "stopped"
+        elif exit_code == 0:
+            if sdk_state in TERMINAL_STATES:
+                state = sdk_state
+            else:
+                state = "stopped" if stop_seen else "finished"
         else:
-            step_stop_seen_at = None
-        if step_stop_seen_at is not None and not forced:
-            if time.monotonic() - step_stop_seen_at > request.stop_grace:
-                forced = True
-                events.write({"t": now(), "type": "stop_forced", "after_s": request.stop_grace})
-                kill_process_tree(proc, grace=KILL_GRACE_S)
+            state = "stopped" if (sdk_state == "stopped") else "failed"
+            if state == "failed" and not failure:
+                tail = b"".join(err_tail[-15:]).decode("utf-8", errors="replace").strip()
+                failure = {"type": "ExitCode", "message": f"exit code {exit_code}", "stderr": tail}
 
-    for pump in pumps:
-        pump.join(timeout=5.0)
-    if sampler is not None:
-        sampler.stop()
-    exit_code = proc.returncode
+        peaks = dict(status.get("peaks") or {})
+        for key, value in (sampler.peaks if sampler is not None else {}).items():
+            peaks[key] = max(peaks.get(key, 0.0), value)
 
-    status = read_json(paths.status_json, {}) or {}
-    sdk_state = status.get("state")
-    stop_seen = read_stop(paths.stop_file) is not None
-    failure = status.get("failure")
-    if forced:
-        state = "stopped"
-    elif exit_code == 0:
-        if sdk_state in TERMINAL_STATES:
-            state = sdk_state
-        else:
-            state = "stopped" if stop_seen else "finished"
-    else:
-        state = "stopped" if (sdk_state == "stopped") else "failed"
-        if state == "failed" and not failure:
-            tail = b"".join(err_tail[-15:]).decode("utf-8", errors="replace").strip()
-            failure = {"type": "ExitCode", "message": f"exit code {exit_code}", "stderr": tail}
+        if state == "failed":
+            combined = b"".join(err_tail + out_tail).decode("utf-8", errors="replace")
+            match = _OOM.search(combined)
+            if match:
+                events.write(
+                    {
+                        "t": now(),
+                        "type": "oom",
+                        "matched": match.group(0),
+                        "peak_vram_mb": peaks.get("proc/vram_mb") or peaks.get("gpu/vram_used_mb"),
+                    }
+                )
 
-    peaks = dict(status.get("peaks") or {})
-    for key, value in (sampler.peaks if sampler is not None else {}).items():
-        peaks[key] = max(peaks.get(key, 0.0), value)
-
-    if state == "failed":
-        combined = b"".join(err_tail + out_tail).decode("utf-8", errors="replace")
-        match = _OOM.search(combined)
-        if match:
-            events.write(
-                {
-                    "t": now(),
-                    "type": "oom",
-                    "matched": match.group(0),
-                    "peak_vram_mb": peaks.get("proc/vram_mb") or peaks.get("gpu/vram_used_mb"),
-                }
-            )
-
-    status.update(
-        state=state,
-        exit_code=exit_code,
-        ended_at=status.get("ended_at") or now(),
-        failure=failure if state == "failed" else None,
-        forced_stop=forced or None,
-        peaks=peaks,
-    )
-    atomic_write_json(paths.status_json, status)
-    _finalize_uninstrumented(
-        paths, request, effective, capture_settings, strict_device, code_at_start
-    )
-    return LaunchResult(paths.run_id, paths.root, state, exit_code)
+        status.update(
+            state=state,
+            exit_code=exit_code,
+            ended_at=status.get("ended_at") or now(),
+            failure=failure if state == "failed" else None,
+            forced_stop=forced or None,
+            peaks=peaks,
+        )
+        atomic_write_json(paths.status_json, status)
+        _finalize_uninstrumented(
+            paths, request, effective, capture_settings, strict_device, code_at_start
+        )
+        return LaunchResult(paths.run_id, paths.root, state, exit_code)
+    except BaseException as exc:
+        kill_process_tree(proc, grace=KILL_GRACE_S)
+        proc.wait()
+        atomic_write_json(
+            paths.status_json,
+            {
+                **(read_json(paths.status_json, {}) or {}),
+                "state": "failed",
+                "ended_at": now(),
+                "exit_code": proc.returncode,
+                "failure": {"type": type(exc).__name__, "message": "supervision failed"},
+            },
+        )
+        raise
+    finally:
+        if proc.returncode is None:
+            kill_process_tree(proc, grace=KILL_GRACE_S)
+            proc.wait()
 
 
 def _code_now() -> tuple[dict[str, Any], str | None] | None:

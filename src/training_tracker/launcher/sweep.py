@@ -15,8 +15,10 @@ The arithmetic (which to keep, the report, the forecast) is `store/search.py`.
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -29,6 +31,7 @@ from ..store.control import request_stop
 from ..store.layout import RunPaths
 from ..store.reader import RunReader
 from . import queue as jobs
+from .guard import LaunchLockedError
 from .supervisor import LaunchRequest, LaunchResult, launch
 
 SCHEMA = 1
@@ -40,6 +43,39 @@ Launcher = Callable[[LaunchRequest], LaunchResult]
 
 class SweepError(Exception):
     """The search cannot go on, for a reason the person can act on."""
+
+
+class BudgetReached(SweepError):
+    """A `--max-runs` or `--max-minutes` budget ended the sweep before completion."""
+
+
+@dataclasses.dataclass
+class _Budget:
+    within_deadline: float | None = None
+    max_runs: int | None = None
+    minutes_deadline: float | None = None
+    runs_started: int = 0
+    hit_minutes: threading.Event = dataclasses.field(default_factory=threading.Event)
+
+    def before_start(self) -> str | None:
+        if self.hit_minutes.is_set() or (
+            self.minutes_deadline is not None and time.monotonic() >= self.minutes_deadline
+        ):
+            return "max_minutes"
+        if self.max_runs is not None and self.runs_started >= self.max_runs:
+            return "max_runs"
+        if self.within_deadline is not None and now() >= self.within_deadline:
+            return "out_of_time"
+        return None
+
+    def interrupted_state(self) -> str:
+        if self.hit_minutes.is_set() or (
+            self.minutes_deadline is not None and time.monotonic() >= self.minutes_deadline
+        ):
+            return "max_minutes"
+        if self.within_deadline is not None and now() >= self.within_deadline:
+            return "out_of_time"
+        return "stopped"
 
 
 # --- the record -----------------------------------------------------------------------
@@ -220,7 +256,7 @@ def _train(
     budget: int | None,
     launcher: Launcher,
     echo: bool,
-    deadline: float | None,
+    budget_state: _Budget,
     on_start: Callable[[str], None],
 ) -> tuple[str, dict[str, Any]]:
     """Start a run, or resume `run_id`, to `budget` epochs (None: to its end)."""
@@ -234,23 +270,56 @@ def _train(
         request.resume_dir = runs_dir() / run_id
     on_start(run_id)  # the record names the run before it starts, as a queued job does
     root = runs_dir() / run_id
-    timer = None
-    if deadline is not None:
+    within_timer = None
+    minutes_timer = None
+    stop_lock = threading.Lock()
+    if budget_state.within_deadline is not None:
         # The allowance ends while this run trains: ask it to stop at the end of its epoch,
         # where it has a checkpoint to go on from.
-        timer = threading.Timer(
-            max(0.0, deadline - now()), request_stop, (RunPaths(root).stop_file, "epoch")
+        def _stop_at_epoch() -> None:
+            with stop_lock:
+                if not budget_state.hit_minutes.is_set():
+                    request_stop(RunPaths(root).stop_file, "epoch")
+
+        within_timer = threading.Timer(
+            max(0.0, budget_state.within_deadline - now()), _stop_at_epoch
         )
-        timer.daemon = True
-        timer.start()
+        within_timer.daemon = True
+    if budget_state.minutes_deadline is not None:
+        stop_file = RunPaths(root).stop_file
+
+        def _stop_for_budget() -> None:
+            with stop_lock:
+                budget_state.hit_minutes.set()
+                request_stop(stop_file, "step")
+
+        minutes_timer = threading.Timer(
+            max(0.0, budget_state.minutes_deadline - time.monotonic()), _stop_for_budget
+        )
+        minutes_timer.daemon = True
+    if within_timer is not None or minutes_timer is not None:
+
+        def started_run() -> None:
+            # A resume clears the previous stop request before this callback runs.
+            if within_timer is not None:
+                within_timer.interval = max(0.0, budget_state.within_deadline - now())
+                within_timer.start()
+            if minutes_timer is not None:
+                minutes_timer.interval = max(0.0, budget_state.minutes_deadline - time.monotonic())
+                minutes_timer.start()
+
+        request.on_started = started_run
     previous = os.getcwd()
     started = now()
+    budget_state.runs_started += 1
     try:
         os.chdir(record["cwd"])
         result = launcher(request)
     finally:
-        if timer is not None:
-            timer.cancel()
+        if within_timer is not None:
+            within_timer.cancel()
+        if minutes_timer is not None:
+            minutes_timer.cancel()
         try:
             os.chdir(previous)
         except OSError:
@@ -280,7 +349,7 @@ def _stage(
     live: list[dict[str, Any]],
     launcher: Launcher,
     echo: bool,
-    deadline: float | None,
+    budget_state: _Budget,
     say: Callable[[str], None],
 ) -> str | None:
     """Train each live candidate to cut `index` (or to the end). Returns why the search has to
@@ -300,8 +369,9 @@ def _stage(
             else:
                 candidate["cuts"].append(last)
             continue
-        if deadline is not None and now() >= deadline:
-            return "out_of_time"
+        pause = budget_state.before_start()
+        if pause:
+            return pause
         target = "the end" if final else f"epoch {budget}"
         say(f"candidate {candidate['id']} ({_params_text(candidate)}) to {target}")
 
@@ -309,21 +379,27 @@ def _stage(
             candidate["run"] = run_id
             save(record)
 
-        _, found = _train(
-            record,
-            candidate["params"],
-            f"{record['id']}-c{candidate['id']}",
-            candidate["run"],
-            budget,
-            launcher,
-            echo,
-            deadline,
-            started,
-        )
+        prev_run = candidate["run"]
+        try:
+            _, found = _train(
+                record,
+                candidate["params"],
+                f"{record['id']}-c{candidate['id']}",
+                candidate["run"],
+                budget,
+                launcher,
+                echo,
+                budget_state,
+                started,
+            )
+        except LaunchLockedError:
+            candidate["run"] = prev_run
+            save(record)
+            raise
         outcome = _reached(found, budget)
         if outcome == "interrupted":
             save(record)
-            return "out_of_time" if deadline is not None and now() >= deadline else "stopped"
+            return budget_state.interrupted_state()
         entry = {key: found[key] for key in ("value", "step", "epochs")}
         if outcome == "failed":
             entry["failed"] = f"the run {found['state']}" + (
@@ -406,6 +482,8 @@ def run(
     ref: str,
     *,
     within: float | None = None,
+    max_runs: int | None = None,
+    max_minutes: float | None = None,
     echo: bool = True,
     say: Callable[[str], None] = print,
     launcher: Launcher = launch,
@@ -415,8 +493,10 @@ def run(
 
     `within` is an allowance in seconds for this call. When it is spent the run that is
     training is asked to stop at the end of its epoch and the search pauses in the state
-    `out_of_time`. `propose(record, count)` supplies the next batch of candidates for a
-    sampler that proposes in batches; without it there is one batch.
+    `out_of_time`. `max_runs` and `max_minutes` pause in `max_runs` or `max_minutes` (and ask
+    any active run to stop at a step when `max_minutes` expires). `propose(record, count)`
+    supplies the next batch of candidates for a sampler that proposes in batches; without it
+    there is one batch.
 
     Raises SweepError when the search cannot go on, and RuntimeError when a queue worker or
     another search is running.
@@ -426,12 +506,16 @@ def run(
         raise SweepError(f"{record['id']} is a noise measurement, not a search")
     if record["state"] in FINAL_STATES:
         raise SweepError(f"the search {record['id']} is over ({record['state']})")
-    deadline = None if within is None else now() + within
+    budget_state = _Budget(
+        within_deadline=None if within is None else now() + within,
+        max_runs=max_runs,
+        minutes_deadline=(None if max_minutes is None else time.monotonic() + max_minutes * 60.0),
+    )
     with jobs.worker_lock():
         record["state"] = "running"
         save(record)
         try:
-            pause = _search(record, launcher, echo, deadline, say, propose)
+            pause = _search(record, launcher, echo, budget_state, say, propose)
         except SweepError as exc:
             record["state"] = "failed"
             record["failure"] = str(exc)
@@ -451,7 +535,7 @@ def _search(
     record: dict[str, Any],
     launcher: Launcher,
     echo: bool,
-    deadline: float | None,
+    budget_state: _Budget,
     say: Callable[[str], None],
     propose: Callable[[dict[str, Any], int], list[dict[str, str]]] | None,
 ) -> str | None:
@@ -462,7 +546,7 @@ def _search(
         live = [c for c in record["candidates"] if c["batch"] == batch and c["state"] != "failed"]
         for index in range(len(cuts) + 1):
             live = [c for c in live if c["state"] != "failed"]
-            pause = _stage(record, index, live, launcher, echo, deadline, say)
+            pause = _stage(record, index, live, launcher, echo, budget_state, say)
             if pause:
                 return pause
             if index < len(cuts):
@@ -488,7 +572,7 @@ def _search(
         chosen = dropped[: record["audit"]]
         for candidate in chosen:
             candidate["audit"] = True
-        pause = _stage(record, len(cuts), chosen, launcher, echo, deadline, say)
+        pause = _stage(record, len(cuts), chosen, launcher, echo, budget_state, say)
         if pause:
             return pause
 
@@ -510,8 +594,9 @@ def _search(
         )
         if entry is not None and entry.get("done"):
             continue
-        if deadline is not None and now() >= deadline:
-            return "out_of_time"
+        pause = budget_state.before_start()
+        if pause:
+            return pause
         if entry is None:
             entry = {"candidate": best["id"], "seed": seed, "run": None, "value": None}
             record["confirm"].append(entry)
@@ -521,20 +606,26 @@ def _search(
             entry["run"] = run_id
             save(record)
 
-        _, found = _train(
-            record,
-            {**best["params"], record["seed_key"]: seed},
-            f"{record['id']}-c{best['id']}-seed{seed}",
-            entry["run"],
-            None,
-            launcher,
-            echo,
-            deadline,
-            started,
-        )
+        prev_run = entry["run"]
+        try:
+            _, found = _train(
+                record,
+                {**best["params"], record["seed_key"]: seed},
+                f"{record['id']}-c{best['id']}-seed{seed}",
+                entry["run"],
+                None,
+                launcher,
+                echo,
+                budget_state,
+                started,
+            )
+        except LaunchLockedError:
+            entry["run"] = prev_run
+            save(record)
+            raise
         if _reached(found, None) == "interrupted":
             save(record)
-            return "out_of_time" if deadline is not None and now() >= deadline else "stopped"
+            return budget_state.interrupted_state()
         entry.update(value=found["value"] if found["state"] == "finished" else None, done=True)
         if found["state"] != "finished":
             entry["failed"] = f"the run {found['state']}"
@@ -571,11 +662,13 @@ def run_seeds(
     echo: bool = True,
     say: Callable[[str], None] = print,
     launcher: Launcher = launch,
+    max_runs: int | None = None,
+    max_minutes: float | None = None,
 ) -> list[str]:
     """Train the same command once for each seed, one after another. Returns the run ids.
 
-    Raises SweepError when a run does not finish: a run that was stopped or that failed says
-    nothing about the spread of a full training, and the seeds after it are not started.
+    Raises BudgetReached if `--max-runs` or `--max-minutes` ends the sweep before all seeds
+    finish, and SweepError when a run stops or fails for another reason.
     """
     record = {
         "request": request.to_dict(),
@@ -585,15 +678,43 @@ def run_seeds(
         "seconds": 0.0,
     }
     ids: list[str] = []
+    budget_state = _Budget(
+        max_runs=max_runs,
+        minutes_deadline=(None if max_minutes is None else time.monotonic() + max_minutes * 60.0),
+    )
     with jobs.worker_lock():
         for seed in seeds:
+            pause = budget_state.before_start()
+            if pause == "max_runs":
+                raise BudgetReached(
+                    f"stopped because --max-runs ({max_runs}) was reached "
+                    f"({len(ids)} of {len(seeds)} seed(s) ran)"
+                )
+            if pause == "max_minutes":
+                raise BudgetReached(
+                    f"stopped because --max-minutes ({max_minutes:g}) was reached "
+                    f"({len(ids)} of {len(seeds)} seed(s) ran)"
+                )
             say(f"{seed_key}={seed}")
             name = f"{group}-seed{seed}"
             _, found = _train(
-                record, {seed_key: seed}, name, None, None, launcher, echo, None, ids.append
+                record,
+                {seed_key: seed},
+                name,
+                None,
+                None,
+                launcher,
+                echo,
+                budget_state,
+                ids.append,
             )
             if found["state"] != "finished":
                 left = len(seeds) - len(ids)
+                if budget_state.interrupted_state() == "max_minutes":
+                    raise BudgetReached(
+                        f"stopped because --max-minutes ({max_minutes:g}) was reached "
+                        f"({len(ids)} of {len(seeds)} seed(s) ran)"
+                    )
                 raise SweepError(
                     f"the run with {seed_key}={seed} ({ids[-1]}) {found['state']}, so the "
                     "spread of a full training cannot be read"

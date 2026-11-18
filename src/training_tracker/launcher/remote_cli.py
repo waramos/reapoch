@@ -22,6 +22,7 @@ from ..paths import tt_home
 from ..remote.pull import PullError, _load_state, _state_path, follow, pull_once
 from ..remote.transport import Remote, parse_url
 from .config_cli import target_file, write_setting
+from .guard import AGENT_REFUSAL_CODE, require_yes
 
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 
@@ -59,6 +60,12 @@ def cmd_remote(args: argparse.Namespace) -> int:
             remote = parse_url(args.url, name=args.name)
             key = f"remotes.{args.name}"
             kind, path = target_file(args.target, key)
+            if not require_yes(
+                args,
+                "tt remote add",
+                f"add remote {args.name} ({remote.label()}) in {kind} settings ({_tilde(path)})",
+            ):
+                return AGENT_REFUSAL_CODE
             write_setting(kind, path, key, args.url.strip())
             print(f"Added remote {args.name}: {remote.label()}")
             print(f"{kind}: {_tilde(path)}")
@@ -80,6 +87,12 @@ def cmd_remote(args: argparse.Namespace) -> int:
                              _fmt_time(pulled) if pulled else "never"])  # fmt: skip
             print(_table(["NAME", "URL", "RUNS", "LAST PULL"], rows))
         elif args.action == "rm":
+            if not require_yes(
+                args,
+                "tt remote rm",
+                f"remove configured remote {args.name!r} from settings",
+            ):
+                return AGENT_REFUSAL_CODE
             key = f"remotes.{args.name}"
             removed = False
             for kind in ("local", "global"):
@@ -100,6 +113,12 @@ def cmd_pull(args: argparse.Namespace) -> int:
         remote = resolve(args.remote)
     except ValueError as exc:
         raise SystemExit(f"tt pull: {exc}") from None
+    if not require_yes(
+        args,
+        "tt pull",
+        f"connect to remote {remote.label()} and pull runs into the local store",
+    ):
+        return AGENT_REFUSAL_CODE
     options: dict[str, Any] = {"runs": args.run or None, "checkpoints": args.checkpoints}
 
     def report(changed: dict[str, dict[str, int]] | None, error: str | None) -> None:
@@ -136,24 +155,51 @@ def cmd_pull(args: argparse.Namespace) -> int:
 
 
 def register(sub: Any) -> None:
-    p = sub.add_parser("remote", help="name remote stores that tt pull copies runs from")
+    p = sub.add_parser(
+        "remote",
+        help="name remote stores that tt pull copies runs from",
+        epilog=(
+            "examples:\n  tt remote add lab ssh://me@lab-box/~/.training-tracker\n  tt remote ls"
+        ),
+    )
     actions = p.add_subparsers(dest="action", required=True)
-    add = actions.add_parser("add", help="ssh://[user@]host[:port]/path or colab://SESSION/path")
+    add = actions.add_parser(
+        "add",
+        help="ssh://[user@]host[:port]/path or colab://SESSION/path",
+        epilog="example:\n  tt remote add lab ssh://me@lab-box/~/.training-tracker",
+    )
     add.add_argument("name", metavar="NAME")
     add.add_argument("url", metavar="URL")
     group = add.add_mutually_exclusive_group()
     for kind in ("global", "local"):
         group.add_argument("--" + kind, dest="target", action="store_const", const=kind)
-    actions.add_parser("ls", help="list the remotes and when each was last pulled")
-    rm = actions.add_parser("rm", help="forget a remote; its pulled runs stay")
+    add.add_argument("--yes", action="store_true", help="confirm adding a remote in agent mode")
+    actions.add_parser(
+        "ls",
+        help="list the remotes and when each was last pulled",
+        epilog="example:\n  tt remote ls",
+    )
+    rm = actions.add_parser(
+        "rm",
+        help="forget a remote; its pulled runs stay",
+        epilog="example:\n  tt remote rm lab",
+    )
     rm.add_argument("name", metavar="NAME")
+    rm.add_argument("--yes", action="store_true", help="confirm removing a remote in agent mode")
     p.set_defaults(func=cmd_remote)
 
-    p = sub.add_parser("pull", help="copy new runs and new data from a remote store")
+    p = sub.add_parser(
+        "pull",
+        help="copy new runs and new data from a remote store",
+        epilog="examples:\n  tt pull lab\n  tt pull lab --follow",
+    )
     p.add_argument("remote", metavar="NAME|URL", help="a name from tt remote ls, or a URL")
     p.add_argument("--follow", action="store_true", help="keep pulling while runs are live")
     p.add_argument("--interval", type=float, default=10.0, metavar="SECONDS",
                    help="seconds between pulls with --follow (default 10)")  # fmt: skip
     p.add_argument("--run", action="append", metavar="RUN_ID", help="only this run (repeatable)")
     p.add_argument("--checkpoints", action="store_true", help="copy checkpoint files too")
+    p.add_argument(
+        "--yes", action="store_true", help="confirm connecting to the remote in agent mode"
+    )
     p.set_defaults(func=cmd_pull)

@@ -171,7 +171,8 @@ def test_a_dead_running_run_is_reported_stale(store, monkeypatch):
     status = reader.status()
     status.update(state="running", pid=2**22 + 12345, supervisor_pid=None)
     atomic_write_json(reader.paths.status_json, status)
-    assert reader.state() == "running"  # recent activity: give it the benefit of the doubt
+    monkeypatch.setattr(reader_module, "pid_alive", lambda pid: False)
+    assert reader.state() == "stale"  # certain process death overrides recent activity
     # Below zero, not zero: the status file was written an instant ago, and on
     # Windows before Python 3.13 `time.time()` is coarser than a file's
     # timestamp, so the file's age can come out slightly negative.
