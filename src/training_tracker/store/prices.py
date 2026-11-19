@@ -14,7 +14,7 @@ from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from urllib.error import HTTPError
 from urllib.parse import quote, urlencode, urlsplit
-from urllib.request import urlopen
+from urllib.request import HTTPRedirectHandler, build_opener, urlopen
 
 from .. import settings
 from ..paths import prices_dir
@@ -194,11 +194,6 @@ PROVIDERS = {
     },
     "energinet": {
         "name": "Energinet",
-        "use": "personal",
-        "use_reason": (
-            "Energinet's guide asks that an application installed on many machines does not "
-            "use its data service as its direct source."
-        ),
         "base": "https://api.energidataservice.dk/dataset/DayAheadPrices",
         "pattern": r"[A-Z]{2}[0-9]?",
         "parser": _energinet,
@@ -230,6 +225,69 @@ PROVIDERS = {
 }
 
 
+def _terms(
+    licence="not confirmed",
+    commercial_reuse="not confirmed",
+    personal_only="not confirmed",
+    needs_key="not confirmed",
+    direct_calls="not confirmed",
+    note="Check the source's terms before reuse.",
+):
+    return dict(
+        licence=licence,
+        commercial_reuse=commercial_reuse,
+        personal_only=personal_only,
+        needs_key=needs_key,
+        direct_calls=direct_calls,
+        note=note,
+        checked="2026-11-18",
+    )
+
+
+PROVIDERS["energy-charts"]["terms"] = _terms(
+    (
+        "CC BY 4.0 by default; prices only for listed zones (including DE-LU, DK1, DK2); "
+        "others private and internal use only"
+    ),
+    "some",
+    needs_key=False,
+    direct_calls="welcome",
+    note=(
+        "Check the bidding-zone licence list, cache replies and keep below "
+        "two requests a minute per address."
+    ),
+)
+PROVIDERS["energinet"]["terms"] = _terms(
+    "CC BY 4.0",
+    "yes",
+    needs_key=False,
+    direct_calls="asks not to",
+    note=(
+        "Distributed applications should use a mirror; "
+        "keep Energinet attribution when redistributing."
+    ),
+)
+PROVIDERS["caiso"]["terms"] = _terms(
+    "CAISO public-service terms (not an open licence)",
+    note="Read CAISO's terms before reuse and avoid excessive automated requests.",
+)
+PROVIDERS["nyiso"]["terms"] = _terms()
+PROVIDERS["octopus-agile"]["terms"] = _terms(
+    note="The API was made public for home automation; check permission before redistributing."
+)
+
+
+def terms_lines(terms):
+    return [
+        f"Licence: {terms['licence']}; commercial reuse: {terms['commercial_reuse']}.",
+        (
+            f"Personal-only service: {terms['personal_only']}; "
+            f"own key needed: {terms['needs_key']}; direct calls: {terms['direct_calls']}."
+        ),
+        f"{terms['note']} Checked {terms['checked']}.",
+    ]
+
+
 def source_parts(source: str) -> tuple[str, str]:
     """Validate the source before using any of it in a request."""
     provider, _, zone = source.partition(":")
@@ -240,12 +298,19 @@ def source_parts(source: str) -> tuple[str, str]:
 
 def check_use(source: str) -> None:
     """Refuse a restricted price source before reading its cache or fetching it."""
-    provider, zone = source_parts(source)
+    provider, _ = source_parts(source)
+    cfg = settings.load().section("energy")
     problem = _daycache.use_problem(PROVIDERS[provider], settings.load().section("energy"))
     if problem:
-        if provider == "energinet" and zone in {"DK1", "DK2"}:
-            problem += f" energy-charts:{zone} has the same day-ahead price."
         raise ValueError(problem)
+    if (
+        PROVIDERS[provider]["terms"]["direct_calls"] == "asks not to"
+        and cfg.get("use") == "enterprise"
+        and not cfg.get("mirror")
+    ):
+        raise ValueError(
+            f"{PROVIDERS[provider]['name']} prefers a mirror: set energy.mirror for enterprise use"
+        )
 
 
 def _url(provider: str, zone: str, day: date) -> str:
@@ -261,10 +326,10 @@ def _request(url: str) -> bytes:
     return _daycache.request(url, opener=urlopen)
 
 
-def fetch_day(source: str, day: date) -> dict[str, Any]:
+def fetch_provider_day(source: str, day: date, *, request=None) -> dict[str, Any]:
     """Fetch one UTC day's intervals from a fixed provider."""
+    request = request or _request
     provider, zone = source_parts(source)
-    check_use(source)
     spec = PROVIDERS[provider]
     url = _url(provider, zone, day)
     rows = []
@@ -273,14 +338,14 @@ def fetch_day(source: str, day: date) -> dict[str, Any]:
         licence = "Source: NYISO"
         for local_day in (day - timedelta(days=1), day):
             try:
-                parsed, licence, _ = _nyiso(_request(_url(provider, zone, local_day)), zone)
+                parsed, licence, _ = _nyiso(request(_url(provider, zone, local_day)), zone)
                 rows.extend(parsed)
             except HTTPError as exc:
                 if exc.code != 404:
                     raise
     else:
         for _ in range(5):
-            parsed, licence, next_url = spec["parser"](_request(url))
+            parsed, licence, next_url = spec["parser"](request(url))
             rows.extend(parsed)
             if not next_url:
                 break
@@ -311,6 +376,10 @@ def fetch_day(source: str, day: date) -> dict[str, Any]:
     if len(currencies) > 1:
         raise ValueError("price response mixes currencies")
     return {
+        "date": day.isoformat(),
+        "zone": zone,
+        "unit": "currency/kWh",
+        "terms": dict(spec["terms"]),
         "intervals": intervals,
         "fetched_at": time.time(),
         "provider": spec["name"],
@@ -319,6 +388,138 @@ def fetch_day(source: str, day: date) -> dict[str, Any]:
         "licence": licence,
         "complete": covered == 86400,
     }
+
+
+class _MirrorRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urlsplit(req.full_url).netloc != urlsplit(newurl).netloc:
+            raise ValueError("mirror redirect to another host refused")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def mirror_url(base, source, day):
+    parts = urlsplit(base)
+    if (
+        parts.scheme not in {"http", "https"}
+        or not parts.netloc
+        or parts.username
+        or parts.password
+        or parts.query
+        or parts.fragment
+    ):
+        raise ValueError(
+            "energy.mirror must be an HTTP(S) base URL without credentials, query or fragment"
+        )
+    provider, zone = source_parts(source)
+    return f"{base.rstrip('/')}/v1/prices/{provider}/{quote(zone, safe='')}/{day}.json"
+
+
+def validate_mirror(entry, source, day):
+    provider, zone = source_parts(source)
+    if not isinstance(entry, dict) or any(
+        entry.get(k) != v
+        for k, v in {
+            "date": str(day),
+            "zone": zone,
+            "source": source,
+            "unit": "currency/kWh",
+            "provider": PROVIDERS[provider]["name"],
+            "kind": PROVIDERS[provider]["kind"],
+        }.items()
+    ):
+        raise ValueError("mirror has wrong date, zone, source or units")
+    for key in ("licence", "attribution"):
+        if not isinstance(entry.get(key), str) or not entry[key]:
+            raise ValueError("mirror lacks licence or attribution")
+    for key in ("fetched_at", "mirrored_at"):
+        if (
+            not isinstance(entry.get(key), (int, float))
+            or isinstance(entry[key], bool)
+            or not math.isfinite(entry[key])
+            or entry[key] < 0
+        ):
+            raise ValueError("invalid mirror timestamp")
+    # The terms a mirror carries are a record of what its builder knew, kept as provenance.
+    # They are not compared with this installation's own: the two are different versions of
+    # the tracker more often than not, and decisions here use this installation's terms.
+    terms = entry.get("terms")
+    if (
+        not isinstance(terms, dict)
+        or set(terms) != set(PROVIDERS[provider]["terms"])
+        or any(not isinstance(v, (str, bool)) or len(str(v)) > 400 for v in terms.values())
+        or type(entry.get("complete")) is not bool
+    ):
+        raise ValueError("invalid mirror terms or completeness")
+    rows = entry.get("intervals")
+    if not isinstance(rows, list) or not rows or len(rows) > 86400:
+        raise ValueError("invalid mirror intervals")
+    start = datetime.combine(day, datetime.min.time(), UTC).timestamp()
+    cursor, covered = start, 0
+    money = {
+        "energy-charts": "EUR",
+        "energinet": "EUR",
+        "octopus-agile": "GBP",
+        "caiso": "USD",
+        "nyiso": "USD",
+    }[provider]
+    for row in rows:
+        if not isinstance(row, list) or len(row) != 4 or row[3] != money:
+            raise ValueError("invalid mirror units")
+        if any(type(v) not in (int, float) for v in row[:3]):
+            raise ValueError("invalid mirror numbers")
+        a, b, rate = [_number(v) for v in row[:3]]
+        if a < cursor or b <= a or b > start + 86400:
+            raise ValueError("invalid mirror intervals")
+        covered += b - a
+        cursor = b
+    if entry["complete"] != (covered == 86400):
+        raise ValueError("invalid mirror completeness")
+    return {
+        k: entry[k]
+        for k in (
+            "date",
+            "zone",
+            "source",
+            "unit",
+            "provider",
+            "kind",
+            "licence",
+            "attribution",
+            "fetched_at",
+            "mirrored_at",
+            "terms",
+            "complete",
+            "intervals",
+        )
+    }
+
+
+def fetch_day(source: str, day: date) -> dict[str, Any]:
+    """Try the optional static mirror before an allowed direct request."""
+    check_use(source)
+    cfg = settings.load().section("energy")
+    base = cfg.get("mirror")
+    provider, _ = source_parts(source)
+    if base:
+        try:
+            raw = _daycache.request(
+                mirror_url(base, source, day),
+                opener=build_opener(_MirrorRedirect()).open,
+                label="mirror",
+            )
+            entry = validate_mirror(json.loads(raw), source, day)
+            return {**entry, "mirror": base, "origin": "mirror"}
+        except HTTPError as exc:
+            if exc.code != 404:
+                raise
+            # Only a provider that asks not to be called directly is held to the mirror. One
+            # whose wishes are not confirmed is called as it was before there was a mirror.
+            if PROVIDERS[provider]["terms"]["direct_calls"] == "asks not to":
+                raise ValueError(
+                    f"the mirror has no file for {source} on {day}, and "
+                    f"{PROVIDERS[provider]['name']} asks not to be called directly"
+                ) from None
+    return {**fetch_provider_day(source, day), "origin": "provider"}
 
 
 def get_day(
@@ -470,6 +671,9 @@ def price_samples(
                 "fetched_at": v["fetched_at"],
                 "provider": v.get("provider"),
                 "licence": v.get("licence", ""),
+                "terms": v.get("terms", PROVIDERS[provider]["terms"]),
+                "origin": v.get("origin", "provider"),
+                "mirror": v.get("mirror"),
                 "complete": bool(v.get("complete")),
                 "intervals": len(v["intervals"]),
                 "mean_per_kwh": statistics.mean(r[2] for r in v["intervals"]),

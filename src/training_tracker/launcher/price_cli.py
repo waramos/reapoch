@@ -9,7 +9,7 @@ from datetime import UTC, date, datetime
 from typing import Any
 
 from .. import settings
-from ..store.prices import PROVIDERS, get_day, source_parts
+from ..store.prices import PROVIDERS, get_day, source_parts, terms_lines
 from .read_cli import ReadError, json_document
 
 _GUIDANCE = (
@@ -43,7 +43,15 @@ def cmd_price(args: argparse.Namespace) -> int:
     except ValueError as exc:
         raise ReadError(f"tt price: {exc}") from None
     if not source:
-        print(json_document({"source": None, "message": _GUIDANCE}) if args.json else _GUIDANCE)
+        catalogue = {key: spec["terms"] for key, spec in PROVIDERS.items()}
+        print(
+            json_document({"source": None, "message": _GUIDANCE, "providers": catalogue})
+            if args.json
+            else _GUIDANCE
+        )
+        if not args.json:
+            for key, terms in catalogue.items():
+                print(key + ": " + " ".join(terms_lines(terms)))
         return 0
     try:
         entry = get_day(source, day, refresh=args.refresh, required=True)
@@ -67,8 +75,11 @@ def cmd_price(args: argparse.Namespace) -> int:
         "current_cost_price_per_kwh": current + (adder or 0) if current is not None else None,
     }
     spec = PROVIDERS[provider]
-    if spec.get("use"):
-        payload.update(use=spec["use"], use_reason=spec["use_reason"])
+    payload["terms"] = spec["terms"]
+    if spec["terms"]["direct_calls"] == "asks not to" and not cfg.get("mirror"):
+        payload["mirror_notice"] = (
+            "This source prefers a mirror; set energy.mirror for distributed installations."
+        )
     if from_region:
         payload["from_region"] = from_region
     if args.json:
@@ -100,10 +111,10 @@ def cmd_price(args: argparse.Namespace) -> int:
     print(entry["licence"])
     if from_region:
         print(f"The source is the price zone of the region in force ({from_region}).")
-    if spec.get("use"):
-        print(
-            "This source is kept for personal use (energy.use is personal). " + spec["use_reason"]
-        )
+    for line in terms_lines(spec["terms"]):
+        print(line)
+    if payload.get("mirror_notice"):
+        print(payload["mirror_notice"])
     return 0
 
 

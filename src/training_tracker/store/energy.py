@@ -294,7 +294,7 @@ def energy_account(
         recorded = reader.grid()
         if (
             isinstance(recorded, dict)
-            and recorded.get("schema_version") == 1
+            and recorded.get("schema_version") in (1, 2)
             and isinstance(recorded.get("settings"), dict)
         ):
             stored = recorded["settings"]

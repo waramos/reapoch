@@ -406,6 +406,7 @@ def test_bad_energy_settings_warn_and_are_ignored(
         "region": "",
         "live": False,
         "use": "personal",
+        "mirror": "",
         "price_source": "",
         "price_adder_per_kwh": None,
         "other_watts": None,

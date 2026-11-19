@@ -91,22 +91,64 @@ None needs a key or an account.
 | `energy.price_source` | Covers | What kind of price | Intervals | Licence or attribution |
 |---|---|---|---|---|
 | `energy-charts:ZONE`, such as `DE-LU`, `FR`, `AT`, `NL`, `SE3`, `NO1` | European bidding zones (Fraunhofer ISE's Energy-Charts) | wholesale day-ahead, EUR | 15 minutes or an hour | The service states it for each zone in its answer; `tt` keeps and prints it. For Germany it is CC BY 4.0, Bundesnetzagentur, SMARD.de. Some zones are for private use only. |
-| `energinet:AREA`, such as `DK1`, `DK2`, `SE3`, `SE4`, `NO2`, `DE` | Denmark and its neighbours (Energinet, the Danish grid operator) | wholesale day-ahead, EUR | 15 minutes | personal use only (`energy.use`). CC BY 4.0; Source: Energinet (www.energidataservice.dk). Its own guide asks that an application installed on many machines does not use the service as its direct source, so the catalogue of regions points Denmark's zones at Energy-Charts instead; name this source yourself only for your own use. |
+| `energinet:AREA`, such as `DK1`, `DK2`, `SE3`, `SE4`, `NO2`, `DE` | Denmark and its neighbours (Energinet, the Danish grid operator) | wholesale day-ahead, EUR | 15 minutes | CC BY 4.0; Source: Energinet (www.energidataservice.dk). Its own guide asks that an application installed on many machines does not use the service as its direct source, so the catalogue of regions points Denmark's zones at Energy-Charts instead; use a mirror for distributed installations. |
 | `octopus-agile:PRODUCT:REGION`, such as `AGILE-24-10-01:A` | Great Britain: one supplier's Agile tariff, by region letter (A to P without I and O) | a retail tariff's unit rate, GBP | 30 minutes | Octopus Energy's public product API. No licence for passing the data on was found, so `tt` fetches it for you and does not redistribute it. |
 | `nyiso:ZONE`, such as `N.Y.C.`, `HUD VL`, `WEST` | New York (NYISO) | wholesale day-ahead, USD | an hour | Source: NYISO |
 | `caiso:NODE`, such as `TH_NP15_GEN-APND`, `TH_SP15_GEN-APND` | California (the grid operator's OASIS service): a trading hub or any pricing node | wholesale day-ahead, USD | an hour | Source: CAISO OASIS. The same caution about passing the data on applies. |
 
-### Personal and enterprise use
+### Sources' terms
 
-`energy.use` says what kind of installation this is: `personal` (the default) or `enterprise`. It is a machine setting, never read from a project's shared `tt.toml`.
+The data licence and permission for commercial reuse, a personal-only service,
+a requirement for your own key, and a request against direct calls by distributed
+applications are separate facts. The catalogue records them separately, checked
+on 2026-11-18. `not confirmed` means no permission or restriction was established;
+it must not be read as permission. They are what a reading of each provider's
+pages found on that date, not legal advice. `tt price` shows them in short lines and in `--json`, including
+when listing sources before one is chosen. A run's source plan and price account
+keep the terms with their provenance.
 
-```bash
-tt config set energy.use enterprise
+| Provider | Licence | Commercial reuse | Personal-only service | Own key | Direct calls |
+|---|---|---|---|---|---|
+| Energy-Charts | CC BY 4.0 by default; prices CC BY only for its listed zones (including DE-LU, DK1, DK2); others private and internal use only | some | not confirmed | no | welcome (no objection found); cache replies, maximum two requests a minute per address |
+| Energinet | CC BY 4.0 | yes | not confirmed | no | asks not to, for distributed applications |
+| CAISO | own public-service terms, not an open licence | not confirmed | not confirmed | not confirmed | not confirmed; automation documented, excessive use restricted |
+| NYISO | not confirmed | not confirmed | not confirmed | not confirmed | not confirmed |
+| Octopus Agile | not confirmed | not confirmed | not confirmed | not confirmed | not confirmed; API made public for home automation |
+
+`energy.use` remains a machine setting: `personal` by default, or `enterprise`.
+Enterprise refuses a service recorded as personal-only; none is confirmed as
+such today. Energinet is not a personal-only service restriction. Without a
+mirror, personal installations may call it directly and see a mirror reminder;
+enterprise installations must set `energy.mirror` before using it.
+
+### An optional static mirror
+
+A mirror is a folder of public daily JSON files filled by somebody else's
+scheduled job, not a server that installations need to keep running. It is off
+by default. Set a machine-wide base URL with:
+
+```sh
+tt config set energy.mirror https://example.org/prices
 ```
 
-Today it decides one thing. `energinet:` is kept for personal use: with `enterprise`, its prices are neither fetched nor read from the cache, and `tt price` and an energy account say so and name `energy-charts:DK1` or `energy-charts:DK2`, which carry the same day-ahead price. With `personal` it works, and `tt price` says under its output that the source is kept for personal use and why. Every other source behaves the same under both values.
+Every source then tries `<base>/v1/prices/<provider>/<encoded-zone>/<date>.json`
+first. Only a missing file (HTTP 404) permits falling back to the provider, and
+never for a provider that asks not to be called directly: Energinet never falls
+back with a mirror set. A provider whose wishes are not confirmed is called as
+it was before there was a mirror.
+Malformed files, oversized replies and redirects to another host are refused.
+The reader checks date, zone, source, currency/kWh units, interval coverage,
+metadata and terms before caching. Provenance records `origin: mirror`, the base
+URL and the original fetch time. The ordinary offline and cache rules still apply.
 
-What the setting does not do: Energinet's data is under CC BY 4.0, company use included, and what its guide asks is something else, that an application installed on many machines does not use the service as its direct source. A person who names `energinet:` for their own machine is the case the setting allows; it does not make that request go away for a tool with many users. That is why the catalogue of regions never points at Energinet, and why the default of `personal` is to be looked at again before a release to many users. The rules are tested with stand-ins only.
+An installation reading a mirror sends nothing but a request for a public file:
+no training data, run identifiers, telemetry or account credentials. As with
+any web request, the host sees the request and network address. Live sources
+remain opt-in; local tracking needs no mirror or account. Setup instructions and
+a workflow template live in [scripts/price_mirror](../scripts/price_mirror/README.md).
+This repository installs no workflow: a mirror needs a public home that somebody
+chooses to run. Mirror behaviour and the builder have been checked against fakes
+only, without network or real hardware.
 
 **A wholesale price is not a bill.** Four of the five are what electricity traded for the day before, without delivery, network fees, levies or taxes: a household usually pays two to four times as much. It can be negative, and a negative price is kept, so a cost can be negative. It is still useful: it moves with the hour, so it shows when a training is cheap to run. The Octopus price is a real tariff's unit rate, without the daily standing charge. On 2026-11-18 the service's figures with and without VAT were equal in all 48 half-hours fetched, so check it against a bill before relying on the tax.
 

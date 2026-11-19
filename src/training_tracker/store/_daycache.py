@@ -45,10 +45,13 @@ def cache_only():
 
 def use_problem(provider: dict[str, Any], cfg: dict[str, Any]) -> str | None:
     """Explain when a source's use restriction excludes this installation."""
-    if provider.get("use") == "personal" and cfg.get("use", "personal") == "enterprise":
+    if (
+        provider.get("terms", {}).get("personal_only") is True
+        and cfg.get("use", "personal") == "enterprise"
+    ):
         return (
             f"{provider['name']} is kept for personal use, and energy.use is enterprise here. "
-            f"{provider['use_reason']}"
+            f"{provider['terms']['note']}"
         )
     return None
 

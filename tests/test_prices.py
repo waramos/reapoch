@@ -483,7 +483,7 @@ def test_all_cost_commands_json_and_no_source_never_fetches(
 def test_price_text_json_overrides_and_no_source_guidance(store, monkeypatch, capsys):
     assert main(["price"]) == 0
     guidance = capsys.readouterr().out
-    assert len(guidance.splitlines()) == 3
+    assert len(guidance.splitlines()) == 3 + len(prices.PROVIDERS)
     assert all(provider in guidance for provider in prices.PROVIDERS)
     assert main(["price", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["source"] is None
@@ -664,10 +664,7 @@ def test_enterprise_refuses_before_cache_or_request(tmp_path, monkeypatch, zone)
         with pytest.raises(ValueError) as error:
             call(source, DAY)
         problem = str(error.value)
-        assert "kept for personal use" in problem
-        assert prices.PROVIDERS["energinet"]["use_reason"] in problem
-        assert "energy.use is enterprise here" in problem
-        assert (f"energy-charts:{zone}" in problem) == (zone in {"DK1", "DK2"})
+        assert "energy.mirror" in problem
     reader = _write_run(
         tmp_path, "restricted", [{"t": START + t, "m": {"gpu/power_w": 100}} for t in (0, 2)]
     )
@@ -693,19 +690,18 @@ def test_price_use_output(tmp_path, monkeypatch, capsys, use, as_json):
     if use == "enterprise":
         assert status == 1 and calls == []
         output = captured.out if as_json else captured.err
-        assert "energy.use is enterprise here" in output
-        assert "energy-charts:DK1" in output
+        assert "energy.mirror" in output
         if as_json:
             assert json.loads(output)
     else:
         assert status == 0 and len(calls) == 1
         if as_json:
             doc = json.loads(captured.out)
-            assert doc["use"] == "personal"
-            assert doc["use_reason"] == prices.PROVIDERS["energinet"]["use_reason"]
+            assert doc["terms"] == prices.PROVIDERS["energinet"]["terms"]
+            assert "prefers a mirror" in doc["mirror_notice"]
         else:
-            assert "kept for personal use (energy.use is personal)" in captured.out
-            assert prices.PROVIDERS["energinet"]["use_reason"] in captured.out
+            assert "prefers a mirror" in captured.out
+            assert "commercial reuse: yes" in captured.out
 
 
 @pytest.mark.parametrize("as_json", [False, True])
@@ -730,5 +726,167 @@ def test_unmarked_output_identical_for_both_uses(tmp_path, monkeypatch, capsys, 
 def test_shared_use_rule(use):
     rule = prices._daycache.use_problem
     assert rule(prices.PROVIDERS["energy-charts"], {"use": use}) is None
-    assert (rule(prices.PROVIDERS["energinet"], {"use": use}) is None) == (use == "personal")
+    assert rule(prices.PROVIDERS["energinet"], {"use": use}) is None
+    restricted = {"name": "Fake", "terms": {"personal_only": True, "note": "Personal only."}}
+    assert (rule(restricted, {"use": use}) is None) == (use == "personal")
     assert rule(prices.PROVIDERS["energinet"], {}) is None
+
+
+def mirror_record(monkeypatch, source=SOURCE):
+    network(monkeypatch, charts())
+    entry = prices.fetch_provider_day(source, DAY)
+    return json.loads(json.dumps({**entry, "mirrored_at": START, "attribution": "Source: fake"}))
+
+
+def mirror_network(monkeypatch, body):
+    calls = []
+
+    class Opener:
+        def open(self, request, timeout):
+            calls.append(request.full_url)
+            if isinstance(body, Exception):
+                raise body
+            return io.BytesIO(body)
+
+    monkeypatch.setattr(prices, "build_opener", lambda *args: Opener())
+    return calls
+
+
+@pytest.mark.parametrize("source", [SOURCE, "energinet:DK1"])
+def test_mirror_first_and_provenance(store, monkeypatch, source):
+    entry = mirror_record(monkeypatch)
+    if source != SOURCE:
+        provider, zone = prices.source_parts(source)
+        entry.update(
+            source=source,
+            zone=zone,
+            provider=prices.PROVIDERS[provider]["name"],
+            terms=prices.PROVIDERS[provider]["terms"],
+        )
+    calls = mirror_network(monkeypatch, json.dumps(entry).encode())
+    configure(mirror="https://mirror.invalid", use="enterprise")
+
+    def refuse(*args):
+        pytest.fail("mirror reader called provider")
+
+    monkeypatch.setattr(prices, "_request", refuse)
+    result = prices.get_day(source, DAY, required=True)
+    assert calls == [f"https://mirror.invalid/v1/prices/{source.replace(':', '/')}/{DAY}.json"]
+    assert result["origin"] == "mirror" and result["mirror"] == "https://mirror.invalid"
+    account = prices.price_samples([(START, 100, 1)], source, None, None, None)
+    assert account["days"][str(DAY)]["terms"] == entry["terms"]
+    assert account["days"][str(DAY)]["mirror"] == "https://mirror.invalid"
+
+
+@pytest.mark.parametrize("source,allowed", [(SOURCE, True), ("energinet:DK1", False)])
+def test_mirror_missing_falls_back_unless_the_provider_asks_not_to(
+    store, monkeypatch, source, allowed
+):
+    configure(mirror="https://mirror.invalid")
+    calls = network(monkeypatch, charts())
+    mirror_network(monkeypatch, HTTPError("https://mirror.invalid", 404, "missing", {}, None))
+    if allowed:
+        assert prices.fetch_day(source, DAY)["origin"] == "provider"
+        assert len(calls) == 1
+    else:
+        with pytest.raises(ValueError, match="asks not to be called directly"):
+            prices.fetch_day(source, DAY)
+        assert calls == []
+
+
+def test_mirror_missing_still_calls_a_provider_whose_wishes_are_not_confirmed(store, monkeypatch):
+    # Setting a mirror must not take away a source that worked without one.
+    assert prices.PROVIDERS["caiso"]["terms"]["direct_calls"] == "not confirmed"
+    configure(mirror="https://mirror.invalid")
+    mirror_network(monkeypatch, HTTPError("https://mirror.invalid", 404, "missing", {}, None))
+    seen = []
+
+    def provider_day(source, day, **kwargs):
+        seen.append(source)
+        return {"intervals": []}
+
+    monkeypatch.setattr(prices, "fetch_provider_day", provider_day)
+    assert prices.fetch_day("caiso:TH_NP15_GEN-APND", DAY)["origin"] == "provider"
+    assert seen == ["caiso:TH_NP15_GEN-APND"]
+
+
+def test_mirror_terms_of_another_version_are_accepted(store, monkeypatch):
+    # A mirror is built by one version of the tracker and read by others.
+    entry = mirror_record(monkeypatch)
+    entry["terms"] = {**entry["terms"], "checked": "2027-01-01", "note": "Reworded since."}
+    mirror_network(monkeypatch, json.dumps(entry).encode())
+    configure(mirror="https://mirror.invalid")
+    monkeypatch.setattr(prices, "_request", lambda *a: pytest.fail("provider called"))
+    assert prices.fetch_day(SOURCE, DAY)["terms"]["checked"] == "2027-01-01"
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("date", "2026-11-19"),
+        ("zone", "DK1"),
+        ("unit", "EUR/MWh"),
+        ("complete", False),
+        ("intervals", [[START, START + 86400, 2, "USD"]]),
+        ("fetched_at", True),
+        ("attribution", ""),
+        ("terms", {}),
+    ],
+)
+def test_invalid_mirror_refused_without_provider(store, monkeypatch, field, value):
+    entry = mirror_record(monkeypatch)
+    entry[field] = value
+    configure(mirror="https://mirror.invalid")
+    mirror_network(monkeypatch, json.dumps(entry).encode())
+    monkeypatch.setattr(prices, "_request", lambda *a: pytest.fail("provider fallback"))
+    with pytest.raises(ValueError, match="mirror"):
+        prices.fetch_day(SOURCE, DAY)
+
+
+def test_huge_mirror_and_cross_host_redirect_refused(store, monkeypatch):
+    configure(mirror="https://mirror.invalid")
+    mirror_network(monkeypatch, b" " * (prices.MAX_RESPONSE + 1))
+    with pytest.raises(ValueError, match="exceeds"):
+        prices.fetch_day(SOURCE, DAY)
+    from urllib.request import Request
+
+    with pytest.raises(ValueError, match="another host"):
+        prices._MirrorRedirect().redirect_request(
+            Request("https://mirror.invalid/file"),
+            None,
+            302,
+            "found",
+            {},
+            "https://elsewhere.invalid/file",
+        )
+    assert "AGILE-24-10-01%3AA" in prices.mirror_url(
+        "https://mirror.invalid", "octopus-agile:AGILE-24-10-01:A", DAY
+    )
+
+
+def test_source_plan_keeps_terms(store):
+    from training_tracker.store import regions
+
+    plan = regions.resolve("DEU/DE-LU")
+    assert (
+        regions.provenance(plan)["price"][0]["terms"] == prices.PROVIDERS["energy-charts"]["terms"]
+    )
+
+
+def test_mirror_machine_setting_ignored_in_project(store, tmp_path, monkeypatch):
+    configure(mirror="https://machine.invalid")
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "tt.toml").write_text(
+        '[energy]\nmirror = "https://project.invalid"\n', encoding="utf-8"
+    )
+    monkeypatch.setenv("TT_PROJECT_DIR", str(project))
+    assert settings.load(refresh=True).get("energy.mirror") == "https://machine.invalid"
+
+
+def test_personal_only_refuses_even_with_mirror(store, monkeypatch):
+    terms = {**prices.PROVIDERS["energy-charts"]["terms"], "personal_only": True}
+    monkeypatch.setitem(prices.PROVIDERS["energy-charts"], "terms", terms)
+    configure(use="enterprise", mirror="https://mirror.invalid")
+    with pytest.raises(ValueError, match="kept for personal use"):
+        prices.get_day(SOURCE, DAY)

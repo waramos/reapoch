@@ -444,9 +444,19 @@ A successful object contains `date` (UTC YYYY-MM-DD), `source` (provider:zone), 
 
 Energy accounts in `energy`, `show`, `compare` and `sweep report` gain optional `live_price` (null without a source). It contains `source`, `kind`, `days` (UTC date to `fetched_at`, `provider`, `licence`, `complete`, `intervals` (how many, not the intervals themselves, which stay in the cache) and `mean_per_kwh`), `missing_days`, nullable `adder_per_kwh`, `fallback_price_per_kwh` and `fallback_currency`, `interval_kwh`, `daily_mean_kwh`, `fallback_kwh`, `unpriced_kwh`, `interval_fraction` (0–1), nullable `mean_price_per_kwh` (energy-weighted, including adder), `cost` and `currency`. Missing prices or incompatible currencies leave cost and mean null. A source in the settings that is not `provider:zone` gives `problem` (a sentence) in place of the figures, with cost null. The ordinary account `price_per_kwh` becomes this weighted mean and `currency` comes from fetched prices; `labels` identify fetched prices and entered fallback. All other existing energy keys keep their meaning. No run-file schema changes are made.
 
-For personal-only sources, `tt price --json` adds optional `use: "personal"` and
-`use_reason` (the operator’s reason). Enterprise refusals use the existing JSON
-error document; energy accounts put the same text in `live_price.problem`.
+Every price provider has `terms`: `licence`, `commercial_reuse` (`yes`, `no`,
+`some`, `not confirmed`), `personal_only` (boolean or `not confirmed`),
+`needs_key` (boolean or `not confirmed` where the review did not establish it),
+`direct_calls` (`welcome`, `asks not to`, `not confirmed`), `note` and `checked`
+(YYYY-MM-DD). No-source output adds a `providers` map of these records. Successful
+price output adds `terms` and, for direct personal Energinet use, `mirror_notice`.
+Price source plans and each price-account day retain `terms`; days also name
+`origin` (`provider` or `mirror`) and nullable `mirror` (base URL). Mirror records
+add `unit: currency/kWh`, `mirrored_at` (Unix seconds) and `attribution` alongside
+the daily cache record's date, zone and intervals. Old run records without these
+provenance fields remain readable: `grid.json` now writes schema version 2,
+and the reader accepts both versions 1 and 2. `run.json` is unchanged.
+Enterprise refusals use the existing error document and `live_price.problem`.
 
 ## Region and grid documents
 

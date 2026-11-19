@@ -665,6 +665,12 @@ tt price --refresh                            # fetch again now
 tt price --json
 ```
 
+`tt price` shows each source’s licence, commercial reuse, personal-only service,
+key requirement and direct-call guidance, with the date checked. With no source
+it lists these terms for every provider. `--json` includes `terms` (or a
+`providers` map). Set `energy.mirror` for an optional static price mirror;
+Energinet requires it for enterprise installations. See [energy.md](energy.md).
+
 `tt price` shows a day of the price that costs are worked out with: its mean, lowest and highest, the price in force now, what kind of price it is, where it came from and when it was fetched. It fetches nothing unless a source is named, fetches a day once and keeps it, and changes nothing but that cache, so it needs no `--yes`. With no source set it says how to set one and exits 0. An unknown provider, a malformed zone or a malformed date is a usage error (exit 2); a day for which no price can be had is an error (exit 1) that says why. With `TT_OFFLINE=1` nothing is fetched, `--refresh` included. [energy.md](energy.md#a-live-price) has the sources, what each price is and is not, and how a run is priced.
 
 ## Choose a grid region

@@ -243,6 +243,9 @@ def provenance(plan: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
                     else "NESO Carbon Intensity API",
                     "endpoint": entry["source"],
                     "licence": "not retrieved",
+                    **(
+                        {"terms": dict(PROVIDERS[provider]["terms"])} if quantity == "price" else {}
+                    ),
                     "level": entry["level"],
                 }
             )
@@ -260,7 +263,7 @@ def snapshot(cfg: dict[str, Any], created_at: float) -> dict[str, Any] | None:
         if plan[quantity] is not None:
             plan[quantity]["provenance"] = entries
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "created_at": created_at,
         **plan,
         "settings": {
