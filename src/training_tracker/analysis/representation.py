@@ -18,13 +18,14 @@ References: linear CKA (Kornblith et al. 2019), effective rank (Roy & Vetterli
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import Any
 
 import torch
 
-from . import Context, Sink, Skip, require, timer, to_device
+from . import Context, Sink, Skip, call_model, require, timer, to_device
+from .hooks import select_output
 
 __all__ = [
     "ANALYSES",
@@ -78,7 +79,12 @@ def _pool(output: Any, pool: str) -> torch.Tensor:
     if isinstance(output, (tuple, list)):
         output = output[0]
     if not isinstance(output, torch.Tensor):
-        raise TypeError(f"cannot read features from a module output of type {type(output)}")
+        hint = (
+            f" Name an entry with layer:KEY; available keys: {list(output)}."
+            if isinstance(output, Mapping)
+            else ""
+        )
+        raise TypeError(f"cannot read features from a module output of type {type(output)}" + hint)
     out = output.detach()
     if out.dim() == 1:
         out = out.unsqueeze(1)
@@ -115,7 +121,7 @@ def extract(
         raise ValueError(f"pool must be 'mean', 'cls' or 'flatten', not {pool!r}")
     modules = dict(model.named_modules())
     for name in layers:
-        if name not in modules:
+        if name.partition(":")[0] not in modules:
             available = ", ".join(repr(n) for n in list(modules)[:8])
             raise KeyError(f"unknown layer {name!r}; some available names: {available}")
     chunks: dict[str, list[torch.Tensor]] = {name: [] for name in layers}
@@ -124,9 +130,9 @@ def extract(
         for name in layers:
 
             def hook(_module: Any, _args: Any, output: Any, _name: str = name) -> None:
-                chunks[_name].append(_pool(output, pool))
+                chunks[_name].append(_pool(select_output(output, _name), pool))
 
-            handles.append(modules[name].register_forward_hook(hook))
+            handles.append(modules[name.partition(":")[0]].register_forward_hook(hook))
         label_chunks: list[torch.Tensor] = []
         with _inference(model):
             for index, batch in enumerate(loader):
@@ -137,10 +143,7 @@ def extract(
                         raise ValueError("with_labels needs batches of (inputs, labels)")
                     label_chunks.append(torch.as_tensor(batch[1]).detach().cpu())
                 inputs = to_device(_inputs_of(batch), device)
-                if call is not None:
-                    call(model, inputs)
-                else:
-                    model(inputs)
+                call_model(model, inputs, call)
     finally:
         for handle in handles:
             handle.remove()
@@ -711,7 +714,7 @@ def _opt_int(opts: dict, name: str, default: int | None) -> int | None:
 def _features(ctx: Context, opts: dict, loader: Any, with_labels: bool = False) -> Any:
     """The layers' features over a loader. Analyses that ask for the same pass share it."""
     max_batches, pool = _opt_int(opts, "max_batches", 8), opts.get("pool", "mean")
-    key = ("features", id(loader), tuple(ctx.layers), max_batches, pool, with_labels)
+    key = ("features", id(loader), tuple(ctx.layers), max_batches, pool, with_labels, id(ctx.call))
     if key not in ctx.cache:
         ctx.cache[key] = extract(
             ctx.model,
@@ -721,6 +724,7 @@ def _features(ctx: Context, opts: dict, loader: Any, with_labels: bool = False) 
             max_batches=max_batches,
             pool=pool,
             with_labels=with_labels,
+            call=ctx.call,
         )
     return ctx.cache[key]
 

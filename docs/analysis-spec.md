@@ -58,7 +58,10 @@ What a factory cannot know is given by name:
 | `groups=tensor`, `group_names=[...]` | Probes and the embedding picture: one integer for each example (a class, a kind of image). For classification the labels are the groups |
 | `corrupt=function` | Activation and attribution patching: `corrupt(examples)` returns the examples damaged in the way patching should undo |
 | `contrast=(a, b)` | Steering: two group values; the direction goes from the second towards the first |
+| `call=lambda model, batch: model(**batch)` | Calls the model as training does when collecting activations or judging interventions; defaults to `model(batch)` after the analysis's usual tuple/list input selection |
 | any field of `Context` | Replaces the factory's choice: `metric=...`, `cam_layer=...`, `render=...`, `encode=...` |
+
+Layer names may end in `:KEY` to select an entry of a module's mapping output: `layers=["1:sentence_embedding"]` reads `sentence_embedding` from module `1`. Results retain the full name. Without a key, representation extraction reports the available mapping keys; a missing key or a non-mapping output with `:KEY` is an error.
 
 A name that is not a field of `Context` is refused, so a misspelt one does not pass silently. The example for the nuclei U-Net is twenty lines of its own: [examples/nuclei_unet/analysis_spec.py](../examples/nuclei_unet/analysis_spec.py). A model that fits no factory, such as the VAE of [examples/mnist_vae/analysis_spec.py](../examples/mnist_vae/analysis_spec.py), builds its `Context` directly; both are the same standard.
 
@@ -120,6 +123,7 @@ the spec says:
 ## Conventions every spec follows
 
 - `loss_fn(model, batch)` takes a batch that is already on the device and returns one number, the mean over the batch.
-- `loader` yields batches on the CPU, in the shape the training loop uses. A list of batches is a loader.
+- `loader` yields batches on the CPU, in the shape the training loop uses, including any `collections.abc.Mapping` (such as a tokenizer's `BatchEncoding`). Moving or cutting a mapping returns a plain dictionary. A list of batches is a loader.
+- Give `call(model, batch)` when the model needs a different calling convention, for example `call=lambda model, batch: model(**batch)` for keyword arguments, as the Transformers library's models use. It receives device-ready inputs after the analysis's existing tuple/list handling and returns the model output. Without it, the existing `model(batch)` behaviour is preserved. It does not change the spec's `loss_fn`, `forward` or `encode`.
 - `metric(output)` or `metric(output, batch)` returns one value for each example, or one number. Loader batches keep their structure; context examples use `(inputs, targets)`, including `None` targets.
 - Analyses never leave a model changed: weights, `requires_grad` flags and train or eval mode are restored.

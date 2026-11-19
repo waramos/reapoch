@@ -30,7 +30,7 @@ from __future__ import annotations
 import inspect
 import time
 import warnings
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -79,10 +79,10 @@ def prepare_metric(metric: Callable) -> Callable:
 
 
 def to_device(batch: Any, device: Any) -> Any:
-    """Move every tensor in a batch (tensor, list, tuple or dict) to `device`."""
+    """Move every tensor in a batch (tensor, list, tuple or mapping) to `device`."""
     if isinstance(batch, torch.Tensor):
         return batch.to(device)
-    if isinstance(batch, dict):
+    if isinstance(batch, Mapping):
         return {key: to_device(value, device) for key, value in batch.items()}
     if isinstance(batch, (list, tuple)):
         return type(batch)(to_device(value, device) for value in batch)
@@ -93,7 +93,7 @@ def batch_size(batch: Any) -> int:
     """Number of examples in a batch, taken from its first tensor."""
     if isinstance(batch, torch.Tensor):
         return int(batch.shape[0]) if batch.dim() else 1
-    if isinstance(batch, dict):
+    if isinstance(batch, Mapping):
         batch = list(batch.values())
     if isinstance(batch, (list, tuple)):
         for value in batch:
@@ -390,3 +390,9 @@ class Context:
     # What a pass over the data found, kept for the next analysis that asks for the same
     # pass. It holds while the model is unchanged, which every analysis leaves it.
     cache: dict[Any, Any] = field(default_factory=dict, repr=False, compare=False)
+    call: Callable[[torch.nn.Module, Any], Any] | None = None
+
+
+def call_model(model: torch.nn.Module, batch: Any, call: Callable | None = None) -> Any:
+    """Call a model with the spec adapter, or with one positional input."""
+    return model(batch) if call is None else call(model, batch)

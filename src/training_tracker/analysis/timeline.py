@@ -16,7 +16,18 @@ from typing import Any
 
 import torch
 
-from . import Context, Sink, Skip, batch_size, blocks, prepare_metric, require, timer, to_device
+from . import (
+    Context,
+    Sink,
+    Skip,
+    batch_size,
+    blocks,
+    call_model,
+    prepare_metric,
+    require,
+    timer,
+    to_device,
+)
 from .hooks import capture, intervene, preserved, unit_axis
 from .patching import _limit, _score
 
@@ -92,7 +103,7 @@ def _evaluate(ctx: Context, batches: list[Any], kind: str, notes: list[str]) -> 
             )
         else:
             if ctx.metric is not None:
-                output = ctx.model(_inputs(batch))
+                output = call_model(ctx.model, _inputs(batch), ctx.call)
                 value = float(_score(output, ctx.metric, notes, batch))
             else:
                 # _batches pairs context targets only with context inputs. Loader
@@ -117,7 +128,7 @@ def _dead(
     live: dict[str, torch.Tensor] = {}
     for batch in batches:
         with capture(ctx.model, layers, to_cpu=True) as seen:
-            ctx.model(_inputs(batch))
+            call_model(ctx.model, _inputs(batch), ctx.call)
         if set(seen) != set(layers):
             raise ValueError("a selected layer did not run")
         for layer, value in seen.items():
@@ -141,7 +152,7 @@ def _ablation(
     kind = _measurement_kind(ctx, batches)
     baseline = _evaluate(ctx, batches, kind, notes)
     with capture(ctx.model, layers, to_cpu=True) as seen:
-        ctx.model(_inputs(batches[0]))
+        call_model(ctx.model, _inputs(batches[0]), ctx.call)
     if set(seen) != set(layers):
         raise ValueError("a selected layer did not run")
     values = {}

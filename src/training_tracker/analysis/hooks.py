@@ -10,7 +10,7 @@ where a unit is a hidden dimension.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from typing import Any
 
@@ -37,6 +37,7 @@ def resolve(model: torch.nn.Module, layer: Layer) -> torch.nn.Module:
     """A submodule from its dotted name (as in `model.named_modules()`), or the module itself."""
     if isinstance(layer, torch.nn.Module):
         return layer
+    layer = layer.partition(":")[0]
     modules = dict(model.named_modules())
     if layer not in modules:
         names = [name for name in modules if name][:10]
@@ -52,6 +53,28 @@ def layer_name(model: torch.nn.Module, layer: Layer) -> str:
         if module is layer:
             return name or type(layer).__name__
     return type(layer).__name__
+
+
+def select_output(output: Any, layer: Layer) -> Any:
+    """Read the requested entry, leaving unqualified outputs unchanged."""
+    key = layer.partition(":")[2] if isinstance(layer, str) and ":" in layer else None
+    if key is None:
+        return output
+    if not isinstance(output, Mapping):
+        raise TypeError(
+            f"layer {layer!r} needs a mapping output; available keys: none "
+            f"(output is {type(output).__name__})"
+        )
+    if key not in output:
+        raise KeyError(f"layer {layer!r} has no entry {key!r}; available keys: {list(output)}")
+    return output[key]
+
+
+def _replace_output(output: Any, layer: Layer, new: torch.Tensor) -> Any:
+    if isinstance(layer, str) and ":" in layer:
+        key = layer.partition(":")[2]
+        return {**output, key: replace_first_tensor(output[key], new)}
+    return replace_first_tensor(output, new)
 
 
 def first_tensor(output: Any) -> torch.Tensor:
@@ -157,14 +180,14 @@ def capture(
             name = layer_name(model, layer)
 
             def hook(_module, _inputs, output, name=name):  # noqa: ANN001, ANN202
-                tensor = first_tensor(output)
+                tensor = first_tensor(select_output(output, name))
                 if detach:
                     # `.cpu()` on a CPU tensor and `.detach()` both share
                     # storage with the original, so copy explicitly.
                     seen[name] = tensor.detach().to("cpu" if to_cpu else tensor.device).clone()
                     return None
                 seen[name] = tensor
-                return replace_first_tensor(output, tensor.clone())
+                return _replace_output(output, name, tensor.clone())
 
             handles.append(resolve(model, layer).register_forward_hook(hook))
         yield seen
@@ -188,8 +211,10 @@ def intervene(
     try:
         for layer, edit in edits.items():
 
-            def hook(_module, _inputs, output, edit=edit):  # noqa: ANN001, ANN202
-                return replace_first_tensor(output, edit(first_tensor(output)))
+            def hook(_module, _inputs, output, edit=edit, layer=layer):  # noqa: ANN001, ANN202
+                return _replace_output(
+                    output, layer, edit(first_tensor(select_output(output, layer)))
+                )
 
             handles.append(resolve(model, layer).register_forward_hook(hook))
         yield
