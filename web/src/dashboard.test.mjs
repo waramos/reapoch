@@ -6,10 +6,12 @@ import { build } from "esbuild";
 const result = await build({
   stdin: {
     contents: `export { BarsBlock, GalleryBlock, TableBlock } from "./Blocks";
-      export { ReportSection, ScatterLegend } from "./Analysis";
+      export { ReportSection, ScatterLegend, Result, Scatter } from "./Analysis";
       export { EnergyView, EnergyCharts, MixBar, plain, energyText, carbonText } from "./Energy";
       export { RegionMap, RegionPanel } from "./Region";
-      export { LoggedOnce } from "./RunDetail";
+      export { SettingsProvider } from "./settings";
+      export { RunResult, defaultColumns } from "./Runs";
+      export { LoggedOnce, MetricsTab } from "./RunDetail";
       export { keysWithCurves, DiffTable } from "./Compare";
       export { default as worldmap } from "./worldmap.json";
       export { categoricalPalette, DEFAULT_OKABE_ITO, ELECTRICITY_COLORS } from "./colors";
@@ -24,7 +26,7 @@ const result = await build({
   format: "esm",
   write: false,
 });
-const { EnergyView, EnergyCharts, MixBar, RegionMap, RegionPanel, LoggedOnce, keysWithCurves, DiffTable, worldmap, ELECTRICITY_COLORS, BarsBlock, GalleryBlock, TableBlock, ReportSection, ScatterLegend, categoricalPalette, DEFAULT_OKABE_ITO, createElement, renderToStaticMarkup, plain, energyText, carbonText } = await import(
+const { SettingsProvider, RunResult, defaultColumns, Result, Scatter, MetricsTab, EnergyView, EnergyCharts, MixBar, RegionMap, RegionPanel, LoggedOnce, keysWithCurves, DiffTable, worldmap, ELECTRICITY_COLORS, BarsBlock, GalleryBlock, TableBlock, ReportSection, ScatterLegend, categoricalPalette, DEFAULT_OKABE_ITO, createElement, renderToStaticMarkup, plain, energyText, carbonText } = await import(
   `data:text/javascript;base64,${Buffer.from(result.outputFiles[0].text).toString("base64")}`
 );
 const render = (component, props) => renderToStaticMarkup(createElement(component, props));
@@ -292,4 +294,41 @@ test("small energy and carbon figures are written out, never as an exponent", ()
   assert.equal(carbonText(1234.6), "1.235 kg CO₂e");
   assert.equal(plain(-0.00012345, 2), "-0.00012");
   for (const text of [energyText(1.613e-4), carbonText(1.9e-4), plain(3e-9)]) assert.doesNotMatch(text, /e-/);
+});
+
+
+globalThis.document = { documentElement: { dataset: {}, style: { setProperty() {}, removeProperty() {} } } };
+globalThis.window = { location: { hash: "" } };
+const withSettings = (component, props) => renderToStaticMarkup(createElement(SettingsProvider, null, createElement(component, props)));
+
+test("Result defaults before metric columns and renders the declared best", () => {
+  assert.deepEqual(defaultColumns(["train/loss"]), ["result", "m:train/loss"]);
+  assert.equal(render(RunResult, { row: { result: { metric: "val/chrf", value: 44.014 } } }), "val/chrf 44.01");
+  assert.equal(render(RunResult, { row: {} }), "");
+});
+
+test("token attribution omits only trailing padding and reports each row's count", () => {
+  const html = withSettings(Result, { id: "example", theme: "light", record: { kind: "token_attribution", name: "tokens", data: {
+    pad_token: "<custom-pad>", items: [{ index: 0, label: "text", target: null, tokens: ["word", "[PAD]", "middle", "[PAD]", "<pad>", "<custom-pad>"], scores: [1, 0, 2, 0, 0, 0] }],
+  } } });
+  assert.equal((html.match(/\[PAD\]/g) || []).length, 1);
+  assert.doesNotMatch(html, /&lt;pad&gt;|&lt;custom-pad&gt;/);
+  assert.match(html, /3 trailing padding tokens omitted/);
+  assert.match(html, /middle/);
+});
+
+test("scatter fills its card up to 720 pixels with proportional height and a wrapping legend", () => {
+  const html = withSettings(Scatter, { points: [[0, 0]], labels: [0], names: ["Example group"] });
+  assert.match(html, /width:100%;max-width:720px;height:auto/);
+  assert.match(html, /width="720" height="622"/);
+  assert.match(html, /Example group/);
+  assert.match(html, /scatter-surface/);
+});
+
+test("Metrics puts every chart before closed logged-once tables with counts", () => {
+  const one = { step: [0], t: [1], value: [42] };
+  const html = withSettings(MetricsTab, { metrics: { "a/count": one, "z/loss": { step: [0, 1], t: [1, 2], value: [2, 1] } }, startedAt: 1, xMode: "step", smooth: 0, logY: false, theme: "light", running: false });
+  assert.ok(html.indexOf('class="chart-card"') < html.indexOf("<details>"));
+  assert.match(html, /<details><summary>Logged once · 1 number<\/summary>/);
+  assert.doesNotMatch(html, /<details open/);
 });

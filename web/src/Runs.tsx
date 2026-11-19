@@ -18,6 +18,7 @@ type SortKey = { column: string; descending: boolean };
 function cell(row: RunRow, column: string): unknown {
   if (column.startsWith("m:")) return row.metrics?.[column.slice(2)]?.last ?? null;
   if (column.startsWith("p:")) return row.params?.[column.slice(2)] ?? null;
+  if (column === "result") return row.result?.value ?? null;
   if (column === "duration") return liveDuration(row);
   return (row as unknown as Record<string, unknown>)[column] ?? null;
 }
@@ -28,10 +29,10 @@ function liveDuration(row: RunRow): number | null {
   return null;
 }
 
-function defaultColumns(metricKeys: string[]): string[] {
+export function defaultColumns(metricKeys: string[]): string[] {
   const losses = metricKeys.filter((key) => key.toLowerCase().includes("loss"));
   const rest = metricKeys.filter((key) => !losses.includes(key) && key !== "epoch");
-  return [...losses, ...rest].slice(0, 3).map((key) => `m:${key}`);
+  return ["result", ...[...losses, ...rest].slice(0, 3).map((key) => `m:${key}`)];
 }
 
 export function Runs() {
@@ -198,6 +199,7 @@ export function Runs() {
       {choosing && data && (
         <div className="column-chooser">
           <div>
+            <label><input type="checkbox" checked={columns.includes("result")} onChange={() => toggleColumn("result")} /> Result</label>
             <strong>Metrics</strong>
             {data.metric_keys.map((key) => (
               <label key={key}>
@@ -244,7 +246,7 @@ export function Runs() {
                       className="th-button"
                       onClick={() => setSort({ column, descending: sort.column === column ? !sort.descending : true })}
                     >
-                      {column.slice(2)} {sortArrow(column)}
+                      {column === "result" ? "Result" : column.slice(2)} {sortArrow(column)}
                     </button>
                   </th>
                 ))}
@@ -294,8 +296,8 @@ export function Runs() {
                   <td className="num">{fmtDuration(liveDuration(row))}</td>
                   <td className="num">{fmtNum(row.last_step)}</td>
                   {columns.map((column) => (
-                    <td key={column} className="num">
-                      {fmtNum(cell(row, column))}
+                    <td key={column} className={column === "result" ? "num result" : "num"}>
+                      {column === "result" ? <RunResult row={row} /> : fmtNum(cell(row, column))}
                     </td>
                   ))}
                   <td>
@@ -310,4 +312,8 @@ export function Runs() {
       {data && <p className="muted small">{data.total} run(s)</p>}
     </main>
   );
+}
+
+export function RunResult({ row }: { row: RunRow }) {
+  return row.result ? <>{row.result.metric} {row.result.value.toLocaleString("en-US", { maximumFractionDigits: 2 })}</> : null;
 }

@@ -107,3 +107,19 @@ def best(reader: RunReader, name: str) -> dict[str, Any] | None:
         "direction": direction,
         "source": info["source"],
     }
+
+
+def primary_result(reader) -> dict | None:
+    """Return the declared primary metric's best value for listings."""
+    declared = reader.declarations()
+    primary = declared["primary"]
+    if primary in declared["metrics"]:
+        found = reader.best(primary)
+        if found is not None:
+            return {
+                "metric": primary,
+                "value": found["value"],
+                "step": found["step"],
+                "kind": "best",
+            }
+    return None

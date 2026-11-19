@@ -153,11 +153,11 @@ function SurfaceMap({ surface }: { surface: Surface }) {
 
 // --- scatter -------------------------------------------------------------------
 
-function Scatter({ points, labels, names }: { points: number[][]; labels: number[] | null; names?: string[] | null }) {
+export function Scatter({ points, labels, names }: { points: number[][]; labels: number[] | null; names?: string[] | null }) {
   const { palette } = useSettings();
   const canvas = useRef<HTMLCanvasElement>(null);
-  const width = 440;
-  const height = 380;
+  const width = 720;
+  const height = 622;
   const classes = labels ? [...new Set(labels)].sort((a, b) => a - b) : [];
   const colors = categoricalPalette(palette, classes.length);
   const seriesColor = (index: number) => colors[index % colors.length];
@@ -189,8 +189,8 @@ function Scatter({ points, labels, names }: { points: number[][]; labels: number
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [points, labels, palette]);
   return (
-    <div className="surface">
-      <canvas ref={canvas} width={width} height={height} className="scatter" role="img" aria-label="Embedding scatter plot" />
+    <div className="surface scatter-surface">
+      <canvas style={{ width: "100%", maxWidth: 720, height: "auto" }} ref={canvas} width={width} height={height} className="scatter" role="img" aria-label="Embedding scatter plot" />
       <ScatterLegend classes={classes} names={names} color={seriesColor} />
       {classes.length > 20 && <p className="muted small">Colours repeat beyond 20 classes.</p>}
     </div>
@@ -228,7 +228,7 @@ function Tiles({ items }: { items: [string, string, string?][] }) {
   );
 }
 
-const Result = memo(function Result({ id, record, theme }: { id: string; record: AnalysisRecord; theme: string }) {
+export const Result = memo(function Result({ id, record, theme }: { id: string; record: AnalysisRecord; theme: string }) {
   const { sequential, diverging, seriesColor } = useSettings();
   const data = record.data;
   if (!data || typeof data !== "object" || Array.isArray(data)) {
@@ -322,6 +322,10 @@ const Result = memo(function Result({ id, record, theme }: { id: string; record:
       return (
         <>
           {items.map((item) => {
+            const pads = new Set(["[PAD]", "<pad>", data.pad_token as string, (item as typeof item & { pad_token?: string }).pad_token]);
+            let end = item.tokens.length;
+            while (end > 0 && pads.has(item.tokens[end - 1])) end--;
+            const omitted = item.tokens.length - end;
             let peak = 1;
             for (const s of item.scores) {
               const a = Math.abs(s ?? 0);
@@ -330,7 +334,7 @@ const Result = memo(function Result({ id, record, theme }: { id: string; record:
             return (
               <p key={item.index} className="tokens">
                 <span className="label">{typeof item.label === "string" ? item.label : item.target !== null ? `target ${String(item.target)}` : "output"}</span>
-                {item.tokens.map((token, index) => {
+                {item.tokens.slice(0, end).map((token, index) => {
                   const score = item.scores[index] ?? 0;
                   const t = 0.5 + 0.5 * (score / peak);
                   const colour = diverging(t);
@@ -340,6 +344,7 @@ const Result = memo(function Result({ id, record, theme }: { id: string; record:
                     </span>
                   );
                 })}
+                {omitted > 0 && <small className="muted">{omitted} trailing padding tokens omitted</small>}
               </p>
             );
           })}

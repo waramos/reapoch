@@ -146,6 +146,8 @@ table.runs tbody tr:hover { background: var(--hover); }
    such as recipes-minilm-s0 was broken at every hyphen, over three or four lines. */
 td.run-name > a { white-space: nowrap; }
 td.run-name > div { white-space: nowrap; margin-top: 2px; }
+/* A metric's name and its value read as one thing: "val/mrr_at_10 0.54" broke over three lines. */
+td.result { white-space: nowrap; }
 tr.selected { background: var(--info-bg); }
 tr.differs td { background: var(--warn-bg); }
 td.best { font-weight: 700; color: var(--ok); }
@@ -273,6 +275,8 @@ table.kv td { word-break: break-word; }
 .surface { display: flex; gap: 16px; flex-wrap: wrap; align-items: flex-start; }
 .surface canvas { max-width: 100%; height: auto; border: 1px solid var(--border); border-radius: 4px; display: block; }
 .surface canvas.scatter { background: var(--panel); }
+.scatter-surface { flex-direction: column; }
+.scatter-surface .legend.column { flex-direction: row; flex-wrap: wrap; overflow-wrap: anywhere; }
 .surface-axis { display: flex; justify-content: space-between; margin-top: 2px; }
 .surface-side { display: flex; gap: 8px; }
 .colorbar { width: 14px; height: 380px; border-radius: 3px; border: 1px solid var(--border); }

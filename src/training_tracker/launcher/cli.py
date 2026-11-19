@@ -662,17 +662,11 @@ def _headline(reader: RunReader) -> dict[str, Any] | None:
     metric that rose and fell says little about the run. Without a declaration
     the first loss-like metric's last value is shown, as it always was.
     """
-    declared = reader.declarations()
-    primary = declared["primary"]
-    if primary in declared["metrics"]:
-        found = reader.best(primary)
-        if found is not None:
-            return {
-                "metric": primary,
-                "value": found["value"],
-                "step": found["step"],
-                "kind": "best",
-            }
+    from ..store.declarations import primary_result
+
+    result = primary_result(reader)
+    if result is not None:
+        return result
     summary = reader.summary()
     if not summary:
         return None
