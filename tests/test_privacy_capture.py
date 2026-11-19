@@ -880,3 +880,24 @@ def test_serve_without_its_dependencies_does_not_name_a_package_index(monkeypatc
     assert 'pip install -e ".[server]"' in message and "pixi run serve" in message
     # Installing by name would fetch whatever a public index holds under that name.
     assert not re.search(r"pip install\s+['\"]?training", message)
+
+
+def test_a_count_of_tokens_is_recorded_and_a_token_is_not():
+    """`batch_tokens=3072` is a hyperparameter; hidden, a run's record lost its batch size."""
+    from training_tracker.sdk.config import redact, redact_argv
+
+    counts = {"batch_tokens": 3072, "prompt_tokens": 12.5, "optim": {"warm_tokens": 100}}
+    assert redact(counts) == counts
+    assert redact({"batch_tokens": "3072"}) == {"batch_tokens": "3072"}
+    assert redact_argv(["train.py", "batch_tokens=3072", "--batch-tokens", "3072"]) == [
+        "train.py",
+        "batch_tokens=3072",
+        "--batch-tokens",
+        "3072",
+    ]
+    # Text under the same names is still a credential, and so is a number under `token`.
+    assert redact({"tokens": "abc"}) == {"tokens": "<redacted>"}
+    assert redact({"tokens": ["abc", "def"]}) == {"tokens": ["<redacted>", "<redacted>"]}
+    assert redact({"api_tokens": 5}) == {"api_tokens": "<redacted>"}
+    assert redact({"hf_token": 12345}) == {"hf_token": "<redacted>"}
+    assert redact_argv(["tokens=abc"]) == ["tokens=<redacted>"]

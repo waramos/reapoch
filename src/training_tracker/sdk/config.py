@@ -52,6 +52,10 @@ _MEASURE_WORDS = frozenset(
 # token word counts as a credential only when the words around it still fit one.
 _TOKEN_VOCAB_WORDS = frozenset("pad mask eos bos cls sep unk special".split())
 _TOKEN_VALUE_WORDS = frozenset("value val string str text file path".split())
+# Beside one of these the plural `tokens` is a set of credentials (`api_tokens`), never a count.
+_TOKEN_OWNER_WORDS = frozenset(
+    "api access auth oauth bearer refresh id private secret session hub user client".split()
+)
 # `api_key`, `access_key`, `private_key`: a credential however short its value.
 _KEY_QUALIFIERS = frozenset({"api", "access", "private"})
 # Any other name that ends in the word `key` (`wandb_key`, `key`) is a
@@ -59,7 +63,10 @@ _KEY_QUALIFIERS = frozenset({"api", "access", "private"})
 # "name"` stays readable; an API key is longer than that.
 _MIN_KEY_CHARS = 16
 
-_NOT_SECRET, _SECRET_IF_LONG, _SECRET = 0, 1, 2
+# `_SECRET_UNLESS_COUNT`: a name that is a credential only through the plural `tokens`
+# (`batch_tokens`, `prompt_tokens`). Its value is hidden unless it is a number: 3072 is how
+# many, and a real hyperparameter went unrecorded when it was hidden (2026-11-19).
+_NOT_SECRET, _SECRET_IF_LONG, _SECRET_UNLESS_COUNT, _SECRET = 0, 1, 2, 3
 
 # Values that are credentials whatever they are called: a URL that carries a
 # password, a private key block, and the token formats of common providers.
@@ -75,15 +82,19 @@ _SECRET_VALUE = re.compile(
 )
 
 
-def _is_token_credential(words: list[str]) -> bool:
+def _token_credential(words: list[str]) -> int:
+    """The strength a token word gives a name: none, a secret, or a secret unless a count."""
+    found = _NOT_SECRET
     for index, word in enumerate(words):
         if word not in _TOKEN_WORDS and not word.endswith(_TOKEN_ENDING):
             continue
         if index > 0 and words[index - 1] in _TOKEN_VOCAB_WORDS:
             continue
         if all(after in _TOKEN_VALUE_WORDS for after in words[index + 1 :]):
-            return True
-    return False
+            # `api_tokens` names credentials whatever its value; `batch_tokens` names a count.
+            count = word in _TOKEN_WORDS and not _TOKEN_OWNER_WORDS.intersection(words)
+            found = max(found, _SECRET_UNLESS_COUNT if count else _SECRET)
+    return found
 
 
 def _segment_strength(words: list[str]) -> int:
@@ -94,10 +105,12 @@ def _segment_strength(words: list[str]) -> int:
             return _SECRET
         if first in ("connection", "conn") and second in ("string", "str"):
             return _SECRET
-    if not _MEASURE_WORDS.intersection(words) and (
-        any(word in _AMBIGUOUS_WORDS for word in words) or _is_token_credential(words)
-    ):
-        return _SECRET
+    if not _MEASURE_WORDS.intersection(words):
+        if any(word in _AMBIGUOUS_WORDS for word in words):
+            return _SECRET
+        token = _token_credential(words)
+        if token:
+            return token
     if words and words[-1] == "key":
         return _SECRET_IF_LONG
     return _NOT_SECRET
@@ -111,6 +124,21 @@ def _name_strength(name: str) -> int:
     )
 
 
+def _is_count(value: Any) -> bool:
+    """True for a number, and for text that is one (a command line's `batch_tokens=3072`)."""
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, (int, float)):
+        return True
+    if isinstance(value, str):
+        try:
+            float(value)
+        except ValueError:
+            return False
+        return True
+    return False
+
+
 def _is_secret(strength: int, value: Any) -> bool:
     """True if `value`, stored under a name of this strength, must not be written down."""
     # Judged by type, never by comparing: a config may hold an array, and an
@@ -119,6 +147,8 @@ def _is_secret(strength: int, value: Any) -> bool:
         return False  # nothing to hide, and the reader learns that the value was unset
     if strength == _SECRET:
         return True
+    if strength == _SECRET_UNLESS_COUNT:
+        return not _is_count(value)
     if isinstance(value, str):
         if strength == _SECRET_IF_LONG and len(value) >= _MIN_KEY_CHARS:
             return True
