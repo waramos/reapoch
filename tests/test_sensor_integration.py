@@ -146,6 +146,27 @@ def test_a_cpu_run_does_not_list_the_gpu_readings_as_its_peaks(
         assert ("gpu/temp_c" in output.split("peaks")[-1]) is shown
 
 
+def test_unverified_run_labels_gpu_peaks_as_machine_gpu(tmp_path, monkeypatch, capsys):
+    import json
+
+    monkeypatch.setenv("TT_HOME", str(tmp_path))
+    run = tt.init(project="p", name="unverified", argv=[])
+    run.finish()
+    status = json.loads((run.dir / "status.json").read_text(encoding="utf-8"))
+    status["peaks"] = {"gpu/power_w": 85.0, "proc/rss_mb": 120.0}
+    (run.dir / "status.json").write_text(json.dumps(status), encoding="utf-8")
+
+    assert main(["show", run.id]) == 0
+    out = capsys.readouterr().out
+    assert "the machine's GPU while the run was alive" in out
+    assert "gpu/power_w" in out
+
+    assert main(["show", run.id, "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    # The label is for people; the JSON keeps the readings as they were recorded.
+    assert payload["run"]["peaks"] == {"gpu/power_w": 85.0, "proc/rss_mb": 120.0}
+
+
 def test_missing_sensor_samples_do_not_invent_or_reset_peaks():
     sampler = probes.Sampler(lambda reading: None)
     probe = FakeProbe("gpu_adl", {"gpu/temp_c": -5.0})

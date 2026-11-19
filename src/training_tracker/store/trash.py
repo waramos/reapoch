@@ -38,7 +38,7 @@ from typing import Any
 from .._util import is_link, json_line, now, private_mkdir, read_jsonl, safe_join, sha256_file, warn
 from ..paths import runs_dir, trash_dir, tt_home
 from .layout import valid_run_id
-from .reader import RunReader, is_run_dir
+from .reader import RunAmbiguous, RunNotFound, RunReader, is_run_dir
 from .writer import JsonlWriter
 
 JOURNAL_NAME = "journal.jsonl"
@@ -343,10 +343,13 @@ def find(ref: str, home: Path | None = None) -> dict[str, Any]:
     if not matches:
         matches = [entry for entry in found if entry["run_name"] == ref]
     if not matches:
-        raise LookupError(f"nothing in the trash matches {ref!r}")
+        raise RunNotFound(f"nothing in the trash matches {ref!r}", hint="tt restore")
     if len(matches) > 1:
         names = ", ".join(entry["name"] for entry in matches[:5])
-        raise LookupError(f"{ref!r} matches more than one run in the trash: {names}")
+        raise RunAmbiguous(
+            f"{ref!r} matches more than one run in the trash: {names}",
+            candidates=[entry["name"] for entry in matches],
+        )
     return matches[0]
 
 

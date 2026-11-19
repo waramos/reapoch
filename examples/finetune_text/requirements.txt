@@ -1,0 +1,6 @@
+# Checked against PyPI on 2026-11-17. Install PyTorch for your hardware backend first.
+torch
+transformers==5.23.0
+sentence-transformers==6.3.0
+datasets==5.2.0
+accelerate==1.15.0

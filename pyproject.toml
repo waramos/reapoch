@@ -6,11 +6,26 @@ build-backend = "hatchling.build"
 
 [project]
 name = "reapoch"
-version = "0.1.0"
-description = "Local-first training tracker for consumer AMD hardware"
-readme = "README.md"
+dynamic = ["version"]
+description = "Local-first training tracker for PyTorch that records which backend really ran, on the GPU you own"
+readme = "docs/pypi.md"
 requires-python = ">=3.11"
 authors = [{ name = "waramos" }]
+keywords = ["pytorch", "training", "experiment-tracking", "rocm", "amd", "mps", "cuda", "local-first"]
+# Only what CI runs: Python 3.11 to 3.13 on Linux and Windows. macOS is tested
+# against fakes only (docs/limits.md), so it is not claimed here.
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Science/Research",
+  "Operating System :: Microsoft :: Windows",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 # The project's own code is under the Apache License 2.0 (LICENSE). NOTICE
 # names the copyright holder and says that the name and symbol are not licensed
 # with the code; section 4(d) of the licence has it passed on. The third file
@@ -27,11 +42,23 @@ dependencies = []
 # the lifespan argument and FileResponse(content_disposition_type=...).
 server = ["fastapi>=0.110", "uvicorn"]
 
+[project.urls]
+Repository = "https://github.com/waramos/reapoch"
+Issues = "https://github.com/waramos/reapoch/issues"
+Changelog = "https://github.com/waramos/reapoch/blob/main/CHANGELOG.md"
+Documentation = "https://github.com/waramos/reapoch/tree/main/docs"
+
 [project.scripts]
 tt = "training_tracker.launcher.cli:main"
 
+[tool.hatch.version]
+path = "src/training_tracker/__init__.py"
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/training_tracker"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"skills" = "training_tracker/skills"
 
 # A source archive holds exactly what is listed here. Without the list it would
 # take every file in the working folder that .gitignore does not name, and notes
@@ -39,6 +66,7 @@ packages = ["src/training_tracker"]
 [tool.hatch.build.targets.sdist]
 include = [
   "/src",
+  "/skills",
   "/tests",
   "/docs",
   "/examples",

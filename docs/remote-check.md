@@ -29,7 +29,7 @@ Google's Colab command-line tool supports Linux and macOS only. On a Windows mac
 Once, on that machine:
 
 ```bash
-gh repo clone waramos/reapoch && cd reapoch     # the repository is private: sign in with `gh auth login` first
+gh repo clone waramos/reapoch && cd reapoch     # sign in with `gh auth login` first if the repository is private
 curl -LsSf https://astral.sh/uv/install.sh | sh  # uv, if it is not installed
 uv tool install google-colab-cli
 colab sessions                                   # the first command prints a link: open it, sign in with your Google account, paste the code back
@@ -162,3 +162,69 @@ MPS memory is shared with the CPU. `mps_recommended_max_memory_mb` is PyTorch's
 recommended working-set limit, not dedicated VRAM. The allocated tensor and driver
 memory readings are separate counters; there is no MPS peak counter. The current
 dashboard leaves dedicated VRAM blank for MPS.
+
+## On an Intel GPU (XPU)
+
+This kit checks Reapoch on a Linux x86-64 or Windows AMD64 PC with a supported
+Intel Arc GPU (Arc A-series, Arc B-series, or Core Ultra integrated Arc
+graphics; older UHD and Iris graphics are not listed as supported by PyTorch).
+It uses no administrator rights, never runs `sudo`, never installs drivers, and
+keeps every file, cache and environment inside the folder it is run from. The
+kit itself has only been run against fake tools, not on real Intel GPU hardware.
+
+Install the GPU driver before running the kit:
+
+- **Ubuntu:** `libze-intel-gpu1 libze1 intel-opencl-icd` from Intel's package
+  archive.
+- **Windows:** Intel graphics driver `32.0.101.9033` or newer.
+
+It needs Python 3.11 or newer (or [uv](https://docs.astral.sh/uv/), which
+fetches Python 3.12 into the kit folder) and internet access to download the
+PyTorch XPU wheels and the benchmark dataset.
+
+The maintainer builds the kit from the repository root:
+
+```sh
+uv build --wheel -o dist
+python3 -c "import subprocess, zipfile; z = zipfile.ZipFile('dist/examples.zip', 'w', zipfile.ZIP_DEFLATED); [z.write(f) for f in subprocess.run(['git', 'ls-files', 'examples'], capture_output=True, text=True, check=True).stdout.split()]; z.close()"
+cp scripts/remote_check/job.py scripts/remote_check/intel.sh scripts/remote_check/intel.ps1 dist/
+```
+
+Zip and send the single `reapoch-*.whl`, `examples.zip`, `job.py`, and
+`intel.sh` (Linux) or `intel.ps1` (Windows) together. The person running the
+kit unpacks them into a new folder, opens a terminal in that folder, and runs:
+
+- **Linux:** `sh intel.sh`
+- **Windows (PowerShell):** `powershell -ExecutionPolicy Bypass -File .\intel.ps1`
+
+The script checks the OS and CPU architecture, checks that an Intel GPU is
+present (PCI vendor `0x8086` with a `0x03*` display class in sysfs on Linux;
+`Win32_VideoController` name on Windows), warns with the driver packages needed
+if the Level Zero runtime is not found, installs the kit's wheel into
+`.kit-venv`, runs `tt env create` with `--torch xpu` to create `.venv` (with
+`TT_HOME` and `TT_CONFIG_DIR` inside the kit folder), writes `config.json` with
+`"backend": "xpu"`, and runs `job.py`.
+
+Before passing results on, read `job.log` and unzip `results.zip`. Start with
+`summary.json`, then check:
+
+- `machine.txt` and `xpu_machine.json`: `torch.xpu.is_available()`, `device_name`,
+  `driver_version`, `has_fp64`, `has_fp16`, `xpu_fallback_env` /
+  `xpu_debug_fallback_env`, the raw `mem_get_info` values or error, and whether
+  `get_device_properties` is an `object` or a `mapping` with its `fields`.
+- `intel_hwmon.json` (and the `intel hwmon` section of `machine.txt`): which
+  sensor files exist under the card's `hwmon` directory on Linux, whether each
+  is readable without root, and a single value read from each.
+- `doctor.txt` and `nvml_crosscheck.json` (skipped when `nvidia-smi` is absent).
+- `smoke.txt` and `xpu_smoke.json`: parity and synchronisation checks,
+  `grad_scaler_created` and `grad_scaler_why` (plus `direct_grad_scaler_probe`),
+  and the exact text of any operator-fallback warnings in `fallback_warnings`
+  (and `all_warnings`). On XPU a gradient scaler is created only when the card
+  reports float64 support, so `grad_scaler_why` is the place to see what a real
+  card reports.
+- `stop_check.json`, `summarize.txt`, `compare.txt`, `report.html`,
+  `report.md`, and `bundles/*.ttrun.zip`.
+
+Review `machine.txt`, `xpu_machine.json` and `doctor.txt` for identifying
+details before sharing `results.zip`. If setup fails before `results.zip` is
+created, send `job.log` or the terminal output instead.

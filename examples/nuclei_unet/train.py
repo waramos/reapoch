@@ -364,6 +364,10 @@ def main() -> None:
     optimizer = torch.optim.Adam(model.parameters(), lr=float(cfg.lr))
     autocast_ctx, scaler = configure_amp(run, backend, bool(cfg.amp))
     run.checkpoints.configure(best_metric="val/dice", mode="max")
+    # What the numbers mean, so `tt ls`, `tt show` and `tt compare` can name the best epoch.
+    run.declare_task("segmentation")
+    run.declare_metric("val/dice", "max", split="val", primary=True)
+    run.declare_metric("val/loss", "min", split="val")
     recorder = None
     if int(cfg.record_activations) > 0:
         from training_tracker.analysis.activations import ActivationRecorder

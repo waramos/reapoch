@@ -28,6 +28,8 @@ from ..store import search
 from ..store.reader import list_runs
 from . import queue as jobs
 from . import sweep as sweeps
+from .guard import AGENT_REFUSAL_CODE, LaunchLockedError, require_budget
+from .queue_cli import _positive_float, _positive_int
 
 _ACTIONS = ("noise", "plan", "report", "continue", "ls")
 _parser: argparse.ArgumentParser | None = None
@@ -326,7 +328,11 @@ def _print_report(record: dict[str, Any]) -> None:
 
 
 def _report(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(prog="tt sweep report", description="what a search found")
+    parser = _cli().Parser(
+        prog="tt sweep report",
+        description="what a search found",
+        epilog="example:\n  tt sweep report NAME",
+    )
     parser.add_argument("search", help="its name, or a part of it")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
@@ -345,7 +351,11 @@ def _report(argv: list[str]) -> int:
 
 
 def _ls(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(prog="tt sweep ls", description="searches and noise")
+    parser = _cli().Parser(
+        prog="tt sweep ls",
+        description="searches and noise",
+        epilog="example:\n  tt sweep ls",
+    )
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     records = [sweeps.shown(record) for record in sweeps.list_records()]
@@ -376,7 +386,14 @@ def _ls(argv: list[str]) -> int:
     return 0
 
 
-def _go(record_id: str, within: str | None, quiet: bool) -> int:
+def _go(
+    record_id: str,
+    within: str | None,
+    quiet: bool,
+    *,
+    max_runs: int | None = None,
+    max_minutes: float | None = None,
+) -> int:
     """Run a search (again), print what it found, and say how it ended."""
     try:
         limit = parse_duration(within) if within else None
@@ -388,7 +405,18 @@ def _go(record_id: str, within: str | None, quiet: bool) -> int:
 
         propose = sweep_optuna.propose
     try:
-        record = sweeps.run(record_id, within=limit, echo=not quiet, say=_say, propose=propose)
+        record = sweeps.run(
+            record_id,
+            within=limit,
+            max_runs=max_runs,
+            max_minutes=max_minutes,
+            echo=not quiet,
+            say=_say,
+            propose=propose,
+        )
+    except LaunchLockedError as exc:
+        print(f"tt sweep: {exc}", file=sys.stderr)
+        return AGENT_REFUSAL_CODE
     except sweeps.SweepError as exc:
         print(f"tt sweep: {exc}", file=sys.stderr)
         return 1
@@ -397,22 +425,45 @@ def _go(record_id: str, within: str | None, quiet: bool) -> int:
     _print_report(record)
     if record["state"] == "out_of_time":
         print(f"The time allowed ({_duration(limit or 0)}) is spent.")
+    elif record["state"] == "max_runs":
+        print(f"Stopped because --max-runs ({max_runs}) was reached.")
+    elif record["state"] == "max_minutes":
+        print(f"Stopped because --max-minutes ({max_minutes:g}) was reached.")
     return 0 if record["state"] == "done" else 2
 
 
 def _continue(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(
-        prog="tt sweep continue", description="go on with a search that paused"
+    parser = _cli().Parser(
+        prog="tt sweep continue",
+        description="go on with a search that paused",
+        epilog="example:\n  tt sweep continue NAME",
     )
     parser.add_argument("search", help="its name, or a part of it")
     parser.add_argument("--within", metavar="TIME", help="stop when this much time is spent")
+    parser.add_argument(
+        "--max-runs", type=_positive_int, metavar="N", help="stop after starting at most N runs"
+    )
+    parser.add_argument(
+        "--max-minutes",
+        type=_positive_float,
+        metavar="M",
+        help="stop starting new runs after M minutes and ask any active run to stop at a step",
+    )
     parser.add_argument("--quiet", action="store_true", help="do not echo the runs' output")
     args = parser.parse_args(argv)
     try:
         record = sweeps.load(args.search)
     except LookupError as exc:
         raise SystemExit(f"tt sweep continue: {exc}") from None
-    return _go(record["id"], args.within, args.quiet)
+    if not require_budget(args.max_runs, args.max_minutes, "tt sweep continue"):
+        return AGENT_REFUSAL_CODE
+    return _go(
+        record["id"],
+        args.within,
+        args.quiet,
+        max_runs=args.max_runs,
+        max_minutes=args.max_minutes,
+    )
 
 
 def _show_noise(record: dict[str, Any], difference: float | None, as_json: bool) -> int:
@@ -460,10 +511,11 @@ def _show_noise(record: dict[str, Any], difference: float | None, as_json: bool)
 
 def _noise(argv: list[str]) -> int:
     cli = _cli()
-    parser = argparse.ArgumentParser(
+    parser = cli.Parser(
         prog="tt sweep noise",
         description="How much runs differ by their seed alone, epoch by epoch: train one "
         "command on several seeds (--seeds), or read runs that exist (--of, --group).",
+        epilog="example:\n  tt sweep noise --seeds 3 --metric val/dice -- python train.py",
     )
     parser.add_argument("--seeds", type=int, metavar="N", help="train on seeds 0 to N-1")
     parser.add_argument("--of", nargs="+", metavar="RUN", help="runs that exist")
@@ -473,6 +525,15 @@ def _noise(argv: list[str]) -> int:
     parser.add_argument("--seed-key", default="seed", help="the config key that sets the seed")
     parser.add_argument("--difference", type=float, help="say from which epoch this much shows")
     parser.add_argument("--as", dest="noise_id", metavar="NAME", help="keep it under this name")
+    parser.add_argument(
+        "--max-runs", type=_positive_int, metavar="N", help="stop after starting at most N runs"
+    )
+    parser.add_argument(
+        "--max-minutes",
+        type=_positive_float,
+        metavar="M",
+        help="stop starting new runs after M minutes and ask any active run to stop at a step",
+    )
     parser.add_argument("--json", action="store_true")
     cli.add_run_arguments(parser)
     args = parser.parse_args(argv)
@@ -490,6 +551,8 @@ def _noise(argv: list[str]) -> int:
         requests = cli.build_requests(args, command)
         if len(requests) != 1:
             raise SystemExit("tt sweep noise: give one backend")
+        if not require_budget(args.max_runs, args.max_minutes, "tt sweep noise --seeds"):
+            return AGENT_REFUSAL_CODE
         try:
             ids = sweeps.run_seeds(
                 requests[0],
@@ -499,7 +562,15 @@ def _noise(argv: list[str]) -> int:
                 seed_key=args.seed_key,
                 echo=not args.quiet,
                 say=_say,
+                max_runs=args.max_runs,
+                max_minutes=args.max_minutes,
             )
+        except LaunchLockedError as exc:
+            print(f"tt sweep noise: {exc}", file=sys.stderr)
+            return AGENT_REFUSAL_CODE
+        except sweeps.BudgetReached as exc:
+            print(f"tt sweep noise: {exc}", file=sys.stderr)
+            return 2
         except (RuntimeError, sweeps.SweepError) as exc:
             raise SystemExit(f"tt sweep noise: {exc}") from None
         readers = _resolve_runs(ids)
@@ -577,6 +648,8 @@ def _sweep(args: argparse.Namespace) -> int:
             args.noise = sweeps.load(args.noise)["id"]
         except LookupError as exc:
             raise SystemExit(f"tt sweep: {exc}") from None
+    if not require_budget(args.max_runs, args.max_minutes, "tt sweep"):
+        return AGENT_REFUSAL_CODE
     if plan is not None:
         _print_plan(plan)
         print()
@@ -599,7 +672,13 @@ def _sweep(args: argparse.Namespace) -> int:
     except ValueError as exc:
         raise SystemExit(f"tt sweep: {exc}") from None
     _say(f"search {record['id']}: {len(candidates)} candidates, cut at epoch {args.cuts}")
-    return _go(record["id"], args.within, args.quiet)
+    return _go(
+        record["id"],
+        args.within,
+        args.quiet,
+        max_runs=args.max_runs,
+        max_minutes=args.max_minutes,
+    )
 
 
 def _queue_grid(args: argparse.Namespace, combos: list[dict[str, str]]) -> int:
@@ -614,6 +693,8 @@ def _queue_grid(args: argparse.Namespace, combos: list[dict[str, str]]) -> int:
                 "which candidates are compared)"
             )
     command = cli.command_from_args(args, "tt sweep")
+    if args.run and not require_budget(args.max_runs, args.max_minutes, "tt sweep --run"):
+        return AGENT_REFUSAL_CODE
     group = args.group or f"sweep-{_stamp()}"
     requests = cli.build_requests(args, command)
     cwd = Path.cwd()
@@ -632,7 +713,13 @@ def _queue_grid(args: argparse.Namespace, combos: list[dict[str, str]]) -> int:
             jobs.add(request, cwd=cwd, sweep={"id": group, "params": dict(params)})
     print(f"queued {count} jobs in group {group}")
     if args.run:
-        return _run_worker(0.0, None, args.quiet)
+        return _run_worker(
+            0.0,
+            None,
+            args.quiet,
+            max_runs=args.max_runs,
+            max_minutes=args.max_minutes,
+        )
     return 0
 
 
@@ -649,6 +736,12 @@ def register(sub: Any) -> None:
         "each. With --cuts: train every candidate to the first cut, the best on from their "
         "checkpoints, and the winner again on new seeds. Also: tt sweep noise | plan | report "
         "| continue | ls (each has its own --help).",
+        epilog=(
+            "examples:\n"
+            "  tt sweep --grid lr=1e-3,3e-4 -- python train.py\n"
+            "  tt sweep --grid lr=3e-4,1e-3 --cuts 2,5 --metric val/dice --mode max "
+            "-- python train.py"
+        ),
     )
     _cli().add_run_arguments(p)
     p.add_argument(
@@ -696,6 +789,15 @@ def register(sub: Any) -> None:
         help="also train on N candidates that the first cut dropped, to see what it cost",
     )
     p.add_argument("--within", metavar="TIME", help="stop when this much time is spent: 3h, 90m")
+    p.add_argument(
+        "--max-runs", type=_positive_int, metavar="N", help="stop after starting at most N runs"
+    )
+    p.add_argument(
+        "--max-minutes",
+        type=_positive_float,
+        metavar="M",
+        help="stop starting new runs after M minutes and ask any active run to stop at a step",
+    )
     p.add_argument("--noise", metavar="NAME", help="a `tt sweep noise` result to judge gaps by")
     p.add_argument("--like", metavar="RUN", help="a finished run to take the pace from")
     p.add_argument("--epochs", type=int, help="the full length of a training, for the plan")

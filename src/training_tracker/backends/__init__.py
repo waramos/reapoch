@@ -10,6 +10,7 @@ from .cpu import CpuBackend
 from .cuda import CudaBackend, RocmBackend
 from .directml import DirectMLBackend
 from .mps import MpsBackend
+from .xpu import XpuBackend
 
 __all__ = [
     "DEFAULT_ORDER",
@@ -24,7 +25,8 @@ __all__ = [
 _REGISTRY: dict[str, Backend] = {}
 
 # Built-in preference when neither the run nor the machine config says otherwise.
-DEFAULT_ORDER = ["rocm", "cuda", "directml", "mps", "cpu"]
+# Prefer native XPU over the DirectML layer when both are present on Windows.
+DEFAULT_ORDER = ["rocm", "cuda", "xpu", "directml", "mps", "cpu"]
 
 
 class BackendUnavailable(RuntimeError):
@@ -42,7 +44,10 @@ def get(name: str) -> Backend:
         return _REGISTRY[name]
     except KeyError:
         known = ", ".join(sorted(_REGISTRY))
-        raise KeyError(f"unknown backend {name!r} (known: {known})") from None
+        available = ", ".join(available_backends()) or "none"
+        raise KeyError(
+            f"unknown backend {name!r} (known: {known}; available in this environment: {available})"
+        ) from None
 
 
 def names() -> list[str]:
@@ -72,8 +77,10 @@ def resolve(
         if backend.available():
             return backend, "explicit", None
         if strict:
+            available = ", ".join(available_backends()) or "none"
             raise BackendUnavailable(
-                f"backend {requested!r} was requested but is not available in this environment"
+                f"backend {requested!r} was requested but is not available in this environment "
+                f"(available: {available})"
             )
         fallback_from: str | None = requested
     else:
@@ -92,5 +99,12 @@ def resolve(
     raise BackendUnavailable("no backend is available, not even cpu")
 
 
-for _backend in (RocmBackend(), CudaBackend(), DirectMLBackend(), MpsBackend(), CpuBackend()):
+for _backend in (
+    RocmBackend(),
+    CudaBackend(),
+    XpuBackend(),
+    DirectMLBackend(),
+    MpsBackend(),
+    CpuBackend(),
+):
     register(_backend)

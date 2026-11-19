@@ -127,6 +127,7 @@ def register(sub: Any) -> None:
             "proportion. A short trial run is enough to go by. The policy is the run's own "
             "unless the --keep options say otherwise; set it for real runs under [checkpoints]."
         ),
+        epilog=("examples:\n  tt storage latest\n  tt storage latest --saves 100 --keep-every 10"),
     )
     p.add_argument("run", help="a run id, a unique part of one, or a run name")
     p.add_argument("--saves", type=int, metavar="N", help="checkpoint saves of the planned run")

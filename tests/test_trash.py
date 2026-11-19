@@ -28,6 +28,10 @@ def make_run(name: str = "a", **config) -> RunReader:
     for step in range(3):
         run.log({"loss": 1.0 / (step + 1)}, step=step)
     run.finish()
+    # These records stand for runs whose writer has exited.
+    status = json.loads(run.paths.status_json.read_text(encoding="utf-8"))
+    status.update(pid=None, supervisor_pid=None)
+    run.paths.status_json.write_text(json.dumps(status), encoding="utf-8")
     return RunReader(run.dir)
 
 
@@ -274,10 +278,10 @@ def test_two_copies_of_one_run_must_be_named_exactly(store, capsys):
     _same_id_in_store(reader, "second copy")
     assert main(["rm", reader.id]) == 0
 
-    assert main(["restore", reader.id[-4:]]) == 1
+    assert main(["restore", reader.id[-4:]]) == 4
     error = capsys.readouterr().err
     assert "more than one run in the trash" in error and f"{reader.id}.2" in error
-    assert main(["restore", "no-such-run"]) == 1
+    assert main(["restore", "no-such-run"]) == 3
     assert main(["restore", f"{reader.id}.2"]) == 0
     assert RunReader(reader.paths.root).meta()["name"] == "second copy"
 

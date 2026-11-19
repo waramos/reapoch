@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import math
+import sys
 import time
 
 import pytest
@@ -293,8 +294,10 @@ def test_checkpoint_retention_keeps_last_k_and_best(tmp_path):
     assert kept == [2, 4, 5], "the last two plus the best (step 2)"
     assert manager.best().name.startswith("step-000000002")
     assert manager.latest().name.startswith("step-000000005")
+    # The default saver uses PyTorch when another test has already imported it.
+    suffix = ".pt" if "torch" in sys.modules else ".pkl"
     assert sorted(p.name for p in tmp_path.glob("step-*")) == [
-        f"step-{s:09d}.pkl" for s in (2, 4, 5)
+        f"step-{s:09d}{suffix}" for s in (2, 4, 5)
     ]
     # A new manager over the same directory sees the same state.
     assert sorted(e["step"] for e in CheckpointManager(tmp_path).entries()) == [2, 4, 5]

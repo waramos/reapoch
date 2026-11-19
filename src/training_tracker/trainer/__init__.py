@@ -29,6 +29,7 @@ import torch
 from .._util import read_json, warn
 from ..analysis import batch_size as _batch_size
 from ..analysis import to_device as _to_device
+from ..backends.xpu import xpu_has_fp64
 from ..paths import cache_dir
 from ..sdk.callbacks import Callback
 from ..store.control import StopKind
@@ -118,6 +119,13 @@ class Trainer:
         for callback in callbacks:
             run.add_callback(callback)
         run.checkpoints.configure(best_metric=monitor, mode=mode)
+        # The Trainer names its own evaluation metrics `val/...`, so for those the
+        # split is known and not guessed. Tests use fake runs that lack the call.
+        declare = getattr(run, "declare_metric", None)
+        if callable(declare):
+            declare(
+                monitor, mode, split="val" if monitor.startswith("val/") else None, primary=True
+            )
 
         # Mixed precision is used only where it was measured to work on this
         # backend. Asking for it elsewhere is recorded, not silently ignored.
@@ -130,6 +138,22 @@ class Trainer:
                 self.autocast_type = device_type
                 if device_type == "cuda":
                     self.scaler = torch.amp.GradScaler("cuda")
+                elif device_type == "xpu":
+                    fp64 = xpu_has_fp64(self.device, getattr(self.backend, "details", None))
+                    if fp64 is True:
+                        self.scaler = torch.amp.GradScaler("xpu")
+                    else:
+                        reason = (
+                            "XPU device does not support float64"
+                            if fp64 is False
+                            else "XPU float64 support is unknown"
+                        )
+                        run.event(
+                            "amp_grad_scaler",
+                            backend=self.backend.name,
+                            grad_scaler=False,
+                            grad_scaler_reason=reason,
+                        )
                 # Working is not the same as helping. If `tt doctor --smoke`
                 # measured mixed precision as slower here, say so on the run.
                 measured = read_json(cache_dir() / f"smoke-{self.backend.name}.json") or {}

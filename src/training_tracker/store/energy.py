@@ -1,0 +1,460 @@
+"""GPU energy, electricity cost and carbon account for a run. Standard library only."""
+
+from __future__ import annotations
+
+import csv
+import itertools
+import math
+import statistics
+from difflib import SequenceMatcher
+from functools import lru_cache
+from importlib import resources
+from typing import Any
+
+from .._util import decode_number
+from .reader import RunReader
+
+_JOULES_PER_KWH = 3_600_000.0
+# Samples further apart than this (or 5x the run's median interval) are treated
+# as a gap in telemetry rather than integrated across.
+_MIN_GAP_SECONDS = 10.0
+_GAP_MEDIAN_FACTOR = 5.0
+
+CARBON_SOURCE = "Ember, Yearly Electricity Data"
+CARBON_LICENCE = "CC BY 4.0"
+
+
+@lru_cache(maxsize=1)
+def carbon_table() -> tuple[dict[str, Any], ...]:
+    """Load the bundled country carbon-intensity table from package data."""
+    resource = resources.files("training_tracker.store").joinpath("data", "carbon_intensity.csv")
+    rows: list[dict[str, Any]] = []
+    with resource.open("r", encoding="utf-8", newline="") as handle:
+        for raw in csv.DictReader(handle):
+            rows.append(
+                {
+                    "iso3": raw["iso3"].strip().upper(),
+                    "area": raw["area"].strip(),
+                    "year": int(raw["year"]),
+                    "g_co2e_per_kwh": float(raw["g_co2e_per_kwh"]),
+                }
+            )
+    return tuple(rows)
+
+
+def lookup_country(query: str) -> dict[str, Any]:
+    """Look up a country by ISO 3166 alpha-3 code or exact English area name."""
+    cleaned = query.strip()
+    if not cleaned:
+        raise ValueError("country cannot be empty")
+    rows = carbon_table()
+    code = cleaned.upper()
+    for row in rows:
+        if row["iso3"] == code:
+            return dict(row)
+    folded = cleaned.casefold()
+    for row in rows:
+        if row["area"].casefold() == folded:
+            return dict(row)
+
+    def _score(row: dict[str, Any]) -> float:
+        area_cf = row["area"].casefold()
+        # For a three-letter query, letters in the right place say more than letters
+        # in common: GBX is nearer to GBR than to GAB.
+        if len(code) == 3:
+            code_score = sum(a == b for a, b in zip(code, row["iso3"], strict=False)) / 3
+        else:
+            code_score = SequenceMatcher(None, code, row["iso3"]).ratio()
+        area_score = SequenceMatcher(None, folded, area_cf).ratio()
+        bonus = 0.2 if folded in area_cf or area_cf in folded else 0.0
+        return max(code_score, area_score) + bonus
+
+    ranked = sorted(rows, key=lambda row: (-_score(row), row["area"]))
+    suggestions = ", ".join(f"{row['area']} ({row['iso3']})" for row in ranked[:3])
+    raise ValueError(f"unknown country {query!r}; close matches: {suggestions}")
+
+
+def _validate_non_negative(name: str, value: float | None) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a number")
+    number = float(value)
+    if not math.isfinite(number) or number < 0.0:
+        raise ValueError(f"{name} must be a finite non-negative number")
+    return number
+
+
+def gpu_energy(reader: RunReader) -> dict[str, Any]:
+    """Integrate `gpu/power_w` in `metrics/system.jsonl` using the trapezoid rule."""
+    records = reader.system()
+    samples: list[tuple[float, float]] = []
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        raw_t = decode_number(record.get("t"))
+        if isinstance(raw_t, bool) or not isinstance(raw_t, (int, float)):
+            continue
+        t = float(raw_t)
+        metrics = record.get("m")
+        if not math.isfinite(t) or not isinstance(metrics, dict):
+            continue
+        raw_w = decode_number(metrics.get("gpu/power_w"))
+        if isinstance(raw_w, bool) or not isinstance(raw_w, (int, float)):
+            continue
+        w = float(raw_w)
+        if not math.isfinite(w) or w < 0.0:
+            continue
+        samples.append((t, w))
+
+    if len(samples) < 2:
+        if not records:
+            reason = "no system telemetry samples were recorded"
+        elif not samples:
+            reason = "no gpu/power_w samples were recorded"
+        else:
+            reason = "only one gpu/power_w sample was recorded; at least two are needed"
+        return {
+            "measured": False,
+            "status": "not measured",
+            "reason": reason,
+            "joules": None,
+            "kwh": None,
+            "samples": len(samples),
+            "seconds_covered": None,
+            "seconds_not_covered": None,
+            "mean_watts": None,
+            "peak_watts": None,
+            "first_sample_t": None,
+            "last_sample_t": None,
+        }
+
+    samples.sort(key=lambda pair: pair[0])
+    dts = [t1 - t0 for (t0, _), (t1, _) in itertools.pairwise(samples) if t1 > t0]
+    median_dt = statistics.median(dts) if dts else 0.0
+    gap_limit = max(_MIN_GAP_SECONDS, _GAP_MEDIAN_FACTOR * median_dt)
+
+    joules = 0.0
+    seconds_covered = 0.0
+    seconds_not_covered = 0.0
+    for (t0, w0), (t1, w1) in itertools.pairwise(samples):
+        dt = t1 - t0
+        if dt > gap_limit:
+            seconds_not_covered += dt
+        else:
+            seconds_covered += dt
+            joules += 0.5 * (w0 + w1) * dt
+
+    peak_watts = max(w for _, w in samples)
+    mean_watts = (
+        joules / seconds_covered
+        if seconds_covered > 0.0
+        else sum(w for _, w in samples) / len(samples)
+    )
+    return {
+        "measured": True,
+        "status": "measured",
+        "reason": None,
+        "joules": joules,
+        "kwh": joules / _JOULES_PER_KWH,
+        "samples": len(samples),
+        "seconds_covered": seconds_covered,
+        "seconds_not_covered": seconds_not_covered,
+        "mean_watts": mean_watts,
+        "peak_watts": peak_watts,
+        "first_sample_t": samples[0][0],
+        "last_sample_t": samples[-1][0],
+    }
+
+
+def _combine_labels(*parts: str | None) -> str | None:
+    unique: list[str] = []
+    for part in parts:
+        if part and part not in unique:
+            unique.append(part)
+    return " + ".join(unique) if unique else None
+
+
+def energy_account(
+    gpu_or_reader: dict[str, Any] | RunReader,
+    *,
+    other_watts: float | None = None,
+    price_per_kwh: float | None = None,
+    currency: str | None = None,
+    country: str | None = None,
+    g_co2e_per_kwh: float | None = None,
+) -> dict[str, Any]:
+    """Turn GPU energy into a full energy, cost and carbon account with provenance labels."""
+    gpu = gpu_energy(gpu_or_reader) if isinstance(gpu_or_reader, RunReader) else dict(gpu_or_reader)
+    other_w = _validate_non_negative("other_watts", other_watts)
+    price = _validate_non_negative("price_per_kwh", price_per_kwh)
+    manual_intensity = _validate_non_negative("g_co2e_per_kwh", g_co2e_per_kwh)
+    currency_text = (currency or "").strip()
+    country_text = (country or "").strip()
+
+    table_entry: dict[str, Any] | None = None
+    intensity: float | None = None
+    intensity_label: str | None = None
+    if manual_intensity is not None:
+        intensity = manual_intensity
+        intensity_label = "entered"
+    elif country_text:
+        table_entry = lookup_country(country_text)
+        intensity = table_entry["g_co2e_per_kwh"]
+        intensity_label = "table"
+
+    measured = bool(gpu.get("measured"))
+    seconds_covered = gpu.get("seconds_covered")
+    other_joules = (
+        other_w * seconds_covered
+        if (measured and other_w is not None and seconds_covered is not None)
+        else None
+    )
+    other_kwh = other_joules / _JOULES_PER_KWH if other_joules is not None else None
+    total_joules = (
+        gpu["joules"] + other_joules
+        if (measured and other_joules is not None and gpu.get("joules") is not None)
+        else None
+    )
+    total_kwh = total_joules / _JOULES_PER_KWH if total_joules is not None else None
+
+    accounted_kwh = total_kwh if total_kwh is not None else (gpu.get("kwh") if measured else None)
+    cost = accounted_kwh * price if (accounted_kwh is not None and price is not None) else None
+    co2e_g = (
+        accounted_kwh * intensity if (accounted_kwh is not None and intensity is not None) else None
+    )
+
+    for name, entered, values in (
+        ("other_watts", other_w, (other_joules, total_joules)),
+        ("price_per_kwh", price, (cost,)),
+        ("g_co2e_per_kwh", manual_intensity, (co2e_g,)),
+    ):
+        if entered is not None and any(v is not None and not math.isfinite(v) for v in values):
+            raise ValueError(f"{name} is too large for this run's energy calculation")
+
+    hints: list[str] = []
+    if other_w is None:
+        hints.append("Rest of machine: not included (set energy.other_watts to add an estimate).")
+    if price is None:
+        hints.append("Electricity cost: not computed (set energy.price_per_kwh to estimate cost).")
+    elif not currency_text:
+        hints.append("Currency: not set (set energy.currency to label cost with a currency).")
+    if manual_intensity is None and not country_text:
+        hints.append(
+            "Carbon emissions: not computed (set energy.country or energy.g_co2e_per_kwh)."
+        )
+
+    energy_parts = ("measured", "entered") if other_kwh is not None else ("measured",)
+    labels = {
+        "gpu_energy": "measured" if measured else "not measured",
+        "gpu_power": "measured" if measured else "not measured",
+        "other_power": "entered" if other_w is not None else None,
+        "other_energy": "entered" if other_kwh is not None else None,
+        "total_energy": "measured + entered" if total_kwh is not None else None,
+        "price_per_kwh": "entered" if price is not None else None,
+        "cost": _combine_labels(*energy_parts, "entered") if cost is not None else None,
+        "carbon_intensity": intensity_label,
+        "emissions": _combine_labels(*energy_parts, intensity_label)
+        if co2e_g is not None
+        else None,
+    }
+
+    statements = {
+        "measured": (
+            "Only the GPU was measured (via its gpu/power_w sensor). "
+            "CPU, memory, disks, cooling and power-supply losses were not measured."
+        ),
+        "other_watts": (
+            f"Rest-of-machine power ({other_w:g} W) was entered by the user, not measured."
+            if other_w is not None
+            else None
+        ),
+        "carbon_source": (
+            f"Carbon intensity: {CARBON_SOURCE}, {table_entry['year']}, {CARBON_LICENCE}"
+            if table_entry is not None
+            else None
+        ),
+        "carbon_caveat": (
+            "The carbon intensity factor is a yearly average for the grid, not a marginal figure."
+        ),
+        "cost_caveat": "A rental or cloud fee is not an electricity cost.",
+    }
+
+    return {
+        "gpu": gpu,
+        "other_watts": other_w,
+        "other_joules": other_joules,
+        "other_kwh": other_kwh,
+        "total_joules": total_joules,
+        "total_kwh": total_kwh,
+        "price_per_kwh": price,
+        "currency": currency_text or None,
+        "cost": cost,
+        "g_co2e_per_kwh": intensity,
+        "co2e_g": co2e_g,
+        "table": table_entry
+        and {
+            "source": CARBON_SOURCE,
+            "licence": CARBON_LICENCE,
+            **table_entry,
+        },
+        "labels": labels,
+        "statements": statements,
+        "hints": hints,
+    }
+
+
+def _backend_uses_gpu(backend: dict[str, Any] | None) -> bool | None:
+    if not isinstance(backend, dict):
+        return None
+    name = backend.get("backend")
+    if not name:
+        return None
+    if name == "cpu":
+        return False
+    caps = backend.get("capabilities") or {}
+    if caps.get("fp32") is False:
+        return None
+    return True
+
+
+def used_gpu(provenance: dict[str, Any]) -> bool | None:
+    """Return whether a run's recorded backend used the GPU, CPU (False), or is unknown."""
+    if not isinstance(provenance, dict):
+        return None
+    history = provenance.get("backend_history") or []
+    sessions = provenance.get("backend_sessions") or []
+    if history:
+        records = (
+            [s.get("backend") for s in sessions]
+            if sessions
+            else [*history, provenance.get("backend")]
+        )
+        verdicts = [_backend_uses_gpu(item) for item in records]
+        if verdicts and all(v is False for v in verdicts):
+            return False
+        if verdicts and all(v is True for v in verdicts):
+            return True
+        return None
+    current = (sessions[-1].get("backend") if sessions else provenance.get("backend")) or {}
+    return _backend_uses_gpu(current)
+
+
+def coverage(reader: RunReader, gpu: dict[str, Any]) -> tuple[float | None, float | None]:
+    """Return `(run_duration_s, coverage_ratio)` for a run and its `gpu_energy` result."""
+    status = reader.status()
+    started = status.get("started_at")
+    ended = status.get("ended_at")
+    duration_s: float | None = None
+    if (
+        not isinstance(started, bool)
+        and isinstance(started, (int, float))
+        and not isinstance(ended, bool)
+        and isinstance(ended, (int, float))
+    ):
+        diff = float(ended) - float(started)
+        if math.isfinite(diff) and diff >= 0.0:
+            duration_s = diff
+
+    if not gpu["measured"]:
+        return duration_s, None
+
+    covered = float(gpu["seconds_covered"])
+    span = covered + float(gpu["seconds_not_covered"])
+    denom = max(duration_s, span) if (duration_s is not None and duration_s > 0.0) else span
+    ratio = (covered / denom) if denom > 0.0 else 0.0
+    return duration_s, ratio
+
+
+def configured_energy_settings() -> dict[str, Any]:
+    """Return the `[energy]` settings in effect without emitting warnings."""
+    from .. import settings
+
+    cfg = settings.load(quiet=True).section("energy")
+    return {
+        "other_watts": float(cfg["other_watts"]) if cfg.get("other_watts") is not None else None,
+        "price_per_kwh": float(cfg["price_per_kwh"])
+        if cfg.get("price_per_kwh") is not None
+        else None,
+        "currency": (cfg.get("currency") or "").strip() or None,
+        "country": (cfg.get("country") or "").strip() or None,
+        "g_co2e_per_kwh": float(cfg["g_co2e_per_kwh"])
+        if cfg.get("g_co2e_per_kwh") is not None
+        else None,
+    }
+
+
+def account_payload(
+    gpu: dict[str, Any],
+    account: dict[str, Any],
+    duration_s: float | None,
+    coverage_ratio: float | None,
+    gpu_used: bool | None,
+) -> dict[str, Any]:
+    """Flatten a run's energy account into the unrounded JSON schema."""
+    return {
+        "measured": gpu["measured"],
+        "status": gpu["status"],
+        "reason": gpu["reason"],
+        "used_gpu": gpu_used,
+        "samples_count": gpu["samples"],
+        "first_sample_unix_s": gpu["first_sample_t"],
+        "last_sample_unix_s": gpu["last_sample_t"],
+        "seconds_covered_s": gpu["seconds_covered"],
+        "seconds_not_covered_s": gpu["seconds_not_covered"],
+        "run_duration_s": duration_s,
+        "coverage_ratio": coverage_ratio,
+        "gpu_energy_joules": gpu["joules"],
+        "gpu_energy_kwh": gpu["kwh"],
+        "gpu_mean_power_w": gpu["mean_watts"],
+        "gpu_peak_power_w": gpu["peak_watts"],
+        "other_power_w": account["other_watts"],
+        "other_energy_joules": account["other_joules"],
+        "other_energy_kwh": account["other_kwh"],
+        "total_energy_joules": account["total_joules"],
+        "total_energy_kwh": account["total_kwh"],
+        "price_per_kwh": account["price_per_kwh"],
+        "currency": account["currency"],
+        "cost": account["cost"],
+        "carbon_intensity_g_co2e_per_kwh": account["g_co2e_per_kwh"],
+        "emissions_g_co2e": account["co2e_g"],
+        "carbon_table": account["table"],
+        "labels": account["labels"],
+    }
+
+
+def run_energy(
+    reader: RunReader,
+    *,
+    other_watts: float | None = None,
+    price_per_kwh: float | None = None,
+    currency: str | None = None,
+    country: str | None = None,
+    g_co2e_per_kwh: float | None = None,
+    strict_country: bool = True,
+) -> dict[str, Any]:
+    """Compute a run's unrounded energy account, reading `metrics/system.jsonl` once."""
+    gpu = gpu_energy(reader)
+    try:
+        account = energy_account(
+            gpu,
+            other_watts=other_watts,
+            price_per_kwh=price_per_kwh,
+            currency=currency,
+            country=country,
+            g_co2e_per_kwh=g_co2e_per_kwh,
+        )
+    except ValueError:
+        if strict_country:
+            raise
+        account = energy_account(
+            gpu,
+            other_watts=other_watts,
+            price_per_kwh=price_per_kwh,
+            currency=currency,
+            country=None,
+            g_co2e_per_kwh=g_co2e_per_kwh,
+        )
+    duration_s, coverage_ratio = coverage(reader, gpu)
+    gpu_used = used_gpu(reader.provenance())
+    return account_payload(gpu, account, duration_s, coverage_ratio, gpu_used)

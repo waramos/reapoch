@@ -17,6 +17,7 @@ from ..store import lineage
 from ..store.analysis import list_results, load_result
 from ..store.reader import RunReader
 from . import envspec
+from .guard import AGENT_REFUSAL_CODE, agent_mode, require_yes
 
 
 def _short(run_id: str | None) -> str:
@@ -187,9 +188,11 @@ def cmd_analyze(args: argparse.Namespace) -> int:
 
     An imported run never chooses the environment; see below.
     """
-    from .cli import _resolve, _tilde
+    from .cli import _resolve, _tilde, _validate_backend_names
     from .supervisor import _sdk_path
 
+    if args.backend:
+        _validate_backend_names([args.backend.strip()], "tt analyze")
     reader = _resolve(args.run)
     # FILE.py or FILE.py:FUNCTION. A Windows path has a colon of its own after
     # the drive letter, so only a trailing `:identifier` counts as a function.
@@ -214,6 +217,12 @@ def cmd_analyze(args: argparse.Namespace) -> int:
                 else ". Name one with --spec; docs/analysis-spec.md says how to write it"
             )  # fmt: skip
         )
+    if not require_yes(
+        args,
+        "tt analyze",
+        f"execute analysis spec {_tilde(str(spec_path.resolve()))} on run {reader.id}",
+    ):
+        return AGENT_REFUSAL_CODE
     print(f"[tt] using spec {_tilde(str(spec_path.resolve()))}", file=sys.stderr, flush=True)
     # What an imported run recorded was written by someone else. Its environment
     # names an interpreter to start, so it is never used: the analysis runs in
@@ -254,6 +263,8 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         command += ["--check"] + (["--json"] if args.json else [])
     env = dict(os.environ)
     env["TT_HOME"] = str(tt_home().resolve())
+    if agent_mode():
+        env["TT_STRICT_DEVICE"] = "1"
     if backend:
         env["TT_BACKEND"] = backend
     env["PYTHONUNBUFFERED"] = "1"
@@ -347,17 +358,29 @@ def cmd_analyses(args: argparse.Namespace) -> int:
 
 
 def register(sub: Any) -> None:
-    p = sub.add_parser("trace", help="show what a run, model or file was built from and led to")
+    p = sub.add_parser(
+        "trace",
+        help="show what a run, model or file was built from and led to",
+        epilog="examples:\n  tt trace latest\n  tt trace model:mnist-vae:v3",
+    )
     p.add_argument("ref", help="run id or name, model:NAME[:vN], a file path, or a SHA-256 hash")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_trace)
 
-    p = sub.add_parser("verify", help="check a run's files against their recorded hashes")
+    p = sub.add_parser(
+        "verify",
+        help="check a run's files against their recorded hashes",
+        epilog="example:\n  tt verify latest",
+    )
     p.add_argument("run", nargs="?", default="latest")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_verify)
 
-    p = sub.add_parser("repro", help="show what would differ if a run were repeated now")
+    p = sub.add_parser(
+        "repro",
+        help="show what would differ if a run were repeated now",
+        epilog="example:\n  tt repro latest",
+    )
     p.add_argument("run", nargs="?", default="latest")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_repro)
@@ -365,6 +388,11 @@ def register(sub: Any) -> None:
     p = sub.add_parser(
         "analyze",
         help="run analyses on a run: loss landscape, attribution, representations, units, patching",
+        epilog=(
+            "examples:\n"
+            "  tt analyze latest --check\n"
+            "  tt analyze latest --what sharpness,landscape_2d --checkpoint best"
+        ),
     )
     p.add_argument("run")
     p.add_argument(
@@ -390,10 +418,17 @@ def register(sub: Any) -> None:
             "checkpoint_metric and checkpoint_mode select the best checkpoint"
         ),
     )
+    p.add_argument(
+        "--yes",
+        action="store_true",
+        help="confirm executing the spec file in agent mode",
+    )
     p.set_defaults(func=cmd_analyze)
 
     p = sub.add_parser(
-        "analyses", help="list a run's analysis results, or print the numbers of some"
+        "analyses",
+        help="list a run's analysis results, or print the numbers of some",
+        epilog="examples:\n  tt analyses latest\n  tt analyses latest ablation dead_units",
     )
     p.add_argument("run", nargs="?", default="latest")
     p.add_argument(

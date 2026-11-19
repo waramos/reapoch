@@ -82,16 +82,16 @@ def test_the_newest_are_shown_when_more_match_than_the_limit(runs, capsys):
     assert "the 1 newest are shown" in capsys.readouterr().out
 
 
-def test_archived_runs_are_left_out_and_no_match_is_an_error(runs):
+def test_archived_runs_are_left_out_and_no_match_is_an_error(runs, capsys):
     assert main(["tag", runs["b"].id, "--archive"]) == 0
-    with pytest.raises(SystemExit, match="no other run recorded the same project, config.model"):
-        main(["compare", runs["a"].id, "--same", "project,config.model"])
-    with pytest.raises(SystemExit, match="--same takes one run"):
-        main(["compare", runs["a"].id, runs["c"].id, "--same", "project"])
-    with pytest.raises(SystemExit, match="not something runs can be matched on"):
-        main(["compare", runs["a"].id, "--same", "colour"])
-    with pytest.raises(SystemExit, match="at least two runs, or one run and --same"):
-        main(["compare", runs["a"].id])
+    assert main(["compare", runs["a"].id, "--same", "project,config.model"]) == 3
+    assert "no other run recorded the same project, config.model" in capsys.readouterr().err
+    assert main(["compare", runs["a"].id, runs["c"].id, "--same", "project"]) == 2
+    assert "--same takes one run" in capsys.readouterr().err
+    assert main(["compare", runs["a"].id, "--same", "colour"]) == 2
+    assert "not something runs can be matched on" in capsys.readouterr().err
+    assert main(["compare", runs["a"].id]) == 2
+    assert "at least two runs, or one run and --same" in capsys.readouterr().err
 
 
 def test_a_copy_in_the_trash_is_compared_where_it_lies(runs, capsys):
@@ -107,11 +107,12 @@ def test_a_copy_in_the_trash_is_compared_where_it_lies(runs, capsys):
     assert [run["id"] for run in result["runs"]] == [b.id, f"trash:{a.id}"]
 
     # Read, and nothing else: no command that acts on a run takes a copy from the trash.
-    for command in (["tag", f"trash:{a.id}", "--add", "x"], ["show", f"trash:{a.id}"]):
-        with pytest.raises(SystemExit, match="no run matches"):
-            main(command)
-    with pytest.raises(SystemExit, match="nothing in the trash matches"):
-        main(["compare", b.id, "trash:nope"])
+    with pytest.raises(SystemExit, match="no run matches"):
+        main(["tag", f"trash:{a.id}", "--add", "x"])
+    assert main(["show", f"trash:{a.id}"]) == 3
+    assert "no run matches" in capsys.readouterr().err
+    assert main(["compare", b.id, "trash:nope"]) == 3
+    assert "nothing in the trash matches" in capsys.readouterr().err
 
 
 def test_tt_ls_json_lists_the_runs_tt_ls_lists(runs, capsys):

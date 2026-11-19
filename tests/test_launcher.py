@@ -372,6 +372,11 @@ def test_cli_run_ls_show_compare_tag_rm(store, tmp_path, capsys):
     assert cli_main(["tag", "first", "--add", "keeper", "--note", "good one"]) == 0
     assert find_tags("first") == ["keeper"]
 
+    # launch() ran in this test process; model its supervisor having exited.
+    second = next(r for r in list_runs() if r.meta().get("name") == "second")
+    from training_tracker._util import atomic_write_json
+
+    atomic_write_json(second.paths.status_json, {**second.status(), "supervisor_pid": None})
     assert cli_main(["rm", "second"]) == 0
     assert [r.meta()["name"] for r in list_runs()] == ["first"]
     assert len(list((store / "trash").iterdir())) == 1
@@ -388,6 +393,6 @@ def test_cli_failing_run_returns_the_exit_code(store, tmp_path):
     assert cli_main(["run", "--quiet", "--", *command]) == 3
 
 
-def test_cli_unknown_run_is_a_clean_error(store):
-    with pytest.raises(SystemExit, match="no runs|no run matches"):
-        cli_main(["show", "nope"])
+def test_cli_unknown_run_is_a_clean_error(store, capsys):
+    assert cli_main(["show", "nope"]) == 3
+    assert "no runs" in capsys.readouterr().err

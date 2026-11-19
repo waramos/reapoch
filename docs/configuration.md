@@ -69,6 +69,7 @@ These are the machine settings:
 - every entry of `[datasets]`
 - `roots` under `[projects]`
 - everything under `[gc]`
+- everything under `[energy]`
 
 They are read from the global file and from `tt.local.toml`, and from nowhere else. Three rules keep that safe.
 
@@ -232,11 +233,11 @@ The fingerprint is one of two kinds. `stat`, the default, hashes file names, siz
 ```toml
 [datasets]
 mnist = "~/data/mnist"
+```
+
 ### `[remotes]`
 
 Machine setting. Each entry maps a short name to a remote store URL (`ssh://...` or `colab://...`) for `tt pull`. Manage them with `tt remote add` and `tt remote rm`; see [remote.md](remote.md) and [commands.md](commands.md#follow-runs-on-another-machine).
-
-```
 
 ### `[projects]`
 
@@ -344,6 +345,18 @@ Machine settings. Defaults for [`tt gc`](#tt-gc). Each has a flag on the command
 | `trash_days` | number | `30.0` | 0 to 36,500 | `--trash-days` | Runs removed with `tt rm` are deleted for good after this long. Until then `tt restore` brings one back. |
 
 The two `keep_last` settings read differently at zero. `[checkpoints] keep_last = 0` keeps every checkpoint while a run trains. `[gc] keep_last = 0` keeps no checkpoint for being new.
+
+### `[energy]`
+
+Machine settings. Defaults for [`tt energy`](energy.md). Each has a flag on the command line that overrides it for one call.
+
+| Setting | Type | Default | Limits | Flag | What it does |
+|---|---|---|---|---|---|
+| `other_watts` | number | not set | 0 to 1,000,000 | `--other-watts` | Your own constant estimate in watts for the rest of the machine (CPU, memory, fans, disks, losses). Multiplied by the covered time and labelled as entered, not measured. |
+| `price_per_kwh` | number | not set | 0 to 1,000,000 | `--price` | Electricity tariff per kWh. |
+| `currency` | text | `""` | | `--currency` | Currency label printed beside the electricity cost, such as `GBP`, `EUR` or `USD`. |
+| `country` | text | `""` | | `--country` | ISO 3166 alpha-3 country code (any case) or exact English area name from the bundled carbon table, or `WLD` for the world average. |
+| `g_co2e_per_kwh` | number | not set | 0 to 10,000 | `--intensity` | Hand-entered grid carbon intensity in g CO2e/kWh. Wins over `country` when both are set in configuration. |
 
 ### `[ui]`
 

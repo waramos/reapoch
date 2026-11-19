@@ -214,7 +214,7 @@ PyTorch is installed first and from its own index. The extra packages are instal
 
 ## PyTorch builds
 
-One table in the code, `src/training_tracker/envs/presets.py`. Each row is the install line of the project that publishes the build, with its source and the date it was looked up in a comment. The PyTorch and DirectML rows were looked up on 2026-11-14, when PyTorch's stable release was 2.15.0. AMD's TheRock row was looked up on 2026-11-15; its stable index carried torch 2.14.0 with ROCm 10.1.0 for Windows.
+One table in the code, `src/training_tracker/envs/presets.py`. Each row is the install line of the project that publishes the build, with its source and the date it was looked up in a comment. The CPU, CUDA, ROCm and DirectML rows were looked up on 2026-11-14, when PyTorch's stable release was 2.15.0. The XPU row uses the supplied documentation and wheel facts checked on 2026-11-17. AMD's TheRock row was looked up on 2026-11-15; its stable index carried torch 2.14.0 with ROCm 10.1.0 for Windows.
 
 | Preset | Platform | Packages | Package index | Python |
 |---|---|---|---|---|
@@ -225,6 +225,7 @@ One table in the code, `src/training_tracker/envs/presets.py`. Each row is the i
 | `cuda` | Windows | `torch torchvision` | `https://download.pytorch.org/whl/cu132` | 3.11 to 3.15 |
 | `rocm` | Linux | `torch torchvision` | `https://download.pytorch.org/whl/rocm10.0` | 3.11 to 3.15 |
 | `rocm` with `--gpu-target` | Linux, Windows | `torch[device-gfxNNNN] torchvision[device-gfxNNNN] torchaudio` | `https://stable.repo.amd.com/rocm/whl-next/` | 3.10 to 3.14 |
+| `xpu` | Linux x86-64, Windows AMD64 | `torch torchvision torchaudio` | `https://download.pytorch.org/whl/xpu` | 3.11 to 3.15 |
 | `directml` | Windows | `torch-directml` | the default index | 3.9 to 3.12 |
 
 Sources:
@@ -384,3 +385,51 @@ One job runs at a time. It is stopped, together with every process it started, w
 A job that is cancelled or fails after its directory was made leaves that directory behind. If the environment was recorded by then, `tt env remove NAME --delete` removes it; a directory that was not recorded yet is yours to delete.
 
 [api.md](api.md#environments) has every route and the exact JSON.
+
+
+## Intel GPUs (XPU)
+
+`tt env create intel --tool venv --python 3.12 --torch xpu` selects native
+PyTorch XPU. The preset installs `torch torchvision torchaudio` from
+`https://download.pytorch.org/whl/xpu`. PyTorch 2.15.0+xpu provides CPython
+3.11–3.15 wheels for Linux x86-64 and Windows AMD64; the wheels bring the Intel
+runtime libraries. A non-Intel recorded GPU produces a warning, not a refusal:
+a machine can have more than one GPU.
+
+Install the GPU driver first:
+
+- On Ubuntu, install `libze-intel-gpu1 libze1 intel-opencl-icd` from Intel's
+  package archive.
+- On Windows, install Intel's graphics driver 32.0.101.9033 or newer.
+
+PyTorch's guide lists Arc A-series, Arc B-series, and integrated Arc graphics
+in Core Ultra processors: Meteor Lake-H, Arrow Lake-H, Lunar Lake and Panther
+Lake. Older UHD and Iris graphics are not listed as supported. These install
+and support facts were supplied from documentation checked on 2026-11-17.
+
+The backend has not been run on an Intel GPU. Tests use fakes only, including
+Windows command planning. Device properties and memory queries are best effort;
+failed queries are unavailable, never reported as zero, and empty driver
+versions or zero total memory from properties are treated as missing so OS
+hardware detection can supply them. Allocator memory (`gpu/torch_allocated_mb`,
+`gpu/torch_peak_mb`, `gpu/torch_reserved_mb`) is PyTorch's own allocation,
+while `gpu/vram_used_mb` and `gpu/vram_total_mb` come from the device-wide query.
+The backend never queries power, temperature or utilisation. If
+`torch.xpu.synchronize` fails, the backend records a `sync_failed` warning once
+rather than raising.
+
+`PYTORCH_ENABLE_XPU_FALLBACK` and `PYTORCH_DEBUG_XPU_FALLBACK` are recorded when
+set and included in the capability cache key. Reported XPU-to-CPU fallback
+warnings become `op_cpu_fallback` events; this does not prove that every
+fallback was reported. Checkpoint saving reads XPU random state only when a
+model parameter or buffer is on XPU, and `seed_everything` seeds `torch.xpu`
+only when XPU is the registered backend or explicitly requested. CPU seeding
+uses its generator directly so PyTorch does not dispatch to XPU implicitly.
+
+Autocast exposes the `xpu` device type for float16 and bfloat16. Gradient
+scaling (`GradScaler("xpu")`) is enabled in `Trainer` and `torch.smoke` only
+when float64 support (`has_fp64`) is reported true; when float64 support is
+absent or unknown, no scaler is created and that choice and its reason are
+recorded. Loss-landscape memory estimation resets and reads XPU peak memory
+alongside CUDA. XPU supports `torch.compile` on Linux and Windows according to
+PyTorch; it has not been verified here.

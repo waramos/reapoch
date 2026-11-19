@@ -17,7 +17,17 @@ import pytest
 PACKAGE = Path(__file__).resolve().parents[1] / "src" / "training_tracker"
 # Subpackages a training script or the launcher may import. `envs` creates
 # environments for the launcher and is used by `tt env`, so it is held to the same.
-STDLIB_ONLY = ("_util.py", "paths.py", "__init__.py", "store", "sdk", "probes", "launcher", "envs")
+STDLIB_ONLY = (
+    "_util.py",
+    "paths.py",
+    "demo.py",
+    "__init__.py",
+    "store",
+    "sdk",
+    "probes",
+    "launcher",
+    "envs",
+)
 # `launcher/cli.py` reaches the server and report modules lazily, inside functions.
 ALLOWED_OPTIONAL = {"psutil", "pynvml"}
 

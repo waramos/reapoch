@@ -30,7 +30,7 @@ This is pattern matching, and it errs in both directions. It cannot see inside o
 
 **File permissions.** On Linux and macOS, every directory the tracker creates in the store is readable by its owner only (mode 0700). Directories that already exist keep their permissions. On Windows a new directory gets the permissions of its parent folder.
 
-**Reporting a security problem.** A private contact will be added here when the repository is published. Until then, please do not describe a vulnerability in a public issue.
+**Reporting a security problem.** [SECURITY.md](../SECURITY.md) says how to report one privately. Please do not describe a vulnerability in a public issue.
 
 ## Before you push
 

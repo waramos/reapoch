@@ -691,6 +691,10 @@ def test_directories_made_inside_the_store_later_are_private_too(store, tmp_path
     created_with.clear()
     assert cli_main(["stop", run.id]) == 0
     assert created_with[run.paths.control_dir] == 0o700
+    # The fake run's writer has exited before removal.
+    status = json.loads(run.paths.status_json.read_text(encoding="utf-8"))
+    status.update(pid=None, supervisor_pid=None)
+    run.paths.status_json.write_text(json.dumps(status), encoding="utf-8")
     assert cli_main(["rm", run.id]) == 0
     assert created_with[trash_dir()] == 0o700
 

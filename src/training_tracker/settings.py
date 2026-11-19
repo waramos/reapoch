@@ -202,6 +202,15 @@ _SCHEMA: dict[str, Any] = {
         "keep_best": _Key("bool", True, machine=True),
         "trash_days": _Key("float", 30.0, 0, 36_500, machine=True),
     },
+    # Machine energy and location settings for `tt energy`. A committed `tt.toml`
+    # must not set where the machine is or what electricity costs here.
+    "energy": {
+        "other_watts": _Key("float-or-none", None, 0.0, 1_000_000.0, machine=True),
+        "price_per_kwh": _Key("float-or-none", None, 0.0, 1_000_000.0, machine=True),
+        "currency": _Key("str", "", machine=True),
+        "country": _Key("str", "", machine=True),
+        "g_co2e_per_kwh": _Key("float-or-none", None, 0.0, 10_000.0, machine=True),
+    },
     "ui": {
         "theme": _Key("enum", "system", choices=("system", "light", "dark", "custom")),
         "accent": _Key("color-or-none", ""),
@@ -380,6 +389,10 @@ def _check(spec: _Key, value: Any, key: str, report: _Report) -> tuple[Any, str 
         return _number(value, spec, whole=True)
     if kind == "float":
         return _number(value, spec, whole=False)
+    if kind == "float-or-none":
+        if value is None:
+            return None, None
+        return _number(value, spec, whole=False)
     if kind == "str":
         if isinstance(value, str) and len(value) <= _MAX_TEXT and "\x00" not in value:
             return value, None
@@ -556,6 +569,8 @@ def validate_value(key: str, value: Any) -> tuple[Any, str | None]:
         else:
             cleaned, problem = _environment(value, None)
     else:
+        if spec.kind == "float-or-none" and value is None:
+            return None, f"'{key}' must be a number"
         report = _Report("global", None, portable_only=False, tracked=False)
         cleaned, problem = _check(spec, value, key, report)
         if problem is None and report.problems:

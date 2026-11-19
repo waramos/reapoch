@@ -129,10 +129,11 @@ def test_tools_shows_what_is_installed_and_which_builds_apply(work, capsys):
         "cpu",
         "cuda",
         "rocm",
+        "xpu",
         "directml",
     ]
     assert data["default_python"] == "3.12" and "3.12" in data["python_versions"]
-    assert data["backends"] == ["rocm", "cuda", "directml", "mps", "cpu"]
+    assert data["backends"] == ["rocm", "cuda", "xpu", "directml", "mps", "cpu"]
     assert data["limits"] == {"max_packages": 40, "timeout_seconds": 1800}
 
 
@@ -426,6 +427,77 @@ def test_delete_removes_what_create_made(work, store, capsys):
         "`uv cache clean` empties that cache.",
     ]
     assert not location.exists() and location.parent.is_dir()
+
+
+def test_remove_dry_run_reports_without_changing_anything(work, store, capsys):
+    from training_tracker.store import gc
+
+    assert main(["env", "create", "demo", "--tool", "uv", "--register-as", "cpu"]) == 0
+    location = Path(os.path.realpath(store)) / "envs" / "demo"
+    (location / "payload.bin").write_bytes(b"x" * 2500)
+    expected_bytes = gc.tree_size(location)
+    capsys.readouterr()
+
+    assert main(["env", "remove", "cpu", "--dry-run"]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "cpu is the environment demo.",
+        "Would forget the environment demo.",
+        "Would remove the setting backends.environments.cpu (global).",
+    ]
+    assert "demo" in registry.read() and envspec.for_backend("cpu") is not None
+    assert location.is_dir()
+
+    assert main(["env", "remove", "demo", "--delete", "--dry-run"]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert out[0] == "Would forget the environment demo."
+    assert out[1] == "Would remove the setting backends.environments.cpu (global)."
+    assert out[2] == _tilde(f"Would delete {location}")
+    assert f"{expected_bytes} bytes" in out[3]
+    assert "`uv cache clean`" in out[4]
+    assert "demo" in registry.read() and envspec.for_backend("cpu") is not None
+    assert (location / "payload.bin").is_file() and (location / ".tt-env.json").is_file()
+
+    (location / ".tt-env.json").unlink()
+    assert "has no .tt-env.json" in refusal(["env", "remove", "demo", "--delete", "--dry-run"])
+    assert "demo" in registry.read() and location.is_dir()
+
+
+def test_remove_pixi_dry_run_reports_deleted_bytes_and_left_files(work, store, capsys):
+    project_dir = work / "pixi-proj"
+    project_dir.mkdir()
+    (project_dir / ".pixi" / "envs" / "default").mkdir(parents=True)
+    (project_dir / ".pixi" / "envs" / "default" / "bin.dat").write_bytes(b"p" * 300)
+    (project_dir / "pixi.toml").write_text("[project]\n", encoding="utf-8")
+    (project_dir / "pixi.lock").write_text("version: 6\n", encoding="utf-8")
+    (project_dir / "train.py").write_text("print(1)\n", encoding="utf-8")
+    (project_dir / ".tt-env.json").write_text(
+        registry.marker_text("pixi", "px", 1.0, ("pixi.toml", "pixi.lock")),
+        encoding="utf-8",
+    )
+    registry.add(
+        "px",
+        {
+            "tool": "pixi",
+            "path": str(project_dir),
+            "python": "3.12",
+            "torch": "none",
+            "created": 1.0,
+            "entry": registry.entry_for("pixi", str(project_dir), host_platform()),
+        },
+    )
+    expected = 300 + (project_dir / ".tt-env.json").stat().st_size
+    capsys.readouterr()
+
+    assert main(["env", "remove", "px", "--delete", "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert "Would forget the environment px." in out
+    assert _tilde(f"Would delete {project_dir / '.pixi'}") in out
+    assert _tilde(f"Would delete {project_dir / '.tt-env.json'}") in out
+    assert f"Would free {expected} bytes." in out
+    assert (
+        _tilde(f"Would leave {project_dir / 'pixi.toml'}: the directory also holds train.py") in out
+    )
+    assert "px" in registry.read() and (project_dir / ".pixi").is_dir()
 
 
 def test_check_reports_an_environment_that_cannot_start(work, capsys):

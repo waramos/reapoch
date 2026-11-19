@@ -1,0 +1,20 @@
+# Security policy
+
+## Supported versions
+
+Security fixes target the latest `0.1.x` release.
+
+## Reporting a vulnerability
+
+Report vulnerabilities privately using GitHub's "Report a vulnerability" button on the repository's Security tab. Never open a public issue. Expect an acknowledgement within 7 days and a fix or a plan within 30 days.
+
+## What the tool trusts and what it does not
+
+Recording a run is local: runs are kept in files on this machine and nothing is sent anywhere. Two things use the network, and only when you ask for them: `tt pull` starts your `ssh` client, and creating an environment (`tt env create`, or the dashboard with `--allow-actions`) runs a package manager that downloads packages.
+
+- **Dashboard server.** `tt serve` listens on `127.0.0.1` (port 8765 by default) without authentication; any local process reaching it can read and stop runs. To block cross-site browser requests, it checks `Host`, `Sec-Fetch-Site`, `Origin`/`Referer`, and JSON `Content-Type`, with no CORS headers. Binding an address that is not a loopback address with `--host` prints a warning and switches off the loopback `Host` restriction; use it only on a trusted network, or tunnel over SSH.
+- **`tt serve --allow-actions`.** Actions are off by default. This CLI-only flag (refused with non-loopback `--host`) lets the dashboard run `tt env check` and one 30-minute environment-creation job at a time, restricted to `PATH` tools found at start-up, built-in indexes, directories under the store or `projects.roots`, and writing one built-in `[backends.environments]` entry globally. Request checks stop browsers, not local programs, so any local program able to reach the port can start a package-manager job as you.
+- **Imported and pulled runs.** `tt import` and `tt pull` treat incoming runs as untrusted: paths and names are checked, directory escapes are refused, size limits apply, and runs are marked `imported`. `tt pull` refuses links; `tt import` copies the entries it accepts as ordinary files and never recreates a link. Nothing recorded is executed (`tt resume` refuses it; `tt analyze` and `tt repro` ignore its environment and directory). Artifacts are served as inert files (PNG, JPEG, GIF, WebP, WAV, FLAC, MP3, Ogg inline; HTML, SVG, and others as sandboxed downloads). `training_tracker.torch.load_checkpoint` loads weights only by default unless `weights_only=False` is passed.
+- **User code execution.** `tt run` executes the command you give it, and a spec given to `tt analyze` (`--spec FILE.py` or `analysis_spec.py`) is Python code that is executed; read a script or a spec from someone else before running it. Committed `tt.toml` files cannot set machine settings; `tt.local.toml` can set them only when untracked by git and approved with `tt config trust`.
+- **SSH in `tt pull`.** `tt pull` runs your own `ssh` client (or `colab ssh -s` for `colab://`). Local processes are started with argument lists and never through a local shell; the command sent to the remote machine is a shell command built with one quoting function. A plain SSH remote is run with `BatchMode=yes`, so it never prompts for a password. `tt pull` never handles passwords or keys and switches off no host-key check; everything else about the connection, agent forwarding included, follows your SSH client's own configuration. The helper that reads the remote store is a standard-library script sent on standard input.
+- **Secret scan and share check.** `scripts/scan_secrets.py` (`pixi run --frozen secrets`, `secrets-history`, pre-push hook, CI) fails closed. It checks token patterns, forbidden file names and the deny-list in `.secrets.local` in the files git would commit and, with `secrets-history`, in every commit; the high-entropy check against `.secrets.baseline` covers the working tree only. `store/shareable.py` (`tt export` and dashboard API) drops machine-identifying fields, shortens paths, redacts credentials as `<redacted>`, and replaces package lists with a count by default. Review outputs before sharing; see [docs/privacy.md](docs/privacy.md).

@@ -26,7 +26,7 @@ Read this before you say what a segmentation model does wrong or what to change.
 | `gradient_shap`, `kernel_shap`, `deep_shap` | How far an image's score is from the mean score of a background of images, shared out over its pixels | The same reading as `attribution`, against typical images in place of a black one | Anything, when `completeness_delta` is large against the gap between `score` and `background_score`: the values then do not add up to what they explain. For `gradient_shap`, rerun with more `samples`: a delta that stays means the model has a jump (a hard threshold on its input). For `deep_shap` in a U-Net, expect a large delta (max pooling). For `kernel_shap` the delta is zero by construction: check that `samples` is well above the number of grid regions |
 | `m_phate` | Where each hidden unit sits among the others, at points in training | Layers whose units spread out over training are learning different things; units that stay in one clump are redundant | A number, or a comparison between two runs: the two pictures do not share axes. It needs activations recorded during training, or many checkpoints |
 
-Every record says in `params` how much data it used. Most use a few batches.
+Every record holds its configured limits in `params` (such as `max_batches`, `max_samples`, `max_units`); seek actual usage in the result data or `summary` where available. Most analyses use a few batches.
 
 ## From a finding to a change
 

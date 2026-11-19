@@ -1,0 +1,211 @@
+iso3,area,year,g_co2e_per_kwh
+ABW,Aruba,2024,541.42
+AFG,Afghanistan,2024,88.782
+AGO,Angola,2024,182.961
+ALB,Albania,2025,26.272
+ARE,United Arab Emirates,2025,469.657
+ARG,Argentina,2025,344.88
+ARM,Armenia,2025,241.941
+ASM,American Samoa,2024,610.811
+ATG,Antigua and Barbuda,2024,613.079
+AUS,Australia,2025,517.956
+AUT,Austria,2025,116.605
+AZE,Azerbaijan,2025,630.617
+BDI,Burundi,2024,175.676
+BEL,Belgium,2025,151.262
+BEN,Benin,2024,494.588
+BFA,Burkina Faso,2024,489.557
+BGD,Bangladesh,2025,690.312
+BGR,Bulgaria,2025,275.347
+BHR,Bahrain,2024,902.477
+BHS,Bahamas,2024,645.586
+BIH,Bosnia Herzegovina,2025,569.323
+BLR,Belarus,2025,314.418
+BLZ,Belize,2024,166.324
+BOL,Bolivia,2025,481.278
+BRA,Brazil,2025,109.218
+BRB,Barbados,2024,548.046
+BRN,Brunei Darussalam,2024,893.146
+BTN,Bhutan,2024,23.805
+BWA,Botswana,2024,839.403
+CAF,Central African Republic,2023,31.25
+CAN,Canada,2025,191.587
+CHE,Switzerland,2025,39.049
+CHL,Chile,2025,290.599
+CHN,China,2025,528.278
+CIV,Cote d'Ivoire,2024,398.384
+CMR,Cameroon,2024,219.859
+COD,Congo (DRC),2024,24.169
+COG,Congo,2024,715.568
+COK,Cook Islands (the),2024,500
+COL,Colombia,2025,184.817
+COM,Comoros,2023,620
+CPV,Cabo Verde,2024,494.845
+CRI,Costa Rica,2025,24.588
+CUB,Cuba,2024,632.772
+CYM,Cayman Islands,2024,638.691
+CYP,Cyprus,2025,505.196
+CZE,Czechia,2025,400.829
+DEU,Germany,2025,334.117
+DJI,Djibouti,2024,215.686
+DMA,Dominica,2023,537.5
+DNK,Denmark,2025,119.647
+DOM,Dominican Republic,2025,496.903
+DZA,Algeria,2024,633.209
+ECU,Ecuador,2025,158.002
+EGY,Egypt,2025,558.91
+ERI,Eritrea,2024,560.924
+ESP,Spain,2025,154.064
+EST,Estonia,2025,318.56
+ETH,Ethiopia,2025,23.452
+FIN,Finland,2025,58.752
+FJI,Fiji,2024,271.1
+FLK,Falkland Islands (Malvinas),2023,700
+FRA,France,2025,41.224
+FRO,Faroe Islands,2023,361.224
+GAB,Gabon,2024,524.156
+GBR,United Kingdom,2025,218.001
+GEO,Georgia,2025,141.753
+GHA,Ghana,2024,461.143
+GIN,Guinea,2024,178.937
+GLP,Guadeloupe,2023,481.633
+GMB,Gambia,2024,591.944
+GNB,Guinea-Bissau,2024,616.279
+GNQ,Equatorial Guinea,2024,640.803
+GRC,Greece,2025,324.735
+GRD,Grenada,2024,632
+GRL,Greenland,2024,138.103
+GTM,Guatemala,2024,299.686
+GUF,French Guiana,2023,250.493
+GUM,Guam,2024,600.426
+GUY,Guyana,2024,628.45
+HKG,Hong Kong (SAR of China),2024,672.881
+HND,Honduras,2024,322.162
+HRV,Croatia,2025,158.517
+HTI,Haiti,2024,431.942
+HUN,Hungary,2025,161.994
+IDN,Indonesia,2025,705.326
+IND,India,2025,665.68
+IRL,Ireland,2025,261.386
+IRN,Iran,2025,656.05
+IRQ,Iraq,2024,682.329
+ISL,Iceland,2025,27.756
+ISR,Israel,2025,492.85
+ITA,Italy,2025,284.948
+JAM,Jamaica,2024,549.525
+JOR,Jordan,2024,489.941
+JPN,Japan,2025,473.735
+KAZ,Kazakhstan,2025,811.603
+KEN,Kenya,2025,91.943
+KGZ,Kyrgyzstan,2025,79.672
+KHM,Cambodia,2025,498.761
+KIR,Kiribati,2024,476.19
+KNA,Saint Kitts and Nevis,2024,615.044
+KOR,South Korea,2025,417.659
+KWT,Kuwait,2025,634.48
+LAO,Lao PDR,2024,232.087
+LBN,Lebanon,2024,391.198
+LBR,Liberia,2024,305.085
+LBY,Libya,2024,806.441
+LCA,Saint Lucia,2024,645.729
+LKA,Sri Lanka,2025,352.181
+LSO,Lesotho,2024,53.571
+LTU,Lithuania,2025,138.142
+LUX,Luxembourg,2025,111.174
+LVA,Latvia,2025,134.896
+MAC,Macao (SAR of China),2024,470.215
+MAR,Morocco,2025,576.965
+MDA,Moldova,2025,455.472
+MDG,Madagascar,2024,393.727
+MDV,Maldives,2024,589.888
+MEX,Mexico,2025,481.442
+MKD,North Macedonia,2025,467.332
+MLI,Mali,2024,533.622
+MLT,Malta,2025,483.393
+MMR,Myanmar,2024,479.816
+MNE,Montenegro,2025,274.897
+MNG,Mongolia,2025,798.193
+MOZ,Mozambique,2024,128.042
+MRT,Mauritania,2024,497.443
+MSR,Montserrat,2024,583.333
+MTQ,Martinique,2023,513.862
+MUS,Mauritius,2024,629.81
+MWI,Malawi,2024,55.907
+MYS,Malaysia,2025,601.306
+NAM,Namibia,2024,51.567
+NCL,New Caledonia,2024,556.89
+NER,Niger,2024,602.817
+NGA,Nigeria,2025,424.749
+NIC,Nicaragua,2024,295.213
+NLD,Netherlands,2025,253.645
+NOR,Norway,2025,28.073
+NPL,Nepal,2024,24.442
+NRU,Nauru,2024,509.434
+NZL,New Zealand,2025,96.178
+OMN,Oman,2025,506.081
+PAK,Pakistan,2025,308.662
+PAN,Panama,2024,216.543
+PER,Peru,2025,235.437
+PHL,The Philippines,2025,569.149
+PNG,Papua New Guinea,2024,512.482
+POL,Poland,2025,590.814
+PRI,Puerto Rico,2025,641.705
+PRK,North Korea,2024,340.615
+PRT,Portugal,2025,127.8
+PRY,Paraguay,2025,24.802
+PSE,Palestine (State of),2024,395.437
+PYF,French Polynesia,2024,409.207
+QAT,Qatar,2024,581.704
+REU,Reunion,2023,389.1
+ROU,Romania,2025,259.181
+RUS,Russia,2025,446.882
+RWA,Rwanda,2024,361.947
+SAU,Saudi Arabia,2025,675.563
+SDN,Sudan,2024,152.398
+SEN,Senegal,2024,506.906
+SGP,Singapore,2025,496.965
+SLB,Solomon Islands,2024,573.913
+SLE,Sierra Leone,2024,54.608
+SLV,El Salvador,2025,95.142
+SOM,Somalia,2024,415.631
+SPM,Saint Pierre and Miquelon,2023,660
+SRB,Serbia,2025,693.363
+SSD,South Sudan,2024,611.765
+STP,Sao Tome and Principe,2023,569.892
+SUR,Suriname,2024,321.531
+SVK,Slovakia,2025,95.276
+SVN,Slovenia,2025,182.938
+SWE,Sweden,2025,35.579
+SWZ,Eswatini,2024,118.78
+SYC,Seychelles,2024,616.197
+SYR,Syria,2024,657.009
+TCA,Turks and Caicos Islands,2024,642.857
+TCD,Chad,2024,542.529
+TGO,Togo,2024,352.064
+THA,Thailand,2025,525.878
+TJK,Tajikistan,2025,72.608
+TKM,Turkmenistan,2024,1305.63
+TON,Tonga,2024,500
+TTO,Trinidad and Tobago,2024,679.332
+TUN,Tunisia,2025,544.511
+TUR,Türkiye,2025,475.776
+TWN,Taiwan (China),2025,633.584
+TZA,Tanzania (the United Republic of),2024,326.381
+UGA,Uganda,2024,58.18
+UKR,Ukraine,2022,250.525
+URY,Uruguay,2025,79.813
+USA,United States,2025,384.403
+UZB,Uzbekistan,2025,996.529
+VCT,Saint Vincent and the Grenadines,2024,537.037
+VEN,Venezuela,2024,85.908
+VGB,Virgin Islands (British),2023,647.399
+VIR,Virgin Islands (U.S.),2023,641.593
+VNM,Viet Nam,2025,458.945
+VUT,Vanuatu,2023,506.329
+WSM,Samoa,2024,400
+XKX,Kosovo,2025,903.368
+YEM,Yemen,2024,551.244
+ZAF,South Africa,2025,698.914
+ZMB,Zambia,2024,125.283
+ZWE,Zimbabwe,2024,370.957
+WLD,World,2025,458.93

@@ -264,8 +264,9 @@ def shareable_launch(launch: Any) -> dict[str, Any]:
 def shareable_status(status: Any, *, keep_log_excerpt: bool = False) -> dict[str, Any]:
     """`status.json` without the host name and the process ids.
 
-    `failure.stderr`, the end of what the run wrote to stderr, is dropped as
-    well unless `keep_log_excerpt` is set. It is a piece of the log, and a
+    `failure.stderr`, the end of what the run wrote to stderr, and
+    `failure.traceback`, the traceback the SDK recorded, are dropped as well
+    unless `keep_log_excerpt` is set. Both are pieces of the log, and a
     traceback is full of local paths. Set the flag only where the log itself
     is shown and goes through the caller's pass for free text: the dashboard
     does that, and an export, which leaves the logs out, does not.
@@ -276,7 +277,9 @@ def shareable_status(status: Any, *, keep_log_excerpt: bool = False) -> dict[str
     failure = shown.get("failure")
     if isinstance(failure, dict):
         if not keep_log_excerpt:
-            failure = {key: value for key, value in failure.items() if key != "stderr"}
+            failure = {
+                key: value for key, value in failure.items() if key not in ("stderr", "traceback")
+            }
         # An exception message often quotes the file it could not open.
         shown["failure"] = {**failure, "message": shareable_text(failure.get("message"))}
     return shown

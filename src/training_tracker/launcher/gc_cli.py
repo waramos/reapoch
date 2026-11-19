@@ -13,6 +13,7 @@ from typing import Any
 from .. import settings
 from ..paths import tt_home
 from ..store import gc
+from .guard import AGENT_REFUSAL_CODE, require_yes
 
 _UNITS = ("B", "KB", "MB", "GB", "TB")
 _REASONS = {
@@ -130,6 +131,18 @@ def cmd_gc(args: argparse.Namespace) -> int:
         raise SystemExit(f"tt gc: {exc}") from None
     home = tt_home()
     found = gc.plan(home, policy)
+    totals = found["totals"]
+    if (
+        args.apply
+        and any(totals[k] for k in ("checkpoints", "temporary_files", "trash"))
+        and not require_yes(
+            args,
+            "tt gc --apply",
+            f"delete {totals['checkpoints']} checkpoint(s), {totals['temporary_files']} temporary "
+            f"file(s) and {totals['trash']} trashed run(s) ({_size(totals['bytes'])})",
+        )
+    ):
+        return AGENT_REFUSAL_CODE
     report: dict[str, Any] = {"applied": bool(args.apply), "plan": found}
     if args.apply:
         before = gc.tree_size(home)
@@ -169,6 +182,7 @@ def register(sub: Any) -> None:
             "another run started from are kept. Runs that have not ended are never touched. "
             "Defaults come from the [gc] settings."
         ),
+        epilog="examples:\n  tt gc\n  tt gc --apply",
     )
     p.add_argument("--apply", action="store_true", help="delete; without this nothing is deleted")
     p.add_argument("--older-than", type=float, metavar="DAYS", help="only runs that ended before")
@@ -183,4 +197,5 @@ def register(sub: Any) -> None:
     p.add_argument("--trash-days", type=float, metavar="DAYS", help="empty trash older than this")
     p.add_argument("--project", metavar="NAME", help="only this project; leaves the trash alone")
     p.add_argument("--json", action="store_true", help="print the report as JSON")
+    p.add_argument("--yes", action="store_true", help="confirm --apply deletion in agent mode")
     p.set_defaults(func=cmd_gc)

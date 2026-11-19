@@ -38,6 +38,7 @@ from ..probes import provenance as prov
 from ..store.control import StopKind, read_stop
 from ..store.layout import SCHEMA_VERSION, RunPaths
 from ..store.reader import find_run
+from ..store.trash import StoreBusy, store_lock
 from ..store.writer import JsonlWriter
 from .callbacks import Callback, CallbackList
 from .checkpoints import CheckpointManager
@@ -59,6 +60,42 @@ _worker_warned = False
 def active_run() -> Run | None:
     """The run started by `init()` in this process, if any."""
     return _active
+
+
+def _empty_declarations() -> dict[str, Any]:
+    return {"schema": 1, "task": None, "primary": None, "metrics": {}}
+
+
+def _read_declarations(path: Path) -> dict[str, Any]:
+    """Read `declarations.json` back on resume, ignoring malformed fields."""
+    data = _empty_declarations()
+    existing = read_json(path)
+    if not isinstance(existing, dict):
+        return data
+    if isinstance(existing.get("task"), str):
+        data["task"] = existing["task"][:80]
+    if isinstance(existing.get("primary"), str):
+        data["primary"] = existing["primary"]
+    raw_metrics = existing.get("metrics")
+    if isinstance(raw_metrics, dict):
+        metrics: dict[str, dict[str, Any]] = {}
+        for key, entry in raw_metrics.items():
+            if not isinstance(key, str) or not key or not isinstance(entry, dict):
+                continue
+            direction = entry.get("direction")
+            if direction not in ("min", "max"):
+                continue
+            split = entry.get("split")
+            reduction = entry.get("reduction")
+            unit = entry.get("unit")
+            metrics[key] = {
+                "direction": direction,
+                "split": split if split in ("train", "val", "test") else None,
+                "reduction": reduction[:200] if isinstance(reduction, str) else None,
+                "unit": unit[:200] if isinstance(unit, str) else None,
+            }
+        data["metrics"] = metrics
+    return data
 
 
 def _scalar(value: Any) -> float | int | None:
@@ -155,12 +192,16 @@ class Run:
         self._timing = JsonlWriter(paths.timing)
         self._events = JsonlWriter(paths.events)
         self._artifacts = JsonlWriter(paths.artifact_manifest)
+        self._declarations = (
+            _read_declarations(paths.declarations_json) if resumed else _empty_declarations()
+        )
 
         self.callbacks = CallbackList()
         self.checkpoints = CheckpointManager(
             paths.checkpoints_dir, on_event=self._on_checkpoint, **(checkpoints or {})
         )
         self._timer = StepTimer(self._record_timing, every=timing_every)
+        self._backend_name: str | None = None
         self._memory_stats: Callable[[], dict[str, float]] | None = None
         self._sampler: Sampler | None = None
         self._flush_stop = threading.Event()
@@ -258,6 +299,84 @@ class Run:
         except Exception as exc:  # noqa: BLE001
             warn(f"log_artifact({path}) failed: {exc!r}")
             return None
+
+    # --- declarations --------------------------------------------------------
+
+    def _write_declarations(self, payload: dict[str, Any]) -> bool:
+        try:
+            atomic_write_json(self.paths.declarations_json, payload)
+            self._declarations = payload
+            return True
+        except OSError as exc:
+            warn(f"could not write declarations: {exc!r}")
+            return False
+
+    def declare_metric(
+        self,
+        name: str,
+        direction: str,
+        *,
+        split: str | None = None,
+        primary: bool = False,
+        reduction: str | None = None,
+        unit: str | None = None,
+    ) -> None:
+        """Declare how a metric is interpreted, e.g. 'min' or 'max'."""
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("metric name must be a non-empty string")
+        if direction not in ("min", "max"):
+            raise ValueError("direction must be 'min' or 'max'")
+        if split not in (None, "train", "val", "test"):
+            raise ValueError("split must be 'train', 'val', 'test', or None")
+        if self._finished or not self._is_owner():
+            return
+        entry = {
+            "direction": direction,
+            "split": split,
+            "reduction": None if reduction is None else str(reduction)[:200],
+            "unit": None if unit is None else str(unit)[:200],
+        }
+        try:
+            with store_lock(self.paths.root.parent.parent):
+                self._declarations = _read_declarations(self.paths.declarations_json)
+                metrics = self._declarations["metrics"]
+                previous = metrics.get(name)
+                new_primary = name if primary else self._declarations["primary"]
+                if previous == entry and new_primary == self._declarations["primary"]:
+                    return
+                old_direction = previous.get("direction") if previous is not None else None
+                updated = {
+                    **self._declarations,
+                    "primary": new_primary,
+                    "metrics": {**metrics, name: entry},
+                }
+                if (
+                    self._write_declarations(updated)
+                    and old_direction is not None
+                    and old_direction != direction
+                ):
+                    self.event(
+                        "metric_redeclared", key=name, previous=old_direction, current=direction
+                    )
+        except (OSError, StoreBusy) as exc:
+            warn(f"could not write declarations: {exc!r}")
+
+    def declare_task(self, task: str) -> None:
+        """Declare the kind of task this run performs, such as 'classification'."""
+        if not isinstance(task, str) or not task.strip():
+            raise ValueError("task must be a non-empty string")
+        if self._finished or not self._is_owner():
+            return
+        text = task.strip()[:80]
+        try:
+            with store_lock(self.paths.root.parent.parent):
+                self._declarations = _read_declarations(self.paths.declarations_json)
+                if self._declarations["task"] == text:
+                    return
+                updated = {**self._declarations, "task": text}
+                self._write_declarations(updated)
+        except (OSError, StoreBusy) as exc:
+            warn(f"could not write declarations: {exc!r}")
 
     # --- timing --------------------------------------------------------------
 
@@ -467,6 +586,7 @@ class Run:
             if session["session"] == self.session:
                 session["backend"] = descriptor
         atomic_write_json(self.paths.provenance_json, provenance)
+        self._backend_name = descriptor.get("backend")
         self._timer.sync = sync
         self._memory_stats = memory_stats
         if memory_stats is not None and self._sampler is None and self.supervised:
@@ -539,7 +659,13 @@ class Run:
             if self._flusher is not None:
                 self._flusher.join(timeout=3.0)
             self.flush()
-            self.event("run_end", status=status, failure=self._failure)
+            # The event keeps the type and message only; status.json holds the traceback.
+            failure = (
+                {k: v for k, v in self._failure.items() if k != "traceback"}
+                if self._failure
+                else None
+            )
+            self.event("run_end", status=status, failure=failure)
             changes: dict[str, Any] = {
                 "state": status,
                 "ended_at": now(),
@@ -566,6 +692,23 @@ def _epoch_budget(text: str | None) -> int | None:
     return value if value > 0 else None
 
 
+# A traceback of a deep call stack can be long; the end of it, where the error is, is kept.
+TRACEBACK_LIMIT = 8000
+
+
+def _format_traceback(exc_type, exc, tb) -> str:  # noqa: ANN001
+    """The traceback as Python prints it, cut from the front to a bounded size."""
+    try:
+        import traceback
+
+        text = "".join(traceback.format_exception(exc_type, exc, tb)).rstrip("\n")
+    except Exception:  # noqa: BLE001 - a failure report must not fail
+        return ""
+    if len(text) > TRACEBACK_LIMIT:
+        text = "[truncated]\n" + text[-TRACEBACK_LIMIT:]
+    return text
+
+
 def _install_excepthook() -> None:
     previous = sys.excepthook
 
@@ -576,11 +719,15 @@ def _install_excepthook() -> None:
                 run._interrupted = True
             else:
                 message = str(exc)[:2000]
+                trace = _format_traceback(exc_type, exc, tb)
                 if not run._capture["host_details"]:
                     from ..store.shareable import shareable_text
 
                     message = shareable_text(message)
+                    trace = shareable_text(trace)
                 run._failure = {"type": exc_type.__name__, "message": message}
+                if trace:
+                    run._failure["traceback"] = trace
         previous(exc_type, exc, tb)
 
     hook._tt_hook = True  # type: ignore[attr-defined]
@@ -785,6 +932,22 @@ def init(
     return run
 
 
+def _xpu_in_use() -> bool:
+    """True when the active run uses XPU or explicitly requests it."""
+    if _active is not None:
+        backend_name = getattr(_active, "_backend_name", None)
+        if backend_name is None:
+            provenance = read_json(_active.paths.provenance_json, {}) or {}
+            backend_name = (provenance.get("backend") or {}).get("backend")
+        if backend_name is not None:
+            return backend_name == "xpu"
+    config = (getattr(_active, "config", None) or {}) if _active is not None else {}
+    requested = os.environ.get("TT_BACKEND") or config.get("backend")
+    if requested and requested != "auto":
+        return requested == "xpu"
+    return False
+
+
 def seed_everything(seed: int) -> list[str]:
     """Seed Python, and NumPy and PyTorch if they are installed. Records it on the run."""
     import random
@@ -797,11 +960,23 @@ def seed_everything(seed: int) -> list[str]:
         seeded.append("numpy")
     torch = sys.modules.get("torch")
     if torch is not None:
-        torch.manual_seed(seed)
+        # torch.manual_seed also dispatches to XPU, even for a CPU run.
+        torch.random.default_generator.manual_seed(seed)
         seeded.append("torch")
         if torch.cuda.is_available():
             torch.cuda.manual_seed_all(seed)
             seeded.append("torch.cuda")
+        try:
+            xpu = getattr(torch, "xpu", None) if _xpu_in_use() else None
+            if xpu is not None and xpu.is_available():
+                seed_xpu = getattr(xpu, "manual_seed_all", None) or getattr(
+                    xpu, "manual_seed", None
+                )
+                if callable(seed_xpu):
+                    seed_xpu(seed)
+                    seeded.append("torch.xpu")
+        except Exception:  # noqa: BLE001 - seeding the rest must not be lost to this
+            warn("could not seed torch.xpu random generator")
         try:
             backends_mps = getattr(getattr(torch, "backends", None), "mps", None)
             if backends_mps is not None and backends_mps.is_available():

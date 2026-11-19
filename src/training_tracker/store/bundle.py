@@ -274,7 +274,8 @@ def export_run(
       credential values become `<redacted>`.
     - `launch.json`: `cwd` is dropped, `environment` keeps only `kind` and
       `name`, and `command` is treated like `command.argv` above.
-    - `status.json`: `host`, `pid`, `supervisor_pid` and `failure.stderr` are dropped.
+    - `status.json`: `host`, `pid`, `supervisor_pid`, `failure.stderr` and
+      `failure.traceback` are dropped.
     - `events.jsonl`: the `command` field is dropped from every event.
     - `annotations.jsonl`: one record with the current tags, note and archive
       flag replaces the history of edits, so replaced notes are not shared.

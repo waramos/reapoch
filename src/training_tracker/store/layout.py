@@ -7,9 +7,16 @@ from pathlib import Path
 from typing import Any
 
 from .._util import private_mkdir
-from ..paths import ensure_store
+from ..paths import ensure_store, tt_home
 
 SCHEMA_VERSION = 1
+LAUNCH_LOCK_NAME = "launch.lock"
+
+
+def launch_lock_path(home: Path | None = None) -> Path:
+    """Path of the machine-wide non-CPU launch lock in the store."""
+    return (home or tt_home()) / LAUNCH_LOCK_NAME
+
 
 # Run states written to status.json. "stale" is derived by readers, never written.
 STATES = ("created", "running", "finished", "failed", "stopped")
@@ -59,6 +66,11 @@ class RunPaths:
     @property
     def status_json(self) -> Path:
         return self.root / "status.json"
+
+    # optional; rewritten atomically on declaration change
+    @property
+    def declarations_json(self) -> Path:
+        return self.root / "declarations.json"
 
     # append-only
     @property

@@ -161,6 +161,18 @@ PRESETS: tuple[Preset, ...] = (
         "on Windows, let the tracker recognise the GPU name.",
         needs_gpu_target=True,
     ),
+    # PyTorch 2.15.0 XPU install line and wheels, checked 2026-11-17.
+    Preset(
+        "xpu",
+        "PyTorch for Intel XPU",
+        ("torch", "torchvision", "torchaudio"),
+        "https://download.pytorch.org/whl/xpu",
+        ("linux", "win32"),
+        _TORCH_PYTHONS,
+        "For supported Intel Arc GPUs on Linux x86-64 and Windows AMD64. The wheels "
+        "bring the Intel runtime libraries; install the GPU driver first. "
+        "This backend has been tested against fakes only, not on an Intel GPU.",
+    ),
     # Source: https://learn.microsoft.com/en-us/windows/ai/directml/pytorch-windows
     # (page dated 2026-09-08): "pip install torch-directml". The Python
     # versions are those of the wheels of the current release, 0.2.5.dev240914,
@@ -238,12 +250,14 @@ def presets_for(platform: str, python: str | None = None) -> list[dict[str, Any]
 
 
 def _vendor(gpu: str | None) -> str | None:
-    """`nvidia` or `amd` from a GPU's name, or from its PCI vendor number on Linux."""
+    """The vendor from a GPU's name, or from its PCI vendor number on Linux."""
     text = (gpu or "").lower()
     if "nvidia" in text or "geforce" in text or text.startswith("0x10de"):
         return "nvidia"
     if "amd" in text or "radeon" in text or text.startswith("0x1002"):
         return "amd"
+    if "intel" in text or text.startswith(("0x8086", "8086:")):
+        return "intel"
     return None
 
 
@@ -259,7 +273,11 @@ def hardware_warning(name: str, gpu: str | None) -> str | None:
     a second one, an integrated GPU beside the card that matters, so the
     warning says what was recorded, not what the machine has.
     """
-    wanted = {"cuda": ("nvidia", "an NVIDIA GPU", "CUDA"), "rocm": ("amd", "an AMD GPU", "ROCm")}
+    wanted = {
+        "cuda": ("nvidia", "an NVIDIA GPU", "CUDA"),
+        "rocm": ("amd", "an AMD GPU", "ROCm"),
+        "xpu": ("intel", "an Intel GPU", "XPU"),
+    }
     if gpu is None or name not in wanted:
         return None
     vendor, needed, build = wanted[name]

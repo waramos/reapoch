@@ -375,6 +375,20 @@ SOFTWARE.
 structure layouts and constants that NVIDIA publishes in `nvml.h`. No text of
 that header is in the source.
 
+## 4. Data tables
+
+### Ember Yearly Electricity Data
+
+`src/training_tracker/store/data/carbon_intensity.csv` holds each country's
+latest available annual electricity generation emissions intensity
+(`g_co2e_per_kwh`), plus `WLD` for the world, compiled on 2026-11-17 from
+`release_generation_yearly_global.csv` in Ember's "Yearly Electricity Data".
+
+Source: <https://ember-energy.org>
+
+Licence: Creative Commons Attribution 4.0 International (CC BY 4.0),
+<https://creativecommons.org/licenses/by/4.0/>.
+
 ## Keeping this file current
 
 - When a dependency in `web/package.json` is added, removed or upgraded,
@@ -384,3 +398,5 @@ that header is in the source.
   section 2, and name the source in a comment beside the colour values.
 - When a table or an interface definition is taken from a vendor's published
   source, record the source and its terms in section 3.
+- When a data file is added or updated, record its source and licence in
+  section 4.

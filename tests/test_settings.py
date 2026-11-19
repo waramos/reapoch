@@ -610,6 +610,11 @@ def test_keys_and_machine_keys(env):
         "gc.keep_last",
         "gc.keep_best",
         "gc.trash_days",
+        "energy.other_watts",
+        "energy.price_per_kwh",
+        "energy.currency",
+        "energy.country",
+        "energy.g_co2e_per_kwh",
     }
     assert settings.is_machine_key("gc") and settings.is_machine_key("projects")
     assert settings.is_machine_key("datasets.mnist") and settings.is_machine_key("remotes.lab")

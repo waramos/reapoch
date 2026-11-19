@@ -255,12 +255,21 @@ def _stacking_pays(model: torch.nn.Module, device: Any) -> bool:
     return not any(isinstance(m, torch.nn.modules.conv._ConvNd) for m in model.modules())
 
 
+def _device_module(device: Any) -> Any:
+    """The torch CUDA or XPU module for `device`, or None elsewhere."""
+    device_type = torch.device(device).type
+    if device_type in ("cuda", "xpu"):
+        return getattr(torch, device_type, None)
+    return None
+
+
 def _auto_chunk(device: Any, forward_bytes: int) -> int:
     """How many points to stack, from the device's free memory and what one point took."""
-    if torch.device(device).type != "cuda":
+    backend = _device_module(device)
+    if backend is None:
         return _CHUNK_ELSEWHERE
     try:
-        free, _total = torch.cuda.mem_get_info(device)
+        free, _total = backend.mem_get_info(device)
     except Exception:  # noqa: BLE001 - a build without the query still evaluates
         return _CHUNK_ELSEWHERE
     return int(max(1, min(_MAX_CHUNK, _MEMORY_SHARE * free // max(forward_bytes, 1))))
@@ -270,13 +279,14 @@ def _forward_bytes(
     model: torch.nn.Module, loss_fn: LossFn, loader: Iterable[Any], device: Any
 ) -> int:
     """Peak device memory one loss evaluation of one batch adds, or 0 where it cannot be read."""
-    if torch.device(device).type != "cuda":
+    backend = _device_module(device)
+    if backend is None:
         return 0
     try:
-        before = torch.cuda.memory_allocated(device)
-        torch.cuda.reset_peak_memory_stats(device)
+        before = backend.memory_allocated(device)
+        backend.reset_peak_memory_stats(device)
         evaluate_loss(model, loss_fn, loader, device, max_batches=1)
-        return max(0, int(torch.cuda.max_memory_allocated(device)) - int(before))
+        return max(0, int(backend.max_memory_allocated(device)) - int(before))
     except Exception:  # noqa: BLE001
         return 0
 
@@ -384,8 +394,9 @@ def _evaluate_points(
                     stacked = {}
                     if _is_out_of_memory(exc):
                         chunk //= 2
-                        if torch.device(device).type == "cuda":
-                            torch.cuda.empty_cache()
+                        backend = _device_module(device)
+                        if backend is not None and hasattr(backend, "empty_cache"):
+                            backend.empty_cache()
                         note = f"out of memory when stacking points; continued with {chunk}"
                     elif start:
                         raise  # it worked for earlier points, so this is a real failure
