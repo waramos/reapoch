@@ -208,6 +208,7 @@ _SCHEMA: dict[str, Any] = {
         "region": _Key("str", "", machine=True),
         "live": _Key("bool", False, machine=True),
         "other_watts": _Key("float-or-none", None, 0.0, 1_000_000.0, machine=True),
+        "use": _Key("enum", "personal", choices=("personal", "enterprise"), machine=True),
         "price_source": _Key("str", "", machine=True),
         "price_adder_per_kwh": _Key("float-or-none", None, 0.0, 1_000_000.0, machine=True),
         "price_per_kwh": _Key("float-or-none", None, 0.0, 1_000_000.0, machine=True),

@@ -340,6 +340,20 @@ comparison. Optional `note` is a sentence, present only when the allocator ratio
 the report's `high_factor` (1.3): training used more than the high estimate allows for,
 most often because the sample was smaller than the largest batch. No new run file.
 
+When a script's `check` is given `autocast_dtype`, its report gains `autocast`: an
+object with `autocast_dtype` (`bfloat16` or `float16`), `native` (boolean or null),
+`probe_passed` (boolean or null), `compute_capability` (string or null), and
+optional `warning` (plain text). For float16, `native` is null: only bfloat16
+has a native declaration. Without a registered backend, declaration and probe
+are null. `precision` stays the string it has always been (`fp32` or `amp`).
+A warning does not alter the memory estimates or verdicts. Above the high factor,
+`preflight_comparison.note` points to emulated bfloat16 before sample size when
+the report has a precision warning.
+
+Backend descriptors optionally add `capabilities.bf16_native` (boolean or null)
+and `compute_capability` (string, such as `"7.5"`). These are declarations, separate
+from the correctness probe `capabilities.bf16`.
+
 Parts are `weights`, `gradients`, `optimizer`, `batch`, `activations_retained`,
 `backward_working` and `gpu_context` (zero for CPU training). `allocator_bytes` excludes
 context; `low_bytes` adds context and `high_bytes` adds context after multiplying the
@@ -407,6 +421,10 @@ Run energy objects in `tt energy`, `tt show` and `tt compare` add `sensor` (a di
 A successful object contains `date` (UTC YYYY-MM-DD), `source` (provider:zone), `provider`, `zone`, `kind`, `currency`, `licence`, `fetched_at` and `attempted_at` (UTC Unix seconds), `complete`, and `intervals` (arrays of UTC Unix start, end, price per kWh, currency). Prices can be negative. `mean_per_kwh`, `lowest_per_kwh`, `highest_per_kwh` and nullable `current_per_kwh` exclude the adder. Nullable `adder_per_kwh` is the entered amount; `cost_price_per_kwh` is the daily mean plus adder and nullable `current_cost_price_per_kwh` is the current price plus adder. A retained cache entry may also have `error` from its last failed refresh.
 
 Energy accounts in `energy`, `show`, `compare` and `sweep report` gain optional `live_price` (null without a source). It contains `source`, `kind`, `days` (UTC date to `fetched_at`, `provider`, `licence`, `complete`, `intervals` (how many, not the intervals themselves, which stay in the cache) and `mean_per_kwh`), `missing_days`, nullable `adder_per_kwh`, `fallback_price_per_kwh` and `fallback_currency`, `interval_kwh`, `daily_mean_kwh`, `fallback_kwh`, `unpriced_kwh`, `interval_fraction` (0–1), nullable `mean_price_per_kwh` (energy-weighted, including adder), `cost` and `currency`. Missing prices or incompatible currencies leave cost and mean null. A source in the settings that is not `provider:zone` gives `problem` (a sentence) in place of the figures, with cost null. The ordinary account `price_per_kwh` becomes this weighted mean and `currency` comes from fetched prices; `labels` identify fetched prices and entered fallback. All other existing energy keys keep their meaning. No run-file schema changes are made.
+
+For personal-only sources, `tt price --json` adds optional `use: "personal"` and
+`use_reason` (the operator’s reason). Enterprise refusals use the existing JSON
+error document; energy accounts put the same text in `live_price.problem`.
 
 ## Region and grid documents
 

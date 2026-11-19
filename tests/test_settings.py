@@ -617,6 +617,7 @@ def test_keys_and_machine_keys(env):
         "energy.live",
         "energy.other_watts",
         "energy.price_per_kwh",
+        "energy.use",
         "energy.price_source",
         "energy.price_adder_per_kwh",
         "energy.currency",
@@ -1105,3 +1106,16 @@ def test_the_store_default_is_used_when_registering_without_one(env, monkeypatch
     settings.register_project("demo", load())
     assert settings.registered_project_ui("demo") == {"theme": "dark"}
     assert (env.tmp / "home" / "projects" / "demo.json").is_file()
+
+
+def test_energy_use_default_validation_and_machine_scope(env):
+    assert load().get("energy.use") == "personal"
+    assert settings.is_machine_key("energy.use")
+    for value in ("personal", "enterprise"):
+        assert settings.validate_value("energy.use", value) == (value, None)
+    cleaned, problem = settings.validate_value("energy.use", "shared")
+    assert cleaned is None and "personal, enterprise" in problem
+    write(env.project / "tt.toml", '[energy]\nuse = "enterprise"\n')
+    assert load().get("energy.use") == "personal"
+    write(env.config / "config.toml", '[energy]\nuse = "enterprise"\n')
+    assert load().get("energy.use") == "enterprise"

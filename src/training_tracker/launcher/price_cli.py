@@ -66,6 +66,9 @@ def cmd_price(args: argparse.Namespace) -> int:
         "cost_price_per_kwh": statistics.mean(values) + (adder or 0),
         "current_cost_price_per_kwh": current + (adder or 0) if current is not None else None,
     }
+    spec = PROVIDERS[provider]
+    if spec.get("use"):
+        payload.update(use=spec["use"], use_reason=spec["use_reason"])
     if from_region:
         payload["from_region"] = from_region
     if args.json:
@@ -97,6 +100,10 @@ def cmd_price(args: argparse.Namespace) -> int:
     print(entry["licence"])
     if from_region:
         print(f"The source is the price zone of the region in force ({from_region}).")
+    if spec.get("use"):
+        print(
+            "This source is kept for personal use (energy.use is personal). " + spec["use_reason"]
+        )
     return 0
 
 

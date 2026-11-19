@@ -16,6 +16,7 @@ from urllib.error import HTTPError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import urlopen
 
+from .. import settings
 from ..paths import prices_dir
 from . import _daycache
 from .trash import _try_lock
@@ -193,6 +194,11 @@ PROVIDERS = {
     },
     "energinet": {
         "name": "Energinet",
+        "use": "personal",
+        "use_reason": (
+            "Energinet's guide asks that an application installed on many machines does not "
+            "use its data service as its direct source."
+        ),
         "base": "https://api.energidataservice.dk/dataset/DayAheadPrices",
         "pattern": r"[A-Z]{2}[0-9]?",
         "parser": _energinet,
@@ -232,6 +238,16 @@ def source_parts(source: str) -> tuple[str, str]:
     return provider, zone
 
 
+def check_use(source: str) -> None:
+    """Refuse a restricted price source before reading its cache or fetching it."""
+    provider, zone = source_parts(source)
+    problem = _daycache.use_problem(PROVIDERS[provider], settings.load().section("energy"))
+    if problem:
+        if provider == "energinet" and zone in {"DK1", "DK2"}:
+            problem += f" energy-charts:{zone} has the same day-ahead price."
+        raise ValueError(problem)
+
+
 def _url(provider: str, zone: str, day: date) -> str:
     spec = PROVIDERS[provider]
     if provider == "nyiso":
@@ -248,6 +264,7 @@ def _request(url: str) -> bytes:
 def fetch_day(source: str, day: date) -> dict[str, Any]:
     """Fetch one UTC day's intervals from a fixed provider."""
     provider, zone = source_parts(source)
+    check_use(source)
     spec = PROVIDERS[provider]
     url = _url(provider, zone, day)
     rows = []
@@ -308,6 +325,7 @@ def get_day(
     source: str, day: date, *, refresh: bool = False, required: bool = False
 ) -> dict[str, Any] | None:
     """Read the shared daily cache with the price providers and directory."""
+    check_use(source)
     entry = _daycache.get_day(
         source,
         day,
@@ -391,6 +409,7 @@ def price_samples(
     """Price trapezoid endpoint energy at the interval holding each sample."""
     try:
         provider, _ = source_parts(source)
+        check_use(source)
     except ValueError as exc:
         # A mistyped setting must not stop a command that only reads a run: say so instead.
         return {

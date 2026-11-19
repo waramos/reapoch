@@ -43,6 +43,16 @@ def cache_only():
         _CACHE_ONLY.reset(token)
 
 
+def use_problem(provider: dict[str, Any], cfg: dict[str, Any]) -> str | None:
+    """Explain when a source's use restriction excludes this installation."""
+    if provider.get("use") == "personal" and cfg.get("use", "personal") == "enterprise":
+        return (
+            f"{provider['name']} is kept for personal use, and energy.use is enterprise here. "
+            f"{provider['use_reason']}"
+        )
+    return None
+
+
 def request(url: str, *, opener=urlopen, label="price") -> bytes:
     """Fetch a bounded response, honouring offline mode even for direct callers."""
     if _CACHE_ONLY.get() or os.environ.get("TT_OFFLINE", "").strip().lower() in {

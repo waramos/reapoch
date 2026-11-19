@@ -640,3 +640,95 @@ def test_a_very_small_emissions_figure_keeps_two_digits_that_mean_something():
     assert fmt_co2e(0.06) == "0.06 g"
     assert fmt_co2e(12.34) == "12.3 g"
     assert fmt_co2e(0.0) == "0.0 g"
+
+
+@pytest.mark.parametrize("zone", ["DK1", "DK2", "SE3"])
+def test_enterprise_refuses_before_cache_or_request(tmp_path, monkeypatch, zone):
+    source = f"energinet:{zone}"
+    monkeypatch.setenv("TT_HOME", str(tmp_path))
+    network(
+        monkeypatch,
+        json.dumps(
+            {"records": [{"TimeUTC": str(DAY) + "T00:00:00", "DayAheadPriceEUR": 100}]}
+        ).encode(),
+    )
+    assert prices.get_day(source, DAY)["intervals"]
+    configure(use="enterprise")
+
+    def refuse(*args, **kwargs):
+        pytest.fail("a refused source touched the cache or request")
+
+    monkeypatch.setattr(prices, "_request", refuse)
+    monkeypatch.setattr(prices._daycache, "get_day", refuse)
+    for call in (prices.get_day, prices.fetch_day):
+        with pytest.raises(ValueError) as error:
+            call(source, DAY)
+        problem = str(error.value)
+        assert "kept for personal use" in problem
+        assert prices.PROVIDERS["energinet"]["use_reason"] in problem
+        assert "energy.use is enterprise here" in problem
+        assert (f"energy-charts:{zone}" in problem) == (zone in {"DK1", "DK2"})
+    reader = _write_run(
+        tmp_path, "restricted", [{"t": START + t, "m": {"gpu/power_w": 100}} for t in (0, 2)]
+    )
+    account = energy_account(gpu_energy(reader), price_source=source)
+    assert account["live_price"]["problem"] == problem
+    assert account["cost"] is None
+
+
+@pytest.mark.parametrize("use", ["personal", "enterprise"])
+@pytest.mark.parametrize("as_json", [False, True])
+def test_price_use_output(tmp_path, monkeypatch, capsys, use, as_json):
+    monkeypatch.setenv("TT_HOME", str(tmp_path))
+    configure(use=use)
+    calls = network(
+        monkeypatch,
+        json.dumps(
+            {"records": [{"TimeUTC": str(DAY) + "T00:00:00", "DayAheadPriceEUR": 100}]}
+        ).encode(),
+    )
+    args = ["price", "--source", "energinet:DK1", "--date", str(DAY)]
+    status = main([*args, *(["--json"] if as_json else [])])
+    captured = capsys.readouterr()
+    if use == "enterprise":
+        assert status == 1 and calls == []
+        output = captured.out if as_json else captured.err
+        assert "energy.use is enterprise here" in output
+        assert "energy-charts:DK1" in output
+        if as_json:
+            assert json.loads(output)
+    else:
+        assert status == 0 and len(calls) == 1
+        if as_json:
+            doc = json.loads(captured.out)
+            assert doc["use"] == "personal"
+            assert doc["use_reason"] == prices.PROVIDERS["energinet"]["use_reason"]
+        else:
+            assert "kept for personal use (energy.use is personal)" in captured.out
+            assert prices.PROVIDERS["energinet"]["use_reason"] in captured.out
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+def test_unmarked_output_identical_for_both_uses(tmp_path, monkeypatch, capsys, as_json):
+    monkeypatch.setenv("TT_HOME", str(tmp_path))
+    calls = network(monkeypatch, charts())
+    outputs = []
+    for use in ("personal", "enterprise"):
+        configure(use=use)
+        assert (
+            main(
+                ["price", "--source", SOURCE, "--date", str(DAY), *(["--json"] if as_json else [])]
+            )
+            == 0
+        )
+        outputs.append(capsys.readouterr().out)
+    assert outputs[0] == outputs[1]
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("use", ["personal", "enterprise"])
+def test_shared_use_rule(use):
+    rule = prices._daycache.use_problem
+    assert rule(prices.PROVIDERS["energy-charts"], {"use": use}) is None
+    assert (rule(prices.PROVIDERS["energinet"], {"use": use}) is None) == (use == "personal")
+    assert rule(prices.PROVIDERS["energinet"], {}) is None

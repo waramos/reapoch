@@ -4,14 +4,15 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
-
 ## [0.1.0] - unreleased
 
 - A region for a machine's electricity: `tt region` lists, shows and sets one (`energy.region`), from the world down to a country and, where data exists, a zone inside it. Each figure uses the finest level that has data and says which level that is.
 - Where the electricity came from: an energy account now splits a run's energy and emissions by source (coal, gas, nuclear, hydro, wind, solar and so on), from Ember's yearly mix of every country, which is bundled. With `energy.live` on, the hours a run really spanned come from a live source instead, fetched once a day: Great Britain and its fourteen distribution regions (NESO), 28 European countries (Energy-Charts), California (CAISO) and New York (NYISO). `tt grid` shows a day. A reported operational intensity and an estimated life-cycle one are labelled apart and never mixed silently.
 - A run records, when it starts, its region and which source answers for price, mix and carbon at which level, with the provenance of each (`grid.json`), and its account follows that record when settings change later.
 - The dashboard has an Energy tab on a run (energy, cost, carbon, the sources as a bar and a table, the price and the mix through the run, where every figure comes from) and a region picker in Settings with a world map and a searchable list. The dashboard never fetches: it reads what a command has cached. Numbers a run logged once are listed in a table instead of one empty chart each.
+- A backend's record now says whether bfloat16 is native on the card, beside whether it computes correctly: a declared fact (`capabilities.bf16_native`, and the CUDA compute capability), read without running anything. A Tesla T4 computes bfloat16 correctly and is not native; a model that fitted in float32 ran out of memory there in bfloat16. `BackendInfo.autocast_dtype()` gives a script the 16-bit type to use on the card it got.
+- The memory check can be told the type a script's autocast uses (`autocast_dtype`) and warns when it is bfloat16 on a card without native support, where the estimate cannot count what emulation costs.
+- `energy.use` says whether an installation is for personal or enterprise use (personal by default). Enterprise installations do not fetch or read Energinet's prices, which stay for personal use; `tt price` says why and names Energy-Charts for DK1 and DK2.
 - An account for a run that was recorded on another machine and has no region of its own says that it was given this machine's region and price.
 - New York's day-ahead price (`nyiso:ZONE`), and `tt price` uses the price zone of the region in force when no source is named.
 - The pre-flight check says at once that it cannot measure a model whose weights are already in half precision, instead of running for many minutes on the CPU.
