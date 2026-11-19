@@ -10,9 +10,19 @@ It only estimates memory: it does not test GPU support or promise that a trainin
 Keep your model and a sample batch on the CPU, call `check`, move the model to the device, and call `compare` after training:
 
 ```python
+import torch
 from training_tracker.torch.preflight import check, compare
 
-report = check(run, model, sample_batch, batch_size=32, eval_batch_size=128, loss_fn=loss_fn)
+report = check(
+    run,
+    model,
+    sample_batch,
+    batch_size=32,
+    eval_batch_size=128,
+    loss_fn=loss_fn,
+    precision="amp",
+    autocast_dtype=torch.bfloat16,
+)
 # Move the model to the device, then train.
 if report is not None:
     compare(run, report)  # after training, before run.finish()
@@ -23,6 +33,7 @@ How `check` runs and what it accepts:
 - **The sample decides the estimate**: `check` measures the sample at one and two examples and extends that in a straight line to `batch_size`, as if every example were the size of the sample's. When examples differ in size (token sequences padded to the longest in each batch, images of several sizes), build the sample from the largest ones, collated as training collates them. A sample of the first rows describes an ordinary batch, and the batch that runs out of memory is the largest. [Batches whose size varies](#batches-whose-size-varies) has what that cost three projects.
 - **Loss and forward call**: `loss_fn(model, batch)` returns the training loss. Without it, `check` reads a differentiable `loss` mapping key or attribute, or sums differentiable outputs. Pass `forward(batch)` to customise the model call; otherwise tensors call `model(batch)`, tuples and lists unpack as positional arguments, and mappings unpack as keyword arguments.
 - **Mixed precision**: `precision="amp"` estimates **mixed precision**, where floating-point activations and batches use 16-bit storage instead of 32-bit to save memory.
+  Pass `autocast_dtype=torch.bfloat16` or `torch.float16` (also `"bfloat16"`, `"bf16"`, `"float16"`, `"fp16"`) to say which type your script uses. This does not change `precision`: an autocast script still passes `precision="amp"`. After `select_device(run)`, the check warns if bfloat16 is declared non-native or failed its correctness probe. It prints the warning under the GPU verdict and raises a `RuntimeWarning`; the warning alone never refuses training. `TT_PREFLIGHT=off` skips it. Without a registered backend the declaration is unknown and there is no warning. `backend.autocast_dtype()` chooses a working 16-bit type, preferring native or undeclared bfloat16, then float16; float16 training needs a gradient scaler.
 - **CPU training and resident data**: `check` detects `run.backend_name == "cpu"`; `target="cpu"` also selects CPU training. Pass `loader` to `check` to include **resident data** (dataset tensors held permanently in RAM).
 - **Standalone estimates**: `estimate` works without a run and defaults to GPU.
 - **After training**: `compare(run, report)` flushes telemetry and compares PyTorch's measured **allocator** peak (the memory PyTorch's tensor allocator managed) against the estimated allocator total. Both exclude the **GPU context** (memory reserved on the card by the driver and framework). When card or process VRAM readings exist, `compare` records them separately against the low and high estimates including context. When the measured peak is more than 1.3 times the estimate, the limit of the high estimate, `compare` prints a sentence that says so and names the usual cause, and records it as `note`.
@@ -195,13 +206,14 @@ With the longest rows as the sample, the 150M model was then tried on a 15 GiB T
 | 4, float32 | fits, 9.8 to 12.6 GiB | trained, 9.35 GiB | 1.00 |
 | 4, bfloat16 | fits, 6.3 to 8.0 GiB | **ran out of memory** at 13.65 GiB | |
 
-The last row is the first verdict of "fits" that was followed by running out of memory. The check takes `precision="amp"` and cannot tell float16 from bfloat16, and on a T4 they are not the same: with bfloat16, PyTorch's attention had no memory-saving path on that card and kept a matrix of batch by heads by length by length for every layer (the allocations that failed were exactly that size, 320 MiB), which the same job in float16, and in float32, never allocated. A pass on the CPU cannot see which path a card will take. On a card older than NVIDIA's Ampere generation, use float16 for mixed precision, or do not trust a verdict for a model with attention over long sequences in bfloat16.
+The last row is the first verdict of "fits" that was followed by running out of memory. With `precision="amp"`, pass `autocast_dtype=torch.bfloat16` to identify bfloat16. On a T4 it differs from float16: with bfloat16, PyTorch's attention had no memory-saving path on that card and kept a matrix of batch by heads by length by length for every layer (the allocations that failed were exactly that size, 320 MiB), which the same job in float16, and in float32, never allocated. A pass on the CPU cannot see which path a card will take. When told the autocast type, the check now warns for bfloat16 on a card declared not native (NVIDIA compute capability below 8.0, before Ampere), and when its bfloat16 correctness probe failed. It still cannot estimate the extra cost of emulation. Use float16 with a gradient scaler on this card.
 
 Not compared with real runs yet: any card under ROCm beyond the U-Net records above; Apple, Intel, and DirectML backends; multi-GPU setups; and models whose memory depends on a batch's values and not only on its shape.
 
 ## What it cannot promise
 
 - Small CPU passes cannot foresee batch-dependent shapes, dynamic control flow, kernel choices, or precision changes. Both have been seen: a sample smaller than the largest batch gave estimates a fifth of the peak, and bfloat16 on a T4 took an attention path that used more than twice the estimate after a verdict of "fits" ([Batches whose size varies](#batches-whose-size-varies)).
+- When told `autocast_dtype`, the check warns about declared non-native bfloat16 or a failed bfloat16 probe. It cannot estimate the extra memory of emulation or infer the type from `precision="amp"` alone.
 - Autocast may leave some operations in full precision.
 - Free GPU memory shifts as other programs run, and probes on multi-GPU machines may select a different card.
 - GPU context size varies by backend.

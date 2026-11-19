@@ -102,6 +102,18 @@ class CudaBackend(Backend):
         info["cuda_version"] = getattr(torch.version, "cuda", None)
         return info
 
+    def bfloat16_support(self, device: Any) -> tuple[bool | None, str | None]:
+        """Read NVIDIA's compute capability without creating tensors or running kernels."""
+        try:
+            import torch
+
+            if getattr(torch.version, "hip", None):
+                return None, None
+            major, minor = torch.cuda.get_device_capability(device.index or 0)
+            return major >= 8, f"{major}.{minor}"
+        except Exception:
+            return None, None
+
     def synchronize(self, device: Any) -> None:
         import torch
 

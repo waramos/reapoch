@@ -885,7 +885,12 @@ def _show_text(
             print(f"  device       {backend['device_name']}")
         print(f"  framework    {backend.get('framework')}")
         caps = backend.get("capabilities") or {}
-        shown = [f"{k}={'yes' if v else 'no'}" for k, v in caps.items() if isinstance(v, bool)]
+        shown = [
+            f"{k}{' (emulated)' if k == 'bf16' and v and caps.get('bf16_native') is False else ''}="
+            f"{'yes' if v else 'no'}"
+            for k, v in caps.items()
+            if isinstance(v, bool) and k != "bf16_native"
+        ]
         if shown:
             print(f"  capabilities {' '.join(shown)}")
     else:
@@ -1895,7 +1900,12 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         for name, check in (result.get("checks") or {}).items():
             print(f"             {'ok  ' if check['ok'] else 'FAIL'} {name}: {check['detail']}")
         caps = result.get("capabilities") or {}
-        shown = [f"{k}={'yes' if v else 'no'}" for k, v in caps.items() if isinstance(v, bool)]
+        shown = [
+            f"{k}{' (emulated)' if k == 'bf16' and v and caps.get('bf16_native') is False else ''}="
+            f"{'yes' if v else 'no'}"
+            for k, v in caps.items()
+            if isinstance(v, bool) and k != "bf16_native"
+        ]
         if shown:
             print(f"             capabilities: {' '.join(shown)}")
         amp = result.get("amp") or {}

@@ -11,7 +11,7 @@ from collections.abc import Mapping
 
 import torch
 
-from .._util import decode_number
+from .._util import decode_number, read_json
 from ..probes.preflight import scan_hardware
 
 MB = 1024**2
@@ -682,16 +682,21 @@ def format_report(report):
         f"{report.get('optimizer', 'optimiser')}",
         "",
     ]
+    precision_warning = (report.get("autocast") or {}).get("warning")
     cpu = report.get("target") == "cpu"
     for key, resource in report["resources"].items():
         if resource["status"] == "not used":
             lines.append("  GPU memory     not used (training on the CPU)")
+            if precision_warning:
+                lines.append("  Warning: " + precision_warning)
             continue
         lines.append(
             f"  {_RESOURCES.get(key, key):<14} {resource['status']:<13} needs "
             f"{_size(resource['needed_low_bytes'])} to {_size(resource['needed_high_bytes'])}, "
             f"{_size(resource['free_bytes'])} free"
         )
+        if key == "gpu" and precision_warning:
+            lines.append("  Warning: " + precision_warning)
     lines.append("  System account: " + report["sources"]["system"])
     if report.get("evaluation") is not None:
         lines.append(
@@ -877,9 +882,40 @@ def _half_precision(model) -> str | None:
 
 
 def check(
-    run, model, batch, *, batch_size, eval_batch_size=None, loader=None, target=None, **options
+    run,
+    model,
+    batch,
+    *,
+    batch_size,
+    eval_batch_size=None,
+    loader=None,
+    target=None,
+    autocast_dtype=None,
+    **options,
 ):
-    """Record and print an estimate, refusing an over-capacity account by default."""
+    """Record and print an estimate, refusing an over-capacity account by default.
+
+    autocast_dtype names the type used by torch.autocast; it does not change
+    precision, so a script using autocast still passes precision="amp".
+    """
+    dtype = None
+    if autocast_dtype is not None:
+        if isinstance(autocast_dtype, str):
+            dtype = {
+                "bfloat16": "bfloat16",
+                "bf16": "bfloat16",
+                "float16": "float16",
+                "fp16": "float16",
+            }.get(autocast_dtype)
+        elif autocast_dtype is torch.bfloat16:
+            dtype = "bfloat16"
+        elif autocast_dtype is torch.float16:
+            dtype = "float16"
+        if dtype is None:
+            raise ValueError(
+                'autocast_dtype must be torch.bfloat16, torch.float16, "bfloat16", '
+                '"bf16", "float16" or "fp16"'
+            )
     mode = os.environ.get("TT_PREFLIGHT", "error").lower()
     if mode == "off":
         return None
@@ -910,10 +946,54 @@ def check(
     if loader is not None:
         include_data(report, loader, batch)
     include_checkpoints(report, run.checkpoints)
+    if dtype is not None:
+        descriptor = {}
+        if getattr(run, "backend_name", None) is not None:
+            paths = getattr(run, "paths", None)
+            path = getattr(paths, "provenance_json", None)
+            if path is not None:
+                from ..store.compare import current_backend
+
+                descriptor = current_backend(read_json(path, {}) or {})
+        caps = descriptor.get("capabilities") or {}
+        native = caps.get("bf16_native") if dtype == "bfloat16" else None
+        probe_passed = caps.get("bf16" if dtype == "bfloat16" else "fp16")
+        capability = descriptor.get("compute_capability")
+        precision = {
+            "autocast_dtype": dtype,
+            "native": native,
+            "probe_passed": probe_passed,
+            "compute_capability": capability,
+        }
+        messages = []
+        if dtype == "bfloat16" and native is False:
+            detail = (
+                f" (compute capability {capability}; native bfloat16 starts at 8.0)"
+                if capability is not None
+                else ""
+            )
+            messages.append(
+                f"This card has no native bfloat16{detail}. PyTorch then emulates it, and "
+                "the estimate does not count what that costs. On 2026-11-18 a Tesla T4 "
+                "estimated at 6.3 to 8.0 GiB ran out of memory at 13.7 GiB in bfloat16; "
+                "the same job used 6.5 GiB in float16. Use float16 with a gradient scaler "
+                "on this card."
+            )
+        if dtype == "bfloat16" and probe_passed is False:
+            messages.append(
+                "bfloat16 did not compute correctly on this device when probed. "
+                "Use float16 or full precision."
+            )
+        if messages:
+            precision["warning"] = " ".join(messages)
+        # A key of its own: `precision` has always been the string the estimate used.
+        report["autocast"] = precision
     report["mode"] = mode
     run.event("preflight", report=report)
     text = format_report(report)
     print(text)
+    if dtype is not None and report["autocast"].get("warning"):
+        warnings.warn(report["autocast"]["warning"], RuntimeWarning, stacklevel=2)
     if any(r["status"] == "does not fit" for r in report["resources"].values()):
         if mode == "warn":
             warnings.warn(
@@ -1004,10 +1084,16 @@ def compare(run, report):
         # the check their first two rows, trained on sequences of other lengths and measured
         # 1.4 to 5.2 times the estimate, each after a verdict of "fits" (rented T4, L4 and
         # A100 cards, 2026-11-18). A ratio in an event nobody reads did not tell them.
+        caution = (
+            "Look first at emulated bfloat16: its extra memory is outside the estimate. "
+            if (report.get("autocast") or {}).get("warning")
+            else ""
+        )
         result["note"] = (
             f"Pre-flight comparison: training's peak GPU memory was {ratio:.1f} times the "
             f"estimate ({_size(measured)} measured by PyTorch, {_size(allocator)} estimated). "
-            "The estimate is for batches like the sample it was given. If examples differ in "
+            + caution
+            + "The estimate is for batches like the sample it was given. If examples differ in "
             "size, as sequences of different lengths do, give the check a sample of the "
             "largest ones. For a small model the difference can also be library workspaces "
             "of a few hundred MiB, which the estimate does not count."

@@ -58,6 +58,17 @@ class BackendInfo:
     details: dict[str, Any] = field(default_factory=dict)
     _backend: Backend | None = field(default=None, repr=False)
 
+    def autocast_dtype(self) -> torch.dtype | None:
+        """Choose a 16-bit type for a script that wants mixed precision on this card.
+
+        Ask the run's backend which probed type to pass to torch.autocast.
+        """
+        if self.capabilities.get("bf16") and self.capabilities.get("bf16_native") is not False:
+            return torch.bfloat16
+        if self.capabilities.get("fp16"):
+            return torch.float16
+        return None
+
     def synchronize(self) -> None:
         """Block until queued device work completes. Needed for honest timing."""
         self._backend.synchronize(self.device)
@@ -200,6 +211,15 @@ def select_device(
             capabilities = get_capabilities(chosen, device, description, framework)
         except Exception as exc:  # noqa: BLE001 - probing must not stop a run
             warn(f"capability probe failed: {exc!r}")
+
+    # Declarations are cheap and must also reach runs with an older probe cache.
+    try:
+        native, compute_capability = chosen.bfloat16_support(device)
+    except Exception:
+        native, compute_capability = None, None
+    capabilities = {**capabilities, "bf16_native": native}
+    if compute_capability is not None:
+        description["compute_capability"] = compute_capability
 
     details = {
         k: v for k, v in description.items() if k not in ("device_name", "driver", "vram_total_mb")

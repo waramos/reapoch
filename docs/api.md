@@ -319,6 +319,25 @@ Code and data cautions: `missing_patch_hash` (the run had uncommitted changes an
 
 Backend cautions have `section: "backend"` and `kind` equal to `unverified`, `mixed`, or `fallback`, one per qualifying run. `text` is one plain sentence explaining the limitation. Backend status is present in each comparison run and each run-list/detail row. Capability descriptors may include `capabilities.device_checked` (device string or null); older descriptors can omit it. Provenance may include `backend_sessions: [{session: integer, backend: descriptor|null, requested: string|null}]` so an unregistered resume cannot inherit an earlier session's confirmation.
 
+`select_device` adds optional `capabilities.bf16_native` (`true`, `false` or `null`)
+to the backend descriptor. `bf16: true` means the small correctness probe computed
+correctly, not that bfloat16 is native. Native support is a declaration read on
+every selection, including with an older capability cache and with `probe=False`;
+a missing or failed declaration is null. On NVIDIA CUDA builds, optional
+`compute_capability` in the backend details (and at the top of its serialised
+descriptor) records a string such as `"7.5"`; native bfloat16 starts at `"8.0"`.
+ROCm's unconditional bfloat16 support flag declares no native capability. XPU's
+conversion flag does not establish native arithmetic, and MPS and DirectML have
+no clear installed PyTorch declaration, so these return null. The CPU backend
+declares nothing: what a processor's instruction flags mean for memory or speed has not
+been measured here. No tensor or kernel is used
+by these declarations.
+
+`BackendInfo.autocast_dtype()` returns `torch.bfloat16` when its probe passed and
+native support is true or unknown, otherwise `torch.float16` if its probe passed,
+otherwise `None`. A script can pass the result to `torch.autocast`; float16
+training also needs a gradient scaler.
+
 ### Settings
 
 `GET /api/settings` returns what the dashboard's Settings page shows. With `project`, `ui` is the appearance for that project. Without it, `ui` is the appearance for no project in particular.

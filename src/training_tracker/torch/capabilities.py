@@ -1,8 +1,9 @@
 """Measured backend capabilities. See ARCHITECTURE.md §8.
 
-Capabilities are probed, not looked up: each feature is run on a small tensor
+Arithmetic capabilities are probed, not looked up: each feature is run on a small tensor
 and compared with the CPU result. The outcome is cached per GPU, driver and
-torch build, so a new nightly build is re-probed automatically.
+torch build, so a new nightly build is re-probed automatically. bf16_native
+is a separate declaration, refreshed by select_device independently of this cache.
 
 Probes run in a child process. An unsupported feature does not always raise
 a Python exception: asking DirectML for a bfloat16 tensor aborts the whole
@@ -169,6 +170,10 @@ def probe(backend: Backend, device: Any = None) -> dict[str, Any]:
     # torch.compile can take minutes or need a compiler toolchain, so it is
     # only probed on request (`tt doctor --smoke --probe-compile`).
     result.setdefault("compile", None)
+    try:
+        result["bf16_native"], _ = backend.bfloat16_support(device)
+    except Exception:
+        result["bf16_native"] = None
     return result
 
 

@@ -32,6 +32,10 @@ class Backend:
         """`device_name`, `driver`, `vram_total_mb`, and anything backend-specific."""
         return {}
 
+    def bfloat16_support(self, device: Any) -> tuple[bool | None, str | None]:
+        """Declare native bfloat16 and compute capability without running device work."""
+        return None, None
+
     def synchronize(self, device: Any) -> None:
         """Block until work queued on the device has completed."""
 

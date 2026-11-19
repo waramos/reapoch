@@ -131,3 +131,27 @@ def test_show_legacy_comparison(record, capsys):
     )
     assert cli.main(["show", "sample"]) == 0
     assert "low estimate predicted 100 bytes; measured 90 bytes" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "native,passed,emulated",
+    [(False, True, True), (True, True, False), (None, True, False), (False, False, False)],
+)
+def test_show_native_bfloat16(record, capsys, native, passed, emulated):
+    write_record(record)
+    (record / "provenance.json").write_text(
+        json.dumps(
+            {
+                "backend": {
+                    "backend": "cuda",
+                    "capabilities": {"bf16": passed, "bf16_native": native, "fp16": True},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert cli.main(["show", "sample"]) == 0
+    line = next(line for line in capsys.readouterr().out.splitlines() if "capabilities " in line)
+    assert ("bf16 (emulated)" in line) is emulated
+    assert "bf16_native" not in line
+    assert "fp16=yes" in line

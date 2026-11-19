@@ -1138,3 +1138,193 @@ def test_check_evaluation_refusal_and_resident_data(hardware, target, capsys):
             report["resources"]["system"]["needed_low_bytes"]
             == probe["low_bytes"] + batch.numel() * 4
         )
+
+
+@pytest.mark.parametrize(
+    "dtype", [torch.bfloat16, "bfloat16", "bf16", torch.float16, "float16", "fp16"]
+)
+def test_autocast_spellings(dtype, hardware):
+    report = pf.check(
+        fake_run(),
+        linear(),
+        torch.ones(4, 3),
+        batch_size=4,
+        precision="amp",
+        autocast_dtype=dtype,
+        hardware=hardware,
+    )
+    expected = "bfloat16" if dtype in (torch.bfloat16, "bfloat16", "bf16") else "float16"
+    assert report["autocast"] == {
+        "autocast_dtype": expected,
+        "native": None,
+        "probe_passed": None,
+        "compute_capability": None,
+    }
+    assert report["precision"] == "amp"
+    assert "Warning:" not in pf.format_report(report)
+
+
+def test_autocast_invalid(hardware):
+    with pytest.raises(ValueError, match="torch.bfloat16.*torch.float16.*bf16.*fp16"):
+        pf.check(
+            fake_run(),
+            linear(),
+            torch.ones(4, 3),
+            batch_size=4,
+            autocast_dtype="float32",
+            hardware=hardware,
+        )
+
+
+@pytest.mark.parametrize(
+    "native,passed,warning",
+    [
+        (False, True, True),
+        (False, False, True),
+        (True, True, False),
+        (None, True, False),
+        (True, False, True),
+    ],
+)
+@pytest.mark.parametrize("mode", ["error", "warn", "off"])
+def test_autocast_warning(monkeypatch, tmp_path, hardware, capsys, native, passed, warning, mode):
+    import json
+    import warnings
+
+    path = tmp_path / "provenance.json"
+    path.write_text(
+        json.dumps(
+            {
+                "backend": {
+                    "capabilities": {"bf16_native": native, "bf16": passed},
+                    "compute_capability": "7.5",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    run = fake_run()
+    run.backend_name = "cuda"
+    run.paths = SimpleNamespace(provenance_json=path)
+    monkeypatch.setenv("TT_PREFLIGHT", mode)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        report = pf.check(
+            run,
+            linear(),
+            torch.ones(4, 3),
+            batch_size=4,
+            precision="amp",
+            autocast_dtype="bf16",
+            hardware=hardware,
+        )
+    out = capsys.readouterr().out
+    if mode == "off":
+        assert report is None and not caught and out == "" and run.events == []
+        return
+    assert bool(caught) is warning
+    assert ("warning" in report["autocast"]) is warning
+    if warning:
+        assert caught[0].category is RuntimeWarning
+        text = report["autocast"]["warning"]
+        assert text in out
+        assert "Warning:" in out.split("GPU memory", 1)[1].split("System memory", 1)[0]
+        if native is False:
+            assert all(
+                word in text
+                for word in ("7.5", "8.0", "13.7 GiB", "6.5 GiB", "2026-11-18", "gradient scaler")
+            )
+        if passed is False:
+            assert "did not compute correctly" in text
+    else:
+        assert "Warning:" not in out
+
+
+@pytest.mark.parametrize("peak,warning", [(4, True), (4, False), (1, True)])
+def test_compare_precision_warning(monkeypatch, tmp_path, peak, warning):
+    run = fake_run()
+    run.dir = tmp_path
+    run.flush = lambda: None
+    reader = SimpleNamespace(
+        system=lambda: [{"m": {"gpu/torch_peak_mb": peak}}], scalars=lambda: []
+    )
+    monkeypatch.setattr("training_tracker.store.reader.RunReader", lambda p: reader)
+    result = pf.compare(
+        run,
+        {
+            "allocator_bytes": pf.MB,
+            "low_bytes": pf.MB,
+            "high_bytes": 2 * pf.MB,
+            "precision": "amp",
+            **({"autocast": {"warning": "caution"}} if warning else {}),
+        },
+    )
+    if peak > pf.HIGH_FACTOR:
+        note = result["note"]
+        assert ("emulated bfloat16" in note) is warning
+        if warning:
+            assert note.index("emulated bfloat16") < note.index("sample")
+    else:
+        assert "note" not in result
+
+
+def test_precision_metadata_keeps_legacy_text(hardware):
+    legacy = pf.check(fake_run(), linear(), torch.ones(4, 3), batch_size=4, hardware=hardware)
+    before = pf.format_report(legacy)
+    assert legacy["precision"] == "fp32" and "autocast" not in legacy
+    assert "Warning:" not in before
+    legacy["autocast"] = {
+        "autocast_dtype": "bfloat16",
+        "native": True,
+        "probe_passed": True,
+        "compute_capability": "8.0",
+    }
+    assert pf.format_report(legacy) == before
+
+
+def test_no_backend_ignores_previous_declaration(tmp_path, hardware):
+    import json
+
+    path = tmp_path / "provenance.json"
+    path.write_text(
+        json.dumps({"backend": {"capabilities": {"bf16_native": False, "bf16": True}}}),
+        encoding="utf-8",
+    )
+    run = fake_run()
+    run.paths = SimpleNamespace(provenance_json=path)
+    run.backend_name = None
+    report = pf.check(
+        run, linear(), torch.ones(4, 3), batch_size=4, hardware=hardware, autocast_dtype="bf16"
+    )
+    assert report["autocast"]["native"] is None
+    assert "warning" not in report["autocast"]
+
+
+def test_float16_ignores_bfloat16_warning(tmp_path, hardware):
+    import json
+
+    path = tmp_path / "provenance.json"
+    path.write_text(
+        json.dumps(
+            {
+                "backend": {
+                    "capabilities": {"bf16_native": False, "bf16": False, "fp16": True},
+                    "compute_capability": "7.5",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    run = fake_run()
+    run.backend_name = "cuda"
+    run.paths = SimpleNamespace(provenance_json=path)
+    report = pf.check(
+        run, linear(), torch.ones(4, 3), batch_size=4, hardware=hardware, autocast_dtype="fp16"
+    )
+    assert report["autocast"] == {
+        "autocast_dtype": "float16",
+        "native": None,
+        "probe_passed": True,
+        "compute_capability": "7.5",
+    }
+    assert report["precision"] == "fp32"
