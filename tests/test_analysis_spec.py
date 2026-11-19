@@ -182,6 +182,9 @@ def test_segmentation_judges_by_dice_and_renders_masks():
     assert ctx.about["patching undoes"] == "invert of the examples"
     assert ctx.about["steering direction"] == "from plain towards rare"
     assert ctx.about["loss"] == "dice_loss"
+    # The kinds of image are not the model's output classes: attribution must not caption
+    # every picture, rare ones included, with the first kind's name.
+    assert ctx.extra == {"group_names": ["plain", "rare"]}
 
 
 def test_regression_explains_and_judges_by_the_prediction():

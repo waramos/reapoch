@@ -196,7 +196,12 @@ def supervised(
             ", ".join(map(str, group_names)) if group_names else f"{len(groups.unique())} groups"
         )
         if group_names:
-            made["extra"] = {"class_names": list(group_names)}
+            # A classifier's groups are the classes it outputs, so attribution may name its
+            # target with them. A segmenter's are kinds of image: given as class names they
+            # put the first kind's name under every attribution picture, the other kind's
+            # images included. The probes and the embedding picture read `group_names`.
+            key = "group_names" if task == "segmentation" else "class_names"
+            made["extra"] = {key: list(group_names)}
     if corrupt is not None:
         made["corrupted_inputs"] = corrupt(picked)
         about["patching undoes"] = getattr(corrupt, "__name__", "corrupt") + " of the examples"
