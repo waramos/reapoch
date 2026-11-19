@@ -6,10 +6,11 @@ import { build } from "esbuild";
 const result = await build({
   stdin: {
     contents: `export { BarsBlock, GalleryBlock, TableBlock } from "./Blocks";
-      export { ReportSection } from "./Analysis";
+      export { ReportSection, ScatterLegend } from "./Analysis";
       export { EnergyView, EnergyCharts, MixBar, plain, energyText, carbonText } from "./Energy";
       export { RegionMap, RegionPanel } from "./Region";
       export { LoggedOnce } from "./RunDetail";
+      export { keysWithCurves, DiffTable } from "./Compare";
       export { default as worldmap } from "./worldmap.json";
       export { categoricalPalette, DEFAULT_OKABE_ITO, ELECTRICITY_COLORS } from "./colors";
       export { createElement } from "react";
@@ -23,7 +24,7 @@ const result = await build({
   format: "esm",
   write: false,
 });
-const { EnergyView, EnergyCharts, MixBar, RegionMap, RegionPanel, LoggedOnce, worldmap, ELECTRICITY_COLORS, BarsBlock, GalleryBlock, TableBlock, ReportSection, categoricalPalette, DEFAULT_OKABE_ITO, createElement, renderToStaticMarkup, plain, energyText, carbonText } = await import(
+const { EnergyView, EnergyCharts, MixBar, RegionMap, RegionPanel, LoggedOnce, keysWithCurves, DiffTable, worldmap, ELECTRICITY_COLORS, BarsBlock, GalleryBlock, TableBlock, ReportSection, ScatterLegend, categoricalPalette, DEFAULT_OKABE_ITO, createElement, renderToStaticMarkup, plain, energyText, carbonText } = await import(
   `data:text/javascript;base64,${Buffer.from(result.outputFiles[0].text).toString("base64")}`
 );
 const render = (component, props) => renderToStaticMarkup(createElement(component, props));
@@ -245,6 +246,37 @@ test("Logged once contains only single-point series and moves growing series out
   assert.doesNotMatch(html, /<td>loss/);
   metrics.size = { step: [0, 1], t: [10, 12], value: [42, 43] };
   assert.equal(render(LoggedOnce, { metrics }), "");
+});
+
+test("an embedding picture's legend uses the groups' names when the result has them", () => {
+  const legend = (names) => render(ScatterLegend, { classes: [0, 2], names, color: () => "#0072b2" });
+  const named = legend(["american", "asian", "british"]);
+  assert.match(named, /american/);
+  assert.match(named, /british/);
+  assert.doesNotMatch(named, /class 0|asian/);
+  assert.match(legend(null), /class 2/);
+  assert.equal(render(ScatterLegend, { classes: [], names: null, color: () => "" }), "");
+});
+
+test("a comparison draws a chart only for a metric some run logged more than once", () => {
+  const one = { step: [3], t: [0], value: [0.46] };
+  const many = { step: [1, 2, 3], t: [0, 1, 2], value: [0.4, 0.44, 0.46] };
+  const series = {
+    a: { "test/score": one, "val/score": many, "data/examples": one },
+    b: { "test/score": one, "val/score": one, "data/examples": one },
+  };
+  const keys = ["data/examples", "test/score", "val/score", "only/elsewhere"];
+  assert.deepEqual(keysWithCurves(keys, series), ["val/score"]);
+  assert.deepEqual(keysWithCurves(keys, {}), []);
+});
+
+test("a comparison says when a section was recorded for no run, not that nothing differs", () => {
+  const empty = [{ key: "commit", values: [null, null], differs: false }];
+  const same = [{ key: "commit", values: ["abc", "abc"], differs: false }];
+  const props = (rows) => ({ rows, labels: ["a", "b"], onlyDiffs: true });
+  assert.match(render(DiffTable, props(empty)), /Not recorded for any of these runs/);
+  assert.match(render(DiffTable, props(same)), /No differences/);
+  assert.match(render(DiffTable, props([])), /No differences/);
 });
 
 test("small energy and carbon figures are written out, never as an exponent", () => {

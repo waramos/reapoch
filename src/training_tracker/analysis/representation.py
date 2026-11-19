@@ -608,8 +608,13 @@ def embedding_report(
     layer: str | None = None,
     max_points: int = 2000,
     seed: int = 0,
+    label_names: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """PCA scatter of one layer (default: the last). The PCA is fitted on the subsample."""
+    """PCA scatter of one layer (default: the last). The PCA is fitted on the subsample.
+
+    `label_names[i]` is the name of label `i`; with it the picture's legend says "Italian"
+    and not "class 7".
+    """
     with timer() as clock:
         layer = layer if layer is not None else list(features)[-1]
         x = features[layer]
@@ -626,6 +631,8 @@ def embedding_report(
             "labels": [int(v) for v in labels.flatten().long()] if labels is not None else None,
             "explained": explained,
         }
+        if label_names is not None and labels is not None:
+            data["label_names"] = [str(name) for name in label_names]
     _record(
         sink,
         "embedding_2d",
@@ -761,7 +768,11 @@ def _run_embedding(ctx: Context, sink: Sink, opts: dict) -> None:
         features, labels = _features(ctx, opts, ctx.labelled_loader, with_labels=True)
     else:
         features = _features(ctx, opts, ctx.loader)
-    embedding_report(sink, features, labels, seed=int(opts.get("seed", 0)))
+    # The dashboard has always looked for these names in the result, and nothing wrote them:
+    # twenty cuisines were drawn as "class 0" to "class 19" (2026-11-18). `group_names` is
+    # for a spec whose groups are not the classes its `forward` scores.
+    names = ctx.extra.get("group_names") or ctx.extra.get("class_names")
+    embedding_report(sink, features, labels, seed=int(opts.get("seed", 0)), label_names=names)
 
 
 def _run_ssl(ctx: Context, sink: Sink, opts: dict) -> None:

@@ -56,6 +56,7 @@ What a factory cannot know is given by name:
 | Argument | What it enables |
 |---|---|
 | `groups=tensor`, `group_names=[...]` | Probes and the embedding picture: one integer for each example (a class, a kind of image). For classification the labels are the groups |
+| `extra={"group_names": [...]}` in a `Context` written by hand | The names of the groups in the embedding picture's legend, in the order of their integers. Without it the legend uses `extra["class_names"]`, which the factories fill from `group_names`; a spec whose `forward` scores something other than its groups gives both |
 | `corrupt=function` | Activation and attribution patching: `corrupt(examples)` returns the examples damaged in the way patching should undo |
 | `contrast=(a, b)` | Steering: two group values; the direction goes from the second towards the first |
 | `call=lambda model, batch: model(**batch)` | Calls the model as training does when collecting activations or judging interventions; defaults to `model(batch)` after the analysis's usual tuple/list input selection |

@@ -50,8 +50,12 @@ function orderProvenance(provenance: Record<string, DiffRow[]>): [string, DiffRo
   });
 }
 
-function DiffTable({ rows, labels, onlyDiffs }: { rows: DiffRow[]; labels: ReactNode[]; onlyDiffs: boolean }) {
+export function DiffTable({ rows, labels, onlyDiffs }: { rows: DiffRow[]; labels: ReactNode[]; onlyDiffs: boolean }) {
   const shown = onlyDiffs ? rows.filter((row) => row.differs) : rows;
+  // Rows that are empty for every run do not differ, and "no differences" would then claim
+  // more than is known: say that nothing was recorded.
+  const recorded = rows.some((row) => row.values.some((value) => value !== null && value !== undefined));
+  if (rows.length > 0 && !recorded) return <p className="muted">Not recorded for any of these runs.</p>;
   if (shown.length === 0) return <p className="muted">No differences.</p>;
   return (
     <div className="table-wrap">
@@ -83,6 +87,11 @@ function DiffTable({ rows, labels, onlyDiffs }: { rows: DiffRow[]; labels: React
       </table>
     </div>
   );
+}
+
+/** The metrics that at least one run logged twice or more, so that a line can be drawn. */
+export function keysWithCurves(keys: string[], series: Record<string, Record<string, MetricSeries>>): string[] {
+  return keys.filter((key) => Object.values(series).some((byKey) => (byKey[key]?.step.length ?? 0) >= 2));
 }
 
 export function Compare({ ids, theme }: { ids: string[]; theme: string }) {
@@ -140,6 +149,11 @@ export function Compare({ ids, theme }: { ids: string[]; theme: string }) {
     </a>
   ));
   const metricKeys = [...new Set(Object.values(series).flatMap((byKey) => Object.keys(byKey)))].sort();
+  // A number that every run logged once (a test score, a count) has no curve: a chart of it
+  // is an empty box. Four fine-tuning runs compared this way showed 21 empty boxes before the
+  // table that holds their values (2026-11-18). Such a metric is left to that table.
+  const curveKeys = keysWithCurves(metricKeys, series);
+  const onceCount = metricKeys.length - curveKeys.length;
   const timingEntries: { key: string; label: ReactNode; breakdown: Breakdown }[] = data.timing.flatMap(
     (timing, index) => {
       if (timing.mixed_backends && (timing.segments?.length ?? 0) > 0) {
@@ -269,8 +283,15 @@ export function Compare({ ids, theme }: { ids: string[]; theme: string }) {
       </div>
 
       <Section title="Metrics" aside={<ChartControls {...{ xMode, setXMode, smooth, setSmooth, logY, setLogY }} />}>
-        {metricKeys.length === 0 && <p className="muted">No metrics to plot.</p>}
-        {groupKeys(metricKeys).map(([group, members]) => (
+        {curveKeys.length === 0 && <p className="muted">No metrics to plot.</p>}
+        {onceCount > 0 && (
+          <p className="muted small">
+            {onceCount} {onceCount === 1 ? "metric was" : "metrics were"} logged once by every run and{" "}
+            {onceCount === 1 ? "has" : "have"} no curve: the table of last values below has{" "}
+            {onceCount === 1 ? "it" : "them"}.
+          </p>
+        )}
+        {groupKeys(curveKeys).map(([group, members]) => (
           <div key={group}>
             <h3>{group}</h3>
             <div className="chart-grid">

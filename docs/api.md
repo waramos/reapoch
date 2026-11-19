@@ -313,7 +313,7 @@ All times are seconds. Top-level figures include only the current backend and fr
 
 The `code` section has the rows `commit`, `dirty`, `patch_sha256` (hash of the uncommitted diff), `untracked_count` and `untracked_sha256` (a hash over the names and sizes of untracked files; their names and contents are not recorded). A run from before these were recorded has null in the last three unless it was clean, and a null is not counted as a difference. The `data` section has, for each dataset alias any of the runs used, the rows `<alias>.present`, `<alias>.sha256` and `<alias>.method` (`stat` or `content`).
 
-Code and data cautions: `missing_patch_hash` (the run had uncommitted changes and no hash of them), `untracked_files` (untracked files, whose contents are not read) and `stat_fingerprint` (the dataset fingerprint did not read file contents). Each means two runs cannot be shown to have used the same code or data, whatever `what_changed` says.
+Code and data cautions: `code_not_recorded` (the run was started outside a git repository, so nothing about its code was recorded), `missing_patch_hash` (the run had uncommitted changes and no hash of them), `untracked_files` (untracked files, whose contents are not read) and `stat_fingerprint` (the dataset fingerprint did not read file contents). Each means two runs cannot be shown to have used the same code or data, whatever `what_changed` says.
 
 `values` arrays are in the same order as `runs`.
 

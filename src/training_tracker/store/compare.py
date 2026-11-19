@@ -350,6 +350,18 @@ def _provenance_cautions(readers: list[RunReader], provenances: list[dict]) -> l
     for reader, provenance in zip(readers, provenances, strict=True):
         code = provenance.get("code") or {}
         found = []
+        if code.get("available") is False:
+            # Every field of the code is empty for such a run, and two runs with nothing
+            # recorded "do not differ". Runs unpacked on a rented machine, outside any
+            # repository, were compared that way and shown as the same code (2026-11-18).
+            found.append(
+                (
+                    "code",
+                    "code_not_recorded",
+                    "This run was started outside a git repository and recorded nothing about "
+                    "its code, so it cannot be shown to have run the same code as another run.",
+                )
+            )
         if code.get("dirty") and not code.get("patch_sha256"):
             found.append(
                 (

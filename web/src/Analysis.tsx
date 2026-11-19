@@ -191,17 +191,23 @@ function Scatter({ points, labels, names }: { points: number[][]; labels: number
   return (
     <div className="surface">
       <canvas ref={canvas} width={width} height={height} className="scatter" role="img" aria-label="Embedding scatter plot" />
-      {classes.length > 0 && (
-        <div className="legend column">
-          {classes.map((label, index) => (
-            <span key={label}>
-              <i style={{ background: seriesColor(index) }} />
-              {names?.[label] ?? `class ${label}`}
-            </span>
-          ))}
-        </div>
-      )}
+      <ScatterLegend classes={classes} names={names} color={seriesColor} />
       {classes.length > 20 && <p className="muted small">Colours repeat beyond 20 classes.</p>}
+    </div>
+  );
+}
+
+/** A scatter's legend: a group's name where the result has one, otherwise its number. */
+export function ScatterLegend({ classes, names, color }: { classes: number[]; names?: string[] | null; color: (index: number) => string }) {
+  if (classes.length === 0) return null;
+  return (
+    <div className="legend column">
+      {classes.map((label, index) => (
+        <span key={label}>
+          <i style={{ background: color(index) }} />
+          {names?.[label] ?? `class ${label}`}
+        </span>
+      ))}
     </div>
   );
 }
@@ -477,7 +483,7 @@ const Result = memo(function Result({ id, record, theme }: { id: string; record:
       }
       return (
         <>
-          <Scatter points={data.points as number[][]} labels={(data.labels as number[] | null) ?? null} />
+          <Scatter points={data.points as number[][]} labels={(data.labels as number[] | null) ?? null} names={(data.label_names as string[] | null) ?? null} />
           <p className="muted small">
             PCA of layer <span className="mono">{String(data.layer)}</span>. The two axes explain {explained.map((v) => `${(100 * v).toFixed(0)}%`).join(" and ")} of the variance.
           </p>

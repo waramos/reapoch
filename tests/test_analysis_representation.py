@@ -362,6 +362,26 @@ def test_embedding_report(tmp_path):
     again = rep.embedding_report(None, {"first": x[:, :3], "last": x}, y, max_points=50, seed=1)
     assert again == data
     assert rep.embedding_report(None, {"a": x}, layer="a")["labels"] is None
+    # The names of the groups go into the result, where the dashboard's legend reads them.
+    named = rep.embedding_report(None, {"a": x}, y, label_names=["plain", "sweet", "sour"])
+    assert named["label_names"] == ["plain", "sweet", "sour"]
+    assert "label_names" not in rep.embedding_report(None, {"a": x}, label_names=["plain"])
+
+
+def test_the_embedding_picture_is_given_the_groups_names(tmp_path):
+    x, y = blobs()
+    model = torch.nn.Sequential(torch.nn.Linear(x.shape[1], 4))
+    batches = [(x[:90], y[:90]), (x[90:], y[90:])]
+    for extra, expected in (
+        ({"class_names": ["a", "b", "c"]}, ["a", "b", "c"]),
+        # A spec whose `forward` scores something else than its groups names them apart.
+        ({"class_names": ["one", "two"], "group_names": ["x", "y", "z"]}, ["x", "y", "z"]),
+        ({}, None),
+    ):
+        root = tmp_path / str(len(extra))
+        ctx = Context(model=model, device="cpu", layers=["0"], labelled_loader=batches, extra=extra)
+        rep.ANALYSES["embedding"](ctx, Sink(root / "run", step=1), {})
+        assert _read(root, "embedding-step1")["data"].get("label_names") == expected
 
 
 def test_ssl_report_detects_collapse(tmp_path):
