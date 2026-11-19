@@ -62,7 +62,12 @@ or log entry, or launch/control a training run do not require `--yes`.
 | `tt validate` | No | Read-only |
 | `tt diagnose` | No | Read-only |
 | `tt energy` | No | Read-only |
+| `tt grid` | No | Reads an opt-in live mix and changes only its own cache |
 | `tt price` | No | Reads an opt-in price source and changes only its own cache |
+| `tt region` | No | Read-only selected region and bundled source plan |
+| `tt region list` | No | Read-only bundled catalogue |
+| `tt region show` | No | Read-only source plan and yearly tables |
+| `tt region set` | Yes, in agent mode | Changes a global machine setting, like `tt config set energy.region` |
 | `tt home` | No | Read-only |
 | `tt storage` | No | Read-only in this version (reports usage and forecasts; has no delete mode) |
 | `tt tag` | No | Appends an annotation entry; never deletes or overwrites |

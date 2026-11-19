@@ -207,8 +207,7 @@ def test_cost_and_carbon_from_settings_and_hand_intensity_wins(
     assert "average" in out and "marginal" in out
     assert "rental or cloud fee is not an electricity cost" in out
 
-    # Now add g_co2e_per_kwh to settings; it must win over country, and Ember
-    # attribution + CC BY 4.0 must not appear in the text output.
+    # The entered total wins; the separate generation mix still needs attribution.
     cfg_path.write_text(
         "[energy]\n"
         "other_watts = 200\n"
@@ -222,8 +221,10 @@ def test_cost_and_carbon_from_settings_and_hand_intensity_wins(
     assert main(["energy", reader.id]) == 0
     manual_out = capsys.readouterr().out
     assert "150.0 g" in manual_out
-    assert "Ember, Yearly Electricity Data" not in manual_out
-    assert "CC BY 4.0" not in manual_out
+    assert "Carbon intensity: Ember" not in manual_out
+    assert "Ember, Yearly Electricity Data" in manual_out
+    assert "CC BY 4.0" in manual_out
+    assert "total intensity entered by the user; not the sum of the sources" in manual_out
 
 
 def test_country_matching_and_unknown_country_suggestions() -> None:
@@ -402,6 +403,8 @@ def test_bad_energy_settings_warn_and_are_ignored(
     )
     loaded = settings.load(refresh=True, quiet=True)
     assert loaded.get("energy") == {
+        "region": "",
+        "live": False,
         "price_source": "",
         "price_adder_per_kwh": None,
         "other_watts": None,

@@ -1,6 +1,6 @@
 # Energy, electricity cost and carbon
 
-`tt energy RUN [RUN ...]` estimates GPU energy, electricity cost and grid carbon emissions from what a run already records, with no location lookup. Network access is off unless you explicitly name a live price source.
+`tt energy RUN [RUN ...]` estimates GPU energy, electricity cost and grid carbon emissions from what a run already records, with no location lookup. Network access is off unless you name a live price source, pick a region with a price zone, or turn on `energy.live` for generation data.
 
 What has been run: the automated tests, and on 2026-11-17 the command against five runs recorded earlier on a Radeon RX 5700 XT and a Colab Tesla T4, where it gave the same GPU energy as integrating the samples by hand (0.0103 and 0.0088 kWh for two 10-epoch runs on the Radeon; 0.0040 to 0.0041 kWh for three 20-epoch runs on the T4). Not run: a machine with an Intel GPU, an Apple machine, Windows.
 
@@ -24,36 +24,79 @@ If you set `energy.other_watts` (or pass `--other-watts`), `tt energy` adds `oth
 
 If you set `energy.price_per_kwh` (or pass `--price`), `tt energy` multiplies the accounted kWh (GPU energy, plus entered rest-of-machine energy when set) by that tariff, labelled with `energy.currency` (`--currency`). A cloud or hardware rental fee is not an electricity cost.
 
-## A live price
+## A region
 
-Instead of a price you type in, `tt` can use a published price that changes through the day. Nothing is fetched unless you name a source, and you name your own zone or tariff: the tool never works out where the machine is.
+Pick the machine's region once, without a location lookup:
 
 ```sh
-tt config set energy.price_source energinet:DK1
+tt region list London
+tt region show GBR/13
+tt region set GBR/13
+tt energy latest --region DEU
+```
+
+Codes form a tree: `WLD` (world), `GBR` (country), `GBR/13` (London).
+Country and exact zone names also work; codes ignore letter case. `tt region`
+shows the setting in force, falling back to `energy.country`. `tt region set ""`
+clears `energy.region`. Listing, showing and setting a region never fetch data.
+
+| Where | Yearly mix and carbon | Live source, used when enabled | Price |
+|---|---|---|---|
+| World and every bundled country or territory | Ember, latest bundled year for that area | None by default | None by default |
+| Great Britain's fourteen distribution regions | United Kingdom yearly figures | NESO, modelled for the distribution region; the country source covers Great Britain | Enter your own tariff |
+| 28 European countries in the catalogue | Country yearly figures | Energy-Charts country data, Ireland included. Denmark has a price zone and no live mix: the service has no generation data for it | Energy-Charts' bidding zones |
+| California's three CAISO hubs and New York's eleven NYISO zones | United States yearly figures | Whole operator area, not the chosen hub or zone | Operator day-ahead price |
+
+Each quantity resolves independently up the tree and labels its actual level.
+A country's zones do not make its yearly figures finer. A missing country mix
+falls back to the world and says so. `tt region show CODE` prints the path, source
+plan, yearly sources and attribution. Live-source names are bundled metadata,
+not a claim that the service was contacted or is currently available. Duplicate
+exact zone names select the first country in catalogue order; use a full code to
+choose explicitly. Italian bidding codes retain provider capitalisation;
+validation checks their upper-case form.
+
+`energy.region` supplies carbon from its country and wins over `energy.country`,
+which the account reports as ignored. An entered `energy.g_co2e_per_kwh` still
+wins. With no explicit `energy.price_source`, a region's price zone uses the
+existing price fetch and cache. An explicit source wins; `tt energy --price`
+uses the entered price for that call. Regions without a price zone never
+initiate a price fetch. `--region`, `--country` and `--intensity` override for
+one energy account; an explicit country also overrides the configured region.
+`energy.live` defaults to false. Turn it on to use the region’s live generation
+source; `tt energy --live` and `--no-live` override it for one call.
+
+## A live price
+
+Instead of a price you type in, `tt` can use a published price that changes through the day. Nothing is fetched unless you name a source or pick a region with a price zone, and you name your own zone or tariff: the tool never works out where the machine is.
+
+```sh
+tt config set energy.price_source energy-charts:DK1
 tt price
 ```
 
 ```text
-Energinet, DK1, 2026-11-18 (UTC): wholesale day-ahead price (not what a household pays: delivery, fees and taxes are not in it)
+Fraunhofer ISE Energy-Charts, DK1, 2026-11-18 (UTC): wholesale day-ahead price (not what a household pays: delivery, fees and taxes are not in it)
   mean      0.1592 EUR/kWh  (lowest 0.0953, highest 0.2170, 96 intervals)
-  now       0.2096 EUR/kWh
+  now       0.1765 EUR/kWh
   for cost  0.1592 EUR/kWh on average; a run is priced interval by interval
-Fetched 2026-11-18 16:32 UTC. The day is complete and is not fetched again.
-CC BY 4.0; Source: Energinet (www.energidataservice.dk)
+Fetched 2026-11-18 22:01 UTC. The day is complete and is not fetched again.
+CC BY 4.0 (creativecommons.org/licenses/by/4.0) from Bundesnetzagentur | SMARD.de
 ```
 
-### The four sources
+### The five sources
 
 None needs a key or an account.
 
 | `energy.price_source` | Covers | What kind of price | Intervals | Licence or attribution |
 |---|---|---|---|---|
 | `energy-charts:ZONE`, such as `DE-LU`, `FR`, `AT`, `NL`, `SE3`, `NO1` | European bidding zones (Fraunhofer ISE's Energy-Charts) | wholesale day-ahead, EUR | 15 minutes or an hour | The service states it for each zone in its answer; `tt` keeps and prints it. For Germany it is CC BY 4.0, Bundesnetzagentur, SMARD.de. Some zones are for private use only. |
-| `energinet:AREA`, such as `DK1`, `DK2`, `SE3`, `SE4`, `NO2`, `DE` | Denmark and its neighbours (Energinet, the Danish grid operator) | wholesale day-ahead, EUR | 15 minutes | CC BY 4.0; Source: Energinet (www.energidataservice.dk) |
+| `energinet:AREA`, such as `DK1`, `DK2`, `SE3`, `SE4`, `NO2`, `DE` | Denmark and its neighbours (Energinet, the Danish grid operator) | wholesale day-ahead, EUR | 15 minutes | CC BY 4.0; Source: Energinet (www.energidataservice.dk). Its own guide asks that an application installed on many machines does not use the service as its direct source, so the catalogue of regions points Denmark's zones at Energy-Charts instead; name this source yourself only for your own use. |
 | `octopus-agile:PRODUCT:REGION`, such as `AGILE-24-10-01:A` | Great Britain: one supplier's Agile tariff, by region letter (A to P without I and O) | a retail tariff's unit rate, GBP | 30 minutes | Octopus Energy's public product API. No licence for passing the data on was found, so `tt` fetches it for you and does not redistribute it. |
+| `nyiso:ZONE`, such as `N.Y.C.`, `HUD VL`, `WEST` | New York (NYISO) | wholesale day-ahead, USD | an hour | Source: NYISO |
 | `caiso:NODE`, such as `TH_NP15_GEN-APND`, `TH_SP15_GEN-APND` | California (the grid operator's OASIS service): a trading hub or any pricing node | wholesale day-ahead, USD | an hour | Source: CAISO OASIS. The same caution about passing the data on applies. |
 
-**A wholesale price is not a bill.** Three of the four are what electricity traded for the day before, without delivery, network fees, levies or taxes: a household usually pays two to four times as much. It can be negative, and a negative price is kept, so a cost can be negative. It is still useful: it moves with the hour, so it shows when a training is cheap to run. The Octopus price is a real tariff's unit rate, without the daily standing charge. On 2026-11-18 the service's figures with and without VAT were equal in all 48 half-hours fetched, so check it against a bill before relying on the tax.
+**A wholesale price is not a bill.** Four of the five are what electricity traded for the day before, without delivery, network fees, levies or taxes: a household usually pays two to four times as much. It can be negative, and a negative price is kept, so a cost can be negative. It is still useful: it moves with the hour, so it shows when a training is cheap to run. The Octopus price is a real tariff's unit rate, without the daily standing charge. On 2026-11-18 the service's figures with and without VAT were equal in all 48 half-hours fetched, so check it against a bill before relying on the tax.
 
 To get closer to what you pay, enter what is added to each kWh:
 
@@ -71,7 +114,7 @@ Cost is the energy of each stretch between two power samples times the price of 
 
 ### When a price is fetched
 
-- **Never**, unless `energy.price_source` is set (or `tt price --source` is given for one call).
+- **Never**, unless `energy.price_source` is set, the region supplies a price zone, or `tt price --source` is given for one call.
 - **Once for a day**, when a command first needs that day: `tt price`, or a cost in `tt energy`, `tt show`, `tt compare` or `tt sweep report` for a run with power samples on that day. A day whose every interval is on record is never fetched again. Days are UTC days.
 - **Again after six hours** for a day the provider had only partly published. A UTC day's last hours belong to the next market day in Europe, which is published around 13:00 local time, so a morning fetch of today is followed by one more in the afternoon. A day and a half after a day has ended, what the provider has is taken as final.
 - **Again after an hour** when the attempt failed, so that being offline does not make every command wait. A provider that answers, long after a day, that it has nothing for it is asked once a day at most.
@@ -105,6 +148,120 @@ Carbon intensity: Ember, Yearly Electricity Data, <year>, CC BY 4.0
 
 **Yearly average vs marginal emissions.** A factor from this table is a yearly average over all electricity generation in that country. It is not the same as the marginal emissions a training run causes, which depend on which power plants increase or reduce output at that hour and can be much higher or lower than the annual average.
 
+## Where the electricity came from
+
+Bundled `generation_mix.csv` holds the same areas and years as the carbon table:
+coal, gas, other fossil, nuclear, hydro, wind, solar, bioenergy and other renewables.
+Shares are normalised to sum to one and sorted by generation share. The account
+allocates GPU energy (plus entered other-machine energy, if any) by these shares
+and multiplies each source's energy by its own life-cycle intensity. Here
+life-cycle means emissions attributed across the source's life rather than just
+at the power station. Fossil, renewable and nuclear shares are reported separately.
+A missing intensity on a positive share makes the total unknown with a reason.
+A zero share contributes zero even if its intensity is missing; its source
+emissions remain null.
+
+A yearly national generation mix says nothing about the hour of a run, a place
+inside the country, or imported electricity. Live data can describe the hours of a run
+when you explicitly turn it on, as below.
+
+The existing `emissions_g_co2e` is energy times the country's total-generation
+intensity in `carbon_intensity.csv`, or an entered factor. `grid.emissions.g_co2e`
+is the sum using individual source intensities and normalised shares. The tables
+round separately, so the totals can differ slightly (tested within one per cent
+for Germany and the world). With an entered intensity, `grid.emissions` instead
+reports that entered total and says it is not the sum of the sources;
+`grid.by_source` keeps the separate yearly allocation and attribution.
+
+At first `init`, a configured region or country creates optional `grid.json`:
+schema version 1, Unix creation time, region path, independent source plans and
+provenance, and the five relevant energy settings. Nothing is fetched. A failure
+prints one warning without preventing training. Resume and continuation keep the
+first record. Accounts use its region and country after settings change; explicit
+energy options still win. Old runs without the file use current configuration.
+A run that was recorded on another machine and brought here by `tt pull` or
+`tt import` is in the same position when that machine had no region set: it is
+given this machine's region, and the account says so in a line, because a rented
+machine is seldom where your desk is. Name where it ran with
+`tt energy RUN --region CODE`, or set the region on the machine that trains.
+The file travels with export and import and is covered by the trash seal like
+other optional JSON documents. `tt verify` treats it like declarations and
+provenance, which also have no individual creation-time hashes.
+
+
+### A live generation mix
+
+Choose your own region, then enable its live source:
+
+```sh
+tt region set GBR/13
+tt config set energy.live true
+tt grid
+tt grid --region DEU --live --date 2026-11-18
+tt energy latest --live
+```
+
+`tt grid` shows the mix now and the time-weighted mean of published intervals for
+a UTC day, with yearly figures beside them. `--live` allows fetching for that call
+and leaves the setting alone; the output says whether it fetched or used the cache.
+With live off it shows yearly figures and setup guidance. `--refresh` refreshes an
+incomplete day; a complete grid day is never fetched again, even with this flag.
+`--json` returns the unrounded account. Region commands themselves never fetch.
+
+| Source | Covers | Gives and time step | Intensity, basis and scope | Attribution |
+|---|---|---|---|---|
+| `neso:1` to `neso:18` | Great Britain; distribution regions 1–14, England 15, Scotland 16, Wales 17, Great Britain 18 | Generation shares, including imports; half-hours | Reported operational intensity of consumption, modelled by the provider. Regional figures are forecasts; national actual is preferred to forecast. | Source: NESO Carbon Intensity API, CC BY 4.0 |
+| `energy-charts:cc` | The selected European country | Measured public production; 15 or 60 minutes | Estimated life-cycle intensity from yearly source factors; production, imports excluded | Source: Energy-Charts.info; CC BY 4.0 unless the response states another licence |
+| `caiso:` | The California ISO operator’s whole area | Generation and CO2 rates; five minutes | Reported operational intensity of electricity serving load, imports included | Source: California ISO, Today's Outlook |
+| `nyiso:` | The whole of New York state | Measured generation; five minutes | Estimated life-cycle intensity from yearly source factors; production, imports excluded | Source: NYISO |
+
+Operational figures count emissions from running plants, rather than their
+construction and the rest of their lives. Yearly figures and estimates from source
+factors are life-cycle figures. They are different quantities, so comparisons
+name their scope; a weighted total containing operational intervals and yearly
+fallback explicitly says it includes both.
+
+Production describes electricity generated inside the provider’s area.
+Consumption describes electricity serving its users, accounting for flows in the
+provider’s model. Neither is marginal emissions caused by the run. The origin of
+imports and Other is unknown; estimates use the country’s overall yearly
+intensity for both. A missing country source factor uses that source’s world
+factor. The mix inside a smaller selected zone is not known. NYISO Dual Fuel is
+counted as Gas, but those plants can burn gas or oil and the operator does not say
+which. Charging, storage discharge, exports, load and derived series are omitted;
+negative generation is zero. Retained shares are normalised to one.
+
+Fetch timing, request limits, locking, failed-attempt backoff and `TT_OFFLINE`
+follow [When a price is fetched](#when-a-price-is-fetched). The opt-in trigger is
+`energy.live` or the call’s `--live`, rather than a price source. Requests use fixed
+provider addresses and validated zones. American files cover two local days for
+each UTC day. CAISO uses `current/` for the Pacific day in progress. Missing files
+and unavailable old days fall back to yearly data in a run account; `tt grid`
+reports an error when live was requested but no data is available.
+
+The store keeps `cache/grid/`, one atomic JSON file per hashed source, containing
+UTC intervals, shares, reported intensity and actual/forecast kind, optional
+source intensities from CAISO’s emissions, fetch time, provider, basis, scope,
+attribution, completeness and retry state. Unknown Energy-Charts series names
+remain under Other and are listed as `other_names`. Deleting this cache only
+loses fetched data.
+
+For each stretch of power samples the account integrates the linearly varying
+power across interval boundaries, including entered rest-of-machine power. It
+uses live shares and intensity where available and yearly figures for uncovered
+energy. `live_fraction` is the fraction of energy with live coverage. The top-level
+carbon total uses an entered intensity first, otherwise the weighted live account
+when at least half the energy has coverage, otherwise the yearly total intensity.
+The grid block always keeps the yearly account for comparison. Source emissions
+are unknown when a provider reports only a total intensity; they are calculated
+when source factors or source emissions are available.
+
+A run started with `tt run` records `mix.at_start` in optional `grid.json` only if
+live is enabled and the current interval is already cached. `init` never opens a
+connection. The account does not depend on this snapshot: it reads the hours of
+the run from the cache, or fetches them when asked. These are optional additions
+to schema version 1; older documents remain readable.
+
 ## Settings
 
 The `[energy]` settings describe your machine and where it sits, so they are machine settings: set them in your global `config.toml` or an approved `tt.local.toml`, never a committed `tt.toml`.
@@ -124,3 +281,23 @@ Any of these can be overridden for a single call with `--other-watts`, `--price`
 Energy output names the recorded sensor: NVML (NVIDIA), the amdgpu hwmon power file on Linux, or ADL on Windows. `metrics/system.jsonl` now has an optional `sensor` probe name on power samples. Older samples say `not recorded`; the backend is never used to guess it. No samples means `none`. All figures remain **GPU only, not wall power**.
 
 `tt energy` also lists stages from complete `run_start`, `resume` and `run_end` event histories. Energy is counted inside those stretches only, so stages sum to the run total. A pair of samples that reaches past the start or the end of a stretch counts for the part inside it, with the power between the two samples taken as a straight line; nothing is extrapolated beyond the first or the last sample, so the second or so before the first reading is time not covered. (Until 2026-11-18 such a pair was left out whole, which lost up to one sampling interval at each end of a stretch and measured a run of a few seconds as nothing.) Incomplete histories retain the whole-sample integration and return an empty stages list. Sampling stops with the process, so normally there are no samples during a stopped run's wait. Power alone cannot distinguish training from other GPU work.
+
+## In the dashboard
+
+A run's Energy tab shows its measured GPU energy, any entered rest-of-machine
+estimate, electricity cost and carbon, with coverage, source shares, source
+emissions and attribution. Live mixes retain the yearly comparison and explain
+uncovered energy; entered carbon factors remain separate from source emissions.
+Cached price and live-mix intervals appear through the run, with its span marked.
+The tab refreshes every 30 seconds while an opened run is running.
+
+Settings has an Electricity region map and a searchable list, including zones
+and countries too small to appear on the map. Each choice shows the level of its
+yearly mix, carbon and price, its providers and the live fetch plan. With
+`tt serve --allow-actions` the picker writes the global region and live setting;
+otherwise it gives commands to copy. Local settings can still take precedence.
+The tool never works out the machine's location.
+
+The dashboard reads cached prices and mixes only, even when live data is enabled.
+A terminal command such as `tt price` or `tt grid` is what fetches them. An open
+browser tab never fetches from an electricity provider.

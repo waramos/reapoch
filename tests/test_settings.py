@@ -276,7 +276,10 @@ def test_the_search_stops_at_the_repository_root(env):
     assert settings.find_project_root(inner) == repo / "src"
 
 
-def test_outside_a_repository_only_the_working_directory_counts(env):
+def test_outside_a_repository_only_the_working_directory_counts(env, monkeypatch):
+    original = settings._exists
+    # The test's temporary parent may itself be a repository in a sandbox.
+    monkeypatch.setattr(settings, "_exists", lambda p: False if p.name == ".git" else original(p))
     nested = env.project / "a" / "b"
     nested.mkdir(parents=True)
     write(env.project / "tt.toml", 'project = "parent"\n')
@@ -610,6 +613,8 @@ def test_keys_and_machine_keys(env):
         "gc.keep_last",
         "gc.keep_best",
         "gc.trash_days",
+        "energy.region",
+        "energy.live",
         "energy.other_watts",
         "energy.price_per_kwh",
         "energy.price_source",

@@ -864,6 +864,20 @@ def init(
             if "local" in provenance:
                 provenance["local"]["launched_as"] = launch["environment"]
         atomic_write_json(paths.provenance_json, provenance)
+        try:
+            from ..store.regions import snapshot
+
+            grid = snapshot(effective.section("energy"), now())
+            if grid is not None and not paths.grid_json.exists():
+                if grid["settings"].get("live"):
+                    from ..store.grid import cached_start
+
+                    at_start = cached_start(grid, grid["created_at"])
+                    if at_start is not None:
+                        grid["mix"]["at_start"] = at_start
+                atomic_write_json(paths.grid_json, grid)
+        except Exception as exc:
+            warn(f"could not record grid: {type(exc).__name__}")
         if patch:
             atomic_write_text(paths.artifacts_dir / "dirty.patch", patch)
 

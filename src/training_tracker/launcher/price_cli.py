@@ -14,8 +14,8 @@ from .read_cli import ReadError, json_document
 
 _GUIDANCE = (
     "No price source is set. Use tt config set energy.price_source PROVIDER:ZONE.\n"
-    "Examples: energy-charts:DE-LU; energinet:DK1; "
-    "octopus-agile:AGILE-24-10-01:A; caiso:TH_NP15_GEN-APND.\n"
+    "Examples: energy-charts:DE-LU; energinet:DK1; octopus-agile:AGILE-24-10-01:A; "
+    "caiso:TH_NP15_GEN-APND; nyiso:N.Y.C. (or pick a region: tt region list).\n"
     "Choose your own zone or tariff; tt never works out a location."
 )
 
@@ -23,6 +23,17 @@ _GUIDANCE = (
 def cmd_price(args: argparse.Namespace) -> int:
     cfg = settings.load().section("energy")
     source = args.source if args.source is not None else cfg.get("price_source", "")
+    from_region = None
+    if not source and args.source is None and cfg.get("region"):
+        # A region with a price zone names the source, as it does for a run's cost.
+        from ..store import regions
+
+        try:
+            plan = regions.resolve(cfg["region"])
+        except ValueError:
+            plan = None
+        if plan and plan.get("price"):
+            source, from_region = plan["price"]["source"], plan["region"]["code"]
     try:
         day = date.fromisoformat(args.date) if args.date else datetime.now(UTC).date()
         if args.date and day.isoformat() != args.date:
@@ -55,6 +66,8 @@ def cmd_price(args: argparse.Namespace) -> int:
         "cost_price_per_kwh": statistics.mean(values) + (adder or 0),
         "current_cost_price_per_kwh": current + (adder or 0) if current is not None else None,
     }
+    if from_region:
+        payload["from_region"] = from_region
     if args.json:
         print(json_document(payload))
         return 0
@@ -82,6 +95,8 @@ def cmd_price(args: argparse.Namespace) -> int:
         )
     )
     print(entry["licence"])
+    if from_region:
+        print(f"The source is the price zone of the region in force ({from_region}).")
     return 0
 
 

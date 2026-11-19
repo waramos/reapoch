@@ -630,3 +630,13 @@ def test_several_runs_with_one_price_account_say_it_once(store, monkeypatch):
         "b: Price: energy-charts:DE-LU, wholesale, plus the 0.1 per kWh you entered.",
     ]
     assert prices.describe_runs([("a", None)]) == []
+
+
+def test_a_very_small_emissions_figure_keeps_two_digits_that_mean_something():
+    from training_tracker.launcher.energy_cli import fmt_co2e
+
+    assert fmt_co2e(0.0000873) == "0.000087 g"
+    assert fmt_co2e(0.0061) == "0.0061 g"
+    assert fmt_co2e(0.06) == "0.06 g"
+    assert fmt_co2e(12.34) == "12.3 g"
+    assert fmt_co2e(0.0) == "0.0 g"

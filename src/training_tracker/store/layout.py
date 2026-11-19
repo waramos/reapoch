@@ -62,6 +62,10 @@ class RunPaths:
     def provenance_json(self) -> Path:
         return self.root / "provenance.json"
 
+    @property
+    def grid_json(self) -> Path:
+        return self.root / "grid.json"
+
     # rewritten on state change only
     @property
     def status_json(self) -> Path:

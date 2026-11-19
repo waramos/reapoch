@@ -3,42 +3,32 @@
 from __future__ import annotations
 
 import csv
-import hashlib
 import io
 import json
 import math
-import os
 import re
 import statistics
-import sys
 import time
 import zipfile
 from datetime import UTC, date, datetime, timedelta
-from email.utils import parsedate_to_datetime
-from http.client import HTTPException
 from typing import Any
 from urllib.error import HTTPError
 from urllib.parse import quote, urlencode, urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import urlopen
 
-from .._util import atomic_write_json, private_mkdir, read_json
 from ..paths import prices_dir
-from .trash import _try_lock, _unlock
+from . import _daycache
+from .trash import _try_lock
 
-# The provider sees a client name and the requested zone, never a run.
-USER_AGENT = "energy-price-client/1.0"
-MAX_RESPONSE = 2 * 1024 * 1024
+# Retain these names for clients of the price module; both caches share their limits.
+USER_AGENT = _daycache.USER_AGENT
+MAX_RESPONSE = _daycache.MAX_RESPONSE
 MAX_UNPACKED = 5 * 1024 * 1024
-# A command that prints a cost must not sit waiting because a provider said to come back later.
-MAX_WAIT = 5.0
-# When a cached day is asked for again. A complete day never is. A failed attempt is retried
-# after an hour, so being offline does not make every command wait. A day the provider had
-# only partly published is asked for a few times a day at most, and what it has a day and a
-# half after the day ended is taken as all there will be.
-RETRY_FAILED = 3600.0
-RETRY_PARTIAL = 6 * 3600.0
-SETTLED_AFTER = 36 * 3600.0
-RETRY_SETTLED = 24 * 3600.0
+MAX_WAIT = _daycache.MAX_WAIT
+RETRY_FAILED = _daycache.RETRY_FAILED
+RETRY_PARTIAL = _daycache.RETRY_PARTIAL
+SETTLED_AFTER = _daycache.SETTLED_AFTER
+RETRY_SETTLED = _daycache.RETRY_SETTLED
 _OASIS_ERROR = re.compile(r"<(?:\w+:)?(?:ERR_CODE|ERR_DESC)>([^<]*)<")
 WHOLESALE = (
     "wholesale day-ahead price (not what a household pays: delivery, fees and taxes are not in it)"
@@ -128,6 +118,32 @@ def _caiso(body: bytes) -> tuple[list[list[Any]], str, str | None]:
     return rows, "Source: CAISO OASIS", None
 
 
+def _eastern_offset(local: datetime, *, repeated: bool = False) -> int:
+    """Eastern UTC offset under the US rule used since 2007, without zone data."""
+    march = datetime(local.year, 3, 1)
+    november = datetime(local.year, 11, 1)
+    start = march + timedelta(days=(6 - march.weekday()) % 7 + 7, hours=2)
+    end = november + timedelta(days=(6 - november.weekday()) % 7, hours=2)
+    # The file lists the daylight occurrence of the repeated hour first.
+    if end - timedelta(hours=1) <= local < end and repeated:
+        return -5
+    return -4 if start <= local < end else -5
+
+
+def _nyiso(body: bytes, zone: str) -> tuple[list[list[Any]], str, None]:
+    rows = []
+    seen = set()
+    for record in csv.DictReader(io.StringIO(body.decode("utf-8-sig"))):
+        if record["Name"] != zone:
+            continue
+        local = datetime.strptime(record["Time Stamp"], "%m/%d/%Y %H:%M")
+        offset = _eastern_offset(local, repeated=local in seen)
+        seen.add(local)
+        start = (local.replace(tzinfo=UTC) - timedelta(hours=offset)).timestamp()
+        rows.append([start, start + 3600, _number(record["LBMP ($/MWHr)"]) / 1000, "USD"])
+    return rows, "Source: NYISO", None
+
+
 def _charts_query(zone: str, day: date) -> dict[str, Any]:
     # Date-only bounds use the bidding zone's day, which can start before UTC midnight.
     return {"bzn": zone, "start": day.isoformat(), "end": (day + timedelta(days=1)).isoformat()}
@@ -167,7 +183,10 @@ PROVIDERS = {
     "energy-charts": {
         "name": "Fraunhofer ISE Energy-Charts",
         "base": "https://api.energy-charts.info/price",
-        "pattern": r"[A-Z0-9]{2,4}(?:-[A-Z0-9]{2,4})?",
+        "pattern": (
+            r"(?:[A-Z0-9]{2,4}(?:-[A-Z0-9]{2,4})?|"
+            r"IT-(?:North|Centre-North|Centre-South|South|Calabria|Sicily|Sardinia))"
+        ),
         "parser": _charts,
         "query": _charts_query,
         "kind": WHOLESALE,
@@ -196,6 +215,12 @@ PROVIDERS = {
         "query": _caiso_query,
         "kind": WHOLESALE,
     },
+    "nyiso": {
+        "name": "NYISO",
+        "base": "https://mis.nyiso.com/public/csv/damlbmp/",
+        "pattern": r"[A-Z0-9][A-Z0-9 .]{0,23}",
+        "kind": WHOLESALE,
+    },
 }
 
 
@@ -209,35 +234,15 @@ def source_parts(source: str) -> tuple[str, str]:
 
 def _url(provider: str, zone: str, day: date) -> str:
     spec = PROVIDERS[provider]
+    if provider == "nyiso":
+        return spec["base"] + day.strftime("%Y%m%d") + "damlbmp_zone.csv"
     product, _, region = zone.partition(":")
     base = spec["base"].format(product=quote(product, safe=""), region=quote(region, safe=""))
     return base + "?" + urlencode(spec["query"](zone, day))
 
 
 def _request(url: str) -> bytes:
-    for attempt in range(2):
-        try:
-            with urlopen(Request(url, headers={"User-Agent": USER_AGENT}), timeout=20) as response:
-                body = response.read(MAX_RESPONSE + 1)
-            if len(body) > MAX_RESPONSE:
-                raise ValueError("price response exceeds 2 MB")
-            return body
-        except HTTPError as exc:
-            if exc.code != 429 or attempt:
-                raise
-            retry = exc.headers.get("Retry-After", "0")
-            try:
-                delay = float(retry)
-            except ValueError:
-                delay = parsedate_to_datetime(retry).timestamp() - time.time()
-            if not math.isfinite(delay):
-                raise ValueError("invalid Retry-After") from None
-            if delay > MAX_WAIT:
-                raise ValueError(
-                    f"the provider asked for {delay:.0f} s before another request"
-                ) from None
-            time.sleep(max(0, delay))
-    raise ValueError("price request failed")
+    return _daycache.request(url, opener=urlopen)
 
 
 def fetch_day(source: str, day: date) -> dict[str, Any]:
@@ -247,21 +252,31 @@ def fetch_day(source: str, day: date) -> dict[str, Any]:
     url = _url(provider, zone, day)
     rows = []
     licence = ""
-    for _ in range(5):
-        parsed, licence, next_url = spec["parser"](_request(url))
-        rows.extend(parsed)
-        if not next_url:
-            break
-        # Pagination must not turn a fixed provider into an arbitrary URL fetcher.
-        if (
-            provider != "octopus-agile"
-            or not next_url.startswith(url.split("?")[0] + "?")
-            or urlsplit(next_url).netloc != urlsplit(spec["base"]).netloc
-        ):
-            raise ValueError("untrusted price pagination URL")
-        url = next_url
+    if provider == "nyiso":
+        licence = "Source: NYISO"
+        for local_day in (day - timedelta(days=1), day):
+            try:
+                parsed, licence, _ = _nyiso(_request(_url(provider, zone, local_day)), zone)
+                rows.extend(parsed)
+            except HTTPError as exc:
+                if exc.code != 404:
+                    raise
     else:
-        raise ValueError("too many price pages")
+        for _ in range(5):
+            parsed, licence, next_url = spec["parser"](_request(url))
+            rows.extend(parsed)
+            if not next_url:
+                break
+            # Pagination must not turn a fixed provider into an arbitrary URL fetcher.
+            if (
+                provider != "octopus-agile"
+                or not next_url.startswith(url.split("?")[0] + "?")
+                or urlsplit(next_url).netloc != urlsplit(spec["base"]).netloc
+            ):
+                raise ValueError("untrusted price pagination URL")
+            url = next_url
+        else:
+            raise ValueError("too many price pages")
     start = datetime.combine(day, datetime.min.time(), UTC).timestamp()
     end = start + 86400
     intervals = sorted({tuple(r) for r in rows if start <= r[0] < end})
@@ -292,90 +307,21 @@ def fetch_day(source: str, day: date) -> dict[str, Any]:
 def get_day(
     source: str, day: date, *, refresh: bool = False, required: bool = False
 ) -> dict[str, Any] | None:
-    """Serialise source updates so concurrent readers cannot duplicate a fetch."""
-    source_parts(source)
-    if os.environ.get("TT_OFFLINE", "").strip().lower() in {"1", "true", "yes", "on"}:
-        return _get_day(source, day, required=required, cache_only=True)
-    path = prices_dir() / (hashlib.sha256(source.encode()).hexdigest() + ".lock")
-    try:
-        private_mkdir(path.parent)
-        with path.open("a+b") as handle:
-            locked = _try_lock(handle.fileno())
-            try:
-                return _get_day(
-                    source, day, refresh=refresh, required=required, cache_only=locked is not True
-                )
-            finally:
-                if locked:
-                    _unlock(handle.fileno())
-    except OSError:
-        return _get_day(source, day, required=required, cache_only=True)
-
-
-def _due(entry: dict[str, Any], day: date, now: float) -> bool:
-    """Whether a cached day should be asked for again."""
-    if entry.get("complete"):
-        return False
-    waited = now - entry.get("attempted_at", 0)
-    settled_at = datetime.combine(day, datetime.min.time(), UTC).timestamp() + 86400 + SETTLED_AFTER
-    if not entry.get("intervals"):
-        # A provider that answered, long after the day, that it has nothing will not change
-        # its mind within the hour. A network failure might be over.
-        answered = entry.get("answered") and entry.get("attempted_at", 0) >= settled_at
-        return waited >= (RETRY_SETTLED if answered else RETRY_FAILED)
-    if entry.get("fetched_at", 0) >= settled_at:
-        return False
-    return waited >= RETRY_PARTIAL
-
-
-def _get_day(
-    source: str,
-    day: date,
-    *,
-    refresh: bool = False,
-    required: bool = False,
-    cache_only: bool = False,
-) -> dict[str, Any] | None:
-    """Read or fetch a day, remembering failures and limiting how often it is asked for."""
-    provider, _ = source_parts(source)
-    name = PROVIDERS[provider]["name"]
-    path = prices_dir() / (hashlib.sha256(source.encode()).hexdigest() + ".json")
-    cached = read_json(path, {})
-    days = cached.get("days", {}) if isinstance(cached, dict) else {}
-    if not isinstance(days, dict):
-        days = {}
-    key = day.isoformat()
-    entry = days.get(key, {})
-    if not isinstance(entry, dict):
-        entry = {}
-    offline = os.environ.get("TT_OFFLINE", "").strip().lower() in {"1", "true", "yes", "on"}
-    now = time.time()
-    if offline or cache_only or not (refresh or _due(entry, day, now)):
-        if required and not entry.get("intervals"):
-            if offline:
-                raise ValueError(f"TT_OFFLINE is set and no price for {key} is in the cache")
-            if cache_only:
-                raise ValueError(f"another command is fetching from {name}; try again shortly")
-            raise ValueError(entry.get("error") or f"{name} had no price for {key}")
-        return entry if entry.get("intervals") else None
-    try:
-        result = fetch_day(source, day)
-        entry = {**result, "attempted_at": now}
-        print(f"fetched the price of {key} from {name}", file=sys.stderr)
-    except (OSError, HTTPException, ValueError, KeyError, TypeError, zipfile.BadZipFile) as exc:
-        # The network failing and the provider answering with nothing are retried differently.
-        answered = not isinstance(exc, OSError | HTTPException) or isinstance(exc, HTTPError)
-        entry = {**entry, "attempted_at": now, "error": str(exc), "answered": answered}
-        if not required:
-            print(f"no price of {key} from {name}: {exc}", file=sys.stderr)
-    days[key] = entry
-    try:
-        atomic_write_json(path, {"source": source, "days": days})
-    except OSError:
-        pass
-    if required and not entry.get("intervals"):
-        raise ValueError(entry.get("error") or f"{name} had no price for {key}")
-    return entry if entry.get("intervals") else None
+    """Read the shared daily cache with the price providers and directory."""
+    entry = _daycache.get_day(
+        source,
+        day,
+        directory=prices_dir,
+        providers=PROVIDERS,
+        validate=source_parts,
+        fetch=fetch_day,
+        refresh=refresh,
+        required=required,
+        lock=_try_lock,
+    )
+    if entry:
+        entry.pop("cached", None)
+    return entry
 
 
 def _when(stamp: float) -> str:

@@ -352,13 +352,24 @@ Machine settings. Defaults for [`tt energy`](energy.md). The flags below overrid
 
 | Setting | Type | Default | Limits | Flag | What it does |
 |---|---|---|---|---|---|
+| `region` | text | `""` | catalogue code | `--region` | Choose once with `tt region set CODE`. |
+| `live` | boolean | `false` | | `tt energy --live / --no-live`, `tt grid --live` | Use the region’s opt-in live generation mix and intensity, with yearly fallback and comparison. |
 | `other_watts` | number | not set | 0 to 1,000,000 | `--other-watts` | Your own constant estimate in watts for the rest of the machine (CPU, memory, fans, disks, losses). Multiplied by the covered time and labelled as entered, not measured. |
 | `price_per_kwh` | number | not set | 0 to 1,000,000 | `--price` | Entered electricity tariff per kWh; fallback when a configured source has no day price. `--price` overrides the source for this call. |
-| `price_source` | text | `""` | `provider:zone` | `tt price --source`, to look only | A published price to use for cost, fetched once a day: `energy-charts:ZONE`, `energinet:AREA`, `octopus-agile:PRODUCT:REGION` or `caiso:NODE`. Empty means nothing is ever fetched. [energy.md](energy.md#a-live-price) |
+| `price_source` | text | `""` | `provider:zone` | `tt price --source`, to look only | A published price to use for cost, fetched once a day: `energy-charts:ZONE`, `energinet:AREA`, `octopus-agile:PRODUCT:REGION`, `caiso:NODE` or `nyiso:ZONE`. Empty uses a region's price zone if present, otherwise nothing is fetched. [energy.md](energy.md#a-live-price) |
 | `price_adder_per_kwh` | number | not set | 0 to 1,000,000 | | What you add to each kWh of a fetched price for delivery, fees and taxes, in that price's currency. Not added to `price_per_kwh`. |
 | `currency` | text | `""` | | `--currency` | Currency label for entered prices, such as `GBP`, `EUR` or `USD`; fetched prices supply their own currency. |
 | `country` | text | `""` | | `--country` | ISO 3166 alpha-3 country code (any case) or exact English area name from the bundled carbon table, or `WLD` for the world average. |
 | `g_co2e_per_kwh` | number | not set | 0 to 10,000 | `--intensity` | Hand-entered grid carbon intensity in g CO2e/kWh. Wins over `country` when both are set in configuration. |
+
+
+`energy.region` is a machine text setting, default empty: choose a catalogue code
+with `tt region set CODE`. It supplies the country's carbon factor and the zone's
+price source unless an explicit source is set. Entered intensity wins; region
+wins over `energy.country`. Unknown configured regions are reported without
+stopping energy accounts. `energy.live` is a machine boolean, default false,
+using the region’s live mix only when enabled; yearly figures fill missing intervals.
+See [energy.md](energy.md#a-region).
 
 ### `[ui]`
 

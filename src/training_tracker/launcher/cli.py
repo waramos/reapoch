@@ -819,6 +819,12 @@ def _show_energy(energy: dict[str, Any]) -> None:
         print(f"  cost         {fmt_cost(energy['cost'], energy['currency'])} ({labels['cost']})")
     if energy["emissions_g_co2e"] is not None:
         print(f"  emissions    {fmt_co2e(energy['emissions_g_co2e'])} CO2e ({labels['emissions']})")
+    if energy.get("grid"):
+        from ..store.grid import describe as describe_grid
+
+        region, sources = describe_grid(energy["grid"], brief=True).splitlines()
+        print("  region       " + region.removeprefix("Region: "))
+        print("  sources      " + sources)
 
 
 def _show_text(
@@ -1273,6 +1279,9 @@ def cmd_compare(args: argparse.Namespace) -> int:
     if any(e["cost"] is not None for e in energies):
         rows += [["cost", *[fmt_cost(e["cost"], e["currency"]) for e in energies]]]
 
+    region_codes = {(e.get("grid") or {}).get("region", {}).get("code") for e in energies}
+    if len(region_codes) > 1:
+        print("Caution: the compared runs have different regions (or an unknown region).")
     epi = result["energy_per_improvement"]
     epi_unit = _energy_per_improvement_unit(epi)
     if epi_unit is not None:
@@ -2381,6 +2390,12 @@ def build_parser() -> argparse.ArgumentParser:
     from . import price_cli
 
     price_cli.register(sub)
+    from . import grid_cli
+
+    grid_cli.register(sub)
+    from . import region_cli
+
+    region_cli.register(sub)
     env_cli.register(sub)
     gc_cli.register(sub)
     storage_cli.register(sub)
@@ -2401,7 +2416,20 @@ def build_parser() -> argparse.ArgumentParser:
 
 # Commands that print text a run recorded, and so print it with control characters escaped.
 READS = frozenset(
-    {"ls", "show", "metrics", "compare", "status", "wait", "logs", "diagnose", "energy", "price"}
+    {
+        "ls",
+        "show",
+        "metrics",
+        "compare",
+        "status",
+        "wait",
+        "logs",
+        "diagnose",
+        "energy",
+        "price",
+        "grid",
+        "region",
+    }
 )
 
 
@@ -2524,7 +2552,7 @@ def main(argv: list[str] | None = None) -> int:
     words = list(sys.argv[1:] if argv is None else argv)
     covered = bool(words) and (
         words[0] in COVERED
-        or words[0] == "price"
+        or words[0] in {"price", "region", "grid"}
         or words[0] == "preflight"
         or _is_detach_json(words)
     )

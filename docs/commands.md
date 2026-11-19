@@ -656,3 +656,42 @@ tt price --json
 ```
 
 `tt price` shows a day of the price that costs are worked out with: its mean, lowest and highest, the price in force now, what kind of price it is, where it came from and when it was fetched. It fetches nothing unless a source is named, fetches a day once and keeps it, and changes nothing but that cache, so it needs no `--yes`. With no source set it says how to set one and exits 0. An unknown provider, a malformed zone or a malformed date is a usage error (exit 2); a day for which no price can be had is an error (exit 1) that says why. With `TT_OFFLINE=1` nothing is fetched, `--refresh` included. [energy.md](energy.md#a-live-price) has the sources, what each price is and is not, and how a run is priced.
+
+## Choose a grid region
+
+```sh
+tt region                         # setting in force, else country, else examples
+tt region list                    # countries with live-source metadata and zones
+tt region list London             # search all regions, including yearly-only ones
+tt region show GBR/13             # source plan and yearly generation table
+tt region set GBR/13              # write energy.region to global settings
+tt region set ""                  # clear energy.region
+tt energy latest --region WLD     # override for one account
+```
+
+Each region command accepts `--json`. Unknown regions exit 2 with up to five close
+matches. These commands never fetch data. Setting writes through the same checked
+helper as `tt config set`; in agent mode it needs `--yes` for a machine setting.
+Outside agent mode it needs no confirmation. Subsequent energy accounts may fetch
+a daily price for the chosen zone; no live mix is used by this version.
+See [energy.md](energy.md#a-region).
+
+
+## Grid
+
+```sh
+tt grid
+tt grid --region GBR/13 --live
+tt grid --date 2026-11-18 --refresh --json
+tt energy latest --live
+tt energy latest --no-live
+```
+
+`tt grid` shows the region’s live mix now and the mean of the published day:
+source shares, intensity with basis and scope, yearly comparison, fetch time,
+completeness and attribution. It fetches only with `energy.live` enabled or
+`--live` for this call; otherwise it shows yearly figures and guidance. A complete
+grid day is never fetched again. `--region` leaves settings unchanged.
+It needs no `--yes` and changes only its cache. Usage errors exit 2; requested live
+data unavailable exits 1; no configured region prints guidance and exits 0.
+`TT_OFFLINE` prevents even a refresh. See [energy.md](energy.md#a-live-generation-mix).

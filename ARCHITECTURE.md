@@ -208,6 +208,7 @@ The store holds command lines, uncommitted diffs, logs and checkpoints. On Linux
 | `config.json` | Once at init | Fully resolved configuration, frozen, with credential values replaced (section 19) |
 | `provenance.json` | Once at init | Git, environment, packages, hardware, backend, command, seed, dataset fingerprints, the settings in effect, and the `local` block (section 10) |
 | `status.json` | On state change only | Current state, PIDs, host, start and end times, exit code, failure summary, and `epochs`: how many epochs the script said it completed (`should_stop(at="epoch", epoch=...)`), absent when it never said. `failure` is `{type, message}`; for an unhandled exception the SDK's handler adds an optional `traceback` (string, the traceback as Python prints it, cut from the front to its last 8,000 characters and marked `[truncated]` when cut; absent in older runs and when the failure came from the launcher or a handled exception). The `run_end` event carries `failure` without it |
+| `grid.json` | Optional; atomically written at first SDK init with energy.region or energy.country; never replaced on resume | Schema (`1`), `created_at` (Unix seconds), region path, price/mix/carbon plan with per-quantity provenance, and creation-time energy `settings` (`region`, `country`, `price_source`, `live`, `g_co2e_per_kwh`). No fetch; a failed write warns without failing training. Old runs lack it and use configuration |
 | `declarations.json` | Optional; read, merged and atomically replaced under the store lock on `declare_metric` or `declare_task` | Schema (`1`), declared `task`, `primary` metric, and per-metric `direction` (`min` or `max`), `split`, `reduction`, and `unit`. Absent when nothing is declared; old runs lack it and old readers ignore it |
 | `metrics/scalars.jsonl` | Appended | One line per `log` call |
 | `metrics/system.jsonl` | Appended | Telemetry samples; also serves as the heartbeat |
@@ -241,6 +242,7 @@ Pre-flight adds optional events only, without changing the run schema or files.
 `preflight` holds a `report`, optionally with `mode`, `cpu_pass_bytes` and
 `sources.system`. `preflight_refused` holds the failing `resources` and recorded
 `suggestions`; it means the model was stopped before moving to the GPU.
+`preflight_skipped` holds a `reason` and the `dtype` of weights that were not measured.
 New `preflight_comparison` events use `estimated_allocator_bytes`,
 `measured_peak_bytes`, `allocator_measured_to_estimated_ratio` and `source`,
 excluding context on both sides. Legacy `estimated_bytes` and

@@ -77,3 +77,8 @@ def load_machine_config(home: Path | None = None) -> dict[str, Any]:
     """Effective backend and dataset settings. The legacy store file is never read."""
     effective = settings.load()
     return {"backends": effective.section("backends"), "datasets": effective.section("datasets")}
+
+
+def grid_dir(home: Path | None = None) -> Path:
+    """The optional daily generation mix cache."""
+    return cache_dir(home) / "grid"
