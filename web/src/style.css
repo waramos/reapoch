@@ -142,6 +142,10 @@ thead th { font-size: 12px; font-weight: 600; color: var(--muted); background: v
 tbody tr:last-child td, tbody tr:last-child th { border-bottom: none; }
 tbody th { font-weight: 500; color: var(--muted); white-space: nowrap; }
 table.runs tbody tr:hover { background: var(--hover); }
+/* A run's name stays on one line, with where it came from and its project beneath: a name
+   such as recipes-minilm-s0 was broken at every hyphen, over three or four lines. */
+td.run-name > a { white-space: nowrap; }
+td.run-name > div { white-space: nowrap; margin-top: 2px; }
 tr.selected { background: var(--info-bg); }
 tr.differs td { background: var(--warn-bg); }
 td.best { font-weight: 700; color: var(--ok); }

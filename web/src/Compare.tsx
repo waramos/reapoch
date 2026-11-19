@@ -150,7 +150,7 @@ export function Compare({ ids, theme }: { ids: string[]; theme: string }) {
   ));
   const metricKeys = [...new Set(Object.values(series).flatMap((byKey) => Object.keys(byKey)))].sort();
   // A number that every run logged once (a test score, a count) has no curve: a chart of it
-  // is an empty box. Four fine-tuning runs compared this way showed 21 empty boxes before the
+  // is an empty box. Four fine-tuning runs compared this way showed 25 empty boxes before the
   // table that holds their values (2026-11-18). Such a metric is left to that table.
   const curveKeys = keysWithCurves(metricKeys, series);
   const onceCount = metricKeys.length - curveKeys.length;

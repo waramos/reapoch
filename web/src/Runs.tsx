@@ -265,20 +265,22 @@ export function Runs() {
                   <td>
                     <StateBadge state={row.state} />
                   </td>
-                  <td>
+                  <td className="run-name">
                     <a href={`#/runs/${row.id}`}>{row.name ?? row.id}</a>
-                    {row.remote && (
-                      <span className="chip small" title={`Pulled from the remote ${row.remote}`}>
-                        @{row.remote}
-                      </span>
-                    )}
-                    {row.project && (
-                      <span className="muted">
-                        {" "}
-                        · <ProjectMarker project={row.project} />
-                        {row.project}
-                      </span>
-                    )}
+                    <div className="muted small">
+                      {row.remote && (
+                        <span className="chip small" title={`Pulled from the remote ${row.remote}`}>
+                          @{row.remote}
+                        </span>
+                      )}
+                      {row.project && (
+                        <span>
+                          {row.remote ? " · " : ""}
+                          <ProjectMarker project={row.project} />
+                          {row.project}
+                        </span>
+                      )}
+                    </div>
                   </td>
                   <td className="mono" title={row.id}>
                     {shortId(row.id)}
