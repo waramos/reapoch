@@ -336,7 +336,9 @@ included context only in the estimate. Optional `card` holds `measured_peak_byte
 `estimated_low_bytes`, `estimated_high_bytes`, and `source` (`gpu/vram_used_mb`,
 preferred when present, otherwise `proc/vram_mb`). These estimates include context;
 whole-card samples can include other processes. `source` describes the allocator
-comparison. No new run file.
+comparison. Optional `note` is a sentence, present only when the allocator ratio is above
+the report's `high_factor` (1.3): training used more than the high estimate allows for,
+most often because the sample was smaller than the largest batch. No new run file.
 
 Parts are `weights`, `gradients`, `optimizer`, `batch`, `activations_retained`,
 `backward_working` and `gpu_context` (zero for CPU training). `allocator_bytes` excludes
@@ -386,7 +388,8 @@ GPU-target system memory uses a 2 GiB process allowance, weights, `cpu_pass_byte
 two requested batch copies and known resident data, multiplied by 1.3 for high.
 CPU targets retain the full allocator account plus resident data.
 `preflight_refused` events contain `resources` (only those that do not fit) and
-`suggestions` copied from the report. Diagnose completion facts may have IDs
+`suggestions` copied from the report. A `preflight_skipped` event has `reason` (a sentence)
+and `dtype` (`float16` or `bfloat16`): the model's weights were in half precision and were not measured. Diagnose completion facts may have IDs
 `preflight` (resource and verdict fields), `preflight_refused` or `preflight_oom`
 (with suggestions). All retain `text` and `source`. Missing settings and invalid
 pre-flight arguments return usage exit 2 and the standard error document with `--json`.
@@ -404,3 +407,78 @@ Run energy objects in `tt energy`, `tt show` and `tt compare` add `sensor` (a di
 A successful object contains `date` (UTC YYYY-MM-DD), `source` (provider:zone), `provider`, `zone`, `kind`, `currency`, `licence`, `fetched_at` and `attempted_at` (UTC Unix seconds), `complete`, and `intervals` (arrays of UTC Unix start, end, price per kWh, currency). Prices can be negative. `mean_per_kwh`, `lowest_per_kwh`, `highest_per_kwh` and nullable `current_per_kwh` exclude the adder. Nullable `adder_per_kwh` is the entered amount; `cost_price_per_kwh` is the daily mean plus adder and nullable `current_cost_price_per_kwh` is the current price plus adder. A retained cache entry may also have `error` from its last failed refresh.
 
 Energy accounts in `energy`, `show`, `compare` and `sweep report` gain optional `live_price` (null without a source). It contains `source`, `kind`, `days` (UTC date to `fetched_at`, `provider`, `licence`, `complete`, `intervals` (how many, not the intervals themselves, which stay in the cache) and `mean_per_kwh`), `missing_days`, nullable `adder_per_kwh`, `fallback_price_per_kwh` and `fallback_currency`, `interval_kwh`, `daily_mean_kwh`, `fallback_kwh`, `unpriced_kwh`, `interval_fraction` (0–1), nullable `mean_price_per_kwh` (energy-weighted, including adder), `cost` and `currency`. Missing prices or incompatible currencies leave cost and mean null. A source in the settings that is not `provider:zone` gives `problem` (a sentence) in place of the figures, with cost null. The ordinary account `price_per_kwh` becomes this weighted mean and `currency` comes from fetched prices; `labels` identify fetched prices and entered fallback. All other existing energy keys keep their meaning. No run-file schema changes are made.
+
+## Region and grid documents
+
+`tt region --json`, `show CODE --json` and `set CODE --json` return
+`{plan, live, message}`. `plan` is null without a region; `message` gives guidance
+or the effect of setting it. `live` reports the setting, not a fetch.
+`tt region list [QUERY] --json` returns `{regions, more_countries}`; each region
+has `code`, `name`, `level`, optional catalogue metadata and its `plan`.
+Unknown regions follow the read-command JSON error contract and exit 2.
+
+A plan contains `region` (`code`, `name`, `level`, `path` of world-to-region nodes),
+`price` (source, level, from, kind, or null), `mix` (`yearly` and nullable `live`),
+and `carbon.yearly`. Yearly entries name an `ember:ISO3` source, level and year;
+mix also names `from`, and carbon gives `g_co2e_per_kwh`. A source's level may be
+coarser than the selected region. The plan makes no network calls.
+
+Energy payloads have optional `grid` when a region or country is known:
+`region`, `settings_from` (`run`, `configuration`, `option`), `mix` (level, from,
+period, status, source, provider, licence), `by_source` (source, share as a fraction,
+kwh, g_co2e), `shares` (fossil, renewable, nuclear), `emissions` (g_co2e,
+g_co2e_per_kwh, method, life-cycle scope, level, optional reason), `live`
+(available source and level or null, enabled setting, note), and `provenance`
+(what, provider, dataset, year, licence, retrieved, level, area).
+Missing intensity gives null source emissions; a positive share then makes the
+total null with a reason. Unmeasured energy and emissions remain null.
+`grid.emissions` labels entered totals as separate from the sources. Existing
+total carbon fields also allow the live precedence described below. Region-inferred prices add optional
+`live_price.from_region: true`.
+
+Optional run file `grid.json` has `schema_version: 1`, `created_at` (Unix seconds),
+the plan, provenance beside each non-null quantity, and `settings` with
+creation-time energy `region`, `country`, `price_source`, `live`, and
+`g_co2e_per_kwh`. Endpoint entries label planned sources as not fetched and their
+licence as not retrieved. Bundled entries include year, CC BY 4.0, dataset,
+provider and level. Absence means an older or unconfigured run; the first record
+stands on resume. Other run formats are unchanged.
+
+
+## Grid
+
+`tt grid --json` returns `{region, date, level, live, current, mean, yearly,
+message}`. With no region it returns `{region: null, message}`. `live` is null
+when disabled or unavailable, otherwise the cached day document. `current` and
+`mean` contain source-to-fraction `shares`, `g_co2e_per_kwh`, `method`, `basis` and
+`scope`; current is null outside a published interval. The mean is weighted by
+interval duration, over published intervals only. `yearly` is the yearly grid
+account per kWh. Notices go to stderr. Errors follow the price error envelope
+and exit codes.
+
+Optional additions to energy `grid`: `mix.status` is `live`, `live and yearly` or
+`yearly`; live mixes include `basis`, `period` (UTC day strings), `live_fraction`
+(energy fraction 0–1), provider, source, from and level. `yearly` contains the
+unchanged yearly `mix`, `by_source`, `shares`, `emissions` and `provenance` blocks.
+`by_source` permits `Imports` and `Other`; `g_co2e` is null when only total reported
+intensity is available. Live `emissions` includes weighted `g_co2e_per_kwh`, total
+`g_co2e`, `method`, `scope`, `basis`, `level`, `intervals` (counts of actual,
+forecast and estimated intervals), `source_emissions` explanation and `note`.
+A mixed scope explicitly names operational and life-cycle components. An entered
+intensity still wins; the top-level carbon fields otherwise use live at coverage
+of at least 0.5, and yearly below that; `labels.carbon_intensity` says `live`.
+`live.enabled` is false without usable intervals. Live provenance entries contain
+provider, query-free addresses, UTC day, fetched_at, attribution, complete and
+cached (whether this read reused a cache entry).
+
+`cache/grid/<source hash>.json` contains `{source, days}`. Each day has intervals
+`[start, end, shares, reported, kind]` (UTC Unix seconds, fraction map, nullable
+reported g CO2/kWh, nullable actual/forecast label); CAISO optionally adds a sixth
+source-to-intensity map. Other optional keys are fetched_at, attempted_at,
+provider, source, kind, basis, scope, attribution, licence, addresses, complete,
+other_names, note, error and answered. Retry state has the same meaning as prices.
+
+Optional `grid.json` addition `mix.at_start` contains `interval`, `shares`,
+`intensity` (value, method, scope, basis, kind, and nullable by_source factors),
+and `provenance`. It is written only from the cache when settings.live is true,
+without fetching. Schema version 1 and older optional-key readers are retained.
