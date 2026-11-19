@@ -485,6 +485,14 @@ With nothing running, `status` says `nothing is running` and still reports the q
 The store does not record a dashboard server PID, so dashboard status is omitted.
 No hardware probe or torch import is performed by these read commands.
 
+`tt ls --json` keeps its list on stdout and writes `showing N of M runs (-n N to show more)`
+to stderr when limited. `--all` includes archived runs; use `-n` to raise the limit.
+In `tt show`, pre-flight comparison events print binary memory sizes (GiB, MiB),
+the recorded measured-to-estimated ratio when available, the separate card comparison
+and any recorded note; their JSON is unchanged. When the pre-flight check does not
+fit but continues, its warning explains that the environment variable `TT_PREFLIGHT`
+is set to `warn`, and that leaving it unset stops the run.
+
 ### Facts about one run: `tt diagnose`
 
 ```bash
@@ -494,7 +502,7 @@ tt diagnose latest --json                 # the same, one strict JSON document
 
 `tt diagnose RUN` gives facts and no verdict. It reads the run's files and nothing else: it runs nothing, imports no framework, loads no checkpoint and touches no device. It does not say a run is good or bad, and it never guesses what a metric means from its name: a metric's direction and split are used only when the script declared them (`run.declare_metric`). A person or an agent that can see the project's code makes the judgement. Where a fact could not be established the report says so, and why. Every fact is one short sentence with its numbers and, in square brackets, the file it came from. The sections, in this order:
 
-1. **completion**: the recorded state and exit code, how long the run ran, and whether it was stopped on request. For a failed run, the exception type and message, and the innermost frame in the script's own code (file, line, function), from the captured output or from what the run recorded. For a run recorded as running whose process is gone, it says that. One line says that completion says nothing about whether the model learned.
+1. **completion**: the recorded state and exit code, how long the run ran, and whether it was stopped on request. For a failed run, the exception type and message, and the innermost frame in the script's own code (file, line, function), from the captured output or from what the run recorded. The captured exception is printed before the frame, while any recorded exit-code failure is kept. An `oom` event is reported with `events.jsonl` as its source. For a run recorded as running whose process is gone, it says that. For a stale pulled run, it names the remote and the last change to this copy, and says to pull again to see whether the run has moved on; it makes no claim about the remote process. One line says that completion says nothing about whether the model learned.
 2. **numbers**: for each metric with non-finite values, how many and the first step of one; otherwise `No non-finite values in N metrics`.
 3. **backend**: the backend the run reports, whether it was verified, whether it fell back from the one requested, whether its device check failed, and the recorded operator fallbacks to the CPU (the count and the first few operator names). A run that was not verified is never described as a GPU run.
 4. **declared metrics**: for each metric with a declared direction, its first value, its best value and step, its last value and step, and the last minus the best. For the primary metric, whether a checkpoint exists at the step of the best value; when retention removed it, it explains retention (by default only the newest few are kept; `checkpoints.best_metric` keeps the best) and names the nearest kept checkpoint and the primary metric's value at that step. A run that declares nothing is told so, with the SDK call that declares a metric.
@@ -605,9 +613,11 @@ Missing settings and invalid options use exit 2 (a usage error document with `--
 
 `tt pull` copies checkpoints only with `--checkpoints`. For a run that was pulled,
 `tt verify` therefore does not call a recorded checkpoint missing when it is not here:
-it says how many were not copied and where they still are, and the run verifies as ok
-if nothing else is wrong. With `--json` the names are under `not_pulled`, beside
+it says how many were not copied and that they are on the machine the run was pulled
+from if it still exists, and the run verifies as ok if nothing else is wrong. With `--json` the names are under `not_pulled`, beside
 `pulled_from`. For a run recorded on this machine, a missing checkpoint is still a problem.
+`tt diagnose` also distinguishes checkpoints not copied by a pull from missing local
+files, gives the recorded count absent from this copy and suggests `tt pull --checkpoints`.
 
 ### Records after a machine stop
 

@@ -707,6 +707,8 @@ def cmd_ls(args: argparse.Namespace) -> int:
     if args.json:
         # `headline` is new; every key of the run object is kept as it was.
         print(json_document([{**info, "headline": _headline(reader)} for reader, info in shown]))
+        if len(shown) < total:
+            print(f"showing {len(shown)} of {total} runs (-n N to show more)", file=sys.stderr)
         return 0
     if not shown:
         if total == 0:
@@ -978,19 +980,41 @@ def _show_text(
                         event.get("resources", {})
                     )
                 else:
+
+                    def size(value):
+                        if value is None:
+                            return "unknown"
+                        for unit, scale in (("GiB", 1024**3), ("MiB", 1024**2), ("KiB", 1024)):
+                            if value >= scale:
+                                return f"{value / scale:.2f} {unit}"
+                        return f"{value:g} bytes"
+
                     predicted = event.get("estimated_allocator_bytes", event.get("estimated_bytes"))
-                    basis = "allocator" if "estimated_allocator_bytes" in event else "low estimate"
-                    summary = (
-                        f"{basis} predicted {predicted} bytes; "
-                        f"measured {event.get('measured_peak_bytes')} bytes"
+                    if "estimated_allocator_bytes" in event:
+                        summary = (
+                            f"PyTorch's peak {size(event.get('measured_peak_bytes'))} "
+                            f"against {size(predicted)} estimated"
+                        )
+                    else:
+                        summary = (
+                            f"low estimate predicted {size(predicted)}; "
+                            f"measured {size(event.get('measured_peak_bytes'))}"
+                        )
+                    ratio = event.get(
+                        "allocator_measured_to_estimated_ratio",
+                        event.get("measured_to_estimated_ratio"),
                     )
+                    if ratio is not None:
+                        summary += f" ({ratio:.2f} times)"
                     if event.get("card"):
                         card = event["card"]
                         summary += (
-                            f"; card predicted {card.get('estimated_low_bytes')}–"
-                            f"{card.get('estimated_high_bytes')} bytes; "
-                            f"measured {card.get('measured_peak_bytes')} bytes"
+                            f"; the card showed {size(card.get('measured_peak_bytes'))} "
+                            f"against {size(card.get('estimated_low_bytes'))} to "
+                            f"{size(card.get('estimated_high_bytes'))} estimated"
                         )
+                    if event.get("note"):
+                        summary += f"; {event['note']}"
                 print(f"  {_fmt_time(event.get('t'))}  {kind}  {summary}")
                 continue
             if len(group) > 1:
@@ -2093,7 +2117,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=20,
         help="maximum number of runs to show (default 20)",
     )
-    p.add_argument("--all", action="store_true", help="include archived runs")
+    p.add_argument(
+        "--all",
+        action="store_true",
+        help="include archived runs (it does not lift the limit: see -n)",
+    )
     p.add_argument("--json", action="store_true", help="print strict JSON")
     p.set_defaults(func=cmd_ls)
 

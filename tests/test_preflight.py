@@ -234,7 +234,13 @@ def test_check_raise_warn_off_and_retention(hardware, monkeypatch, capsys):
     assert run.events[0][1]["report"]["checkpoint_retention"]["copies_including_temporary"] == 4
     assert "biggest part" in capsys.readouterr().out
     monkeypatch.setenv("TT_PREFLIGHT", "warn")
-    with pytest.warns(RuntimeWarning):
+    with pytest.warns(
+        RuntimeWarning,
+        match=(
+            r"does not fit;.*environment variable TT_PREFLIGHT is set to warn "
+            r"\(unset, the check stops the run\)"
+        ),
+    ):
         pf.check(run, linear(), torch.ones(4, 3), batch_size=4, hardware=hardware)
     monkeypatch.setenv("TT_PREFLIGHT", "off")
     assert pf.check(run, None, None, batch_size=0) is None

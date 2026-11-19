@@ -101,7 +101,7 @@ def test_show_summarises_events_and_cuts_at_word(record, capsys):
     lines = text.splitlines()
     assert any("preflight  gpu: tight" in line for line in lines)
     assert any("preflight_refused  stopped before" in line for line in lines)
-    assert any("allocator predicted 100 bytes; measured 150 bytes" in line for line in lines)
+    assert any("PyTorch's peak 150 bytes against 100 bytes estimated" in line for line in lines)
     assert "{'resources':" not in text
     failure = next(line for line in lines if "failure      " in line)
     assert failure.endswith("complete...")

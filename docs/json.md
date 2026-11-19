@@ -154,6 +154,10 @@ the settings layer, such as `environment`, `default`, `global`, `project` or `lo
 
 ## Shared run object: ls, show.run, compare.runs[]
 
+`tt ls --json` remains an array. When the limit omits runs, stderr says
+`showing N of M runs (-n N to show more)`; `--all` includes archived runs and
+does not lift the limit.
+
 All keys in this table are always present, even for old or uninstrumented runs.
 Unknown recorded fields are null. No optional local identity block is added here.
 
@@ -299,6 +303,24 @@ run), `numbers.nonfinite`, `backend.reported`, `backend.operator_fallbacks`,
 for some metrics and not others counts as run only if it produced the corresponding
 fact for at least one metric, and the gaps are in `not_assessed`. In particular,
 `declared.best_values` requires at least one finite best value.
+
+Optional completion facts also include `captured_exception` (`type`, `message`),
+read from the final exception line of the traceback and placed before
+`failure_location`; the recorded `failure` fact is retained. Its text escapes
+controls and cuts each value at 300 characters, while its data fields retain the
+recorded strings. `oom` reports the run's OOM flag, sourced from `events.jsonl`.
+For stale pulled runs, `pulled_copy` has `pulled_from` (remote name) and
+`last_write_at` (Unix seconds or null); its text gives the last change in UTC and
+suggests pulling again. The checkpoint fact's text distinguishes records not copied
+by a pull, sourced from `checkpoints/manifest.jsonl; launch.json`, without changing
+its keys. No stored run format or schema version changes.
+
+## verify
+
+`tt verify RUN --json` retains `ok`, `files_checked` and `problems`. For pulled runs,
+`pulled_from` names the remote and `not_pulled` lists recorded checkpoint files absent
+from this copy. This does not establish whether the source machine still exists;
+the text output qualifies that claim and suggests `tt pull --checkpoints`.
 
 ## energy
 

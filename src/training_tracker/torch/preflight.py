@@ -997,7 +997,9 @@ def check(
     if any(r["status"] == "does not fit" for r in report["resources"].values()):
         if mode == "warn":
             warnings.warn(
-                "Pre-flight capacity exceeded; TT_PREFLIGHT=warn continues.",
+                "The pre-flight check found that the run does not fit; the run continues because "
+                "the environment variable TT_PREFLIGHT is set to warn "
+                "(unset, the check stops the run).",
                 RuntimeWarning,
                 stacklevel=2,
             )

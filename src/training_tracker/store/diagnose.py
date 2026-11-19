@@ -13,7 +13,9 @@ call `diagnose` and print the same facts.
 from __future__ import annotations
 
 import math
+import re
 import socket
+from datetime import UTC, datetime
 from typing import Any
 
 from .._util import pid_alive, read_jsonl, unreadable_jsonl_tail
@@ -257,7 +259,8 @@ def _completion(reader: RunReader, info: dict[str, Any]) -> dict[str, Any]:
         )
     )
     if state == "stale":
-        alive = _process_alive(status)
+        pulled = reader.launch().get("pulled_from") if reader.is_imported() else None
+        alive = None if pulled else _process_alive(status)
         if alive is False:
             text = "It is recorded as running, but its process is gone and it has stopped writing."
         else:
@@ -275,6 +278,24 @@ def _completion(reader: RunReader, info: dict[str, Any]) -> dict[str, Any]:
                 last_activity=reader.last_activity() or None,
             )
         )
+
+        if pulled:
+            last_write = reader.last_activity() or None
+            changed = (
+                datetime.fromtimestamp(last_write, UTC).strftime("%Y-%m-%d %H:%M UTC")
+                if last_write is not None
+                else "an unknown time"
+            )
+            facts.append(
+                _fact(
+                    "pulled_copy",
+                    f"This copy was pulled from {data(pulled)} and last changed at {changed}; "
+                    "pull again with `tt pull` to see whether the run has moved on.",
+                    "launch.json; status.json; file modification times",
+                    pulled_from=pulled,
+                    last_write_at=last_write,
+                )
+            )
 
     if state == "stale" or (state == "failed" and exit_code is None):
         paths = [
@@ -373,7 +394,20 @@ def _completion(reader: RunReader, info: dict[str, Any]) -> dict[str, Any]:
                 )
             skipped.append(_skip("completion.failure_location", reason))
         else:
-            _, source, shown = located
+            traceback, source, shown = located
+            last_line = traceback.rstrip("\n").split("\n")[-1]
+            exception = re.fullmatch(r"([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)(?:: ?(.*))?", last_line)
+            if exception:
+                kind, message = exception.group(1), exception.group(2) or ""
+                facts.append(
+                    _fact(
+                        "captured_exception",
+                        f'The traceback ends with {data(kind)}: "{data(message)}".',
+                        source,
+                        type=kind,
+                        message=message,
+                    )
+                )
             frame, basis = shown["frame"], shown["frame_basis"]
             where = ""
             if frame:
@@ -396,6 +430,8 @@ def _completion(reader: RunReader, info: dict[str, Any]) -> dict[str, Any]:
                     "the standard library, an installed package or a string."
                 )
             facts.append(_fact("failure_location", text, source, frame=frame, frame_basis=basis))
+    if any(event.get("type") == "oom" for event in reader.events()):
+        facts.append(_fact("oom", "The run recorded an out-of-memory event.", "events.jsonl"))
     facts.extend(_preflight_facts(reader, failure))
     facts.append(
         _fact(
@@ -634,7 +670,16 @@ def _checkpoint_check(
             if at_nearest:
                 text += f" At that step, {data(primary)} was {num(at_nearest[-1])}."
     elif history:
-        text += " No intact checkpoint file remains."
+        pulled = reader.launch().get("pulled_from") if reader.is_imported() else None
+        not_copied = [entry for entry in live if not (directory / entry["file"]).is_file()]
+        if pulled and not_copied:
+            text += (
+                f" {len(not_copied)} checkpoint(s) are recorded but were not copied by the pull; "
+                "this copy does not hold them (`tt pull --checkpoints` copies them)."
+            )
+            source += "; launch.json"
+        else:
+            text += " No intact checkpoint file remains."
     return {
         "text": text,
         "source": source,
