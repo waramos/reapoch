@@ -20,11 +20,12 @@ if report is not None:
 
 How `check` runs and what it accepts:
 
+- **The sample decides the estimate**: `check` measures the sample at one and two examples and extends that in a straight line to `batch_size`, as if every example were the size of the sample's. When examples differ in size (token sequences padded to the longest in each batch, images of several sizes), build the sample from the largest ones, collated as training collates them. A sample of the first rows describes an ordinary batch, and the batch that runs out of memory is the largest. [Batches whose size varies](#batches-whose-size-varies) has what that cost three projects.
 - **Loss and forward call**: `loss_fn(model, batch)` returns the training loss. Without it, `check` reads a differentiable `loss` mapping key or attribute, or sums differentiable outputs. Pass `forward(batch)` to customise the model call; otherwise tensors call `model(batch)`, tuples and lists unpack as positional arguments, and mappings unpack as keyword arguments.
 - **Mixed precision**: `precision="amp"` estimates **mixed precision**, where floating-point activations and batches use 16-bit storage instead of 32-bit to save memory.
 - **CPU training and resident data**: `check` detects `run.backend_name == "cpu"`; `target="cpu"` also selects CPU training. Pass `loader` to `check` to include **resident data** (dataset tensors held permanently in RAM).
 - **Standalone estimates**: `estimate` works without a run and defaults to GPU.
-- **After training**: `compare(run, report)` flushes telemetry and compares PyTorch's measured **allocator** peak (the memory PyTorch's tensor allocator managed) against the estimated allocator total. Both exclude the **GPU context** (memory reserved on the card by the driver and framework). When card or process VRAM readings exist, `compare` records them separately against the low and high estimates including context.
+- **After training**: `compare(run, report)` flushes telemetry and compares PyTorch's measured **allocator** peak (the memory PyTorch's tensor allocator managed) against the estimated allocator total. Both exclude the **GPU context** (memory reserved on the card by the driver and framework). When card or process VRAM readings exist, `compare` records them separately against the low and high estimates including context. When the measured peak is more than 1.3 times the estimate, the limit of the high estimate, `compare` prints a sentence that says so and names the usual cause, and records it as `note`.
 
 ## Command
 
@@ -81,6 +82,8 @@ When a resource is `tight` or `does not fit`, **Why** explains the shortfall and
 
 **On a refusal**: `check` always prints the report once and records a `preflight` event. If any resource `does not fit`, `check` records a `preflight_refused` event and raises `PreflightError` before moving the model to the GPU. `PreflightError` holds `.report` and a short summary naming the resource, free capacity, and what would fit. Set `TT_PREFLIGHT=warn` to warn and continue instead, or `TT_PREFLIGHT=off` to skip the check and return `None`. `tt show` summarises these events. `tt diagnose` reads the verdicts, refusal, and suggestions with their sources, and recalls a `tight` or `warn` verdict after a later out-of-memory failure.
 
+**A model already in half precision is not checked.** The estimate comes from a forward and a backward pass on the CPU, and float16 and bfloat16 arithmetic has no fast path there: on a language model of 1.5 billion parameters loaded in float16, the check had not finished after ten minutes. `check` now sees weights in either type, says "not checked" with the reason, records a `preflight_skipped` event and returns nothing, in well under a second. To have such a model checked, call `check` while it is float32 and convert it afterwards, with `precision="amp"` so that the activations are counted at half size. Mixed precision through `torch.autocast` on a float32 model is not affected: that is what `precision="amp"` is for.
+
 ## What is counted and how
 
 - **Weights and gradients**: weights count parameters and buffers; gradients count only trainable parameters.
@@ -123,7 +126,7 @@ Everything below compares PyTorch's allocator peak during training (`gpu/torch_p
 | U-Net (convolutional segmentation), float32 | 10, and 3 recorded earlier | a 16 GB NVIDIA T4; earlier records from a T4 and from a Radeon RX 5700 XT under ROCm | 0.91 to 1.16 |
 | U-Net, mixed precision | 2 | T4 | 0.92 to 0.93 |
 | ResNet-18 through Lightning, SGD with momentum | 10 | T4 | 1.51 at batch 128, 1.21 at 512, 0.91 at the card's limit |
-| Transformer encoder (MiniLM-L6) | 1 | T4 | 0.80 |
+| Transformer encoder (MiniLM-L6), titles and abstracts cut at 128 tokens | 1 | T4 | 0.80 |
 | Transformer decoder (SmolLM2-135M) | 5 | T4 | 1.07 to 1.19 |
 | Protein transformer (ESM-2, 8M to 650M), float32 and mixed precision | 10 | T4, a 24 GB NVIDIA L4 and a 40 GB A100; four of them estimated afterwards for runs already made | 1.01 to 1.19 |
 | Small MLP (a VAE of 0.6 M parameters) | 2 | T4 | 1.6 to 3.0, which is 22 to 25 MiB |
@@ -165,11 +168,40 @@ The evaluation account against U-Net trainings on the T4 that evaluated at batch
 
 The host-memory account against the training process's own peak (`proc/rss_mb`) in 13 runs on that machine: the peak was 0.73 to 0.95 of the low estimate in 11 of them and 1 to 3 % above it in two (the widest U-Nets, whose own CPU pass of the check is what fills the host), and below the high estimate in all.
 
-Not compared with real runs yet: any card under ROCm beyond the U-Net records above; Apple, Intel, and DirectML backends; multi-GPU setups; and models whose memory depends on batch content.
+### Batches whose size varies
+
+Three fine-tuning projects on rented cards (2026-11-18) gave the check the first two rows of their training data as its sample. Their batches are padded to the longest text or protein in each, so an ordinary pair of rows is far smaller than the largest batch, and the estimate was far under the peak. Every verdict was "fits", and every run did fit, on cards much larger than the estimate asked for:
+
+| Training | Card | Sample | Verdict, GPU memory | Allocator peak measured | Measured over estimated |
+|---|---|---|---|---|---|
+| ESM-2 8M, proteins of up to 1,022 residues, batch 16, float32 | T4 | first two rows | fits, 1.2 to 1.4 GiB | 3.63 GiB | 5.23 |
+| the same | T4 | two longest rows | fits, 3.6 to 4.5 GiB | 3.63 GiB | 1.17 |
+| ESM-2 150M, batch 16, bfloat16 | A100 | first two rows | fits, 5.4 to 6.9 GiB | 19.7 GiB | 4.01 |
+| Sentence pairs (MiniLM-L6, names and ingredient lists cut at 96 tokens), batch 128 | T4 | first two rows | fits, 1.8 to 2.2 GiB | 2.96 GiB | 2.27 |
+| the same | T4 | longest names and longest lists | fits, 4.7 to 6.0 GiB | 2.81 GiB | 0.67 |
+| ByT5-small, Spanish to Nahuatl, batch 16, bfloat16 | L4 | first two rows | fits, 10.4 to 13.4 GiB | 13.7 GiB | 1.39 |
+
+The other 19 runs with first-row samples (three sizes of the protein model and two sentence models) measured 2.03 to 5.24. With the longest rows the estimate is the one for the worst batch, which is what a memory check is for; for the sentence pairs it then errs high, because the longest name and the longest list seldom meet in one batch. `compare` now says in a sentence when a run used more than 1.3 times the estimate, and the text example in this repository builds its sample from the longest texts.
+
+The card itself showed much more in use than the allocator's peak in these runs (38.1 GiB of 40 on the A100 against 19.7 GiB): PyTorch keeps freed blocks of every batch shape it has seen and returns them only when an allocation would fail. That reading is not what the training needs, and the high estimate does not cover it.
+
+With the longest rows as the sample, the 150M model was then tried on a 15 GiB T4, where it is near the limit:
+
+| Batch and precision | Verdict, GPU memory | What happened | Measured over estimated |
+|---|---|---|---|
+| 16, bfloat16 | does not fit, 17.0 to 21.9 GiB; a batch of 8 or less fits | let through, ran out of memory | |
+| 8, float16 | fits, 9.8 to 12.6 GiB | trained, 10.85 GiB | 1.16 |
+| 4, float16 | fits, 6.3 to 8.0 GiB | trained, 6.51 GiB | 1.13 |
+| 4, float32 | fits, 9.8 to 12.6 GiB | trained, 9.35 GiB | 1.00 |
+| 4, bfloat16 | fits, 6.3 to 8.0 GiB | **ran out of memory** at 13.65 GiB | |
+
+The last row is the first verdict of "fits" that was followed by running out of memory. The check takes `precision="amp"` and cannot tell float16 from bfloat16, and on a T4 they are not the same: with bfloat16, PyTorch's attention had no memory-saving path on that card and kept a matrix of batch by heads by length by length for every layer (the allocations that failed were exactly that size, 320 MiB), which the same job in float16, and in float32, never allocated. A pass on the CPU cannot see which path a card will take. On a card older than NVIDIA's Ampere generation, use float16 for mixed precision, or do not trust a verdict for a model with attention over long sequences in bfloat16.
+
+Not compared with real runs yet: any card under ROCm beyond the U-Net records above; Apple, Intel, and DirectML backends; multi-GPU setups; and models whose memory depends on a batch's values and not only on its shape.
 
 ## What it cannot promise
 
-- Small CPU passes cannot foresee batch-dependent shapes, dynamic control flow, kernel choices, or precision changes.
+- Small CPU passes cannot foresee batch-dependent shapes, dynamic control flow, kernel choices, or precision changes. Both have been seen: a sample smaller than the largest batch gave estimates a fifth of the peak, and bfloat16 on a T4 took an attention path that used more than twice the estimate after a verdict of "fits" ([Batches whose size varies](#batches-whose-size-varies)).
 - Autocast may leave some operations in full precision.
 - Free GPU memory shifts as other programs run, and probes on multi-GPU machines may select a different card.
 - GPU context size varies by backend.

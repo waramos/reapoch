@@ -868,12 +868,34 @@ def include_checkpoints(report, policy):
         )
 
 
+def _half_precision(model) -> str | None:
+    """The name of the half-precision type a model's weights are in, if any are."""
+    for parameter in model.parameters():
+        if parameter.dtype in (torch.float16, torch.bfloat16):
+            return str(parameter.dtype).removeprefix("torch.")
+    return None
+
+
 def check(
     run, model, batch, *, batch_size, eval_batch_size=None, loader=None, target=None, **options
 ):
     """Record and print an estimate, refusing an over-capacity account by default."""
     mode = os.environ.get("TT_PREFLIGHT", "error").lower()
     if mode == "off":
+        return None
+    half = _half_precision(model)
+    if half:
+        # The estimate comes from a forward and a backward pass on the CPU, where float16 and
+        # bfloat16 arithmetic has no fast path. On a 1.5 billion parameter model loaded in
+        # float16 it had not finished after ten minutes (a rented T4 machine, 2026-11-18).
+        # Say so at once: a check that seems to hang is worse than no check.
+        reason = (
+            f"Pre-flight: not checked. The model's weights are {half}, and the check measures "
+            "on the CPU, where half precision is too slow to finish. Run the check while the "
+            "model is float32 (before converting it), or load it in float32 for the check."
+        )
+        print(reason)
+        run.event("preflight_skipped", reason=reason, dtype=half)
         return None
     if target is None:
         target = "cpu" if getattr(run, "backend_name", None) == "cpu" else "gpu"
@@ -976,5 +998,20 @@ def compare(run, report):
                 "source": key,
             }
             break
+    ratio = result["allocator_measured_to_estimated_ratio"]
+    if ratio is not None and ratio > report.get("high_factor", HIGH_FACTOR):
+        # The estimate is for batches the size of the sample. Three fine-tuning projects gave
+        # the check their first two rows, trained on sequences of other lengths and measured
+        # 1.4 to 5.2 times the estimate, each after a verdict of "fits" (rented T4, L4 and
+        # A100 cards, 2026-11-18). A ratio in an event nobody reads did not tell them.
+        result["note"] = (
+            f"Pre-flight comparison: training's peak GPU memory was {ratio:.1f} times the "
+            f"estimate ({_size(measured)} measured by PyTorch, {_size(allocator)} estimated). "
+            "The estimate is for batches like the sample it was given. If examples differ in "
+            "size, as sequences of different lengths do, give the check a sample of the "
+            "largest ones. For a small model the difference can also be library workspaces "
+            "of a few hundred MiB, which the estimate does not count."
+        )
+        print(result["note"])
     run.event("preflight_comparison", **result)
     return result

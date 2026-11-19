@@ -242,6 +242,26 @@ def test_check_raise_warn_off_and_retention(hardware, monkeypatch, capsys):
     assert run.events[1][0] == "preflight_refused"
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_a_model_already_in_half_precision_is_not_measured_and_says_so(
+    hardware, monkeypatch, capsys, dtype
+):
+    # The check runs the model on the CPU, where half precision has no fast path: on a large
+    # model it never came back. It must answer at once, and never reach the measurement.
+    monkeypatch.setattr(
+        pf, "estimate", lambda *a, **k: pytest.fail("a half-precision model was measured")
+    )
+    run = fake_run()
+    model = linear().to(dtype)
+    assert pf.check(run, model, torch.ones(4, 3), batch_size=4, hardware=hardware) is None
+    name = str(dtype).removeprefix("torch.")
+    assert run.events == [
+        ("preflight_skipped", {"reason": run.events[0][1]["reason"], "dtype": name})
+    ]
+    out = capsys.readouterr().out
+    assert f"The model's weights are {name}" in out and "not checked" in out
+
+
 def test_compare_records_measured_ratio(monkeypatch, tmp_path):
     run = fake_run()
     run.dir = tmp_path
@@ -258,6 +278,38 @@ def test_compare_records_measured_ratio(monkeypatch, tmp_path):
     )
     assert result["allocator_measured_to_estimated_ratio"] == 2
     assert run.events[0][0] == "preflight_comparison"
+
+
+@pytest.mark.parametrize(("peak_mb", "said"), [(4, True), (1.2, False)])
+def test_compare_says_when_training_used_far_more_than_the_estimate(
+    monkeypatch, tmp_path, capsys, peak_mb, said
+):
+    """An estimate made from a sample smaller than the real batches is called out in words."""
+    run = fake_run()
+    run.dir = tmp_path
+    run.flush = lambda: None
+    reader = SimpleNamespace(
+        system=lambda: [{"m": {"gpu/torch_peak_mb": peak_mb}}], scalars=lambda: []
+    )
+    monkeypatch.setattr("training_tracker.store.reader.RunReader", lambda p: reader)
+    result = pf.compare(
+        run,
+        {
+            "allocator_bytes": pf.MB,
+            "low_bytes": pf.MB + pf.CONTEXT_BYTES,
+            "high_bytes": 2 * pf.MB + pf.CONTEXT_BYTES,
+            "high_factor": pf.HIGH_FACTOR,
+        },
+    )
+    out = capsys.readouterr().out
+    assert ("note" in result) is said
+    assert ("note" in run.events[0][1]) is said
+    if said:
+        assert "4.0 times the estimate" in out
+        assert "a sample of the largest ones" in out
+        assert result["note"] in out
+    else:
+        assert out == ""
 
 
 @pytest.mark.parametrize("as_json", [False, True])
