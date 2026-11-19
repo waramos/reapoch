@@ -9,7 +9,7 @@ from datetime import UTC, date, datetime
 from typing import Any
 
 from .. import settings
-from ..store.prices import PROVIDERS, get_day, source_parts, terms_lines
+from ..store.prices import PROVIDERS, get_day, mirror_base, source_parts, terms_lines
 from .read_cli import ReadError, json_document
 
 _GUIDANCE = (
@@ -76,7 +76,7 @@ def cmd_price(args: argparse.Namespace) -> int:
     }
     spec = PROVIDERS[provider]
     payload["terms"] = spec["terms"]
-    if spec["terms"]["direct_calls"] == "asks not to" and not cfg.get("mirror"):
+    if spec["terms"]["direct_calls"] == "asks not to" and not mirror_base(source):
         payload["mirror_notice"] = (
             "This source prefers a mirror; set energy.mirror for distributed installations."
         )

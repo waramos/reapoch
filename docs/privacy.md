@@ -4,6 +4,16 @@ The tracker itself makes no network calls, with two exceptions that are off unti
 
 **A published electricity price, if you name a source.** Nothing is fetched unless `energy.price_source` is set, a chosen `energy.region` supplies a price zone for an energy account, or `tt price --source` is given for one call. A fetch requests dates and, where required, the chosen zone or tariff from the provider. NYISO uses two local-day files for a UTC day and matches the zone locally; the zone is not sent. The provider sees the machine's IP address, as with any request, and a neutral client name (`energy-price-client/1.0`). Nothing about a run goes with it: no name, metric, hardware or energy figure. The tool never works out where the machine is; the zone is what you typed. A day is fetched once and kept in the store ([energy.md](energy.md#a-live-price) says when it is asked for again). To turn it off, clear explicit price sources and any chosen price-zone region (including a run's recorded region); `TT_OFFLINE=1` stops every request and keeps using what is cached.
 
+For `energinet:DK1` and `energinet:DK2`, a due price fetch uses the default
+mirror at `raw.githubusercontent.com/waramos/reapoch-energy-data/main`.
+The host sees the provider, zone and date in the public file path and the
+requesting IP address, with no run data. Existing price-source, cache, retry,
+offline and cache-only gates apply; SDK initialisation makes no request.
+`energy.live` controls generation separately and does not enable price lookups.
+An explicitly configured `energy.mirror` is tried for every source; an empty
+string disables the default. See [energy.md](energy.md#an-optional-static-mirror).
+
+
 **A live generation mix, if you enable it.** `energy.live=true`, `tt energy --live`
 or `tt grid --live` permits requests to the selected region’s NESO, Energy-Charts,
 CAISO or NYISO source. The requests send dates and a region identifier (NESO) or

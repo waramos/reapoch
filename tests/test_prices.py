@@ -7,7 +7,7 @@ import json
 import zipfile
 from datetime import UTC, date, datetime
 from http.client import IncompleteRead
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -51,6 +51,7 @@ def no_real_network(monkeypatch):
         pytest.fail("a test attempted an unstubbed price request")
 
     monkeypatch.setattr(prices, "urlopen", refuse)
+    monkeypatch.setattr(prices, "build_opener", refuse)
     monkeypatch.delenv("TT_OFFLINE", raising=False)
     monkeypatch.setattr(prices.time, "time", lambda: START + 3600)
 
@@ -108,7 +109,8 @@ def test_energy_charts_parallel_arrays_null_negative_and_licence(monkeypatch):
     }
 
 
-def test_energinet_utc_filter_and_eur(monkeypatch):
+def test_energinet_utc_filter_and_eur(store, monkeypatch):
+    configure(mirror="")
     body = {
         "total": 3,
         "dataset": "DayAheadPrices",
@@ -313,6 +315,7 @@ def test_what_a_provider_has_long_after_a_day_is_taken_as_final(store, monkeypat
 
 
 def test_a_provider_that_has_nothing_for_an_old_day_is_asked_once_a_day(store, monkeypatch):
+    configure(mirror="")
     late = START + 86400 + 36 * 3600 + 10
     monkeypatch.setattr(prices.time, "time", lambda: late)
     empty = json.dumps({"total": 0, "records": []}).encode()
@@ -644,6 +647,7 @@ def test_a_very_small_emissions_figure_keeps_two_digits_that_mean_something():
 
 @pytest.mark.parametrize("zone", ["DK1", "DK2", "SE3"])
 def test_enterprise_refuses_before_cache_or_request(tmp_path, monkeypatch, zone):
+    configure(mirror="")
     source = f"energinet:{zone}"
     monkeypatch.setenv("TT_HOME", str(tmp_path))
     network(
@@ -653,7 +657,7 @@ def test_enterprise_refuses_before_cache_or_request(tmp_path, monkeypatch, zone)
         ).encode(),
     )
     assert prices.get_day(source, DAY)["intervals"]
-    configure(use="enterprise")
+    configure(use="enterprise", mirror="")
 
     def refuse(*args, **kwargs):
         pytest.fail("a refused source touched the cache or request")
@@ -677,7 +681,7 @@ def test_enterprise_refuses_before_cache_or_request(tmp_path, monkeypatch, zone)
 @pytest.mark.parametrize("as_json", [False, True])
 def test_price_use_output(tmp_path, monkeypatch, capsys, use, as_json):
     monkeypatch.setenv("TT_HOME", str(tmp_path))
-    configure(use=use)
+    configure(use=use, mirror="")
     calls = network(
         monkeypatch,
         json.dumps(
@@ -710,7 +714,7 @@ def test_unmarked_output_identical_for_both_uses(tmp_path, monkeypatch, capsys, 
     calls = network(monkeypatch, charts())
     outputs = []
     for use in ("personal", "enterprise"):
-        configure(use=use)
+        configure(use=use, mirror="")
         assert (
             main(
                 ["price", "--source", SOURCE, "--date", str(DAY), *(["--json"] if as_json else [])]
@@ -890,3 +894,89 @@ def test_personal_only_refuses_even_with_mirror(store, monkeypatch):
     configure(use="enterprise", mirror="https://mirror.invalid")
     with pytest.raises(ValueError, match="kept for personal use"):
         prices.get_day(SOURCE, DAY)
+
+
+@pytest.mark.parametrize("source", ["energinet:DK1", "energinet:DK2", SOURCE, "energinet:SE3"])
+@pytest.mark.parametrize(
+    "mirror",
+    [
+        None,
+        "",
+        "https://explicit.invalid",
+        "https://raw.githubusercontent.com/waramos/reapoch-energy-data/main",
+    ],
+)
+def test_mirror_selection(store, monkeypatch, source, mirror):
+    if mirror is not None:
+        configure(mirror=mirror)
+    entry = mirror_record(monkeypatch)
+    provider, zone = prices.source_parts(source)
+    entry.update(
+        source=source,
+        zone=zone,
+        provider=prices.PROVIDERS[provider]["name"],
+        terms=prices.PROVIDERS[provider]["terms"],
+    )
+    calls = mirror_network(monkeypatch, json.dumps(entry).encode())
+    direct = []
+
+    def fetch(source, day):
+        direct.append((source, day))
+        return entry
+
+    monkeypatch.setattr(prices, "fetch_provider_day", fetch)
+    result = prices.fetch_day(source, DAY)
+    expected = (
+        mirror
+        if mirror is not None
+        else (
+            settings.load().get("energy.mirror") if source in prices.DEFAULT_MIRROR_SOURCES else ""
+        )
+    )
+    assert calls == ([f"{expected}/v1/prices/{provider}/{zone}/{DAY}.json"] if expected else [])
+    assert direct == ([] if expected else [(source, DAY)])
+    assert result["origin"] == ("mirror" if expected else "provider")
+
+
+def test_default_mirror_permits_enterprise(store, monkeypatch):
+    configure(use="enterprise")
+    calls = mirror_network(
+        monkeypatch, HTTPError("https://mirror.invalid", 404, "missing", {}, None)
+    )
+    with pytest.raises(ValueError, match="asks not to be called directly"):
+        prices.fetch_day("energinet:DK2", DAY)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    "body,problem", [(b"{}", "mirror"), (URLError("unreachable"), "unreachable")]
+)
+def test_default_mirror_failure_reported_without_provider(
+    store, monkeypatch, capsys, body, problem
+):
+    calls = mirror_network(monkeypatch, body)
+    status = main(["price", "--source", "energinet:DK2", "--date", str(DAY)])
+    assert status == 1
+    assert problem in capsys.readouterr().err
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("offline", [False, True])
+def test_default_mirror_obeys_cache_and_offline(store, monkeypatch, offline):
+    entry = mirror_record(monkeypatch)
+    entry.update(
+        source="energinet:DK2",
+        zone="DK2",
+        provider=prices.PROVIDERS["energinet"]["name"],
+        terms=prices.PROVIDERS["energinet"]["terms"],
+    )
+    calls = mirror_network(monkeypatch, json.dumps(entry).encode())
+    if offline:
+        monkeypatch.setenv("TT_OFFLINE", "1")
+        with pytest.raises(ValueError, match="TT_OFFLINE"):
+            prices.get_day("energinet:DK2", DAY, required=True, refresh=True)
+        assert calls == []
+    else:
+        prices.get_day("energinet:DK2", DAY, required=True)
+        prices.get_day("energinet:DK2", DAY, required=True)
+        assert len(calls) == 1

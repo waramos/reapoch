@@ -119,36 +119,53 @@ keep the terms with their provenance.
 Enterprise refuses a service recorded as personal-only; none is confirmed as
 such today. Energinet is not a personal-only service restriction. Without a
 mirror, personal installations may call it directly and see a mirror reminder;
-enterprise installations must set `energy.mirror` before using it.
+enterprise installations require an effective mirror. The default supplies one
+for DK1 and DK2.
 
 ### An optional static mirror
 
-A mirror is a folder of public daily JSON files filled by somebody else's
-scheduled job, not a server that installations need to keep running. It is off
-by default. Set a machine-wide base URL with:
+A mirror is a folder of public daily JSON files filled by a scheduled job.
+The default `energy.mirror` is
+`https://raw.githubusercontent.com/waramos/reapoch-energy-data/main`, used only
+for `energinet:DK1` and `energinet:DK2`, the sources it carries. Other sources
+contact their provider without trying the default mirror. The builder lives in
+[reapoch-energy-data](https://github.com/waramos/reapoch-energy-data); this
+repository contains only the reader.
+
+Set a machine-wide base URL to try your own mirror for every source:
 
 ```sh
 tt config set energy.mirror https://example.org/prices
 ```
 
-Every source then tries `<base>/v1/prices/<provider>/<encoded-zone>/<date>.json`
-first. Only a missing file (HTTP 404) permits falling back to the provider, and
-never for a provider that asks not to be called directly: Energinet never falls
-back with a mirror set. A provider whose wishes are not confirmed is called as
-it was before there was a mirror.
-Malformed files, oversized replies and redirects to another host are refused.
+Setting `energy.mirror` to an empty string disables the default. An explicitly
+set URL applies to every source, including an explicit copy of the default URL.
+Each lookup tries `<base>/v1/prices/<provider>/<encoded-zone>/<date>.json` first.
+Only a missing file (HTTP 404) permits falling back to the provider, and never
+for Energinet, which asks not to be called directly. Its missing-file error says
+that the mirror has no file for the source and day and that Energinet asks not
+to be called directly. Unreachable mirrors, invalid files, oversized replies
+and redirects to another host fail without a direct provider request.
+`tt price` reports the error and exits 1 if no cached intervals are available;
+energy accounts retain cached intervals or report unavailable prices, using a
+configured flat price where available. Existing retry rules still apply.
+
 The reader checks date, zone, source, currency/kWh units, interval coverage,
 metadata and terms before caching. Provenance records `origin: mirror`, the base
-URL and the original fetch time. The ordinary offline and cache rules still apply.
+URL and original fetch time. The default is contacted only when an existing
+price lookup for DK1 or DK2 needs a fetch: `tt price` with a selected source
+(including one supplied by a configured region), or an energy account with a
+selected price source or price-zone region and measured energy. Complete cached
+days are reused; incomplete days follow the ordinary retry rules, and
+`tt price --refresh` requests a new fetch. Offline and cache-only modes prevent
+requests. SDK initialisation reads only the cache. Merely setting a mirror or
+tracking a run causes no request. `energy.live` and `--live` continue to control
+generation-mix requests separately; neither is needed for a selected price source.
 
-An installation reading a mirror sends nothing but a request for a public file:
-no training data, run identifiers, telemetry or account credentials. As with
-any web request, the host sees the request and network address. Live sources
-remain opt-in; local tracking needs no mirror or account. Setup instructions and
-a workflow template live in [scripts/price_mirror](../scripts/price_mirror/README.md).
-This repository installs no workflow: a mirror needs a public home that somebody
-chooses to run. Mirror behaviour and the builder have been checked against fakes
-only, without network or real hardware.
+The mirror host sees the public file path and requesting IP address, with no
+training data, run identifiers, telemetry or account credentials. The reader was
+checked once by hand against the live mirror on 2026-11-19: one day of DK2,
+without a direct provider call. All other mirror checks use fakes only.
 
 **A wholesale price is not a bill.** Four of the five are what electricity traded for the day before, without delivery, network fees, levies or taxes: a household usually pays two to four times as much. It can be negative, and a negative price is kept, so a cost can be negative. It is still useful: it moves with the hour, so it shows when a training is cheap to run. The Octopus price is a real tariff's unit rate, without the daily standing charge. On 2026-11-18 the service's figures with and without VAT were equal in all 48 half-hours fetched, so check it against a bill before relying on the tax.
 

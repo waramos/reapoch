@@ -188,10 +188,13 @@ measured with its first rows).
 
 Dashboard presentation regressions (primary results, trailing token padding, responsive embedding canvas and charts before collapsed logged-once tables) are checked with synthetic render fixtures and temporary runs only; these checks do not verify browser layout or real hardware.
 
-Price mirror reading, validation, provider routing, atomic publishing and request
-pacing are tested with fake HTTP openers and temporary directories only. No
-public mirror deployment, provider request or real hardware check was performed
-for this change. The publishing workflow is an unexecuted template.
+The price mirror reader was checked once by hand against the live public mirror
+on 2026-11-19: one day of `energinet:DK2`, read without a direct provider call. The mirror holds days from 2026-11-19 onward only: a run in a Danish zone on an earlier day gets no price from it, and Energinet is not called in its place.
+All other mirror checks (validation, default source selection, explicit URL and
+empty-string overrides, provider routing, failures, cache and offline behaviour)
+use fake HTTP openers and temporary directories only, with no real hardware.
+The builder is maintained separately in
+[reapoch-energy-data](https://github.com/waramos/reapoch-energy-data).
 
 
 Sample-limited representation collapse checks have regression coverage using CPU

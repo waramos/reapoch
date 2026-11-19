@@ -224,6 +224,18 @@ The store holds command lines, uncommitted diffs, logs and checkpoints. On Linux
 | `analysis/` | By `tt analyze` | One JSON record per analysis result and `manifest.jsonl`; images go under `artifacts/analysis/` |
 | `control/stop` | Atomically replaced to request stop; removed to cancel | JSON `{"kind":"step"}` or `{"kind":"epoch"}`; an empty legacy file means `step` |
 
+Electricity prices use a validated static daily mirror before allowed provider
+requests. The default `energy.mirror` is
+`https://raw.githubusercontent.com/waramos/reapoch-energy-data/main`, scoped by
+`DEFAULT_MIRROR_SOURCES` to Energinet DK1 and DK2. Settings provenance distinguishes
+this default from an explicit URL (all sources); an empty string disables it.
+The existing price-selection, cache, retry, offline and cache-only gates apply;
+`energy.live` controls generation separately. Invalid or unreachable mirrors
+fail without provider fallback; only HTTP 404 permits fallback, never for
+Energinet. The builder is maintained in
+[reapoch-energy-data](https://github.com/waramos/reapoch-energy-data).
+
+
 `config.json` is JSON rather than YAML because the standard library cannot write YAML and the SDK takes no dependencies. Hand-written configuration files may be TOML, read with `tomllib`.
 
 XPU backend descriptors may include optional `has_fp64`, `has_fp16`,

@@ -31,6 +31,7 @@ RETRY_PARTIAL = _daycache.RETRY_PARTIAL
 SETTLED_AFTER = _daycache.SETTLED_AFTER
 RETRY_SETTLED = _daycache.RETRY_SETTLED
 _OASIS_ERROR = re.compile(r"<(?:\w+:)?(?:ERR_CODE|ERR_DESC)>([^<]*)<")
+DEFAULT_MIRROR_SOURCES = {"energinet:DK1", "energinet:DK2"}
 WHOLESALE = (
     "wholesale day-ahead price (not what a household pays: delivery, fees and taxes are not in it)"
 )
@@ -296,6 +297,14 @@ def source_parts(source: str) -> tuple[str, str]:
     return provider, zone
 
 
+def mirror_base(source: str) -> str:
+    """Limit the built-in mirror to sources it carries."""
+    config = settings.load()
+    if config.sources["energy.mirror"] == "default" and source not in DEFAULT_MIRROR_SOURCES:
+        return ""
+    return config.get("energy.mirror")
+
+
 def check_use(source: str) -> None:
     """Refuse a restricted price source before reading its cache or fetching it."""
     provider, _ = source_parts(source)
@@ -306,7 +315,7 @@ def check_use(source: str) -> None:
     if (
         PROVIDERS[provider]["terms"]["direct_calls"] == "asks not to"
         and cfg.get("use") == "enterprise"
-        and not cfg.get("mirror")
+        and not mirror_base(source)
     ):
         raise ValueError(
             f"{PROVIDERS[provider]['name']} prefers a mirror: set energy.mirror for enterprise use"
@@ -326,9 +335,8 @@ def _request(url: str) -> bytes:
     return _daycache.request(url, opener=urlopen)
 
 
-def fetch_provider_day(source: str, day: date, *, request=None) -> dict[str, Any]:
+def fetch_provider_day(source: str, day: date) -> dict[str, Any]:
     """Fetch one UTC day's intervals from a fixed provider."""
-    request = request or _request
     provider, zone = source_parts(source)
     spec = PROVIDERS[provider]
     url = _url(provider, zone, day)
@@ -338,14 +346,14 @@ def fetch_provider_day(source: str, day: date, *, request=None) -> dict[str, Any
         licence = "Source: NYISO"
         for local_day in (day - timedelta(days=1), day):
             try:
-                parsed, licence, _ = _nyiso(request(_url(provider, zone, local_day)), zone)
+                parsed, licence, _ = _nyiso(_request(_url(provider, zone, local_day)), zone)
                 rows.extend(parsed)
             except HTTPError as exc:
                 if exc.code != 404:
                     raise
     else:
         for _ in range(5):
-            parsed, licence, next_url = spec["parser"](request(url))
+            parsed, licence, next_url = spec["parser"](_request(url))
             rows.extend(parsed)
             if not next_url:
                 break
@@ -497,8 +505,7 @@ def validate_mirror(entry, source, day):
 def fetch_day(source: str, day: date) -> dict[str, Any]:
     """Try the optional static mirror before an allowed direct request."""
     check_use(source)
-    cfg = settings.load().section("energy")
-    base = cfg.get("mirror")
+    base = mirror_base(source)
     provider, _ = source_parts(source)
     if base:
         try:
