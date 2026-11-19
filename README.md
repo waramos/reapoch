@@ -11,6 +11,13 @@ Reapoch runs the same PyTorch training script in different environments on one m
 
 Installed as `reapoch`, imported as `training_tracker`, run as `tt`.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/system-dark.webp">
+  <img src="assets/screenshots/system-light.webp" alt="The dashboard's System tab for one training run: GPU utilisation, memory, temperature and power over the run, with the peaks as tiles" width="900">
+</picture>
+
+The pictures on this page are of the repository's own examples ([`examples/nuclei_unet`](examples/nuclei_unet/README.md)), trained on a rented NVIDIA L4 and read on another machine with `tt pull`.
+
 ## Install
 
 The `reapoch` package is not on PyPI yet. Install it from a checkout of this repository for now.
@@ -174,6 +181,22 @@ Profiled steps (every `timing_every` steps, default 50) are sampled and synchron
 
 The `metrics (last value)` rows compare final logged metrics (`train/loss`) across runs. Above them, `what differs` and `cautions` state when two runs cannot be shown to have used the same code, data, environment, hardware, or verified backend.
 
+The dashboard shows the same comparison: what differs in a sentence, the curves laid over each other, and the cautions.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/compare-dark.webp">
+  <img src="assets/screenshots/compare-light.webp" alt="The dashboard comparing three runs: a sentence saying they differ in config, cautions, and their metrics on shared charts" width="900">
+</picture>
+
+## Look inside a trained model
+
+`tt analyze <run>` reads a finished run's checkpoints: probes, attribution, dead units, how representations agree between layers, the loss surface around the weights and the path training took across it. A small file beside the training script, the analysis spec, tells it how to rebuild the model ([docs/analysis-spec.md](docs/analysis-spec.md)). The results are stored with the run and drawn in its Analysis tab.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/analysis-dark.webp">
+  <img src="assets/screenshots/analysis-light.webp" alt="The Analysis tab of a segmentation run: the loss surface around the trained weights, with the path training took across it" width="900">
+</picture>
+
 ## In a browser, or as a file
 
 - `tt serve [--host 127.0.0.1] [--port 8765] [--no-browser] [--allow-actions]`: start the local dashboard at `http://127.0.0.1:8765` (requires the `server` extra or the default `pixi` environment).
@@ -182,6 +205,11 @@ The `metrics (last value)` rows compare final logged metrics (`train/loss`) acro
 - `tt metrics`, `tt logs`, `tt wait`, `tt status` and `tt home`: inspect metric histories, captured logs and tracebacks, completion state and active work on the terminal or as strict `--json`.
 - `tt energy <run...>`: integrate recorded `gpu/power_w` telemetry to estimate GPU energy, electricity cost and grid carbon emissions.
 - `tt price`: the day's electricity price from a source you name (off until you do), fetched once a day and used for cost. [`examples/experiment_loop/`](examples/experiment_loop/README.md) is a search that stops when a budget of energy or money is used up.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/energy-dark.webp">
+  <img src="assets/screenshots/energy-light.webp" alt="A run's Energy tab: energy measured from the GPU's own sensor, its cost and carbon, and the generation mix the electricity came from" width="900">
+</picture>
 
 ## What does not work yet
 

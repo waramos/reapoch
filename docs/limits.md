@@ -185,3 +185,10 @@ measured with its first rows).
 
 - **Analysis calling conventions and mapping outputs** were tested with small `torch.nn` models on the CPU: keyword model calls, non-dictionary loader mappings and `layer:KEY` output selection, including intervention measurements.
   On real models (2026-11-18): ByT5-small from the Transformers library, whose forward takes keyword arguments. With `call`, the representation, CKA, dead-unit, ablation and timeline-metric analyses ran at its smallest size on the CPU and on the full ten-epoch model on an NVIDIA L4; each had failed before with `embedding(): argument 'indices' must be Tensor, not dict`. A sentence-embedding model (all-MiniLM-L6-v2) was probed at its sentence embedding with `2:sentence_embedding` on the CPU, and its 20 analysis commands ran on a Tesla T4 in 7 minutes. Seen on those runs and not changed: token attribution holds every integration step at once and ran out of memory on the 22 GiB card at 32 steps for three sentences of 256 bytes (it ran at 8 steps for one); the collapse flag of the representation analysis was true for every block of the model before and after training, because 32 examples cannot span 1,472 dimensions; and the Hessian figures were unavailable for both models, since PyTorch's fused attention has no second derivative.
+
+Dashboard presentation regressions (primary results, trailing token padding, responsive embedding canvas and charts before collapsed logged-once tables) are checked with synthetic render fixtures and temporary runs only; these checks do not verify browser layout or real hardware.
+
+Price mirror reading, validation, provider routing, atomic publishing and request
+pacing are tested with fake HTTP openers and temporary directories only. No
+public mirror deployment, provider request or real hardware check was performed
+for this change. The publishing workflow is an unexecuted template.
