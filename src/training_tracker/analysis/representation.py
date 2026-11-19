@@ -490,6 +490,17 @@ def _suffix(sink: Sink | None) -> str:
     return sink.suffix() if sink is not None else ""
 
 
+def _collapse(rank: float, samples: int, width: int) -> dict[str, Any]:
+    attainable = min(max(0, samples - 1), width)
+    threshold = _COLLAPSE_FRACTION * width
+    limited = attainable < threshold
+    return {
+        "attainable_rank": attainable,
+        "collapsed": None if limited else bool(rank < threshold),
+        "collapse_reason": "insufficient_samples" if limited else None,
+    }
+
+
 def representation_report(
     sink: Sink | None, features: dict[str, torch.Tensor], top: int = 64
 ) -> dict[str, Any]:
@@ -506,7 +517,7 @@ def representation_report(
                     "samples": int(x.shape[0]),
                     "effective_rank": rank,
                     "participation_ratio": _pratio(s),
-                    "collapsed": bool(rank < _COLLAPSE_FRACTION * x.shape[1]),
+                    **_collapse(rank, int(x.shape[0]), int(x.shape[1])),
                 }
             )
             spectrum[name] = [float(v) for v in _normalised(s)[:top]]
@@ -659,7 +670,7 @@ def ssl_report(
             "effective_rank": rank,
             "dim": int(z1.shape[1]),
             "samples": int(n),
-            "collapsed": bool(rank < _COLLAPSE_FRACTION * z1.shape[1]),
+            **_collapse(rank, int(n), int(z1.shape[1])),
         }
     _record(
         sink, "ssl", f"ssl{_suffix(sink)}", data, "SSL embedding quality", {"t": t}, clock.seconds

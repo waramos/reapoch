@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [0.1.0] - unreleased
 
+- CI runs for a pull request into `main` and when started by hand, no longer for every pull request: a stack of pull requests spent a free plan's minutes several times over.
+- `tt ls --json` preserves its array and adds matching total, limit and truncation metadata to each row.
+- Representation and SSL rank reports withhold collapse verdicts when too few examples can reach the threshold; the dashboard explains the sample limit.
+- The text fine-tuning memory sample selects intact pairs by combined tokenised length, using the model's tokeniser.
+
+
 - The dashboard run list defaults to a sortable Result column showing the declared primary metric and its best value; saved column choices remain valid.
 - Token attribution hides trailing padding tokens and reports how many were omitted, retaining padding inside a row.
 - Embedding scatter plots use their card's width up to 720 pixels, with a wrapping legend at narrow widths.

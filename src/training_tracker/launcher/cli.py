@@ -699,8 +699,15 @@ def cmd_ls(args: argparse.Namespace) -> int:
         if len(shown) < args.limit:
             shown.append((reader, summarize(reader)))
     if args.json:
-        # `headline` is new; every key of the run object is kept as it was.
-        print(json_document([{**info, "headline": _headline(reader)} for reader, info in shown]))
+        listing = {"total": total, "limit": args.limit, "truncated": len(shown) < total}
+        print(
+            json_document(
+                [
+                    {**info, "headline": _headline(reader), "listing": listing}
+                    for reader, info in shown
+                ]
+            )
+        )
         if len(shown) < total:
             print(f"showing {len(shown)} of {total} runs (-n N to show more)", file=sys.stderr)
         return 0

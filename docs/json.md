@@ -154,7 +154,12 @@ the settings layer, such as `environment`, `default`, `global`, `project` or `lo
 
 ## Shared run object: ls, show.run, compare.runs[]
 
-`tt ls --json` remains an array. When the limit omits runs, stderr says
+`tt ls --json` remains an array for compatibility. Each run additionally carries
+`listing: {total, limit, truncated}`: the matching count after project/archive
+filters, the limit in force, and whether runs were omitted. This metadata repeats
+on each row so existing array readers still work. An empty array means no matches
+with a positive limit; it has no metadata. A non-positive `-n` also returns an
+empty array: use a positive limit when checking completeness from JSON alone. When the limit omits runs, stderr says
 `showing N of M runs (-n N to show more)`; `--all` includes archived runs and
 does not lift the limit.
 
@@ -532,3 +537,12 @@ Optional `grid.json` addition `mix.at_start` contains `interval`, `shares`,
 `intensity` (value, method, scope, basis, kind, and nullable by_source factors),
 and `provenance`. It is written only from the cache when settings.live is true,
 without fetching. Schema version 1 and older optional-key readers are retained.
+
+
+Representation and SSL analysis records use schema 2 (schema 1 remains readable).
+Their data retain `samples` (examples), `dim` (feature
+width) and `effective_rank` (observed rank), and add `attainable_rank`, equal to
+`min(samples - 1, dim)`. If this bound is below 5% of the width, `collapsed` is
+null and `collapse_reason` is `insufficient_samples`; otherwise `collapsed` is a
+boolean and the reason is null. Older analysis records lack the added fields and
+remain readable.

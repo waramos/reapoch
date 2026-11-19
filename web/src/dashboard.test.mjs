@@ -332,3 +332,15 @@ test("Metrics puts every chart before closed logged-once tables with counts", ()
   assert.match(html, /<details><summary>Logged once · 1 number<\/summary>/);
   assert.doesNotMatch(html, /<details open/);
 });
+
+
+test("representation explains a sample-limited collapse verdict", () => {
+  const html = withSettings(Result, { id: "example", theme: "light", record: {
+    kind: "representation", name: "rank", data: { layers: [{ layer: "wide", dim: 1472,
+      samples: 32, attainable_rank: 31, effective_rank: 30, participation_ratio: 29,
+      collapsed: null, collapse_reason: "insufficient_samples" }], spectrum: {} },
+  } });
+  assert.match(html, /Insufficient examples for a collapse verdict/);
+  assert.match(html, /31 attainable \(32 examples\)/);
+  assert.doesNotMatch(html, /chip warn/);
+});

@@ -224,15 +224,20 @@ def loss_to_perplexity(eval_loss: float) -> float:
     return math.exp(eval_loss) if eval_loss < 100.0 else float("inf")
 
 
-def longest_texts(records: list[dict[str, Any]], key: str, count: int) -> list[str]:
-    """Return the longest values of one field, for the memory check's sample.
+def memory_sample(model: Any, records: list[dict[str, Any]], count: int) -> dict[str, Any]:
+    """Collate intact pairs ranked by their combined tokenised length."""
 
-    The check extends its sample to the full batch as if every example were that size, and a
-    batch of texts is padded to its longest member. The first rows make an ordinary batch;
-    the batch that runs out of memory is the one with the longest text in it. Three projects
-    that sampled their first rows measured 1.4 to 5.2 times the estimate (docs/preflight.md).
-    """
-    return sorted((str(record[key]) for record in records), key=len, reverse=True)[:count]
+    def length(record: dict[str, Any]) -> int:
+        return sum(
+            int(model.tokenize([str(record[key])])["attention_mask"].sum())
+            for key in ("title", "abstract")
+        )
+
+    selected = sorted(records, key=length, reverse=True)[:count]
+    return {
+        "anchor": model.tokenize([str(row["title"]) for row in selected]),
+        "positive": model.tokenize([str(row["abstract"]) for row in selected]),
+    }
 
 
 def build_whitespace_tokenizer(texts: list[str], max_length: int) -> Any:
@@ -442,12 +447,8 @@ def run_embedding(
     )
     from training_tracker.torch.preflight import check, compare
 
-    # Match the trainer's paired-text loss, with the longest texts: see longest_texts.
     count = min(2, int(cfg.batch_size))
-    sample_batch = {
-        "anchor": model.tokenize(longest_texts(train_records, "title", count)),
-        "positive": model.tokenize(longest_texts(train_records, "abstract", count)),
-    }
+    sample_batch = memory_sample(model, train_records, count)
     report = check(
         run,
         model,

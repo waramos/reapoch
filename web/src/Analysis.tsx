@@ -424,7 +424,7 @@ export const Result = memo(function Result({ id, record, theme }: { id: string; 
       );
     }
     case "representation": {
-      const layers = data.layers as { layer: string; dim: number; samples: number; effective_rank: number; participation_ratio: number; collapsed: boolean }[];
+      const layers = data.layers as { layer: string; dim: number; samples: number; effective_rank: number; participation_ratio: number; attainable_rank?: number; collapsed: boolean | null }[];
       const spectrum = (data.spectrum ?? {}) as Record<string, number[]>;
       const lines: Line[] = Object.entries(spectrum).map(([layer, values], index) => ({
         label: layer,
@@ -449,9 +449,10 @@ export const Result = memo(function Result({ id, record, theme }: { id: string; 
                 <tr key={layer.layer}>
                   <td className="mono">{layer.layer}</td>
                   <td className="num">{layer.dim}</td>
-                  <td className="num">{fmtNum(layer.effective_rank, 3)}</td>
+                  <td className="num">{fmtNum(layer.effective_rank, 3)}{layer.attainable_rank !== undefined && ` / ${layer.attainable_rank} attainable (${layer.samples} examples)`}</td>
                   <td className="num">{fmtNum(layer.participation_ratio, 3)}</td>
                   <td>
+                    {layer.collapsed === null && <span className="muted">Insufficient examples for a collapse verdict</span>}
                     {layer.collapsed && (
                       <span className="chip warn">
                         <WarningTriangle className="icon" aria-hidden="true" /> collapsed
@@ -468,7 +469,7 @@ export const Result = memo(function Result({ id, record, theme }: { id: string; 
               <Chart lines={lines} xLabel="component" logY theme={theme} height={220} />
             </>
           )}
-          <p className="muted small">Effective rank is how many dimensions the features really use. A value far below the layer's width means the representation has collapsed.</p>
+          <p className="muted small">Effective rank is how many dimensions the features really use. Collapse means effective rank below 5% of the layer's width. No verdict is given when the sample's attainable rank (at most examples minus one) is below that threshold.</p>
         </>
       );
     }
@@ -501,7 +502,7 @@ export const Result = memo(function Result({ id, record, theme }: { id: string; 
           items={[
             ["Alignment", fmtNum(data.alignment), "distance between two views of one input; lower is better"],
             ["Uniformity", fmtNum(data.uniformity), "how evenly embeddings cover the sphere; lower is better"],
-            ["Effective rank", fmtNum(data.effective_rank, 3), `of ${fmtNum(data.dim)} dimensions${data.collapsed ? ": collapsed" : ""}`],
+            ["Effective rank", fmtNum(data.effective_rank, 3), `of ${fmtNum(data.dim)} dimensions${data.collapsed === null ? ": insufficient examples for a collapse verdict" : data.collapsed ? ": collapsed" : ""}`],
           ]}
         />
       );

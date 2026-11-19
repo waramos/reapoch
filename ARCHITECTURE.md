@@ -316,6 +316,12 @@ processes preserve each other's declarations; scalar logs still require one writ
 
 `tt resume` refuses two kinds of run. An imported run is never relaunched, because its command, environment and directory were written on another machine. A run whose command held a credential cannot be relaunched from its record, because the record holds `<redacted>` in its place (section 19).
 
+Representation and SSL analysis results now use analysis schema 2: rank data
+includes the attainable rank and a nullable collapse verdict with its reason.
+The analysis reader continues to accept schema 1 records unchanged; the dashboard
+accepts their boolean verdict and missing attainable rank. Other analysis kinds
+retain schema 1.
+
 ### Schema versioning
 
 `run.json` carries `schema_version`, currently 1, and `tt validate` reports a run whose version is different. No migration command has been built; one will be needed the first time the format changes.
@@ -1016,7 +1022,7 @@ The server binds to `127.0.0.1` and has no authentication. Binding elsewhere req
 ### The repository
 
 - `scripts/scan_secrets.py` scans tracked/staged/untracked files and git history (fail-closed) for token shapes, forbidden filenames, high-entropy strings against `.secrets.baseline`, and `.secrets.local`; see [docs/privacy.md](docs/privacy.md#before-you-push) for commands and pre-push hook setup.
-- CI (`.github/workflows/ci.yml`) runs for every pull request, whatever branch it targets, and for every push to `main`. On Ubuntu and Windows: lint, the tests, and the tree and history scans; the torch tests against a CPU build; the SDK tests on Python 3.11, 3.12 and 3.13. On Ubuntu only: the format check, and a rebuild of the dashboard that fails if the committed bundle differs from what `web/` produces, followed by the dashboard's render tests. A new push to a pull request stops the run for the push before it. Jobs have read-only permissions, and actions and pixi are pinned to exact versions.
+- CI (`.github/workflows/ci.yml`) runs for a pull request into `main` and when started by hand (`gh workflow run ci.yml --ref BRANCH`); a pull request into another branch runs nothing by itself, to spare a free plan's minutes. On Ubuntu and Windows: lint, the tests, and the tree and history scans; the torch tests against a CPU build; the SDK tests on Python 3.11, 3.12 and 3.13. On Ubuntu only: the format check, and a rebuild of the dashboard that fails if the committed bundle differs from what `web/` produces, followed by the dashboard's render tests. A new push to a pull request stops the run for the push before it. Jobs have read-only permissions, and actions and pixi are pinned to exact versions.
 - The SDK has no dependencies. The dashboard's bundled libraries are listed in THIRD_PARTY_NOTICES.md.
 
 ---

@@ -586,28 +586,29 @@ def test_eval_helpers_and_synthetic_generators(monkeypatch):
     assert math.isinf(train_mod.loss_to_perplexity(500.0))
 
 
-def test_the_memory_check_sample_is_made_of_the_longest_texts():
-    """The first rows make an ordinary batch; the longest one is what runs out of memory."""
+def test_memory_sample_uses_token_lengths_and_preserves_pairs():
     train_mod = _load_module("test_finetune_train_sample", TRAIN_PATH)
+
+    class Mask:
+        def __init__(self, size):
+            self.size = size
+
+        def sum(self):
+            return self.size
+
+    class Model:
+        def tokenize(self, texts):
+            return {"texts": texts, "attention_mask": Mask(sum(len(t.split()) for t in texts))}
+
     records = [
-        {"title": "a", "abstract": "one two three"},
-        {"title": "a much longer title", "abstract": "one"},
-        {"title": "longer", "abstract": "one two three four five"},
+        {"title": "longcharacters", "abstract": "longcharacters"},
+        {"title": "a b c d", "abstract": "e"},
+        {"title": "f", "abstract": "g h i j k"},
     ]
-    assert train_mod.longest_texts(records, "title", 2) == ["a much longer title", "longer"]
-    assert train_mod.longest_texts(records, "abstract", 1) == ["one two three four five"]
-    assert train_mod.longest_texts(records, "title", 5) == ["a much longer title", "longer", "a"]
-    # And the paired-text sample is built from it, not from the first rows.
-    tree = ast.parse(TRAIN_PATH.read_text(encoding="utf-8"))
-    node = next(
-        n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "run_embedding"
-    )
-    fields = [
-        n.args[1].value
-        for n in ast.walk(node)
-        if isinstance(n, ast.Call) and getattr(n.func, "id", None) == "longest_texts"
-    ]
-    assert sorted(fields) == ["abstract", "title"]
+    sample = train_mod.memory_sample(Model(), records, 2)
+    assert sample["anchor"]["texts"] == ["f", "a b c d"]
+    assert sample["positive"]["texts"] == ["g h i j k", "e"]
+    assert len(train_mod.memory_sample(Model(), records, 5)["anchor"]["texts"]) == 3
 
 
 def test_preflight_precedes_each_trainer_and_comparison_follows():

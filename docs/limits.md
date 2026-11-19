@@ -192,3 +192,9 @@ Price mirror reading, validation, provider routing, atomic publishing and reques
 pacing are tested with fake HTTP openers and temporary directories only. No
 public mirror deployment, provider request or real hardware check was performed
 for this change. The publishing workflow is an unexecuted template.
+
+
+Sample-limited representation collapse checks have regression coverage using CPU
+Gaussian noise and rank-one controls at 2, 32, 80 and 160 examples (1,472 features).
+Text memory-sample selection is checked with a fake tokeniser without downloads;
+this change has not been measured on a GPU. Dashboard wording has a render test.
