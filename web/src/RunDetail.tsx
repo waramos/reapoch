@@ -32,6 +32,7 @@ import {
 import { AnalysisTab, LineageTab } from "./Analysis";
 import { Chart, type Line } from "./Chart";
 import type { ViewKey } from "./colors";
+import { EnergyTab } from "./Energy";
 import { flatten, fmtBytes, fmtDuration, fmtMs, fmtNum, fmtTime, show } from "./format";
 import { useSettings } from "./settings";
 import {
@@ -53,13 +54,14 @@ import {
   StepBar,
 } from "./ui";
 
-const TABS = ["Metrics", "System", "Step time", "Analysis", "Logs", "Config", "Provenance", "Lineage", "Files", "Events"] as const;
+const TABS = ["Metrics", "System", "Step time", "Energy", "Analysis", "Logs", "Config", "Provenance", "Lineage", "Files", "Events"] as const;
 type Tab = (typeof TABS)[number];
 
-const TAB_DEFS: { name: Tab; view: ViewKey; icon: ReactNode }[] = [
+const TAB_DEFS: { name: Tab; view?: ViewKey; icon: ReactNode }[] = [
   { name: "Metrics", view: "metrics", icon: <GraphUp className="icon" aria-hidden="true" /> },
   { name: "System", view: "system", icon: <Cpu className="icon" aria-hidden="true" /> },
   { name: "Step time", view: "step_time", icon: <Timer className="icon" aria-hidden="true" /> },
+  { name: "Energy", icon: <Cpu className="icon" aria-hidden="true" /> },
   { name: "Analysis", view: "analysis", icon: <Microscope className="icon" aria-hidden="true" /> },
   { name: "Logs", view: "logs", icon: <TerminalTag className="icon" aria-hidden="true" /> },
   { name: "Config", view: "config", icon: <ControlSlider className="icon" aria-hidden="true" /> },
@@ -149,7 +151,7 @@ export function RunDetail({ id, theme }: { id: string; theme: string }) {
     else if (detail.error) setScope(null);
   }, [run, detail.error, targetScope, setScope]);
 
-  const visibleTabs = useMemo(() => TAB_DEFS.filter((t) => views[t.view]), [views]);
+  const visibleTabs = useMemo(() => TAB_DEFS.filter((t) => !t.view || views[t.view]), [views]);
   const activeTab: Tab | null = visibleTabs.some((t) => t.name === tab) ? tab : (visibleTabs[0]?.name ?? null);
   const scopeReady = Boolean(data && run) && scope === targetScope && (scopeLoaded || offlineError !== null);
 
@@ -419,6 +421,7 @@ export function RunDetail({ id, theme }: { id: string; theme: string }) {
           )}
           {activeTab === "System" && <SystemTab system={system} run={run} theme={theme} />}
           {activeTab === "Step time" && <TimingTab id={id} theme={theme} running={running} live={charts.live} />}
+          {activeTab === "Energy" && <EnergyTab id={id} running={running} />}
           {activeTab === "Analysis" && <AnalysisTab id={id} theme={theme} />}
           {activeTab === "Lineage" && <LineageTab id={id} />}
           {activeTab === "Logs" && <LogsTab id={id} running={running} live={charts.live} />}
@@ -504,7 +507,7 @@ function MetricsTab(props: {
       {groupKeys(keys).map(([group, members]) => (
         <Section key={group} title={group}>
           <div className="chart-grid">
-            {members.map((key) => {
+            {members.filter((key) => props.metrics[key].value.length >= 2).map((key) => {
               const series = props.metrics[key];
               const x = props.xMode === "step" ? series.step : series.t.map((t) => t - origin);
               const line: Line = { label: key, color: seriesColor(0), x, y: series.value };
@@ -527,10 +530,18 @@ function MetricsTab(props: {
               );
             })}
           </div>
+          <LoggedOnce metrics={Object.fromEntries(members.map((key) => [key, props.metrics[key]]))} />
         </Section>
       ))}
     </>
   );
+}
+
+export function LoggedOnce({ metrics }: { metrics: Record<string, MetricSeries> }) {
+  const rows = Object.entries(metrics).filter(([, series]) => series.value.length === 1);
+  if (!rows.length) return null;
+  return <><h3>Logged once</h3><table><thead><tr><th>Name</th><th>Value</th><th>Step</th></tr></thead>
+    <tbody>{rows.map(([name, series]) => <tr key={name}><td>{name}</td><td>{fmtNum(series.value[0])}</td><td>{fmtNum(series.step[0])}</td></tr>)}</tbody></table></>;
 }
 
 const PEAK_LABELS: Record<string, string> = {

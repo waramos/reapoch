@@ -572,7 +572,84 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 
 const enc = encodeURIComponent;
 
+export interface ElectricitySource {
+  source: string;
+  share: number;
+  kwh?: number | null;
+  g_co2e?: number | null;
+  g_co2e_per_kwh?: number | null;
+}
+export interface ElectricityProvenance {
+  what?: string; provider?: string; level?: string; year?: number; day?: string;
+  fetched_at?: number; retrieved?: string; licence?: string; attribution?: string;
+}
+export interface RegionNode { code: string; name: string; level: string }
+export interface SourcePlan {
+  source: string; level: string; from: string; year?: number; name?: string;
+  kind?: string; scope?: string; attribution?: string;
+}
+export interface RegionPlan {
+  region: RegionNode & { path: RegionNode[] };
+  price: SourcePlan | null;
+  mix: { yearly: SourcePlan; live: SourcePlan | null };
+  carbon: { yearly: SourcePlan & { g_co2e_per_kwh: number } };
+}
+export interface RegionDetail extends RegionPlan {
+  yearly: { area: string; year: number; sources: ElectricitySource[] };
+  provenance: Record<string, ElectricityProvenance[]>;
+  description: string;
+  // What exists at which level, worded once by the server.
+  levels: { price: string; mix: string; carbon: string; live: string | null };
+  note?: string | null;
+  today: { date: string; mean: Record<string, number>; g_co2e_per_kwh: number | null;
+    kind: string[]; complete: boolean; fetched_at: number } | null;
+}
+export interface RegionCountry {
+  code: string; name: string; zones: { code: string; name: string; price: boolean; live: boolean }[];
+  live: boolean; year: number | null; g_co2e_per_kwh: number | null;
+  shares: Record<string, number> | null;
+}
+export interface RegionCatalogue {
+  current: RegionNode | null; live: boolean; actions: boolean; countries: RegionCountry[];
+}
+export interface EnergyGrid {
+  region: RegionNode & { path: RegionNode[] };
+  mix: { status: string; period: string | string[]; provider: string; level: string; live_fraction?: number };
+  by_source: ElectricitySource[]; shares: Record<string, number>;
+  emissions: { method: string; scope: string; basis?: string; intervals?: Record<string, number>; reason?: string; g_co2e: number | null };
+  provenance: ElectricityProvenance[];
+  yearly?: { by_source: ElectricitySource[] };
+}
+export interface EnergyAccount {
+  measured: boolean; status: string; reason: string | null; sensor: string;
+  coverage_ratio: number | null; gpu_energy_kwh: number | null;
+  total_energy_kwh: number | null; other_energy_kwh: number | null; other_power_w: number | null;
+  cost: number | null; currency: string | null; price_per_kwh: number | null;
+  emissions_g_co2e: number | null; carbon_intensity_g_co2e_per_kwh: number | null;
+  carbon_table: { area: string; year: number } | null;
+  labels: Record<string, string | null>; statements: Record<string, string | null>; hints: string[];
+  price_description: string; mix_description: string | null;
+  live_price: { problem?: string; source: string; kind?: string; days: Record<string, ElectricityProvenance> } | null;
+  grid?: EnergyGrid;
+}
+export interface EnergyCurve {
+  run: [number, number]; window: [number, number];
+  price: { intervals: [number, number, number][]; source: string; currency: string; kind: string } | null;
+  mix: { intervals: [number, number, Record<string, number>, number | null][]; source: string } | null;
+}
+export interface EnergyResponse {
+  account: EnergyAccount;
+  settings: { region: string; country: string | null; price_source: string; price_per_kwh: number | null };
+  curve: EnergyCurve | null;
+}
+
 export const api = {
+  energy: (id: string) => request<EnergyResponse>(`api/runs/${enc(id)}/energy`),
+  regions: () => request<RegionCatalogue>("api/regions"),
+  region: (code: string) => request<RegionDetail>(`api/regions/${code.split("/").map(enc).join("/")}`),
+  setEnergy: (values: { region?: string; live?: boolean }) => request<RegionCatalogue>("api/settings/energy", {
+    method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(values),
+  }),
   meta: () => request<Meta>("api/meta"),
   projects: () => request<{ project: string; runs: number; running: number }[]>("api/projects"),
   runs: (params: Record<string, string | boolean | number | undefined>) => {

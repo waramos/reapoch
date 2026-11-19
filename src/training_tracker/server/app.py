@@ -29,6 +29,7 @@ import threading
 import webbrowser
 from collections.abc import Callable
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -51,9 +52,18 @@ from ..paths import queue_dir, runs_dir, tt_home
 from ..probes.hardware import system_info
 from ..probes.metrics import metric_metadata
 from ..store import analysis as analysis_store
-from ..store import lineage, registry
+from ..store import grid, lineage, prices, regions, registry
+from ..store._daycache import cache_only
 from ..store.compare import SUMMARY_VERSION, compare, timing_breakdown
 from ..store.control import cancel_stop, request_stop
+from ..store.energy import (
+    account_payload,
+    configured_energy_settings,
+    coverage,
+    energy_account,
+    gpu_energy,
+    used_gpu,
+)
 from ..store.layout import valid_run_id
 from ..store.reader import RunReader, is_run_dir
 from ..store.shareable import (
@@ -377,6 +387,164 @@ class Broadcaster:
             pass  # a client that cannot keep up will refetch on its next update
 
 
+@cache_only()
+def energy_payload(reader: RunReader) -> dict[str, Any]:
+    """Build the dashboard account and a bounded window of cached intervals."""
+    cfg = configured_energy_settings()
+    gpu = gpu_energy(reader)
+    account = energy_account(gpu, reader=reader, **cfg)
+    duration, ratio = coverage(reader, gpu)
+    payload = account_payload(gpu, account, duration, ratio, used_gpu(reader.provenance()))
+    payload.update(statements=account["statements"], hints=account["hints"])
+    payload["price_description"] = prices.describe(account.get("live_price"))
+    payload["mix_description"] = grid.sentence(account["grid"]) if account.get("grid") else None
+    result = {"account": payload, "settings": cfg, "curve": None}
+    if not gpu["measured"]:
+        return result
+    first, last = gpu["first_sample_t"], gpu["last_sample_t"]
+    start, end = first - 3600, min(last + 3600, first - 3600 + 3 * 86400)
+    plan = regions.resolve(payload["grid"]["region"]["code"]) if payload.get("grid") else None
+    price_source = cfg["price_source"] or ((plan or {}).get("price") or {}).get("source")
+    mix_source = (
+        plan["mix"]["live"]["source"] if cfg["live"] and plan and plan["mix"]["live"] else None
+    )
+    curve = {"run": [first, last], "window": [start, end], "price": None, "mix": None}
+    for quantity, source, provider in (("price", price_source, prices), ("mix", mix_source, grid)):
+        if not source:
+            continue
+        rows = []
+        metadata = {}
+        day = datetime.fromtimestamp(start, UTC).date()
+        while datetime.combine(day, datetime.min.time(), UTC).timestamp() < end:
+            try:
+                entry = provider.get_day(source, day)
+            except ValueError:
+                entry = None
+            if entry:
+                metadata = {k: entry.get(k) for k in ("currency", "kind")}
+                for row in entry["intervals"]:
+                    if row[0] < end and row[1] > start:
+                        if quantity == "price":
+                            metadata["currency"] = row[3]
+                            rows.append([max(start, row[0]), min(end, row[1]), row[2]])
+                        else:
+                            rows.append(
+                                [
+                                    max(start, row[0]),
+                                    min(end, row[1]),
+                                    row[2],
+                                    grid.interval_intensity(row, plan)["g_co2e_per_kwh"],
+                                ]
+                            )
+            day += timedelta(days=1)
+        if rows:
+            curve[quantity] = {
+                "intervals": sorted(rows, key=lambda row: row[0]),
+                "source": source,
+                **metadata,
+            }
+    result["curve"] = curve if curve["price"] or curve["mix"] else None
+    return result
+
+
+@cache_only()
+def region_payload(code: str) -> dict[str, Any]:
+    """Describe available levels and today's cached, time-weighted live mix."""
+    from ..launcher.region_cli import _show
+
+    plan = regions.resolve(code)
+    mix = grid.yearly_mix(plan["mix"]["yearly"]["from"])
+    today = None
+    live = plan["mix"]["live"]
+    day = datetime.now(UTC).date()
+    entry = grid.get_day(live["source"], day, cache_only=True) if live else None
+    if entry:
+        rows = entry["intervals"]
+        seconds = sum(r[1] - r[0] for r in rows)
+        mean = {}
+        for row in rows:
+            for source, share in row[2].items():
+                mean[source] = mean.get(source, 0) + share * (row[1] - row[0]) / seconds
+        factors = [grid.interval_intensity(r, plan)["g_co2e_per_kwh"] for r in rows]
+        intensity = (
+            sum(f * (r[1] - r[0]) / seconds for f, r in zip(factors, rows, strict=True))
+            if all(f is not None for f in factors)
+            else None
+        )
+        today = {
+            "date": str(day),
+            "mean": mean,
+            "g_co2e_per_kwh": intensity,
+            "kind": sorted({r[4] or "estimated" for r in rows}),
+            "complete": bool(entry.get("complete")),
+            "fetched_at": entry.get("fetched_at"),
+        }
+    return {
+        **plan,
+        "yearly": mix,
+        "provenance": regions.provenance(plan),
+        "description": _show(plan),
+        "levels": regions.levels(plan),
+        "note": regions.find(plan["region"]["code"]).get("note"),
+        "today": today,
+    }
+
+
+@cache_only()
+def region_catalogue(actions: bool) -> dict[str, Any]:
+    """List choices without map paths or provider requests."""
+    cfg = configured_energy_settings()
+    try:
+        current = (
+            regions.resolve(cfg["region"] or cfg["country"])["region"]
+            if cfg["region"] or cfg["country"]
+            else None
+        )
+    except ValueError:
+        current = None
+    nodes = regions.search("")
+    countries = []
+    for node in nodes:
+        if node["level"] == "zone":
+            continue
+        plan = regions.resolve(node["code"])
+        mix = grid.yearly_mix(plan["mix"]["yearly"]["from"])
+        zones = []
+        for zone in nodes:
+            if zone["code"].startswith(node["code"] + "/"):
+                zp = regions.resolve(zone["code"])
+                zones.append(
+                    {
+                        "code": zone["code"],
+                        "name": zone["name"],
+                        "price": bool(zp["price"]),
+                        "live": bool(zp["mix"]["live"]),
+                    }
+                )
+        countries.append(
+            {
+                "code": node["code"],
+                "name": node["name"],
+                "zones": zones,
+                "live": bool(plan["mix"]["live"]),
+                "year": mix["year"],
+                "g_co2e_per_kwh": plan["carbon"]["yearly"]["g_co2e_per_kwh"],
+                "shares": {
+                    kind: sum(
+                        r["share"] for r in mix["sources"] if grid.SOURCES[r["source"]] == kind
+                    )
+                    for kind in ("fossil", "renewable", "nuclear")
+                },
+            }
+        )
+    return {
+        "current": {k: current[k] for k in ("code", "name", "level")} if current else None,
+        "live": cfg["live"],
+        "actions": actions,
+        "countries": sorted(countries, key=lambda n: n["name"]),
+    }
+
+
 def create_app(
     home: Path | None = None,
     poll_interval: float = 1.0,
@@ -443,7 +611,8 @@ def create_app(
     async def guard(request: Request, call_next):  # noqa: ANN001, ANN202
         response = _refusal(request, loopback_only=not allow_any_host)
         if response is None:
-            response = await call_next(request)
+            with cache_only():
+                response = await call_next(request)
         return _with_security_headers(response)
 
     @app.exception_handler(Exception)
@@ -542,6 +711,47 @@ def create_app(
             raise HTTPException(400, [str(exc)]) from None
         project = body.get("project") if body["scope"] == "project" else None
         return settings_payload(project)
+
+    @app.get("/api/runs/{run_id}/energy")
+    def run_energy(run_id: str) -> dict[str, Any]:
+        return energy_payload(reader_for(run_id))
+
+    @app.get("/api/regions")
+    def get_regions() -> dict[str, Any]:
+        return region_catalogue(allow_actions)
+
+    @app.get("/api/regions/{code:path}")
+    def get_region(code: str) -> dict[str, Any]:
+        try:
+            return region_payload(code)
+        except ValueError as exc:
+            raise HTTPException(404, str(exc)) from None
+
+    @app.put("/api/settings/energy")
+    def put_energy(body: Any = Body(...)) -> dict[str, Any]:  # noqa: B008
+        from ..launcher.config_cli import write_setting
+
+        if not allow_actions:
+            raise HTTPException(
+                403,
+                "Use tt region set CODE and tt config set energy.live true in a terminal; "
+                "dashboard changes require tt serve --allow-actions.",
+            )
+        if not isinstance(body, dict) or set(body) - {"region", "live"}:
+            raise HTTPException(400, "body accepts only region and live")
+        if "region" in body and not isinstance(body["region"], str):
+            raise HTTPException(400, "region must be a string")
+        if "live" in body and not isinstance(body["live"], bool):
+            raise HTTPException(400, "live must be a boolean")
+        try:
+            values = dict(body)
+            if values.get("region"):
+                values["region"] = regions.resolve(values["region"])["region"]["code"]
+            for key, value in values.items():
+                write_setting("global", settings.global_config_path(), "energy." + key, value)
+        except (ValueError, settings.SettingsError) as exc:
+            raise HTTPException(400, str(exc)) from None
+        return region_catalogue(allow_actions)
 
     @app.get("/api/projects")
     def projects() -> list[dict[str, Any]]:
@@ -672,6 +882,7 @@ def create_app(
         return {**result, "command": shareable_argv(result.get("command"))}
 
     @app.get("/api/compare")
+    @cache_only()
     def compare_runs(runs: str) -> dict[str, Any]:
         ids = [r for r in runs.split(",") if r]
         if len(ids) < 2:

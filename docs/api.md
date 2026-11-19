@@ -562,3 +562,95 @@ the store's file lock. Independent processes declaring different metrics or a
 task preserve each other's declarations; a later declaration of the same field
 takes precedence. The single-writer rule for scalar logs and other run files
 still applies. No run-file keys or schema versions change.
+
+## Dashboard electricity accounts and region settings
+
+The server never fetches from an electricity price or generation provider. All
+accounts, including `GET /api/compare`, and all curves use cached days only;
+missing days use the account's normal entered-price or yearly-mix fallback.
+A page refresh or an open tab cannot initiate a provider request. Use `tt price`
+or `tt grid` in a terminal to populate the cache.
+
+`GET /api/runs/{id}/energy` returns:
+
+```json
+{
+  "account": {"measured": false, "status": "not measured", "reason": "no system telemetry samples were recorded"},
+  "settings": {"region": "GBR/13", "live": false, "price_source": "", "price_per_kwh": null},
+  "curve": null
+}
+```
+
+`account` is the full unrounded `account_payload` energy document used by the CLI,
+with `statements`, `hints`, `price_description` and `mix_description` added from
+the existing account descriptions. `settings` contains all configured energy
+settings, as used by `tt show`; the account honours the run's own `grid.json`
+location when present. An unknown run returns 404. Without enough power samples,
+the account explains why it is not measured and `curve` is null.
+
+With cached intervals, `curve` has the following shape (either quantity can be
+null independently):
+
+```text
+{
+  run: [first_sample_unix_s, last_sample_unix_s],
+  window: [start_unix_s, end_unix_s],
+  price: {intervals: [[start, end, price_per_kwh]], currency, source, kind} | null,
+  mix: {intervals: [[start, end, {source: share}, g_co2e_per_kwh | null]], source} | null
+}
+```
+
+The window starts an hour before the first sample and ends an hour after the
+last, capped at three days from its start. Intervals are clipped to that window;
+the run span retains its actual end. Prices are the published rates (including
+negative prices), before an entered adder. The account's cost includes the adder.
+When neither quantity has cached intervals, `curve` is null. Times are Unix
+seconds; cache days are UTC days.
+
+`GET /api/regions` returns:
+
+```text
+{
+  current: {code, name, level} | null, live: boolean, actions: boolean,
+  countries: [{code, name, zones: [{code, name, price: boolean, live: boolean}],
+    live: boolean, year: integer | null, g_co2e_per_kwh: number | null,
+    shares: {fossil, renewable, nuclear} | null}]
+}
+```
+
+Countries are sorted by name, with the world (`WLD`) also available as a choice.
+Every catalogue country is present, including those without map shapes. Shares
+and carbon intensity are bundled yearly figures, not live observations. No map
+paths are sent. `current` uses `energy.region`, falling back to `energy.country`.
+`actions` reflects the server's `--allow-actions` flag.
+
+`GET /api/regions/{code:path}` accepts catalogue codes (including a slash for a
+zone) or exact names. It returns the `regions.resolve` plan (`region` with its
+`path`, `price`, `mix`, `carbon`), plus `yearly` (`area`, `iso3`, `year`, `sources:
+[{source, share, g_co2e_per_kwh}]`), `provenance` grouped by quantity, and
+`description`, the text of `tt region show`, including its live fetch plan and
+attribution. `today` is null without a cached live day, otherwise:
+
+```text
+{date, mean: {source: share}, g_co2e_per_kwh: number | null,
+ kind: [actual | forecast | estimated], complete: boolean, fetched_at: unix_seconds}
+```
+
+Means are weighted by published interval duration, not by a run's energy, and
+can describe a partial day. Unknown codes return 404 with close matches.
+
+`PUT /api/settings/energy` accepts `{"region": "CODE or empty string", "live":
+true}`; either key may be absent. Names resolve to canonical codes; an empty
+region clears `energy.region`. Other keys, non-string regions, non-boolean live
+values and unknown regions return 400 before writing. Values are written only
+to global settings through the same `write_setting` function as `tt region set`
+and `tt config set`, preserving unrelated settings and comments. The response
+is the refreshed `/api/regions` document, showing the settings actually in force
+(a higher-priority local setting can still override the global value).
+
+This machine-setting write requires `tt serve --allow-actions`; otherwise it
+returns 403 with `tt region set CODE` and `tt config set energy.live true` as
+terminal alternatives. It uses the same loopback host, origin, fetch-site and
+JSON content-type checks as the other writes. Actions cannot be enabled with
+`--allow-any-host`. Choosing a region or enabling live data never fetches data
+in the server; it changes what subsequent terminal commands may fetch.

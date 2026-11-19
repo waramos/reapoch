@@ -1,3 +1,4 @@
+import { Region } from "./Region";
 import {
   CheckCircle,
   FloppyDisk,
@@ -1253,6 +1254,8 @@ export function Settings() {
           <code>tt.toml</code> or global settings.
         </p>
       )}
+
+      <Region />
 
       {/* 1. Appearance */}
       <Section title="1. Appearance">
