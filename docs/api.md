@@ -673,3 +673,5 @@ terminal alternatives. It uses the same loopback host, origin, fetch-site and
 JSON content-type checks as the other writes. Actions cannot be enabled with
 `--allow-any-host`. Choosing a region or enabling live data never fetches data
 in the server; it changes what subsequent terminal commands may fetch.
+
+Run rows include `result`: `{metric, value, step, kind: "best"}` for the declared primary metric, or `null` without a primary metric with a best value. This uses the same declared direction and best-value lookup as `tt ls`; it does not fall back to loss. Cached summaries are refreshed automatically.

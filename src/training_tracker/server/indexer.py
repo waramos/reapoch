@@ -152,6 +152,7 @@ class Indexer:
         parts = []
         for path in (
             paths.status_json,
+            paths.declarations_json,
             paths.run_json,
             paths.scalars,
             paths.system,

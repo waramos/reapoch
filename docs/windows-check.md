@@ -1,6 +1,6 @@
 # What to check by hand on Windows
 
-CI runs the test suites on `windows-latest` for every pull request. That shows the code runs on Windows against temporary directories and fakes. It does not show how the commands behave on a desktop, where a console sends Ctrl+C, the dashboard holds files open and a real CPU and GPU sit underneath.
+CI runs the test suites on `windows-latest` for every pull request into `main`, and when started by hand. That shows the code runs on Windows against temporary directories and fakes. It does not show how the commands behave on a desktop, where a console sends Ctrl+C, the dashboard holds files open and a real CPU and GPU sit underneath.
 
 This page lists what has changed since Reapoch was last used by hand on a Windows machine, and how to check each item. It covers the review fixes of 2026-11-16 and the trash (`tt rm`, `tt restore`). When an item has been checked, write the result into [limits.md](limits.md) and take the item off this page.
 

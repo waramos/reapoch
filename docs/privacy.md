@@ -4,6 +4,16 @@ The tracker itself makes no network calls, with two exceptions that are off unti
 
 **A published electricity price, if you name a source.** Nothing is fetched unless `energy.price_source` is set, a chosen `energy.region` supplies a price zone for an energy account, or `tt price --source` is given for one call. A fetch requests dates and, where required, the chosen zone or tariff from the provider. NYISO uses two local-day files for a UTC day and matches the zone locally; the zone is not sent. The provider sees the machine's IP address, as with any request, and a neutral client name (`energy-price-client/1.0`). Nothing about a run goes with it: no name, metric, hardware or energy figure. The tool never works out where the machine is; the zone is what you typed. A day is fetched once and kept in the store ([energy.md](energy.md#a-live-price) says when it is asked for again). To turn it off, clear explicit price sources and any chosen price-zone region (including a run's recorded region); `TT_OFFLINE=1` stops every request and keeps using what is cached.
 
+For `energinet:DK1` and `energinet:DK2`, a due price fetch uses the default
+mirror at `raw.githubusercontent.com/waramos/reapoch-energy-data/main`.
+The host sees the provider, zone and date in the public file path and the
+requesting IP address, with no run data. Existing price-source, cache, retry,
+offline and cache-only gates apply; SDK initialisation makes no request.
+`energy.live` controls generation separately and does not enable price lookups.
+An explicitly configured `energy.mirror` is tried for every source; an empty
+string disables the default. See [energy.md](energy.md#an-optional-static-mirror).
+
+
 **A live generation mix, if you enable it.** `energy.live=true`, `tt energy --live`
 or `tt grid --live` permits requests to the selected region’s NESO, Energy-Charts,
 CAISO or NYISO source. The requests send dates and a region identifier (NESO) or
@@ -30,7 +40,7 @@ Reports and log-entry drafts do not contain the `local` block, but they print th
 
 **Credentials.** Pass tokens and passwords to a training script through environment variables, not on the command line or in the config. If one is given there anyway, it is replaced by `<redacted>` before anything is written to disk. This covers config values and command-line arguments whose name looks like a credential (`api_key=...`, `--token ...`, `password`, everything under a `[secrets]` or `[auth]` table) and values shaped like one (a URL with a password in it, the token formats of common providers, a private key). The script still receives the real value. `tt run` also removes a credential given on its command line from the output it captures, if it is at least 8 characters long.
 
-This is pattern matching, and it errs in both directions. It cannot see inside one quoted argument (`bash -c "..."`) or recognise a secret under an ordinary name. A word like `token` or `tokens` is hidden only when it has no measurement word beside it, no vocabulary word just before it and only value-like words after it: `pad_token_id`, `token_dropout`, `pad_token` and `max_tokens` are kept, while `hf_token`, `hub_token` and `token_value` are recorded as `<redacted>`. An unusual setting whose name contains `session` without a measurement word is still hidden. `tt resume` refuses a run whose command held a credential, because the record no longer contains it.
+This is pattern matching, and it errs in both directions. It cannot see inside one quoted argument (`bash -c "..."`) or recognise a secret under an ordinary name. A word like `token` or `tokens` is hidden only when it has no measurement word beside it, no vocabulary word just before it and only value-like words after it: `pad_token_id`, `token_dropout`, `pad_token` and `max_tokens` are kept, while `hf_token`, `hub_token` and `token_value` are recorded as `<redacted>`. Under the plural `tokens` a number is a count and is kept (`batch_tokens = 3072`, on the command line too), unless the name also says whose they are (`api_tokens`, `access_tokens`); text under the same name is hidden. An unusual setting whose name contains `session` without a measurement word is still hidden. `tt resume` refuses a run whose command held a credential, because the record no longer contains it.
 
 **Settings that arrive with a project.** A committed `tt.toml` cannot set machine settings (`store`, `[backends.environments]`, `[datasets]`, `[remotes]`, `projects.roots`, `[gc]`): those are ignored with a warning. `tt.local.toml` can set them only when git does not track it and you have approved the project directory (`tt config trust`), and the search never climbs above the git root: see [configuration.md](configuration.md#machine-settings-and-approval).
 

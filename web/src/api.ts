@@ -101,6 +101,7 @@ export interface MetricSummary {
 }
 
 export interface RunRow {
+  result?: { metric: string; value: number; step: number; kind: "best" } | null;
   id: string;
   name: string | null;
   project: string | null;

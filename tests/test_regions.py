@@ -287,7 +287,7 @@ def test_init_grid_record_and_resume(store, fake_capture, monkeypatch, code):
     before = path.read_bytes() if code else None
     if code:
         document = json.loads(before)
-        assert document["schema_version"] == 1
+        assert document["schema_version"] == 2
         assert document["settings"]["region"] == code
         assert document["mix"]["provenance"][0]["licence"] == "CC BY 4.0"
         assert isinstance(document["created_at"], (int, float))
@@ -599,3 +599,21 @@ def test_the_price_command_uses_the_price_zone_of_the_region_in_force(store, mon
     asked.clear()
     assert main(["price"]) == 0
     assert "No price source is set" in capsys.readouterr().out and asked == []
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_recorded_price_terms_and_old_grid_reader(store, version):
+    from training_tracker.store.prices import PROVIDERS
+
+    run = _write_run(store, "terms", [])
+    document = regions.snapshot({"region": "DEU/DE-LU"}, 100)
+    assert document["schema_version"] == 2
+    terms = document["price"]["provenance"][0].pop("terms")
+    assert terms == PROVIDERS["energy-charts"]["terms"]
+    if version == 2:
+        document["price"]["provenance"][0]["terms"] = terms
+    document["schema_version"] = version
+    run.paths.grid_json.write_text(json.dumps(document), encoding="utf-8")
+    account = energy_account(run)
+    assert account["grid"]["settings_from"] == "run"
+    assert account["grid"]["region"]["code"] == "DEU/DE-LU"

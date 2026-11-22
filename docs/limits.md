@@ -185,3 +185,19 @@ measured with its first rows).
 
 - **Analysis calling conventions and mapping outputs** were tested with small `torch.nn` models on the CPU: keyword model calls, non-dictionary loader mappings and `layer:KEY` output selection, including intervention measurements.
   On real models (2026-11-18): ByT5-small from the Transformers library, whose forward takes keyword arguments. With `call`, the representation, CKA, dead-unit, ablation and timeline-metric analyses ran at its smallest size on the CPU and on the full ten-epoch model on an NVIDIA L4; each had failed before with `embedding(): argument 'indices' must be Tensor, not dict`. A sentence-embedding model (all-MiniLM-L6-v2) was probed at its sentence embedding with `2:sentence_embedding` on the CPU, and its 20 analysis commands ran on a Tesla T4 in 7 minutes. Seen on those runs and not changed: token attribution holds every integration step at once and ran out of memory on the 22 GiB card at 32 steps for three sentences of 256 bytes (it ran at 8 steps for one); the collapse flag of the representation analysis was true for every block of the model before and after training, because 32 examples cannot span 1,472 dimensions; and the Hessian figures were unavailable for both models, since PyTorch's fused attention has no second derivative.
+
+Dashboard presentation regressions (primary results, trailing token padding, responsive embedding canvas and charts before collapsed logged-once tables) are checked with synthetic render fixtures and temporary runs only; these checks do not verify browser layout or real hardware.
+
+The price mirror reader was checked once by hand against the live public mirror
+on 2026-11-19: one day of `energinet:DK2`, read without a direct provider call. The mirror holds days from 2026-11-19 onward only: a run in a Danish zone on an earlier day gets no price from it, and Energinet is not called in its place.
+All other mirror checks (validation, default source selection, explicit URL and
+empty-string overrides, provider routing, failures, cache and offline behaviour)
+use fake HTTP openers and temporary directories only, with no real hardware.
+The builder is maintained separately in
+[reapoch-energy-data](https://github.com/waramos/reapoch-energy-data).
+
+
+Sample-limited representation collapse checks have regression coverage using CPU
+Gaussian noise and rank-one controls at 2, 32, 80 and 160 examples (1,472 features).
+Text memory-sample selection is checked with a fake tokeniser without downloads;
+this change has not been measured on a GPU. Dashboard wording has a render test.

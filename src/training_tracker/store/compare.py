@@ -10,6 +10,7 @@ from ..sdk.config import flatten
 from .control import read_stop
 from .declarations import best as best_declared
 from .declarations import load as load_declarations
+from .declarations import primary_result
 from .energy import configured_energy_settings, run_energy
 from .reader import RunReader
 from .shareable import shareable_name
@@ -21,7 +22,8 @@ _MISSING = None
 # 2: the `failed` backend status and the backend hazard flags.
 # 3: `remote`, the remote a pulled run came from.
 # 5: `untrusted_text` and `untrusted_source` for imported/pulled runs.
-SUMMARY_VERSION = 5
+# 6: `result`, the declared primary metric's best value, for the run list.
+SUMMARY_VERSION = 6
 
 
 def current_backend(provenance: dict[str, Any]) -> dict[str, Any]:
@@ -145,6 +147,7 @@ def summarize(reader: RunReader) -> dict[str, Any]:
     source = reader.untrusted_source()
     summary = {
         "summary_version": SUMMARY_VERSION,
+        "result": primary_result(reader),
         "id": reader.id,
         "name": meta.get("name"),
         "project": meta.get("project"),

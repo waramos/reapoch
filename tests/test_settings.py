@@ -619,6 +619,7 @@ def test_keys_and_machine_keys(env):
         "energy.price_per_kwh",
         "energy.use",
         "energy.price_source",
+        "energy.mirror",
         "energy.price_adder_per_kwh",
         "energy.currency",
         "energy.country",

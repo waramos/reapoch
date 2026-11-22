@@ -151,7 +151,7 @@ def save_result(
         target.write_bytes(payload)
         stored_images.append(stored)
     record = {
-        "schema": SCHEMA,
+        "schema": 2 if kind in {"representation", "ssl"} else SCHEMA,
         "kind": kind,
         "name": name,
         "title": title or name,

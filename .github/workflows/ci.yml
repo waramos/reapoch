@@ -1,12 +1,15 @@
 name: CI
 
-# Every pull request is checked, whatever branch it targets. A pull request
-# into a branch other than main used to run nothing, and a test that failed on
-# Windows reached main unseen that way.
+# CI runs for a pull request into main, and when someone starts it by hand
+# (Actions tab, or `gh workflow run ci.yml --ref BRANCH`). A pull request into
+# another branch runs nothing by itself: the minutes of a free plan are few,
+# and a stack of pull requests used to spend them several times over. The cost
+# is that a stacked branch is unchecked until it is aimed at main or run by
+# hand, so run it by hand before merging one that touches platform branches.
 on:
-  push:
-    branches: [main]
   pull_request:
+    branches: [main]
+  workflow_dispatch:
 
 # A new push to a pull request stops the run for the push before it.
 concurrency:

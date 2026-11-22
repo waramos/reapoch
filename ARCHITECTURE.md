@@ -208,7 +208,7 @@ The store holds command lines, uncommitted diffs, logs and checkpoints. On Linux
 | `config.json` | Once at init | Fully resolved configuration, frozen, with credential values replaced (section 19) |
 | `provenance.json` | Once at init | Git, environment, packages, hardware, backend, command, seed, dataset fingerprints, the settings in effect, and the `local` block (section 10) |
 | `status.json` | On state change only | Current state, PIDs, host, start and end times, exit code, failure summary, and `epochs`: how many epochs the script said it completed (`should_stop(at="epoch", epoch=...)`), absent when it never said. `failure` is `{type, message}`; for an unhandled exception the SDK's handler adds an optional `traceback` (string, the traceback as Python prints it, cut from the front to its last 8,000 characters and marked `[truncated]` when cut; absent in older runs and when the failure came from the launcher or a handled exception). The `run_end` event carries `failure` without it |
-| `grid.json` | Optional; atomically written at first SDK init with energy.region or energy.country; never replaced on resume | Schema (`1`), `created_at` (Unix seconds), region path, price/mix/carbon plan with per-quantity provenance, and creation-time energy `settings` (`region`, `country`, `price_source`, `live`, `g_co2e_per_kwh`). No fetch; a failed write warns without failing training. Old runs lack it and use configuration |
+| `grid.json` | Optional; atomically written at first SDK init with energy.region or energy.country; never replaced on resume | Schema (`2`, reader also accepts `1`), price provenance includes the checked provider `terms`; `created_at` (Unix seconds), region path, price/mix/carbon plan with per-quantity provenance, and creation-time energy `settings` (`region`, `country`, `price_source`, `live`, `g_co2e_per_kwh`). No fetch; a failed write warns without failing training. Old runs lack it and use configuration |
 | `declarations.json` | Optional; read, merged and atomically replaced under the store lock on `declare_metric` or `declare_task` | Schema (`1`), declared `task`, `primary` metric, and per-metric `direction` (`min` or `max`), `split`, `reduction`, and `unit`. Absent when nothing is declared; old runs lack it and old readers ignore it |
 | `metrics/scalars.jsonl` | Appended | One line per `log` call |
 | `metrics/system.jsonl` | Appended | Telemetry samples; also serves as the heartbeat |
@@ -223,6 +223,18 @@ The store holds command lines, uncommitted diffs, logs and checkpoints. On Linux
 | `artifacts/activations/` | By an `ActivationRecorder`, when a script uses one | What a fixed batch of inputs does to chosen layers at points in training: `step-NNNNNNNNN.pt` (a float16 tensor, samples by units, for each layer) and `index.jsonl`, appended to and never rewritten. Each index line has `schema` (1), `step`, `t`, `file`, `probe` (a checksum of the batch), `samples`, `layers`, `widths` and `max_units`; a step recorded twice is read as its later line |
 | `analysis/` | By `tt analyze` | One JSON record per analysis result and `manifest.jsonl`; images go under `artifacts/analysis/` |
 | `control/stop` | Atomically replaced to request stop; removed to cancel | JSON `{"kind":"step"}` or `{"kind":"epoch"}`; an empty legacy file means `step` |
+
+Electricity prices use a validated static daily mirror before allowed provider
+requests. The default `energy.mirror` is
+`https://raw.githubusercontent.com/waramos/reapoch-energy-data/main`, scoped by
+`DEFAULT_MIRROR_SOURCES` to Energinet DK1 and DK2. Settings provenance distinguishes
+this default from an explicit URL (all sources); an empty string disables it.
+The existing price-selection, cache, retry, offline and cache-only gates apply;
+`energy.live` controls generation separately. Invalid or unreachable mirrors
+fail without provider fallback; only HTTP 404 permits fallback, never for
+Energinet. The builder is maintained in
+[reapoch-energy-data](https://github.com/waramos/reapoch-energy-data).
+
 
 `config.json` is JSON rather than YAML because the standard library cannot write YAML and the SDK takes no dependencies. Hand-written configuration files may be TOML, read with `tomllib`.
 
@@ -315,6 +327,12 @@ processes preserve each other's declarations; scalar logs still require one writ
 `tt resume <run_id>` relaunches the command recorded in `launch.json`, with `TT_RUN_DIR` pointing at the existing run directory and `TT_RESUME=1`. A script that was started by hand is resumed by running it again with `TT_RESUME_FROM=<run_id>`. Either way `tt.init()` reopens the existing run instead of creating a new one and appends a `resume` event carrying the checkpoint step. Readers discard earlier points at or after that step, so a resumed run shows one continuous series.
 
 `tt resume` refuses two kinds of run. An imported run is never relaunched, because its command, environment and directory were written on another machine. A run whose command held a credential cannot be relaunched from its record, because the record holds `<redacted>` in its place (section 19).
+
+Representation and SSL analysis results now use analysis schema 2: rank data
+includes the attainable rank and a nullable collapse verdict with its reason.
+The analysis reader continues to accept schema 1 records unchanged; the dashboard
+accepts their boolean verdict and missing attainable rank. Other analysis kinds
+retain schema 1.
 
 ### Schema versioning
 
@@ -1016,7 +1034,7 @@ The server binds to `127.0.0.1` and has no authentication. Binding elsewhere req
 ### The repository
 
 - `scripts/scan_secrets.py` scans tracked/staged/untracked files and git history (fail-closed) for token shapes, forbidden filenames, high-entropy strings against `.secrets.baseline`, and `.secrets.local`; see [docs/privacy.md](docs/privacy.md#before-you-push) for commands and pre-push hook setup.
-- CI (`.github/workflows/ci.yml`) runs for every pull request, whatever branch it targets, and for every push to `main`. On Ubuntu and Windows: lint, the tests, and the tree and history scans; the torch tests against a CPU build; the SDK tests on Python 3.11, 3.12 and 3.13. On Ubuntu only: the format check, and a rebuild of the dashboard that fails if the committed bundle differs from what `web/` produces, followed by the dashboard's render tests. A new push to a pull request stops the run for the push before it. Jobs have read-only permissions, and actions and pixi are pinned to exact versions.
+- CI (`.github/workflows/ci.yml`) runs for a pull request into `main` and when started by hand (`gh workflow run ci.yml --ref BRANCH`); a pull request into another branch runs nothing by itself, to spare a free plan's minutes. On Ubuntu and Windows: lint, the tests, and the tree and history scans; the torch tests against a CPU build; the SDK tests on Python 3.11, 3.12 and 3.13. On Ubuntu only: the format check, and a rebuild of the dashboard that fails if the committed bundle differs from what `web/` produces, followed by the dashboard's render tests. A new push to a pull request stops the run for the push before it. Jobs have read-only permissions, and actions and pixi are pinned to exact versions.
 - The SDK has no dependencies. The dashboard's bundled libraries are listed in THIRD_PARTY_NOTICES.md.
 
 ---

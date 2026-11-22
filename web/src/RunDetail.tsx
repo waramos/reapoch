@@ -477,7 +477,7 @@ function Annotations({ run, annotate }: { run: RunRow; annotate: (change: Record
   );
 }
 
-function MetricsTab(props: {
+export function MetricsTab(props: {
   metrics: Record<string, MetricSeries>;
   startedAt: number | null;
   xMode: "step" | "time";
@@ -504,10 +504,10 @@ function MetricsTab(props: {
   return (
     <>
       <ChartControls {...props} />
-      {groupKeys(keys).map(([group, members]) => (
+      {groupKeys(keys.filter((key) => props.metrics[key].value.length >= 2)).map(([group, members]) => (
         <Section key={group} title={group}>
           <div className="chart-grid">
-            {members.filter((key) => props.metrics[key].value.length >= 2).map((key) => {
+            {members.map((key) => {
               const series = props.metrics[key];
               const x = props.xMode === "step" ? series.step : series.t.map((t) => t - origin);
               const line: Line = { label: key, color: seriesColor(0), x, y: series.value };
@@ -530,8 +530,10 @@ function MetricsTab(props: {
               );
             })}
           </div>
-          <LoggedOnce metrics={Object.fromEntries(members.map((key) => [key, props.metrics[key]]))} />
         </Section>
+      ))}
+      {groupKeys(keys.filter((key) => props.metrics[key].value.length === 1)).map(([group, members]) => (
+        <Section key={group} title={group}><LoggedOnce metrics={Object.fromEntries(members.map((key) => [key, props.metrics[key]]))} /></Section>
       ))}
     </>
   );
@@ -540,8 +542,8 @@ function MetricsTab(props: {
 export function LoggedOnce({ metrics }: { metrics: Record<string, MetricSeries> }) {
   const rows = Object.entries(metrics).filter(([, series]) => series.value.length === 1);
   if (!rows.length) return null;
-  return <><h3>Logged once</h3><table><thead><tr><th>Name</th><th>Value</th><th>Step</th></tr></thead>
-    <tbody>{rows.map(([name, series]) => <tr key={name}><td>{name}</td><td>{fmtNum(series.value[0])}</td><td>{fmtNum(series.step[0])}</td></tr>)}</tbody></table></>;
+  return <details><summary>Logged once · {rows.length} {rows.length === 1 ? "number" : "numbers"}</summary><table><thead><tr><th>Name</th><th>Value</th><th>Step</th></tr></thead>
+    <tbody>{rows.map(([name, series]) => <tr key={name}><td>{name}</td><td>{fmtNum(series.value[0])}</td><td>{fmtNum(series.step[0])}</td></tr>)}</tbody></table></details>;
 }
 
 const PEAK_LABELS: Record<string, string> = {
