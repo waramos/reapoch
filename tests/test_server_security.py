@@ -232,6 +232,8 @@ STATE_CHANGING = (
     "/api/runs/{run_id}/annotations",
     "/api/queue/{job_id}/cancel",
     "/api/settings/ui",
+    # The electricity region: a machine setting, written only with --allow-actions.
+    "/api/settings/energy",
     # Environments. A plan changes nothing, but making one looks at the disk.
     "/api/envs/plan",
     "/api/envs/jobs",
@@ -312,6 +314,8 @@ def _send(client, route, run, job, headers):
     if route.endswith("/settings/ui"):
         body = {"scope": "global", "values": {"theme": "dark"}}
         return client.put(path, json=body, headers=headers)
+    if route.endswith("/settings/energy"):
+        return client.put(path, json={"region": "DEU"}, headers=headers)
     return client.post(path, headers=headers)
 
 
@@ -330,6 +334,9 @@ def _changed(client, route, run, job):
         return run.annotations()["tags"] == ["keeper"]
     if route.endswith("/settings/ui"):
         return settings.read_ui_overrides()["global"] == {"theme": "dark"}
+    if route.endswith("/settings/energy"):
+        settings._forget()
+        return settings.load(quiet=True).section("energy").get("region") == "DEU"
     return queue.get(job["id"])["state"] == "cancelled"
 
 

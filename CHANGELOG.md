@@ -4,9 +4,47 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
-
 ## [0.1.0] - unreleased
+
+- Removed the duplicate electricity-price mirror builder and its tests. The public mirror at `raw.githubusercontent.com/waramos/reapoch-energy-data/main` is now the default for Energinet DK1 and DK2 only, within existing price lookup gates. Explicit mirror URLs still apply to all sources; an empty string disables the default. Mirror failures retain the existing behaviour, including no direct Energinet fallback.
+
+- CI runs for a pull request into `main` and when started by hand, no longer for every pull request: a stack of pull requests spent a free plan's minutes several times over.
+- `tt ls --json` preserves its array and adds matching total, limit and truncation metadata to each row.
+- Representation and SSL rank reports withhold collapse verdicts when too few examples can reach the threshold; the dashboard explains the sample limit.
+- The text fine-tuning memory sample selects intact pairs by combined tokenised length, using the model's tokeniser.
+
+
+- The dashboard run list defaults to a sortable Result column showing the declared primary metric and its best value; saved column choices remain valid.
+- Token attribution hides trailing padding tokens and reports how many were omitted, retaining padding inside a row.
+- Embedding scatter plots use their card's width up to 720 pixels, with a wrapping legend at narrow widths.
+- The Metrics tab shows charts first, followed by closed logged-once tables whose summaries count their numbers.
+- A number under a setting named with the plural `tokens` is recorded: `batch_tokens=3072` was written as `<redacted>` in a run's config and command line, so the batch size of a run was missing from its record and from comparisons. Text under such a name, and anything under `api_tokens` or `hf_token`, is hidden as before.
+- A segmentation spec's kinds of image are no longer handed to attribution as class names: every attribution picture of the nuclei example was captioned "fluorescence", the stained images too. They reach the probes and the embedding picture as `group_names`.
+- The README shows four pictures of the dashboard, taken from the repository's own nuclei example: a run's System tab, a comparison, a loss surface with the path training took, and the Energy tab (`assets/screenshots/`, each in a light and a dark version).
+
+- A region for a machine's electricity: `tt region` lists, shows and sets one (`energy.region`), from the world down to a country and, where data exists, a zone inside it. Each figure uses the finest level that has data and says which level that is.
+- Where the electricity came from: an energy account now splits a run's energy and emissions by source (coal, gas, nuclear, hydro, wind, solar and so on), from Ember's yearly mix of every country, which is bundled. With `energy.live` on, the hours a run really spanned come from a live source instead, fetched once a day: Great Britain and its fourteen distribution regions (NESO), 28 European countries (Energy-Charts), California (CAISO) and New York (NYISO). `tt grid` shows a day. A reported operational intensity and an estimated life-cycle one are labelled apart and never mixed silently.
+- A run records, when it starts, its region and which source answers for price, mix and carbon at which level, with the provenance of each (`grid.json`), and its account follows that record when settings change later.
+- The dashboard has an Energy tab on a run (energy, cost, carbon, the sources as a bar and a table, the price and the mix through the run, where every figure comes from) and a region picker in Settings with a world map and a searchable list. The dashboard never fetches: it reads what a command has cached. Numbers a run logged once are listed in a table instead of one empty chart each.
+- A backend's record now says whether bfloat16 is native on the card, beside whether it computes correctly: a declared fact (`capabilities.bf16_native`, and the CUDA compute capability), read without running anything. A Tesla T4 computes bfloat16 correctly and is not native; a model that fitted in float32 ran out of memory there in bfloat16. `BackendInfo.autocast_dtype()` gives a script the 16-bit type to use on the card it got.
+- The memory check can be told the type a script's autocast uses (`autocast_dtype`) and warns when it is bfloat16 on a card without native support, where the estimate cannot count what emulation costs.
+- Price providers now record separate licence, commercial reuse, service, key and direct-call terms. `tt price` shows them and provenance retains them. Optional `energy.mirror` reads validated static daily files; Energinet requires a mirror for enterprise installations rather than being marked personal-only. The builder now lives in [reapoch-energy-data](https://github.com/waramos/reapoch-energy-data).
+- The analyses can run a model whose forward takes keyword arguments, as the Transformers library's models do: a spec gives `call=lambda model, batch: model(**batch)`. A loader may yield any mapping, and a layer name may end in `:KEY` to read one entry of a module's dictionary output (`1:sentence_embedding`). Before, every analysis that reads activations failed on such a model.
+- `tt diagnose` gives the exception a failed run ended with when the run was started with `tt run` (it gave only the exit code), says when a run ran out of memory, and for a run pulled from another machine says that its checkpoints were not copied and when the copy last changed. `tt ls --json` says on stderr when the list was cut. `tt show` prints the memory comparison in GiB with its ratio.
+- The embedding picture's legend names its groups (it said "class 0", "class 1" for every project: the names never reached the result). The comparison of runs leaves numbers that every run logged once to its table of last values, where it drew an empty chart for each, and says "not recorded" where no run recorded a section, with a caution for runs started outside a git repository, which were shown as running the same code.
+- An account for a run that was recorded on another machine and has no region of its own says that it was given this machine's region and price.
+- New York's day-ahead price (`nyiso:ZONE`), and `tt price` uses the price zone of the region in force when no source is named.
+- The pre-flight check says at once that it cannot measure a model whose weights are already in half precision, instead of running for many minutes on the CPU.
+- After a training, the pre-flight comparison says in a sentence when the run used more than 1.3 times the estimated GPU memory, and why that usually happens: the sample batch was smaller than the largest real one. The text fine-tuning example now builds its sample from the longest texts, and [docs/preflight.md](docs/preflight.md) has the runs that showed it, with one verdict of "fits" that ran out of memory.
+
+- A live electricity price, off unless you name a source: `energy.price_source` takes a zone or tariff of Energy-Charts (European bidding zones), Energinet (Denmark and neighbours), Octopus Agile (Great Britain) or CAISO (California), none of which needs a key. It is fetched once a day, kept in the store, and applied to a run interval by interval; `energy.price_adder_per_kwh` adds your own figure for delivery, fees and taxes; `tt price` shows the day. A wholesale price is labelled as one wherever it appears.
+- `examples/experiment_loop/`: a search that changes one setting at a time, decides across seeds, and stops when a budget in Wh or in money is used up, driven through the command line.
+- A run's energy counts the part of a pair of power samples that lies inside a training stretch. Pairs that reached past the start or the end were left out, which measured a run of a few seconds as nothing.
+- The dashboard's analysis tab opens with every result closed, as a list of headings; a result's charts are built when it is first opened.
+
+- Name energy sensors, account for continued training stages, and report search energy, cost, carbon and estimated energy saved by cuts.
+
+- Include a project AGENTS.md training contract, expose `tt agent template`, and check diagnosis facts against eight synthetic CPU runs.
 
 First public release of Reapoch (package `reapoch`, import `training_tracker`, CLI `tt`).
 
@@ -29,6 +67,11 @@ First public release of Reapoch (package `reapoch`, import `training_tracker`, C
 - `tt show` and `tt compare` include a run's energy, labelled as the GPU's draw while the run was alive when the run itself ran on the CPU, and `tt compare` gives energy per unit of improvement when the runs share a declared primary metric.
 - `tt queue add`, `tt queue ls`, `tt queue run`, `tt queue rm`, `tt queue stop`, and `tt queue clear` queue and execute jobs one at a time.
 - `tt trace`, `tt verify`, `tt repro`, `tt promote`, `tt models`, and `tt models-rm` trace lineage, verify file hashes, check reproducibility, and manage registered models.
+- A pre-flight memory check (`training_tracker.torch.preflight`: `check`, `estimate`, `compare`; and `tt preflight --spec`, with `--like RUN` and `--eval-batch-size N`) runs a small forward and backward pass on the CPU, estimates what training and evaluation will need on the GPU, in host memory and on disk, and refuses a training that cannot fit, once, with an account of where the memory goes and what batch size would fit. It records the estimate, a refusal and the measured peak (`preflight`, `preflight_refused`, `preflight_comparison`), and `tt show` and `tt diagnose` report them. `TT_PREFLIGHT=warn` warns instead and `off` skips it. The three examples call it. Compared with 54 real trainings on one card: see [docs/preflight.md](docs/preflight.md).
+- A checkpoint is forced to disk before it is recorded. A resume skips a checkpoint whose size differs from its record and says so (`checkpoint_damaged`). `tt verify` and `tt diagnose` say what a machine that stopped while writing left behind, and `tt verify` reports the checkpoints of a pulled run as not copied instead of missing.
+- A stale run's duration ends at its last write; `tt diagnose` says when an imported run's output is missing because the bundle left it out.
+- On Linux the AMD probe records junction and memory temperature and fan speed beside the edge temperature, and a run keeps their peaks.
+- The Transformers callback declares a metric when it first logs it and leaves a script's own declarations alone (`run.declarations`), and keeps a backend record the script already checked. Model and tokenizer settings such as `pad_token_id` and `token_dropout` are no longer hidden as credentials.
 
 ### Environments and backends
 
@@ -49,10 +92,12 @@ First public release of Reapoch (package `reapoch`, import `training_tracker`, C
 - `tt sweep` queues `--grid` or `--random` sweeps, and with `--cuts` runs foreground successive-halving searches with epoch budgets (`run.should_stop(at="epoch", epoch=...)`), `--within` deadlines, `--space` ranges, `--audit`, and optional `--sampler optuna`.
 - `tt sweep noise`, `tt sweep plan`, `tt sweep report`, `tt sweep continue`, and `tt sweep ls` measure seed spread, forecast time and disk use, compare cut margins against noise, and continue paused searches.
 - `ShareSampler`, `stratified_subset`, and `constant_with_cooldown` in `training_tracker.torch.data` provide per-epoch data shares, recorded subsets, and cut-friendly schedules.
+- `tt sweep --cut-window N` ranks a cut on the mean of each candidate's last N values (default 3; 1 ranks on the epoch of the cut alone). The report words a cut as "clear of seed noise at this epoch", says where the noise was measured and which cuts the audit covers, and `tt sweep plan` says which run its pace comes from and counts the audit. `tt ls` shows a continued candidate's training time without the time it waited.
 
 ### Analyses
 
 - `tt analyze` (`--check`, `--what`, `--spec`, `--checkpoint`, `--option`) and `tt analyses` run and inspect 27 analyses covering loss landscapes and sharpness, attribution and SHAP (`gradient_shap`, `kernel_shap`, `deep_shap`), representations (`cka`, `probe`, `embedding`, `ssl`, `latent`), hidden units (`ablation`, `dead_units`, `sparse_autoencoder`), and interventions over time (`activation_patching`, `attribution_patching`, `steering`, `timeline`, `m_phate`).
+- Analysis metrics may receive their batch; segmentation interventions default to per-image Dice against true masks, with the original foreground-share fallback without targets.
 - `training_tracker.analysis.spec` provides `build(request)` factories (`classification`, `segmentation`, `regression`, `supervised`) that record what the spec chose, alongside shared data passes, stacked landscape evaluation, `ActivationRecorder`, and `GradientMonitor`.
 
 ### The dashboard

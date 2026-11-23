@@ -18,13 +18,14 @@ References: linear CKA (Kornblith et al. 2019), effective rank (Roy & Vetterli
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import Any
 
 import torch
 
-from . import Context, Sink, Skip, require, timer, to_device
+from . import Context, Sink, Skip, call_model, require, timer, to_device
+from .hooks import select_output
 
 __all__ = [
     "ANALYSES",
@@ -78,7 +79,12 @@ def _pool(output: Any, pool: str) -> torch.Tensor:
     if isinstance(output, (tuple, list)):
         output = output[0]
     if not isinstance(output, torch.Tensor):
-        raise TypeError(f"cannot read features from a module output of type {type(output)}")
+        hint = (
+            f" Name an entry with layer:KEY; available keys: {list(output)}."
+            if isinstance(output, Mapping)
+            else ""
+        )
+        raise TypeError(f"cannot read features from a module output of type {type(output)}" + hint)
     out = output.detach()
     if out.dim() == 1:
         out = out.unsqueeze(1)
@@ -115,7 +121,7 @@ def extract(
         raise ValueError(f"pool must be 'mean', 'cls' or 'flatten', not {pool!r}")
     modules = dict(model.named_modules())
     for name in layers:
-        if name not in modules:
+        if name.partition(":")[0] not in modules:
             available = ", ".join(repr(n) for n in list(modules)[:8])
             raise KeyError(f"unknown layer {name!r}; some available names: {available}")
     chunks: dict[str, list[torch.Tensor]] = {name: [] for name in layers}
@@ -124,9 +130,9 @@ def extract(
         for name in layers:
 
             def hook(_module: Any, _args: Any, output: Any, _name: str = name) -> None:
-                chunks[_name].append(_pool(output, pool))
+                chunks[_name].append(_pool(select_output(output, _name), pool))
 
-            handles.append(modules[name].register_forward_hook(hook))
+            handles.append(modules[name.partition(":")[0]].register_forward_hook(hook))
         label_chunks: list[torch.Tensor] = []
         with _inference(model):
             for index, batch in enumerate(loader):
@@ -137,10 +143,7 @@ def extract(
                         raise ValueError("with_labels needs batches of (inputs, labels)")
                     label_chunks.append(torch.as_tensor(batch[1]).detach().cpu())
                 inputs = to_device(_inputs_of(batch), device)
-                if call is not None:
-                    call(model, inputs)
-                else:
-                    model(inputs)
+                call_model(model, inputs, call)
     finally:
         for handle in handles:
             handle.remove()
@@ -487,6 +490,17 @@ def _suffix(sink: Sink | None) -> str:
     return sink.suffix() if sink is not None else ""
 
 
+def _collapse(rank: float, samples: int, width: int) -> dict[str, Any]:
+    attainable = min(max(0, samples - 1), width)
+    threshold = _COLLAPSE_FRACTION * width
+    limited = attainable < threshold
+    return {
+        "attainable_rank": attainable,
+        "collapsed": None if limited else bool(rank < threshold),
+        "collapse_reason": "insufficient_samples" if limited else None,
+    }
+
+
 def representation_report(
     sink: Sink | None, features: dict[str, torch.Tensor], top: int = 64
 ) -> dict[str, Any]:
@@ -503,7 +517,7 @@ def representation_report(
                     "samples": int(x.shape[0]),
                     "effective_rank": rank,
                     "participation_ratio": _pratio(s),
-                    "collapsed": bool(rank < _COLLAPSE_FRACTION * x.shape[1]),
+                    **_collapse(rank, int(x.shape[0]), int(x.shape[1])),
                 }
             )
             spectrum[name] = [float(v) for v in _normalised(s)[:top]]
@@ -605,8 +619,13 @@ def embedding_report(
     layer: str | None = None,
     max_points: int = 2000,
     seed: int = 0,
+    label_names: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """PCA scatter of one layer (default: the last). The PCA is fitted on the subsample."""
+    """PCA scatter of one layer (default: the last). The PCA is fitted on the subsample.
+
+    `label_names[i]` is the name of label `i`; with it the picture's legend says "Italian"
+    and not "class 7".
+    """
     with timer() as clock:
         layer = layer if layer is not None else list(features)[-1]
         x = features[layer]
@@ -623,6 +642,8 @@ def embedding_report(
             "labels": [int(v) for v in labels.flatten().long()] if labels is not None else None,
             "explained": explained,
         }
+        if label_names is not None and labels is not None:
+            data["label_names"] = [str(name) for name in label_names]
     _record(
         sink,
         "embedding_2d",
@@ -649,7 +670,7 @@ def ssl_report(
             "effective_rank": rank,
             "dim": int(z1.shape[1]),
             "samples": int(n),
-            "collapsed": bool(rank < _COLLAPSE_FRACTION * z1.shape[1]),
+            **_collapse(rank, int(n), int(z1.shape[1])),
         }
     _record(
         sink, "ssl", f"ssl{_suffix(sink)}", data, "SSL embedding quality", {"t": t}, clock.seconds
@@ -711,7 +732,7 @@ def _opt_int(opts: dict, name: str, default: int | None) -> int | None:
 def _features(ctx: Context, opts: dict, loader: Any, with_labels: bool = False) -> Any:
     """The layers' features over a loader. Analyses that ask for the same pass share it."""
     max_batches, pool = _opt_int(opts, "max_batches", 8), opts.get("pool", "mean")
-    key = ("features", id(loader), tuple(ctx.layers), max_batches, pool, with_labels)
+    key = ("features", id(loader), tuple(ctx.layers), max_batches, pool, with_labels, id(ctx.call))
     if key not in ctx.cache:
         ctx.cache[key] = extract(
             ctx.model,
@@ -721,6 +742,7 @@ def _features(ctx: Context, opts: dict, loader: Any, with_labels: bool = False) 
             max_batches=max_batches,
             pool=pool,
             with_labels=with_labels,
+            call=ctx.call,
         )
     return ctx.cache[key]
 
@@ -757,7 +779,11 @@ def _run_embedding(ctx: Context, sink: Sink, opts: dict) -> None:
         features, labels = _features(ctx, opts, ctx.labelled_loader, with_labels=True)
     else:
         features = _features(ctx, opts, ctx.loader)
-    embedding_report(sink, features, labels, seed=int(opts.get("seed", 0)))
+    # The dashboard has always looked for these names in the result, and nothing wrote them:
+    # twenty cuisines were drawn as "class 0" to "class 19" (2026-11-18). `group_names` is
+    # for a spec whose groups are not the classes its `forward` scores.
+    names = ctx.extra.get("group_names") or ctx.extra.get("class_names")
+    embedding_report(sink, features, labels, seed=int(opts.get("seed", 0)), label_names=names)
 
 
 def _run_ssl(ctx: Context, sink: Sink, opts: dict) -> None:

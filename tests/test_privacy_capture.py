@@ -345,8 +345,15 @@ CREDENTIAL_NAMES = [
     "HF_TOKEN",
     "hfToken",
     "accessToken",
+    "access_token",
     "authtoken",
     "api_tokens",
+    "token_value",
+    "hf_token_file",
+    "id_token",
+    "refresh_token",
+    "hub_token",
+    "session_token",
     "secret",
     "client_secret",
     "clientSecret",
@@ -399,6 +406,19 @@ ORDINARY_NAMES = [
     "lr",
 ]
 
+MODEL_TOKEN_SETTINGS = [
+    ("pad_token_id", 1),
+    ("mask_token_id", 4),
+    ("eos_token_id", 2),
+    ("token_dropout", True),
+    ("average_tokens_across_devices", True),
+    ("token_type_ids", 2),
+    ("tokens_to_add", 1),
+    ("pad_token", "<pad>"),
+    ("mask_token", "<mask>"),
+    ("additional_special_tokens", ["<extra>"]),
+]
+
 
 @pytest.mark.parametrize("name", CREDENTIAL_NAMES)
 def test_values_under_credential_names_are_redacted(name):
@@ -420,6 +440,28 @@ def test_values_under_ordinary_names_are_kept(name):
         f"{name}={long_value}",
         f"--{name}",
         long_value,
+    ]
+
+
+@pytest.mark.parametrize(("name", "value"), MODEL_TOKEN_SETTINGS)
+def test_model_and_tokenizer_token_settings_are_kept(name, value):
+    assert redact({name: value}) == {name: value}
+
+
+def test_model_token_settings_beside_hub_token():
+    hub_value = "abc" + "defghijklmnop"
+    assert redact({"model": {"pad_token_id": 1, "hub_token": hub_value}}) == {
+        "model": {"pad_token_id": 1, "hub_token": REDACTED}
+    }
+    assert redact_argv(
+        ["--pad_token_id", "0", "pad_token_id=0", "--hub_token", "abc", "hub_token=abc"]
+    ) == [
+        "--pad_token_id",
+        "0",
+        "pad_token_id=0",
+        "--hub_token",
+        REDACTED,
+        f"hub_token={REDACTED}",
     ]
 
 
@@ -838,3 +880,24 @@ def test_serve_without_its_dependencies_does_not_name_a_package_index(monkeypatc
     assert 'pip install -e ".[server]"' in message and "pixi run serve" in message
     # Installing by name would fetch whatever a public index holds under that name.
     assert not re.search(r"pip install\s+['\"]?training", message)
+
+
+def test_a_count_of_tokens_is_recorded_and_a_token_is_not():
+    """`batch_tokens=3072` is a hyperparameter; hidden, a run's record lost its batch size."""
+    from training_tracker.sdk.config import redact, redact_argv
+
+    counts = {"batch_tokens": 3072, "prompt_tokens": 12.5, "optim": {"warm_tokens": 100}}
+    assert redact(counts) == counts
+    assert redact({"batch_tokens": "3072"}) == {"batch_tokens": "3072"}
+    assert redact_argv(["train.py", "batch_tokens=3072", "--batch-tokens", "3072"]) == [
+        "train.py",
+        "batch_tokens=3072",
+        "--batch-tokens",
+        "3072",
+    ]
+    # Text under the same names is still a credential, and so is a number under `token`.
+    assert redact({"tokens": "abc"}) == {"tokens": "<redacted>"}
+    assert redact({"tokens": ["abc", "def"]}) == {"tokens": ["<redacted>", "<redacted>"]}
+    assert redact({"api_tokens": 5}) == {"api_tokens": "<redacted>"}
+    assert redact({"hf_token": 12345}) == {"hf_token": "<redacted>"}
+    assert redact_argv(["tokens=abc"]) == ["tokens=<redacted>"]

@@ -163,18 +163,19 @@ The last line matters for disk space. uv, pip, pixi and conda install from a cac
 ## `tt project new`
 
 ```
-tt project new DIR [--name NAME] [--git] [--tool TOOL ...]
+tt project new DIR [--name NAME] [--git] [--no-agents-md] [--tool TOOL ...]
 ```
 
-Creates a project: the directory if it is not there, and three files in it.
+Creates a project: the directory if it is not there, and four files in it.
 
 | File | What it holds |
 |---|---|
 | `tt.toml` | The commented starter file of `tt config init --project`, with the project's name filled in. |
 | `train.py` | A small training loop that uses the tracker and nothing outside the standard library, so it runs in any environment. It fits a straight line. Replace the data, the model and the loop with your own. |
 | `.gitignore` | `tt.local.toml`, the environment directories `.venv/`, `.conda/` and `.pixi/`, the marker `.tt-env.json`, and Python's cache files. |
+| `AGENTS.md` | Instructions for a coding agent that works in the project: the commands that matter, what needs your say-so, and a training contract (splits, the metric that decides and its direction, the baseline, how the checkpoint is chosen) for you to fill in. `--no-agents-md` leaves it out; `tt agent template` prints it for a project that already exists. |
 
-A file that is already there is never replaced. A directory that already has a `tt.toml` is refused. A `train.py` or `.gitignore` that is already there is kept and said to be kept.
+A file that is already there is never replaced. A directory that already has a `tt.toml` is refused. A `train.py`, `.gitignore` or `AGENTS.md` that is already there is kept and said to be kept.
 
 `--name` is the project's name; the default is the name of the directory. `--git` also runs `git init` there.
 

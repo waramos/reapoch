@@ -1,0 +1,550 @@
+{
+  "schema_version": 1,
+  "countries": {
+    "GBR": {
+      "mix": "neso:18",
+      "note": "The live figures are for Great Britain: Northern Ireland is on another grid and is not in them.",
+      "zones": [
+        {
+          "code": "1",
+          "name": "North Scotland",
+          "mix": "neso:1",
+          "note": "Carbon intensity and mix as modelled for this distribution region. For a price, set energy.price_source to your own tariff."
+        },
+        {
+          "code": "2",
+          "name": "South Scotland",
+          "mix": "neso:2",
+          "note": "Carbon intensity and mix as modelled for this distribution region. For a price, set energy.price_source to your own tariff."
+        },
+        {
+          "code": "3",
+          "name": "North West England",
+          "mix": "neso:3",
+          "note": "Carbon intensity and mix as modelled for this distribution region. For a price, set energy.price_source to your own tariff."
+        },
+        {
+          "code": "4",
+          "name": "North East England",
+          "mix": "neso:4",
+          "note": "Carbon intensity and mix as modelled for this distribution region. For a price, set energy.price_source to your own tariff."
+        },
+        {
+          "code": "5",
+          "name": "Yorkshire",
+          "mix": "neso:5",
+          "note": "Carbon intensity and mix as modelled for this distribution region. For a price, set energy.price_source to your own tariff."
+        },
+        {
+          "code": "6",
+          "name": "North Wales and Merseyside",
+          "mix": "neso:6",
+          "note": "Carbon intensity and mix as modelled for this distribution region. For a price, set energy.price_source to your own tariff."
+        },
+        {
+          "code": "7",
+          "name": "South Wales",
+          "mix": "neso:7",
+          "note": "Carbon intensity and mix as modelled for this distribution region. For a price, set energy.price_source to your own tariff."
+        },
+        {
+          "code": "8",
+          "name": "West Midlands",
+          "mix": "neso:8",
+          "note": "Carbon intensity and mix as modelled for this distribution region. For a price, set energy.price_source to your own tariff."
+        },
+        {
+          "code": "9",
+          "name": "East Midlands",
+          "mix": "neso:9",
+          "note": "Carbon intensity and mix as modelled for this distribution region. For a price, set energy.price_source to your own tariff."
+        },
+        {
+          "code": "10",
+          "name": "East England",
+          "mix": "neso:10",
+          "note": "Carbon intensity and mix as modelled for this distribution region. For a price, set energy.price_source to your own tariff."
+        },
+        {
+          "code": "11",
+          "name": "South West England",
+          "mix": "neso:11",
+          "note": "Carbon intensity and mix as modelled for this distribution region. For a price, set energy.price_source to your own tariff."
+        },
+        {
+          "code": "12",
+          "name": "South England",
+          "mix": "neso:12",
+          "note": "Carbon intensity and mix as modelled for this distribution region. For a price, set energy.price_source to your own tariff."
+        },
+        {
+          "code": "13",
+          "name": "London",
+          "mix": "neso:13",
+          "note": "Carbon intensity and mix as modelled for this distribution region. For a price, set energy.price_source to your own tariff."
+        },
+        {
+          "code": "14",
+          "name": "South East England",
+          "mix": "neso:14",
+          "note": "Carbon intensity and mix as modelled for this distribution region. For a price, set energy.price_source to your own tariff."
+        }
+      ]
+    },
+    "DEU": {
+      "mix": "energy-charts:de",
+      "zones": [
+        {
+          "code": "DE-LU",
+          "name": "Germany and Luxembourg",
+          "price": "energy-charts:DE-LU"
+        }
+      ]
+    },
+    "LUX": {
+      "mix": "energy-charts:lu",
+      "zones": [
+        {
+          "code": "DE-LU",
+          "name": "Germany and Luxembourg",
+          "price": "energy-charts:DE-LU"
+        }
+      ]
+    },
+    "DNK": {
+      "zones": [
+        {
+          "code": "DK1",
+          "name": "Western Denmark",
+          "price": "energy-charts:DK1"
+        },
+        {
+          "code": "DK2",
+          "name": "Eastern Denmark",
+          "price": "energy-charts:DK2"
+        }
+      ],
+      "note": "No live mix: the European service that gives one for its neighbours has no generation data for Denmark."
+    },
+    "NOR": {
+      "mix": "energy-charts:no",
+      "zones": [
+        {
+          "code": "NO1",
+          "name": "South-east Norway (Oslo)",
+          "price": "energy-charts:NO1"
+        },
+        {
+          "code": "NO2",
+          "name": "South-west Norway (Kristiansand)",
+          "price": "energy-charts:NO2"
+        },
+        {
+          "code": "NO3",
+          "name": "Central Norway (Trondheim)",
+          "price": "energy-charts:NO3"
+        },
+        {
+          "code": "NO4",
+          "name": "Northern Norway (Tromso)",
+          "price": "energy-charts:NO4"
+        },
+        {
+          "code": "NO5",
+          "name": "Western Norway (Bergen)",
+          "price": "energy-charts:NO5"
+        }
+      ]
+    },
+    "SWE": {
+      "mix": "energy-charts:se",
+      "zones": [
+        {
+          "code": "SE1",
+          "name": "Northern Sweden (Lulea)",
+          "price": "energy-charts:SE1"
+        },
+        {
+          "code": "SE2",
+          "name": "North-central Sweden (Sundsvall)",
+          "price": "energy-charts:SE2"
+        },
+        {
+          "code": "SE3",
+          "name": "South-central Sweden (Stockholm)",
+          "price": "energy-charts:SE3"
+        },
+        {
+          "code": "SE4",
+          "name": "Southern Sweden (Malmo)",
+          "price": "energy-charts:SE4"
+        }
+      ]
+    },
+    "ITA": {
+      "mix": "energy-charts:it",
+      "zones": [
+        {
+          "code": "IT-North",
+          "name": "Italy North",
+          "price": "energy-charts:IT-North"
+        },
+        {
+          "code": "IT-Centre-North",
+          "name": "Italy Centre-North",
+          "price": "energy-charts:IT-Centre-North"
+        },
+        {
+          "code": "IT-Centre-South",
+          "name": "Italy Centre-South",
+          "price": "energy-charts:IT-Centre-South"
+        },
+        {
+          "code": "IT-South",
+          "name": "Italy South",
+          "price": "energy-charts:IT-South"
+        },
+        {
+          "code": "IT-Calabria",
+          "name": "Italy Calabria",
+          "price": "energy-charts:IT-Calabria"
+        },
+        {
+          "code": "IT-Sicily",
+          "name": "Italy Sicily",
+          "price": "energy-charts:IT-Sicily"
+        },
+        {
+          "code": "IT-Sardinia",
+          "name": "Italy Sardinia",
+          "price": "energy-charts:IT-Sardinia"
+        }
+      ]
+    },
+    "AUT": {
+      "mix": "energy-charts:at",
+      "zones": [
+        {
+          "code": "AT",
+          "name": "Austria",
+          "price": "energy-charts:AT"
+        }
+      ]
+    },
+    "BEL": {
+      "mix": "energy-charts:be",
+      "zones": [
+        {
+          "code": "BE",
+          "name": "Belgium",
+          "price": "energy-charts:BE"
+        }
+      ]
+    },
+    "BGR": {
+      "mix": "energy-charts:bg",
+      "zones": [
+        {
+          "code": "BG",
+          "name": "Bulgaria",
+          "price": "energy-charts:BG"
+        }
+      ]
+    },
+    "CHE": {
+      "mix": "energy-charts:ch",
+      "zones": [
+        {
+          "code": "CH",
+          "name": "Switzerland",
+          "price": "energy-charts:CH"
+        }
+      ]
+    },
+    "CZE": {
+      "mix": "energy-charts:cz",
+      "zones": [
+        {
+          "code": "CZ",
+          "name": "Czechia",
+          "price": "energy-charts:CZ"
+        }
+      ]
+    },
+    "EST": {
+      "mix": "energy-charts:ee",
+      "zones": [
+        {
+          "code": "EE",
+          "name": "Estonia",
+          "price": "energy-charts:EE"
+        }
+      ]
+    },
+    "ESP": {
+      "mix": "energy-charts:es",
+      "zones": [
+        {
+          "code": "ES",
+          "name": "Spain",
+          "price": "energy-charts:ES"
+        }
+      ]
+    },
+    "FIN": {
+      "mix": "energy-charts:fi",
+      "zones": [
+        {
+          "code": "FI",
+          "name": "Finland",
+          "price": "energy-charts:FI"
+        }
+      ]
+    },
+    "FRA": {
+      "mix": "energy-charts:fr",
+      "zones": [
+        {
+          "code": "FR",
+          "name": "France",
+          "price": "energy-charts:FR"
+        }
+      ]
+    },
+    "GRC": {
+      "mix": "energy-charts:gr",
+      "zones": [
+        {
+          "code": "GR",
+          "name": "Greece",
+          "price": "energy-charts:GR"
+        }
+      ]
+    },
+    "HRV": {
+      "mix": "energy-charts:hr",
+      "zones": [
+        {
+          "code": "HR",
+          "name": "Croatia",
+          "price": "energy-charts:HR"
+        }
+      ]
+    },
+    "HUN": {
+      "mix": "energy-charts:hu",
+      "zones": [
+        {
+          "code": "HU",
+          "name": "Hungary",
+          "price": "energy-charts:HU"
+        }
+      ]
+    },
+    "LTU": {
+      "mix": "energy-charts:lt",
+      "zones": [
+        {
+          "code": "LT",
+          "name": "Lithuania",
+          "price": "energy-charts:LT"
+        }
+      ]
+    },
+    "LVA": {
+      "mix": "energy-charts:lv",
+      "zones": [
+        {
+          "code": "LV",
+          "name": "Latvia",
+          "price": "energy-charts:LV"
+        }
+      ]
+    },
+    "MNE": {
+      "mix": "energy-charts:me",
+      "zones": [
+        {
+          "code": "ME",
+          "name": "Montenegro",
+          "price": "energy-charts:ME"
+        }
+      ]
+    },
+    "NLD": {
+      "mix": "energy-charts:nl",
+      "zones": [
+        {
+          "code": "NL",
+          "name": "Netherlands",
+          "price": "energy-charts:NL"
+        }
+      ]
+    },
+    "POL": {
+      "mix": "energy-charts:pl",
+      "zones": [
+        {
+          "code": "PL",
+          "name": "Poland",
+          "price": "energy-charts:PL"
+        }
+      ]
+    },
+    "PRT": {
+      "mix": "energy-charts:pt",
+      "zones": [
+        {
+          "code": "PT",
+          "name": "Portugal",
+          "price": "energy-charts:PT"
+        }
+      ]
+    },
+    "ROU": {
+      "mix": "energy-charts:ro",
+      "zones": [
+        {
+          "code": "RO",
+          "name": "Romania",
+          "price": "energy-charts:RO"
+        }
+      ]
+    },
+    "SRB": {
+      "mix": "energy-charts:rs",
+      "zones": [
+        {
+          "code": "RS",
+          "name": "Serbia",
+          "price": "energy-charts:RS"
+        }
+      ]
+    },
+    "SVN": {
+      "mix": "energy-charts:si",
+      "zones": [
+        {
+          "code": "SI",
+          "name": "Slovenia",
+          "price": "energy-charts:SI"
+        }
+      ]
+    },
+    "SVK": {
+      "mix": "energy-charts:sk",
+      "zones": [
+        {
+          "code": "SK",
+          "name": "Slovakia",
+          "price": "energy-charts:SK"
+        }
+      ]
+    },
+    "IRL": {
+      "mix": "energy-charts:ie"
+    },
+    "USA": {
+      "zones": [
+        {
+          "code": "CAISO-NP15",
+          "name": "California, north (CAISO NP15 hub)",
+          "price": "caiso:TH_NP15_GEN-APND",
+          "mix": "caiso:",
+          "note": "The mix is that of the whole grid operator's area, not of this zone."
+        },
+        {
+          "code": "CAISO-SP15",
+          "name": "California, south (CAISO SP15 hub)",
+          "price": "caiso:TH_SP15_GEN-APND",
+          "mix": "caiso:",
+          "note": "The mix is that of the whole grid operator's area, not of this zone."
+        },
+        {
+          "code": "CAISO-ZP26",
+          "name": "California, central (CAISO ZP26 hub)",
+          "price": "caiso:TH_ZP26_GEN-APND",
+          "mix": "caiso:",
+          "note": "The mix is that of the whole grid operator's area, not of this zone."
+        },
+        {
+          "code": "NYISO-WEST",
+          "name": "New York, West",
+          "price": "nyiso:WEST",
+          "mix": "nyiso:",
+          "note": "The mix is that of the whole grid operator's area, not of this zone."
+        },
+        {
+          "code": "NYISO-GENESE",
+          "name": "New York, Genesee",
+          "price": "nyiso:GENESE",
+          "mix": "nyiso:",
+          "note": "The mix is that of the whole grid operator's area, not of this zone."
+        },
+        {
+          "code": "NYISO-CENTRL",
+          "name": "New York, Central",
+          "price": "nyiso:CENTRL",
+          "mix": "nyiso:",
+          "note": "The mix is that of the whole grid operator's area, not of this zone."
+        },
+        {
+          "code": "NYISO-NORTH",
+          "name": "New York, North",
+          "price": "nyiso:NORTH",
+          "mix": "nyiso:",
+          "note": "The mix is that of the whole grid operator's area, not of this zone."
+        },
+        {
+          "code": "NYISO-MHK-VL",
+          "name": "New York, Mohawk Valley",
+          "price": "nyiso:MHK VL",
+          "mix": "nyiso:",
+          "note": "The mix is that of the whole grid operator's area, not of this zone."
+        },
+        {
+          "code": "NYISO-CAPITL",
+          "name": "New York, Capital",
+          "price": "nyiso:CAPITL",
+          "mix": "nyiso:",
+          "note": "The mix is that of the whole grid operator's area, not of this zone."
+        },
+        {
+          "code": "NYISO-HUD-VL",
+          "name": "New York, Hudson Valley",
+          "price": "nyiso:HUD VL",
+          "mix": "nyiso:",
+          "note": "The mix is that of the whole grid operator's area, not of this zone."
+        },
+        {
+          "code": "NYISO-MILLWD",
+          "name": "New York, Millwood",
+          "price": "nyiso:MILLWD",
+          "mix": "nyiso:",
+          "note": "The mix is that of the whole grid operator's area, not of this zone."
+        },
+        {
+          "code": "NYISO-DUNWOD",
+          "name": "New York, Dunwoodie",
+          "price": "nyiso:DUNWOD",
+          "mix": "nyiso:",
+          "note": "The mix is that of the whole grid operator's area, not of this zone."
+        },
+        {
+          "code": "NYISO-NYC",
+          "name": "New York City",
+          "price": "nyiso:N.Y.C.",
+          "mix": "nyiso:",
+          "note": "The mix is that of the whole grid operator's area, not of this zone."
+        },
+        {
+          "code": "NYISO-LONGIL",
+          "name": "New York, Long Island",
+          "price": "nyiso:LONGIL",
+          "mix": "nyiso:",
+          "note": "The mix is that of the whole grid operator's area, not of this zone."
+        }
+      ]
+    }
+  }
+}

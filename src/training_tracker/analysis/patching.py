@@ -13,10 +13,10 @@ from typing import Any
 
 import torch
 
-from . import Context, Sink, Skip, blocks, require, timer, to_device
+from . import Context, Sink, Skip, blocks, prepare_metric, require, timer, to_device
 from .hooks import capture, first_tensor, intervene, preserved, unit_axis
 
-Metric = Callable[[Any], torch.Tensor]
+Metric = Callable[..., torch.Tensor]
 
 
 def _limit(value: int, name: str, ceiling: int | None = None) -> int:
@@ -39,11 +39,11 @@ def _batch(inputs: torch.Tensor, device: Any, max_samples: int) -> torch.Tensor:
     return to_device(inputs[: _limit(max_samples, "max_samples")], device)
 
 
-def _score(output: Any, metric: Metric, notes: list[str]) -> torch.Tensor:
+def _score(output: Any, metric: Metric, notes: list[str], batch: Any = None) -> torch.Tensor:
     try:
-        score = metric(output)
+        score = metric(output, batch)
     except (RuntimeError, NotImplementedError):
-        score = metric(to_device(output, "cpu"))
+        score = metric(to_device(output, "cpu"), to_device(batch, "cpu"))
         note = "The metric ran on the CPU because its device operation was unavailable."
         if note not in notes:
             notes.append(note)
@@ -217,6 +217,7 @@ def activation_patching(
     max_units: int = 8,
     max_patches: int = 64,
     forward: Callable | None = None,
+    targets: torch.Tensor | None = None,
 ) -> dict:
     """Restore clean activations in corrupted examples, one patch at a time.
 
@@ -224,6 +225,7 @@ def activation_patching(
     Positions are token indices for (N,T,D), or spatial tuples for (N,C,H,W).
     When both are given, every selected unit/position pair is patched separately.
     """
+    metric = prepare_metric(metric)
     names = _names(layers, max_layers)
     max_units = _limit(max_units, "max_units", 400)
     max_patches = _limit(max_patches, "max_patches", 400)
@@ -232,12 +234,14 @@ def activation_patching(
     clean = _batch(clean_inputs, device, max_samples)
     corrupted = _batch(corrupted_inputs, device, max_samples)
     call, notes = forward or model, []
+    targets = to_device(targets[: len(clean)] if targets is not None else None, device)
+    # Corruption and patched mixtures are judged against the clean examples' targets.
     with timer() as clock, preserved(model), torch.no_grad():
         with capture(model, names, to_cpu=True) as seen:
-            clean_score = float(_score(call(clean), metric, notes))
+            clean_score = float(_score(call(clean), metric, notes, (clean, targets)))
         if set(seen) != set(names):
             raise ValueError("a selected layer did not run on the clean inputs")
-        corrupted_score = float(_score(call(corrupted), metric, notes))
+        corrupted_score = float(_score(call(corrupted), metric, notes, (corrupted, targets)))
         patches, capped = _patches(seen, units, positions, max_units, max_patches)
         rows = []
         for layer, unit, position in patches:
@@ -246,7 +250,7 @@ def activation_patching(
                 return _replacement(value, seen[layer], unit, position, notes)
 
             with intervene(model, {layer: edit}):
-                value = float(_score(call(corrupted), metric, notes))
+                value = float(_score(call(corrupted), metric, notes, (corrupted, targets)))
             rows.append(
                 [
                     _label(layer, unit, position),
@@ -294,6 +298,7 @@ def attribution_patching(
     max_patches: int = 64,
     real_patching: dict | None = None,
     forward: Callable | None = None,
+    targets: torch.Tensor | None = None,
 ) -> dict:
     """Approximate patch effects using two forwards and one gradient evaluation.
 
@@ -301,6 +306,7 @@ def attribution_patching(
     corrupted change. `real_patching` may be an activation_patching report;
     matching patches then include a comparison without additional forward passes.
     """
+    metric = prepare_metric(metric)
     names = _names(layers, max_layers)
     max_units = _limit(max_units, "max_units", 400)
     max_patches = _limit(max_patches, "max_patches", 400)
@@ -311,15 +317,17 @@ def attribution_patching(
     if corrupted.is_floating_point():
         corrupted.requires_grad_(True)
     call, notes = forward or model, []
+    targets = to_device(targets[: len(clean)] if targets is not None else None, device)
+    # Corruption and patched mixtures are judged against the clean examples' targets.
     with timer() as clock, preserved(model), torch.enable_grad():
         # This also supports entirely frozen models without accumulating parameter gradients.
         for parameter in model.parameters():
             if parameter.is_floating_point():
                 parameter.requires_grad_(True)
         with torch.no_grad(), capture(model, names, to_cpu=True) as clean_seen:
-            clean_score = float(_score(call(clean), metric, notes))
+            clean_score = float(_score(call(clean), metric, notes, (clean, targets)))
         with capture(model, names, detach=False) as seen:
-            score = _score(call(corrupted), metric, notes)
+            score = _score(call(corrupted), metric, notes, (corrupted, targets))
         if set(seen) != set(names) or set(clean_seen) != set(names):
             raise ValueError("a selected layer did not run on both input batches")
         corrupted_score = float(score.detach())
@@ -450,6 +458,7 @@ def steering(
     max_images: int = 4,
     render: Callable | None = None,
     forward: Callable | None = None,
+    targets: torch.Tensor | None = None,
     positive_label: str = "positive_inputs",
     negative_label: str = "negative_inputs",
 ) -> dict:
@@ -458,12 +467,14 @@ def steering(
     Only the example axis is averaged. Sequence and spatial positions therefore
     need the same shape in the positive, negative and evaluated activations.
     """
+    metric = prepare_metric(metric)
     max_strengths = _limit(max_strengths, "max_strengths", 32)
     max_images = _limit(max_images, "max_images", 12)
     selected = [float(value) for value in strengths[:max_strengths]]
     if not selected or any(not math.isfinite(value) for value in selected):
         raise ValueError("strengths must be a nonempty sequence of finite numbers")
     inputs = _batch(inputs, device, max_samples)
+    targets = to_device(targets[: len(inputs)] if targets is not None else None, device)
     positive = _batch(positive_inputs, device, max_samples)
     negative = _batch(negative_inputs, device, max_samples)
     notes, images, groups, values = [], {}, [], []
@@ -481,7 +492,7 @@ def steering(
                 "positive and negative activations must have matching non-batch shapes"
             )
         direction = means[0] - means[1]
-        baseline = float(_score(call(inputs), metric, notes))
+        baseline = float(_score(call(inputs), metric, notes, (inputs, targets)))
         for strength_index, strength in enumerate(selected):
 
             def edit(value, strength=strength):
@@ -499,7 +510,7 @@ def steering(
 
             with intervene(model, {layer: edit}):
                 output = call(inputs)
-            values.append(float(_score(output, metric, notes)))
+            values.append(float(_score(output, metric, notes, (inputs, targets))))
             shown = _images(output, render)
             if shown is not None:
                 items = []
@@ -620,6 +631,7 @@ def _run_activation(ctx: Context, sink: Sink, opts: dict) -> None:
         metric,
         device=ctx.device,
         forward=call,
+        targets=ctx.targets,
         **_patch_options(opts),
     )
     # Results stay in memory for the adjacent approximation entry; no inputs are saved here.
@@ -639,6 +651,7 @@ def _run_attribution(ctx: Context, sink: Sink, opts: dict) -> None:
         metric,
         device=ctx.device,
         forward=call,
+        targets=ctx.targets,
         real_patching=ctx.extra.get("activation_patching_result"),
         **_patch_options(opts),
     )
@@ -667,6 +680,7 @@ def _run_steering(ctx: Context, sink: Sink, opts: dict) -> None:
         device=ctx.device,
         render=ctx.render,
         forward=call,
+        targets=ctx.targets,
         **options,
     )
 

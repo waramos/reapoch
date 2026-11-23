@@ -11,7 +11,17 @@ from pathlib import Path
 from typing import Any
 
 from .. import __version__
+from ..envs import scaffold
 from .guard import AGENT_REFUSAL_CODE, require_yes
+
+# One text for both: what `tt project new` writes and what `tt agent template` prints.
+PROJECT_TEMPLATE = scaffold.AGENTS_MD
+
+
+def cmd_template(_args: argparse.Namespace) -> int:
+    """Print the project instructions without writing any files."""
+    print(PROJECT_TEMPLATE, end="")
+    return 0
 
 
 def skills_dir() -> Path:
@@ -159,6 +169,7 @@ def cmd_install(args: argparse.Namespace) -> int:
         f"  Agent skills are installed in {_tilde(dest_root)}: "
         "`reapoch-read` (read-only) and `reapoch-run` (runs commands)."
     )
+    print("  `tt agent template` prints a full project AGENTS.md template.")
     return 0
 
 
@@ -169,6 +180,13 @@ def register(sub: Any) -> None:
         epilog=("examples:\n  tt agent path\n  tt agent install --to .claude/skills --dry-run"),
     )
     actions = parser.add_subparsers(dest="action", required=True)
+
+    p = actions.add_parser(
+        "template",
+        help="print a full project AGENTS.md template",
+        epilog="example:\n  tt agent template > AGENTS.md",
+    )
+    p.set_defaults(func=cmd_template)
 
     p = actions.add_parser(
         "path",

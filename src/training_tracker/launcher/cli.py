@@ -46,7 +46,7 @@ from ..store.energy import configured_energy_settings, run_energy
 from ..store.layout import TERMINAL_STATES
 from ..store.read_output import SafeStream, safe_text
 from ..store.reader import run_process_alive
-from ..store.summary import summarize
+from ..store.summary import stale_duration_text, summarize, training_duration
 from ..store.usage import PARTS, run_usage
 from . import detach, envspec
 from .demo_cli import OVERVIEW, env_label, print_hint
@@ -662,17 +662,11 @@ def _headline(reader: RunReader) -> dict[str, Any] | None:
     metric that rose and fell says little about the run. Without a declaration
     the first loss-like metric's last value is shown, as it always was.
     """
-    declared = reader.declarations()
-    primary = declared["primary"]
-    if primary in declared["metrics"]:
-        found = reader.best(primary)
-        if found is not None:
-            return {
-                "metric": primary,
-                "value": found["value"],
-                "step": found["step"],
-                "kind": "best",
-            }
+    from ..store.declarations import primary_result
+
+    result = primary_result(reader)
+    if result is not None:
+        return result
     summary = reader.summary()
     if not summary:
         return None
@@ -705,8 +699,17 @@ def cmd_ls(args: argparse.Namespace) -> int:
         if len(shown) < args.limit:
             shown.append((reader, summarize(reader)))
     if args.json:
-        # `headline` is new; every key of the run object is kept as it was.
-        print(json_document([{**info, "headline": _headline(reader)} for reader, info in shown]))
+        listing = {"total": total, "limit": args.limit, "truncated": len(shown) < total}
+        print(
+            json_document(
+                [
+                    {**info, "headline": _headline(reader), "listing": listing}
+                    for reader, info in shown
+                ]
+            )
+        )
+        if len(shown) < total:
+            print(f"showing {len(shown)} of {total} runs (-n N to show more)", file=sys.stderr)
         return 0
     if not shown:
         if total == 0:
@@ -724,7 +727,8 @@ def cmd_ls(args: argparse.Namespace) -> int:
             backend_label(info, short=True),
             info["last_step"] if info["last_step"] is not None else "-",
             _headline_metric(reader),
-            _fmt_duration(info["duration_s"]),
+            stale_duration_text(info, _fmt_duration, short=True)
+            or _fmt_duration(training_duration(reader, info["duration_s"])),
             ",".join(f.replace("_", "-") for f in info["flags"]),
         ]
         for reader, info in shown
@@ -780,6 +784,7 @@ def cmd_show(args: argparse.Namespace) -> int:
 
 
 def _show_energy(energy: dict[str, Any]) -> None:
+    print(f"\nSensor: {energy['sensor']}; GPU only, not wall power")
     if not energy["measured"]:
         if energy["samples_count"] == 0:
             print("\nenergy: not measured (no gpu/power_w samples)")
@@ -791,7 +796,7 @@ def _show_energy(energy: dict[str, Any]) -> None:
     cov = energy["coverage_ratio"]
     cov_text = f"{cov * 100:.1f}% of run covered" if cov is not None else "coverage unknown"
     labels = energy["labels"]
-    gpu_text = fmt_energy(energy["gpu_energy_kwh"])
+    gpu_text = fmt_energy(energy["gpu_energy_kwh"]) + f" (sensor: {energy['sensor']})"
     if energy["used_gpu"] is True:
         print(f"  gpu          {gpu_text} ({labels['gpu_energy']}, {cov_text})")
     else:
@@ -809,10 +814,20 @@ def _show_energy(energy: dict[str, Any]) -> None:
             f"({labels['other_energy']}, {energy['other_power_w']:g} W)"
         )
         print(f"  total        {fmt_energy(energy['total_energy_kwh'])} ({labels['total_energy']})")
+    if energy.get("live_price"):
+        from ..store.prices import describe
+
+        print("  price        " + describe(energy["live_price"]).removeprefix("Price: "))
     if energy["cost"] is not None:
         print(f"  cost         {fmt_cost(energy['cost'], energy['currency'])} ({labels['cost']})")
     if energy["emissions_g_co2e"] is not None:
         print(f"  emissions    {fmt_co2e(energy['emissions_g_co2e'])} CO2e ({labels['emissions']})")
+    if energy.get("grid"):
+        from ..store.grid import describe as describe_grid
+
+        region, sources = describe_grid(energy["grid"], brief=True).splitlines()
+        print("  region       " + region.removeprefix("Region: "))
+        print("  sources      " + sources)
 
 
 def _show_text(
@@ -842,9 +857,8 @@ def _show_text(
     print(
         f"  project      {info['project']}" + (f"  group {info['group']}" if info["group"] else "")
     )
-    print(
-        f"  started      {_fmt_time(info['started_at'])}   ran {_fmt_duration(info['duration_s'])}"
-    )
+    duration = stale_duration_text(info, _fmt_duration) or _fmt_duration(info["duration_s"])
+    print(f"  started      {_fmt_time(info['started_at'])}   ran {duration}")
     print(f"  directory    {reader.paths.root}")
     result_text = primary_result_text(reader)
     if result_text:
@@ -855,7 +869,10 @@ def _show_text(
         print(f"  prediction   {info['prediction']}")
     if info["failure"]:
         failure = info["failure"]
-        print(f"  failure      {failure.get('type')}: {failure.get('message')}")
+        message = str(failure.get("message"))
+        if len(message) > 300:
+            message = message[:297].rpartition(" ")[0] + "..."
+        print(f"  failure      {failure.get('type')}: {message}")
 
     print("\nbackend")
     print(f"  status       {backend_label(info)}")
@@ -871,7 +888,12 @@ def _show_text(
             print(f"  device       {backend['device_name']}")
         print(f"  framework    {backend.get('framework')}")
         caps = backend.get("capabilities") or {}
-        shown = [f"{k}={'yes' if v else 'no'}" for k, v in caps.items() if isinstance(v, bool)]
+        shown = [
+            f"{k}{' (emulated)' if k == 'bf16' and v and caps.get('bf16_native') is False else ''}="
+            f"{'yes' if v else 'no'}"
+            for k, v in caps.items()
+            if isinstance(v, bool) and k != "bf16_native"
+        ]
         if shown:
             print(f"  capabilities {' '.join(shown)}")
     else:
@@ -939,9 +961,63 @@ def _show_text(
         print("\nevents")
         from itertools import groupby
 
-        groups = [list(group) for _, group in groupby(notable, key=lambda e: e.get("type"))]
+        preflight_events = {"preflight", "preflight_refused", "preflight_comparison"}
+        groups = []
+        for kind, group in groupby(notable, key=lambda e: e.get("type")):
+            events = list(group)
+            groups.extend([[event] for event in events] if kind in preflight_events else [events])
         for group in groups[-15:]:
             event = group[-1]
+            kind = event.get("type")
+            if kind in preflight_events:
+                if kind == "preflight":
+                    report = event.get("report", {})
+                    summary = "; ".join(
+                        f"{key}: {value.get('status')}"
+                        for key, value in report.get("resources", {}).items()
+                    )
+                elif kind == "preflight_refused":
+                    summary = "stopped before moving the model to the GPU; " + "; ".join(
+                        event.get("resources", {})
+                    )
+                else:
+
+                    def size(value):
+                        if value is None:
+                            return "unknown"
+                        for unit, scale in (("GiB", 1024**3), ("MiB", 1024**2), ("KiB", 1024)):
+                            if value >= scale:
+                                return f"{value / scale:.2f} {unit}"
+                        return f"{value:g} bytes"
+
+                    predicted = event.get("estimated_allocator_bytes", event.get("estimated_bytes"))
+                    if "estimated_allocator_bytes" in event:
+                        summary = (
+                            f"PyTorch's peak {size(event.get('measured_peak_bytes'))} "
+                            f"against {size(predicted)} estimated"
+                        )
+                    else:
+                        summary = (
+                            f"low estimate predicted {size(predicted)}; "
+                            f"measured {size(event.get('measured_peak_bytes'))}"
+                        )
+                    ratio = event.get(
+                        "allocator_measured_to_estimated_ratio",
+                        event.get("measured_to_estimated_ratio"),
+                    )
+                    if ratio is not None:
+                        summary += f" ({ratio:.2f} times)"
+                    if event.get("card"):
+                        card = event["card"]
+                        summary += (
+                            f"; the card showed {size(card.get('measured_peak_bytes'))} "
+                            f"against {size(card.get('estimated_low_bytes'))} to "
+                            f"{size(card.get('estimated_high_bytes'))} estimated"
+                        )
+                    if event.get("note"):
+                        summary += f"; {event['note']}"
+                print(f"  {_fmt_time(event.get('t'))}  {kind}  {summary}")
+                continue
             if len(group) > 1:
                 steps = [e["step"] for e in group if e.get("step") is not None]
                 span = f", steps {steps[0]}–{steps[-1]}" if steps else ""
@@ -1226,12 +1302,16 @@ def cmd_compare(args: argparse.Namespace) -> int:
                 return f"{text} (GPU unknown)"
         return text
 
+    rows += [["sensor (GPU only, not wall power)", *[e["sensor"] for e in energies]]]
     rows += [[gpu_row_label, *[_gpu_cell(e) for e in energies]]]
     if any(e["total_energy_kwh"] is not None for e in energies):
         rows += [["total energy", *[fmt_energy(e["total_energy_kwh"]) for e in energies]]]
     if any(e["cost"] is not None for e in energies):
         rows += [["cost", *[fmt_cost(e["cost"], e["currency"]) for e in energies]]]
 
+    region_codes = {(e.get("grid") or {}).get("region", {}).get("code") for e in energies}
+    if len(region_codes) > 1:
+        print("Caution: the compared runs have different regions (or an unknown region).")
     epi = result["energy_per_improvement"]
     epi_unit = _energy_per_improvement_unit(epi)
     if epi_unit is not None:
@@ -1242,6 +1322,15 @@ def cmd_compare(args: argparse.Namespace) -> int:
         rows += [[label, *epi_cells]]
 
     print(_table(["", *ids], rows))
+    from ..store.prices import describe_runs
+
+    for line in describe_runs(
+        [
+            (run["id"], energy.get("live_price"))
+            for run, energy in zip(result["runs"], energies, strict=True)
+        ]
+    ):
+        print(line)
     if epi["reason"]:
         print(f"energy per unit of improvement: {epi['reason']}")
     if any_unclaimed:
@@ -1836,7 +1925,12 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         for name, check in (result.get("checks") or {}).items():
             print(f"             {'ok  ' if check['ok'] else 'FAIL'} {name}: {check['detail']}")
         caps = result.get("capabilities") or {}
-        shown = [f"{k}={'yes' if v else 'no'}" for k, v in caps.items() if isinstance(v, bool)]
+        shown = [
+            f"{k}{' (emulated)' if k == 'bf16' and v and caps.get('bf16_native') is False else ''}="
+            f"{'yes' if v else 'no'}"
+            for k, v in caps.items()
+            if isinstance(v, bool) and k != "bf16_native"
+        ]
         if shown:
             print(f"             capabilities: {' '.join(shown)}")
         amp = result.get("amp") or {}
@@ -2024,7 +2118,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=20,
         help="maximum number of runs to show (default 20)",
     )
-    p.add_argument("--all", action="store_true", help="include archived runs")
+    p.add_argument(
+        "--all",
+        action="store_true",
+        help="include archived runs (it does not lift the limit: see -n)",
+    )
     p.add_argument("--json", action="store_true", help="print strict JSON")
     p.set_defaults(func=cmd_ls)
 
@@ -2313,6 +2411,7 @@ def build_parser() -> argparse.ArgumentParser:
         energy_cli,
         env_cli,
         gc_cli,
+        preflight_cli,
         project_cli,
         queue_cli,
         read_cli,
@@ -2327,6 +2426,15 @@ def build_parser() -> argparse.ArgumentParser:
     config_cli.register(sub)
     demo_cli.register(sub)
     energy_cli.register(sub)
+    from . import price_cli
+
+    price_cli.register(sub)
+    from . import grid_cli
+
+    grid_cli.register(sub)
+    from . import region_cli
+
+    region_cli.register(sub)
     env_cli.register(sub)
     gc_cli.register(sub)
     storage_cli.register(sub)
@@ -2337,6 +2445,7 @@ def build_parser() -> argparse.ArgumentParser:
     sweep_cli.register(sub)
     registry_cli.register(sub)
     trace_cli.register(sub)
+    preflight_cli.register(sub)
     for action in getattr(sub, "_choices_actions", ()):
         if action.dest == "analyses":
             action.help = "results of model analyses, if any were run"
@@ -2346,7 +2455,20 @@ def build_parser() -> argparse.ArgumentParser:
 
 # Commands that print text a run recorded, and so print it with control characters escaped.
 READS = frozenset(
-    {"ls", "show", "metrics", "compare", "status", "wait", "logs", "diagnose", "energy"}
+    {
+        "ls",
+        "show",
+        "metrics",
+        "compare",
+        "status",
+        "wait",
+        "logs",
+        "diagnose",
+        "energy",
+        "price",
+        "grid",
+        "region",
+    }
 )
 
 
@@ -2467,7 +2589,12 @@ def main(argv: list[str] | None = None) -> int:
         except (AttributeError, ValueError):
             pass
     words = list(sys.argv[1:] if argv is None else argv)
-    covered = bool(words) and (words[0] in COVERED or _is_detach_json(words))
+    covered = bool(words) and (
+        words[0] in COVERED
+        or words[0] in {"price", "region", "grid"}
+        or words[0] == "preflight"
+        or _is_detach_json(words)
+    )
     try:
         if not words:
             print(OVERVIEW, end="")

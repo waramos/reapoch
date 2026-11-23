@@ -23,7 +23,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from .._util import read_jsonl, safe_join, sha256_file
+from .._util import read_jsonl, safe_join, sha256_file, unreadable_jsonl_tail
 from ..paths import models_dir, runs_dir
 from . import registry
 from .analysis import list_results
@@ -292,6 +292,38 @@ def verify(reader: RunReader, home: Path | None = None) -> dict[str, Any]:
     """Check a run's files against the hashes recorded when they were written."""
     problems: list[str] = []
     checked = 0
+    manifest_tail = unreadable_jsonl_tail(reader.paths.checkpoint_manifest)
+    record_files = [
+        reader.paths.checkpoint_manifest,
+        reader.paths.events,
+        *sorted((reader.paths.root / "metrics").glob("*.jsonl")),
+    ]
+    for path in record_files:
+        count = unreadable_jsonl_tail(path)
+        if count:
+            problems.append(
+                f"{path.relative_to(reader.paths.root).as_posix()}: last {count} bytes are "
+                "unreadable; this is what a machine that stopped while writing leaves behind"
+            )
+    launch = reader.launch()
+    # A pull leaves checkpoints on the machine that trained unless it is asked for them,
+    # so their absence here is not damage.
+    pulled_from = (
+        launch.get("pulled_from") if isinstance(launch, dict) and launch.get("imported") else None
+    )
+    not_pulled: list[str] = []
+    recorded = {e["file"] for e in reader.checkpoints()}
+    for path in sorted(reader.paths.checkpoints_dir.glob("*")):
+        if (
+            safe_join(reader.paths.checkpoints_dir, path.name) is not None
+            and path.is_file()
+            and path.name != "manifest.jsonl"
+            and path.name not in recorded
+        ):
+            problems.append(
+                f"checkpoint {path.name}: not recorded in the manifest "
+                f"({path.stat().st_size} bytes)"
+            )
     for label, entries, base in (
         ("checkpoint", reader.checkpoints(), reader.paths.checkpoints_dir),
         ("artifact", reader.artifacts(), reader.paths.artifacts_dir),
@@ -304,9 +336,21 @@ def verify(reader: RunReader, home: Path | None = None) -> dict[str, Any]:
             if path is None:
                 continue  # a name that leads outside the run is ignored, never followed
             if not path.is_file():
-                problems.append(f"{label} {name}: recorded but missing")
+                if label == "checkpoint" and pulled_from:
+                    not_pulled.append(name)
+                    continue
+                message = f"{label} {name}: recorded but missing"
+                if label == "checkpoint" and manifest_tail:
+                    message += "; retention may have removed it and its deletion line may be lost"
+                problems.append(message)
                 continue
             checked += 1
+            size = path.stat().st_size
+            if "size" in entry and size != entry["size"]:
+                problems.append(
+                    f"{label} {name}: size is {size} bytes, recorded as {entry['size']}"
+                )
+                continue
             if entry.get("sha256") and sha256_file(path) != entry["sha256"]:
                 problems.append(f"{label} {name}: contents differ from the recorded hash")
     for version in _all_model_versions(home):
@@ -320,7 +364,16 @@ def verify(reader: RunReader, home: Path | None = None) -> dict[str, Any]:
         checked += 1
         if sha256_file(path) != version.get("sha256"):
             problems.append(f"{label}: registry copy differs from the recorded hash")
-    return {"run_id": reader.id, "files_checked": checked, "problems": problems, "ok": not problems}
+    result = {
+        "run_id": reader.id,
+        "files_checked": checked,
+        "problems": problems,
+        "ok": not problems,
+    }
+    if pulled_from:
+        result["pulled_from"] = pulled_from
+        result["not_pulled"] = not_pulled
+    return result
 
 
 # --- reproduction -----------------------------------------------------------

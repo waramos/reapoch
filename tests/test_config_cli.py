@@ -279,3 +279,8 @@ def test_show_effective_store_and_origin(monkeypatch, tmp_path, capsys, source, 
         line = next(line for line in output.splitlines() if line.startswith("store ="))
         assert line == f"store = {json.dumps(display)} ({source})"
     assert settings.load(quiet=True).get("store") == file_value, "display must not mutate settings"
+
+
+def test_config_show_lists_energy_use(capsys):
+    assert main(["config", "show"]) == 0
+    assert 'use = "personal"' in capsys.readouterr().out

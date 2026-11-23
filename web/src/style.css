@@ -142,6 +142,12 @@ thead th { font-size: 12px; font-weight: 600; color: var(--muted); background: v
 tbody tr:last-child td, tbody tr:last-child th { border-bottom: none; }
 tbody th { font-weight: 500; color: var(--muted); white-space: nowrap; }
 table.runs tbody tr:hover { background: var(--hover); }
+/* A run's name stays on one line, with where it came from and its project beneath: a name
+   such as recipes-minilm-s0 was broken at every hyphen, over three or four lines. */
+td.run-name > a { white-space: nowrap; }
+td.run-name > div { white-space: nowrap; margin-top: 2px; }
+/* A metric's name and its value read as one thing: "val/mrr_at_10 0.54" broke over three lines. */
+td.result { white-space: nowrap; }
 tr.selected { background: var(--info-bg); }
 tr.differs td { background: var(--warn-bg); }
 td.best { font-weight: 700; color: var(--ok); }
@@ -269,6 +275,8 @@ table.kv td { word-break: break-word; }
 .surface { display: flex; gap: 16px; flex-wrap: wrap; align-items: flex-start; }
 .surface canvas { max-width: 100%; height: auto; border: 1px solid var(--border); border-radius: 4px; display: block; }
 .surface canvas.scatter { background: var(--panel); }
+.scatter-surface { flex-direction: column; }
+.scatter-surface .legend.column { flex-direction: row; flex-wrap: wrap; overflow-wrap: anywhere; }
 .surface-axis { display: flex; justify-content: space-between; margin-top: 2px; }
 .surface-side { display: flex; gap: 8px; }
 .colorbar { width: 14px; height: 380px; border-radius: 3px; border: 1px solid var(--border); }
@@ -578,7 +586,37 @@ svg.icon { width: 1.1em; height: 1.1em; stroke-width: 1.75; flex: none; vertical
   }
 }
 
-.analysis-index { display: flex; flex-wrap: wrap; gap: 6px 16px; margin: 12px 0; font-size: 13px; }
-.analysis-report > summary { cursor: pointer; margin-bottom: 8px; }
+/* Closed sections sit close together, so the page reads as a list of headings. */
+.analysis-report { scroll-margin-top: 16px; margin: 0; border-bottom: 1px solid var(--border); }
+.analysis-report > summary { cursor: pointer; padding: 10px 4px; }
+.analysis-report > summary:hover { background: var(--panel); }
 .analysis-report > summary h2 { display: inline; margin-right: 12px; }
-.analysis-report { scroll-margin-top: 16px; }
+.analysis-report[open] { padding-bottom: var(--section-gap); }
+.analysis-report[open] > summary { margin-bottom: 8px; }
+
+.energy-figures { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+.energy-figures > div { background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 12px; overflow-wrap: anywhere; }
+.energy-figures strong { font-size: 1.15rem; }
+.energy-description { white-space: pre-line; }
+.electricity-bar { display: flex; width: 100%; height: 28px; border: 1px solid var(--muted); overflow: hidden; }
+.electricity-bar.thin { height: 12px; }
+.electricity-bar > span { min-width: 0; box-shadow: inset -1px 0 var(--panel); }
+.source-swatch { display: inline-block; width: 12px; height: 12px; margin-right: 8px; border: 1px solid var(--muted); }
+.energy-figures p, .region-panel p { overflow-wrap: anywhere; }
+.chart-card svg { width: 100%; }
+.chart-card svg text { fill: var(--text); font-size: 10px; }
+.region-map { width: 100%; max-height: 420px; background: var(--bg); }
+.region-map path { fill: var(--bg); stroke: var(--border); stroke-width: 0.5; }
+.region-map path.yearly { fill: var(--muted); fill-opacity: 0.35; cursor: pointer; }
+.region-map path.available { fill: var(--accent); fill-opacity: 0.4; cursor: pointer; }
+.region-map path.current { stroke: var(--text); stroke-width: 2; stroke-dasharray: 3 2; }
+.region-map path.selected, .region-map path:focus { fill-opacity: 1; stroke: var(--accent); stroke-width: 2.5; outline: none; }
+.region-picker { display: grid; grid-template-columns: minmax(180px, 1fr) minmax(0, 2fr); gap: 20px; }
+.region-picker input[type="search"] { display: block; width: 100%; margin: 8px 0; }
+.region-list { display: flex; flex-direction: column; max-height: 420px; overflow-y: auto; gap: 4px; scrollbar-width: thin; scrollbar-color: var(--border) transparent; }
+.region-levels { display: grid; grid-template-columns: max-content 1fr; gap: 6px 14px; margin: 12px 0; }
+.region-levels dt { color: var(--muted); }
+.region-levels dd { margin: 0; overflow-wrap: anywhere; }
+.region-list button { text-align: left; }
+.region-list button[aria-pressed="true"], .region-panel button[aria-pressed="true"] { border-color: var(--accent); background: var(--info-bg); }
+@media (max-width: 700px) { .energy-figures, .region-picker { grid-template-columns: 1fr; } }

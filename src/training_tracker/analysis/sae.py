@@ -3,16 +3,15 @@
 from __future__ import annotations
 
 import math
-import os
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
 import torch
 
-from .._util import private_mkdir, safe_join
+from .._util import durable_replace, private_mkdir, safe_join, warn
 from ..store.analysis import unique_name
-from . import Context, Sink, Skip, require, timer, to_device
+from . import Context, Sink, Skip, call_model, prepare_metric, require, timer, to_device
 from . import batch_size as example_count
 from . import blocks as b
 from .hooks import capture, intervene, preserved, unit_axis
@@ -69,7 +68,7 @@ def _initial_directions(values: torch.Tensor, features: int, generator) -> torch
 def _select_batch(batch, indices, size):
     if isinstance(batch, torch.Tensor):
         return batch[indices] if batch.dim() and len(batch) == size else batch
-    if isinstance(batch, dict):
+    if isinstance(batch, Mapping):
         return {key: _select_batch(value, indices, size) for key, value in batch.items()}
     if isinstance(batch, (tuple, list)):
         return type(batch)(_select_batch(value, indices, size) for value in batch)
@@ -96,14 +95,14 @@ def _split_batches(batches, seed):
     return train, test
 
 
-def _sample_activations(model, batches, layer, device, limit, generator):
+def _sample_activations(model, batches, layer, device, limit, generator, call=None):
     """Uniform reservoir over positions in every batch, bounded by one batch plus the cap."""
     values = sources = priorities = None
     offset, total, axis = 0, 0, None
     with preserved(model), torch.no_grad(), capture(model, [layer], to_cpu=True) as seen:
         for batch in batches:
             seen.clear()
-            model(to_device(_inputs(batch), device))
+            call_model(model, to_device(_inputs(batch), device), call)
             if layer not in seen:
                 raise ValueError("the selected layer did not run")
             output = seen[layer]
@@ -177,6 +176,7 @@ def sparse_autoencoder(
     dense_threshold: float = 0.5,
     seed: int = 0,
     render: Callable | None = None,
+    call: Callable | None = None,
 ) -> dict:
     """Fit a sparse dictionary and measure what replacing the layer by it changes.
 
@@ -186,6 +186,7 @@ def sparse_autoencoder(
     Dictionary weights are saved as a reusable artifact; learned weights can
     retain training information and are excluded from default run exports.
     """
+    metric = prepare_metric(metric) if metric is not None else None
     if mode not in ("topk", "l1"):
         raise ValueError("mode must be topk or l1")
     if loss_fn is None and metric is None:
@@ -216,10 +217,10 @@ def sparse_autoencoder(
         test_limit = max(1, math.ceil(max_activations * 0.2))
         generator = torch.Generator().manual_seed(seed)
         values, train_contributors, train_total, axis = _sample_activations(
-            model, train_batches, layer, device, max_activations - test_limit, generator
+            model, train_batches, layer, device, max_activations - test_limit, generator, call=call
         )
         held_out, test_contributors, test_total, _ = _sample_activations(
-            model, test_batches, layer, device, test_limit, generator
+            model, test_batches, layer, device, test_limit, generator, call=call
         )
         width = values.shape[1]
         requested = features if features is not None else width * 2
@@ -249,7 +250,7 @@ def sparse_autoencoder(
             with preserved(model), capture(model, [layer], to_cpu=True) as seen:
                 for batch in batches:
                     seen.clear()
-                    model(to_device(_inputs(batch), device))
+                    call_model(model, to_device(_inputs(batch), device), call)
                     if layer not in seen:
                         raise ValueError("the selected layer did not run")
                     output = seen[layer]
@@ -258,7 +259,7 @@ def sparse_autoencoder(
                         codes_for_batch.reshape(output.shape[0], -1, feature_count).mean(dim=1)
                     )
             examples = torch.cat(per_example)
-            baseline = _score_preserved(model, test_batches, device, loss_fn, metric)
+            baseline = _score_preserved(model, test_batches, device, loss_fn, metric, call=call)
 
             def edit(output):
                 moved = output.detach().cpu().movedim(unit_axis(output), -1)
@@ -267,7 +268,14 @@ def sparse_autoencoder(
                 return result.to(device=output.device, dtype=output.dtype)
 
             with preserved(model), intervene(model, {layer: edit}):
-                replaced = _score(model, test_batches, device, loss_fn, metric)
+                replaced = _score(
+                    model,
+                    test_batches,
+                    device,
+                    loss_fn,
+                    metric,
+                    **({"call": call} if call is not None else {}),
+                )
         if fvu is None:
             notes.append("Variance is zero; the fraction of variance unexplained is undefined.")
         selected = (
@@ -328,7 +336,10 @@ def sparse_autoencoder(
                     },
                     temporary,
                 )
-                os.replace(temporary, target)
+                error = durable_replace(temporary, target)
+                if error is not None and not getattr(sink, "_sync_warned", False):
+                    sink._sync_warned = True
+                    warn(f"artifact sync failed; may not survive a power cut: {error}")
             finally:
                 temporary.unlink(missing_ok=True)
         notes.append(
@@ -422,9 +433,16 @@ def sparse_autoencoder(
     )
 
 
-def _score_preserved(model, batches, device, loss_fn, metric):
+def _score_preserved(model, batches, device, loss_fn, metric, call=None):
     with preserved(model):
-        return _score(model, batches, device, loss_fn, metric)
+        return _score(
+            model,
+            batches,
+            device,
+            loss_fn,
+            metric,
+            **({"call": call} if call is not None else {}),
+        )
 
 
 def _run(ctx: Context, sink: Sink, options: dict) -> None:
@@ -464,6 +482,7 @@ def _run(ctx: Context, sink: Sink, options: dict) -> None:
             metric=ctx.metric,
             render=ctx.render,
             **settings,
+            call=ctx.call,
         )
 
 

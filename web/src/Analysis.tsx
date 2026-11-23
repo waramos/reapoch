@@ -6,7 +6,7 @@ import {
   WarningCircle,
   WarningTriangle,
 } from "iconoir-react";
-import { memo, useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState, type ReactNode } from "react";
 import { api, type AnalysisRecord, type Lineage, type LineageNode, type ReproResult, useFetch, type VerifyResult } from "./api";
 import { isSafeKey, ReportView } from "./Blocks";
 import { Chart, type Line } from "./Chart";
@@ -153,11 +153,11 @@ function SurfaceMap({ surface }: { surface: Surface }) {
 
 // --- scatter -------------------------------------------------------------------
 
-function Scatter({ points, labels, names }: { points: number[][]; labels: number[] | null; names?: string[] | null }) {
+export function Scatter({ points, labels, names }: { points: number[][]; labels: number[] | null; names?: string[] | null }) {
   const { palette } = useSettings();
   const canvas = useRef<HTMLCanvasElement>(null);
-  const width = 440;
-  const height = 380;
+  const width = 720;
+  const height = 622;
   const classes = labels ? [...new Set(labels)].sort((a, b) => a - b) : [];
   const colors = categoricalPalette(palette, classes.length);
   const seriesColor = (index: number) => colors[index % colors.length];
@@ -189,19 +189,25 @@ function Scatter({ points, labels, names }: { points: number[][]; labels: number
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [points, labels, palette]);
   return (
-    <div className="surface">
-      <canvas ref={canvas} width={width} height={height} className="scatter" role="img" aria-label="Embedding scatter plot" />
-      {classes.length > 0 && (
-        <div className="legend column">
-          {classes.map((label, index) => (
-            <span key={label}>
-              <i style={{ background: seriesColor(index) }} />
-              {names?.[label] ?? `class ${label}`}
-            </span>
-          ))}
-        </div>
-      )}
+    <div className="surface scatter-surface">
+      <canvas style={{ width: "100%", maxWidth: 720, height: "auto" }} ref={canvas} width={width} height={height} className="scatter" role="img" aria-label="Embedding scatter plot" />
+      <ScatterLegend classes={classes} names={names} color={seriesColor} />
       {classes.length > 20 && <p className="muted small">Colours repeat beyond 20 classes.</p>}
+    </div>
+  );
+}
+
+/** A scatter's legend: a group's name where the result has one, otherwise its number. */
+export function ScatterLegend({ classes, names, color }: { classes: number[]; names?: string[] | null; color: (index: number) => string }) {
+  if (classes.length === 0) return null;
+  return (
+    <div className="legend column">
+      {classes.map((label, index) => (
+        <span key={label}>
+          <i style={{ background: color(index) }} />
+          {names?.[label] ?? `class ${label}`}
+        </span>
+      ))}
     </div>
   );
 }
@@ -222,7 +228,7 @@ function Tiles({ items }: { items: [string, string, string?][] }) {
   );
 }
 
-const Result = memo(function Result({ id, record, theme }: { id: string; record: AnalysisRecord; theme: string }) {
+export const Result = memo(function Result({ id, record, theme }: { id: string; record: AnalysisRecord; theme: string }) {
   const { sequential, diverging, seriesColor } = useSettings();
   const data = record.data;
   if (!data || typeof data !== "object" || Array.isArray(data)) {
@@ -316,6 +322,10 @@ const Result = memo(function Result({ id, record, theme }: { id: string; record:
       return (
         <>
           {items.map((item) => {
+            const pads = new Set(["[PAD]", "<pad>", data.pad_token as string, (item as typeof item & { pad_token?: string }).pad_token]);
+            let end = item.tokens.length;
+            while (end > 0 && pads.has(item.tokens[end - 1])) end--;
+            const omitted = item.tokens.length - end;
             let peak = 1;
             for (const s of item.scores) {
               const a = Math.abs(s ?? 0);
@@ -324,7 +334,7 @@ const Result = memo(function Result({ id, record, theme }: { id: string; record:
             return (
               <p key={item.index} className="tokens">
                 <span className="label">{typeof item.label === "string" ? item.label : item.target !== null ? `target ${String(item.target)}` : "output"}</span>
-                {item.tokens.map((token, index) => {
+                {item.tokens.slice(0, end).map((token, index) => {
                   const score = item.scores[index] ?? 0;
                   const t = 0.5 + 0.5 * (score / peak);
                   const colour = diverging(t);
@@ -334,6 +344,7 @@ const Result = memo(function Result({ id, record, theme }: { id: string; record:
                     </span>
                   );
                 })}
+                {omitted > 0 && <small className="muted">{omitted} trailing padding tokens omitted</small>}
               </p>
             );
           })}
@@ -413,7 +424,7 @@ const Result = memo(function Result({ id, record, theme }: { id: string; record:
       );
     }
     case "representation": {
-      const layers = data.layers as { layer: string; dim: number; samples: number; effective_rank: number; participation_ratio: number; collapsed: boolean }[];
+      const layers = data.layers as { layer: string; dim: number; samples: number; effective_rank: number; participation_ratio: number; attainable_rank?: number; collapsed: boolean | null }[];
       const spectrum = (data.spectrum ?? {}) as Record<string, number[]>;
       const lines: Line[] = Object.entries(spectrum).map(([layer, values], index) => ({
         label: layer,
@@ -438,9 +449,10 @@ const Result = memo(function Result({ id, record, theme }: { id: string; record:
                 <tr key={layer.layer}>
                   <td className="mono">{layer.layer}</td>
                   <td className="num">{layer.dim}</td>
-                  <td className="num">{fmtNum(layer.effective_rank, 3)}</td>
+                  <td className="num">{fmtNum(layer.effective_rank, 3)}{layer.attainable_rank !== undefined && ` / ${layer.attainable_rank} attainable (${layer.samples} examples)`}</td>
                   <td className="num">{fmtNum(layer.participation_ratio, 3)}</td>
                   <td>
+                    {layer.collapsed === null && <span className="muted">Insufficient examples for a collapse verdict</span>}
                     {layer.collapsed && (
                       <span className="chip warn">
                         <WarningTriangle className="icon" aria-hidden="true" /> collapsed
@@ -457,7 +469,7 @@ const Result = memo(function Result({ id, record, theme }: { id: string; record:
               <Chart lines={lines} xLabel="component" logY theme={theme} height={220} />
             </>
           )}
-          <p className="muted small">Effective rank is how many dimensions the features really use. A value far below the layer's width means the representation has collapsed.</p>
+          <p className="muted small">Effective rank is how many dimensions the features really use. Collapse means effective rank below 5% of the layer's width. No verdict is given when the sample's attainable rank (at most examples minus one) is below that threshold.</p>
         </>
       );
     }
@@ -477,7 +489,7 @@ const Result = memo(function Result({ id, record, theme }: { id: string; record:
       }
       return (
         <>
-          <Scatter points={data.points as number[][]} labels={(data.labels as number[] | null) ?? null} />
+          <Scatter points={data.points as number[][]} labels={(data.labels as number[] | null) ?? null} names={(data.label_names as string[] | null) ?? null} />
           <p className="muted small">
             PCA of layer <span className="mono">{String(data.layer)}</span>. The two axes explain {explained.map((v) => `${(100 * v).toFixed(0)}%`).join(" and ")} of the variance.
           </p>
@@ -490,7 +502,7 @@ const Result = memo(function Result({ id, record, theme }: { id: string; record:
           items={[
             ["Alignment", fmtNum(data.alignment), "distance between two views of one input; lower is better"],
             ["Uniformity", fmtNum(data.uniformity), "how evenly embeddings cover the sphere; lower is better"],
-            ["Effective rank", fmtNum(data.effective_rank, 3), `of ${fmtNum(data.dim)} dimensions${data.collapsed ? ": collapsed" : ""}`],
+            ["Effective rank", fmtNum(data.effective_rank, 3), `of ${fmtNum(data.dim)} dimensions${data.collapsed === null ? ": insufficient examples for a collapse verdict" : data.collapsed ? ": collapsed" : ""}`],
           ]}
         />
       );
@@ -554,6 +566,32 @@ const KIND_TITLES: Record<string, string> = {
   report: "Report",
 };
 
+// One analysis result. It starts closed, so that the page opens as a list of what was
+// analysed and the reader chooses where to look; its charts are built the first time it opens.
+export function ReportSection({ id, heading, meta, children }: {
+  id: string;
+  heading: string;
+  meta: ReactNode;
+  children: ReactNode;
+}) {
+  const [seen, setSeen] = useState(false);
+  return (
+    <details
+      id={id}
+      className="section analysis-report"
+      onToggle={(event) => {
+        if (event.currentTarget.open) setSeen(true);
+      }}
+    >
+      <summary>
+        <h2>{heading}</h2>
+        <span className="muted small">{meta}</span>
+      </summary>
+      {seen && children}
+    </details>
+  );
+}
+
 export const AnalysisTab = memo(function AnalysisTab({ id, theme }: { id: string; theme: string }) {
   const list = useFetch(() => api.analyses(id), [id]);
   const reports = useRef<HTMLDivElement>(null);
@@ -590,19 +628,6 @@ export const AnalysisTab = memo(function AnalysisTab({ id, theme }: { id: string
           Collapse all
         </button>
       </div>
-      <nav className="analysis-index" aria-label="Analysis reports">
-        {records.map((record, index) => record && (
-          <a key={index} href={`#analysis-report-${index}`} onClick={(event) => {
-            event.preventDefault();
-            const target = reports.current?.querySelector<HTMLDetailsElement>(`#analysis-report-${index}`);
-            if (target) {
-              target.open = true;
-              target.scrollIntoView({ block: "start" });
-              target.querySelector("summary")?.focus();
-            }
-          }}>{record.title || KIND_TITLES[record.kind] || record.name}</a>
-        ))}
-      </nav>
       {records.map((record, index) => {
         if (!record || typeof record !== "object") return null;
         const kind = typeof record.kind === "string" ? record.kind : "unknown";
@@ -632,14 +657,17 @@ export const AnalysisTab = memo(function AnalysisTab({ id, theme }: { id: string
             ? title || KIND_TITLES[kind] || "Report"
             : `${KIND_TITLES[kind] ?? kind}${method}`;
         return (
-          <details key={name} id={`analysis-report-${index}`} className="section analysis-report" open>
-            <summary>
-              <h2>{heading}</h2>
-              <span className="muted small">
+          <ReportSection
+            key={name}
+            id={`analysis-report-${index}`}
+            heading={heading}
+            meta={
+              <>
                 {name} · step {step} · {backend}
                 {seconds !== null && ` · ${seconds.toFixed(1)} s`} · {fmtTime(created)}
-              </span>
-            </summary>
+              </>
+            }
+          >
             <ErrorBoundary
               fallback={
                 <div className="notice small muted">
@@ -649,7 +677,7 @@ export const AnalysisTab = memo(function AnalysisTab({ id, theme }: { id: string
             >
               <Result id={id} record={record} theme={theme} />
             </ErrorBoundary>
-          </details>
+          </ReportSection>
         );
       })}
     </div>

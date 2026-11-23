@@ -362,3 +362,22 @@ def test_compare_declared_agreement_conflict_and_undeclared(store):
     assert "unlisted" not in mixed["declared"]["metrics"]
     mixed_kinds = {c["kind"] for c in mixed["cautions"] if c["section"] == "declared"}
     assert mixed_kinds == {"task_differs", "primary_differs", "undeclared_metric"}
+
+
+@pytest.mark.parametrize("direction, expected", [("max", 44.014), ("min", 40.0)])
+def test_listing_result_uses_declared_best(store, direction, expected):
+    from training_tracker.launcher.cli import _headline
+    from training_tracker.store.compare import summarize
+
+    run = _make_run()
+    run.log({"val/chrf": 40.0}, step=0)
+    reader = RunReader(run.dir)
+    assert summarize(reader)["result"] is None
+    run.declare_metric("val/chrf", direction, primary=True)
+    run.log({"val/chrf": 44.014}, step=1)
+    run.log({"val/chrf": 42.0}, step=2)
+    run.finish()
+    result = summarize(reader)["result"]
+    assert result == _headline(reader)
+    assert result["metric"] == "val/chrf"
+    assert result["value"] == expected

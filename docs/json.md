@@ -154,6 +154,15 @@ the settings layer, such as `environment`, `default`, `global`, `project` or `lo
 
 ## Shared run object: ls, show.run, compare.runs[]
 
+`tt ls --json` remains an array for compatibility. Each run additionally carries
+`listing: {total, limit, truncated}`: the matching count after project/archive
+filters, the limit in force, and whether runs were omitted. This metadata repeats
+on each row so existing array readers still work. An empty array means no matches
+with a positive limit; it has no metadata. A non-positive `-n` also returns an
+empty array: use a positive limit when checking completeness from JSON alone. When the limit omits runs, stderr says
+`showing N of M runs (-n N to show more)`; `--all` includes archived runs and
+does not lift the limit.
+
 All keys in this table are always present, even for old or uninstrumented runs.
 Unknown recorded fields are null. No optional local identity block is added here.
 
@@ -300,6 +309,24 @@ for some metrics and not others counts as run only if it produced the correspond
 fact for at least one metric, and the gaps are in `not_assessed`. In particular,
 `declared.best_values` requires at least one finite best value.
 
+Optional completion facts also include `captured_exception` (`type`, `message`),
+read from the final exception line of the traceback and placed before
+`failure_location`; the recorded `failure` fact is retained. Its text escapes
+controls and cuts each value at 300 characters, while its data fields retain the
+recorded strings. `oom` reports the run's OOM flag, sourced from `events.jsonl`.
+For stale pulled runs, `pulled_copy` has `pulled_from` (remote name) and
+`last_write_at` (Unix seconds or null); its text gives the last change in UTC and
+suggests pulling again. The checkpoint fact's text distinguishes records not copied
+by a pull, sourced from `checkpoints/manifest.jsonl; launch.json`, without changing
+its keys. No stored run format or schema version changes.
+
+## verify
+
+`tt verify RUN --json` retains `ok`, `files_checked` and `problems`. For pulled runs,
+`pulled_from` names the remote and `not_pulled` lists recorded checkpoint files absent
+from this copy. This does not establish whether the source machine still exists;
+the text output qualifies that claim and suggests `tt pull --checkpoints`.
+
 ## energy
 
 `tt energy RUN [RUN ...] --json` writes one strict JSON object with `settings` (the
@@ -317,3 +344,205 @@ unverified or failed), `labels` and `carbon_table`; each object in `runs` additi
 includes `run_id`, `name`, `statements`, `hints` and `model_card`. Errors (missing or
 ambiguous runs, unknown countries, bad numbers, usage errors) follow the
 [read-command error contract](#errors).
+
+## Pre-flight
+
+`tt preflight --spec analysis_spec.py --batch-size 32 --json` prints one strict JSON document
+using the read-command serializer. `target` is `gpu` or `cpu`. Fields include `parts`, `sources`, `activations` (sample
+sizes, measured bytes, fixed and per-example bytes), `low_bytes`, `high_bytes`, `hardware`,
+`data`, `checkpoint_bytes`, `checkpoint_retention`, `resources`, `biggest_part`, `confidence`,
+`uncertainty` and `suggestions`. Resource entries contain `status`, `needed_low_bytes`,
+`needed_high_bytes`, `free_bytes` and `margin_bytes`. Missing capacities and ratios are null,
+with status `unknown`; no NaN or Infinity is emitted. Exit 9 means at least one resource
+does not fit; 0 also includes tight or unknown results. Script checks record the same account
+inside a `preflight` event. New `preflight_comparison` events carry `estimated_allocator_bytes`,
+`measured_peak_bytes` (allocator peak), and `allocator_measured_to_estimated_ratio`
+(null for a missing peak or zero estimate). Both sides exclude context. They omit
+legacy `estimated_bytes` and `measured_to_estimated_ratio`, whose old meanings
+included context only in the estimate. Optional `card` holds `measured_peak_bytes`,
+`estimated_low_bytes`, `estimated_high_bytes`, and `source` (`gpu/vram_used_mb`,
+preferred when present, otherwise `proc/vram_mb`). These estimates include context;
+whole-card samples can include other processes. `source` describes the allocator
+comparison. Optional `note` is a sentence, present only when the allocator ratio is above
+the report's `high_factor` (1.3): training used more than the high estimate allows for,
+most often because the sample was smaller than the largest batch. No new run file.
+
+When a script's `check` is given `autocast_dtype`, its report gains `autocast`: an
+object with `autocast_dtype` (`bfloat16` or `float16`), `native` (boolean or null),
+`probe_passed` (boolean or null), `compute_capability` (string or null), and
+optional `warning` (plain text). For float16, `native` is null: only bfloat16
+has a native declaration. Without a registered backend, declaration and probe
+are null. `precision` stays the string it has always been (`fp32` or `amp`).
+A warning does not alter the memory estimates or verdicts. Above the high factor,
+`preflight_comparison.note` points to emulated bfloat16 before sample size when
+the report has a precision warning.
+
+Backend descriptors optionally add `capabilities.bf16_native` (boolean or null)
+and `compute_capability` (string, such as `"7.5"`). These are declarations, separate
+from the correctness probe `capabilities.bf16`.
+
+Parts are `weights`, `gradients`, `optimizer`, `batch`, `activations_retained`,
+`backward_working` and `gpu_context` (zero for CPU training). `allocator_bytes` excludes
+context; `low_bytes` adds context and `high_bytes` adds context after multiplying the
+allocator account by `high_factor` (1.3). `fits_share` is 0.85. `activations` also gives
+`largest_tensor_bytes`, `working_copies` and `source`; storages are counted once.
+`fixed_bytes` and `bytes_per_example` describe the fitted account. `largest_batch_size`
+is the largest batch whose target memory verdict is fits (including known resident data
+on CPU), capped at the known positive number of data examples; zero when none
+fits, null when capacity or growth is unknown.
+CPU training sets the GPU status to `not used`; this status never causes exit 9.
+
+Pre-flight reports also include `training` (`parts`, `allocator_bytes`, `low_bytes`,
+`high_bytes`), `evaluation` (null when no evaluation batch is supplied),
+`deciding_phase` (`training` or `evaluation`, training on ties), and
+`largest_eval_batch_size` (null without evaluation or known capacity/growth).
+The evaluation account has `batch_size`, `sample_sizes`, `measured_live_bytes`,
+`fixed`, `each`, `parts`, `allocator_bytes`, `low_bytes` and `high_bytes`.
+Its parts are `weights`, `optimizer` (existing state retained on device), `batch`,
+`activations_live`, `forward_working` (one largest storage), and `gpu_context`.
+The top-level allocator/low/high describe the larger phase; top-level `parts`,
+`fixed_bytes`, `bytes_per_example` and `largest_batch_size` remain training values.
+The GPU resource verdict uses the larger phase. CPU targets use that larger
+allocator account in system memory. `largest_eval_batch_size` is not capped by the
+training dataset size; it describes the largest evaluation batch whose high
+estimate fits the target budget (including known resident data for CPU targets).
+
+
+A `diagnose` completion fact may have `id: "machine_stop"`, with the usual `text`
+and `source` fields, when an unreadable record tail includes NUL bytes. No new
+top-level fields are added. Checkpoint events may include `checkpoint_damaged`
+with `file`, `step`, `recorded_size` and `size_found`.
+
+Search records optionally hold `cut_window` (default 1 when absent) and a `score` on each candidate cut, the mean used for ranking; `value` remains the last metric value. Noise records optionally hold `config`, the redacted configuration measured. Search report JSON retains its existing numeric keys and includes the seed-noise qualification and audit coverage in `sentences`. Run listing JSON retains wall-clock `duration_s`; the text TIME column uses training stretches when available.
+
+Stale runs optionally include `last_write_at` (Unix seconds, or null when no
+activity file exists) in ls/show summaries, status run rows and diagnose completion.
+It uses the same most recent file modification time as the staleness check
+(system metrics, scalar metrics, status.json and stdout.log). Existing `duration_s`
+and status `elapsed_s` keep their wall-clock meanings; text estimates the duration
+from start to last write, clamped to zero, and gives the age of that write.
+
+Pre-flight reports optionally include `cpu_pass_bytes` (largest measured CPU
+sample account: gradients, retained storage, backward working space and sample
+batch), `sources.system`, and `mode` (`error` or `warn` for script checks).
+GPU-target system memory uses a 2 GiB process allowance, weights, `cpu_pass_bytes`,
+two requested batch copies and known resident data, multiplied by 1.3 for high.
+CPU targets retain the full allocator account plus resident data.
+`preflight_refused` events contain `resources` (only those that do not fit) and
+`suggestions` copied from the report. A `preflight_skipped` event has `reason` (a sentence)
+and `dtype` (`float16` or `bfloat16`): the model's weights were in half precision and were not measured. Diagnose completion facts may have IDs
+`preflight` (resource and verdict fields), `preflight_refused` or `preflight_oom`
+(with suggestions). All retain `text` and `source`. Missing settings and invalid
+pre-flight arguments return usage exit 2 and the standard error document with `--json`.
+
+### Optional energy additions
+
+Run energy objects in `tt energy`, `tt show` and `tt compare` add `sensor` (a display name, `not recorded` for old samples, `none` for no samples) and `stages`. Each stage has `started_at`, `ended_at` (Unix seconds), `joules`, `kwh`, `seconds_covered` and `sensor`; an empty list means no complete stage history. Existing fields are retained. System sample records optionally add `sensor`, the probe name that supplied `gpu/power_w`.
+
+`tt sweep report --json` adds `report.energy`: `candidates` (candidate ID and GPU integration account), `training`, `audit`, `confirmation`, `noise`, `total`, `candidates_measured`, `candidates_count`, `audit_split_complete` (false when an audit split lacks events or metric timestamps), `account` (the usual energy/cost/carbon calculation and caveats), and `saved_estimate` (`kwh`, contributing `candidates`, `sensor`). Group accounts contain `measured`, `runs_measured`, `runs`, `sensor`, `joules`, `kwh`, `seconds_covered`. Unmeasured energy is null. Noise is excluded from total. No existing search-record fields change; energy is derived on reading.
+
+## `price`
+
+`tt price --json` writes one strict JSON object, with fetch notices only on stderr. With no source it returns `{"source": null, "message": "...setup guidance..."}` and exits 0. Errors use the read-command `error` envelope, with `kind: "usage"` and exit 2 for invalid sources/dates, or `kind: "error"` and exit 1 when no price is available.
+
+A successful object contains `date` (UTC YYYY-MM-DD), `source` (provider:zone), `provider`, `zone`, `kind`, `currency`, `licence`, `fetched_at` and `attempted_at` (UTC Unix seconds), `complete`, and `intervals` (arrays of UTC Unix start, end, price per kWh, currency). Prices can be negative. `mean_per_kwh`, `lowest_per_kwh`, `highest_per_kwh` and nullable `current_per_kwh` exclude the adder. Nullable `adder_per_kwh` is the entered amount; `cost_price_per_kwh` is the daily mean plus adder and nullable `current_cost_price_per_kwh` is the current price plus adder. A retained cache entry may also have `error` from its last failed refresh.
+
+Energy accounts in `energy`, `show`, `compare` and `sweep report` gain optional `live_price` (null without a source). It contains `source`, `kind`, `days` (UTC date to `fetched_at`, `provider`, `licence`, `complete`, `intervals` (how many, not the intervals themselves, which stay in the cache) and `mean_per_kwh`), `missing_days`, nullable `adder_per_kwh`, `fallback_price_per_kwh` and `fallback_currency`, `interval_kwh`, `daily_mean_kwh`, `fallback_kwh`, `unpriced_kwh`, `interval_fraction` (0–1), nullable `mean_price_per_kwh` (energy-weighted, including adder), `cost` and `currency`. Missing prices or incompatible currencies leave cost and mean null. A source in the settings that is not `provider:zone` gives `problem` (a sentence) in place of the figures, with cost null. The ordinary account `price_per_kwh` becomes this weighted mean and `currency` comes from fetched prices; `labels` identify fetched prices and entered fallback. All other existing energy keys keep their meaning. No run-file schema changes are made.
+
+Every price provider has `terms`: `licence`, `commercial_reuse` (`yes`, `no`,
+`some`, `not confirmed`), `personal_only` (boolean or `not confirmed`),
+`needs_key` (boolean or `not confirmed` where the review did not establish it),
+`direct_calls` (`welcome`, `asks not to`, `not confirmed`), `note` and `checked`
+(YYYY-MM-DD). No-source output adds a `providers` map of these records. Successful
+price output adds `terms` and, for direct personal Energinet use, `mirror_notice`.
+Price source plans and each price-account day retain `terms`; days also name
+`origin` (`provider` or `mirror`) and nullable `mirror` (base URL). Mirror records
+add `unit: currency/kWh`, `mirrored_at` (Unix seconds) and `attribution` alongside
+the daily cache record's date, zone and intervals. Old run records without these
+provenance fields remain readable: `grid.json` now writes schema version 2,
+and the reader accepts both versions 1 and 2. `run.json` is unchanged.
+Enterprise refusals use the existing error document and `live_price.problem`.
+
+## Region and grid documents
+
+`tt region --json`, `show CODE --json` and `set CODE --json` return
+`{plan, live, message}`. `plan` is null without a region; `message` gives guidance
+or the effect of setting it. `live` reports the setting, not a fetch.
+`tt region list [QUERY] --json` returns `{regions, more_countries}`; each region
+has `code`, `name`, `level`, optional catalogue metadata and its `plan`.
+Unknown regions follow the read-command JSON error contract and exit 2.
+
+A plan contains `region` (`code`, `name`, `level`, `path` of world-to-region nodes),
+`price` (source, level, from, kind, or null), `mix` (`yearly` and nullable `live`),
+and `carbon.yearly`. Yearly entries name an `ember:ISO3` source, level and year;
+mix also names `from`, and carbon gives `g_co2e_per_kwh`. A source's level may be
+coarser than the selected region. The plan makes no network calls.
+
+Energy payloads have optional `grid` when a region or country is known:
+`region`, `settings_from` (`run`, `configuration`, `option`), `mix` (level, from,
+period, status, source, provider, licence), `by_source` (source, share as a fraction,
+kwh, g_co2e), `shares` (fossil, renewable, nuclear), `emissions` (g_co2e,
+g_co2e_per_kwh, method, life-cycle scope, level, optional reason), `live`
+(available source and level or null, enabled setting, note), and `provenance`
+(what, provider, dataset, year, licence, retrieved, level, area).
+Missing intensity gives null source emissions; a positive share then makes the
+total null with a reason. Unmeasured energy and emissions remain null.
+`grid.emissions` labels entered totals as separate from the sources. Existing
+total carbon fields also allow the live precedence described below. Region-inferred prices add optional
+`live_price.from_region: true`.
+
+Optional run file `grid.json` has `schema_version: 1`, `created_at` (Unix seconds),
+the plan, provenance beside each non-null quantity, and `settings` with
+creation-time energy `region`, `country`, `price_source`, `live`, and
+`g_co2e_per_kwh`. Endpoint entries label planned sources as not fetched and their
+licence as not retrieved. Bundled entries include year, CC BY 4.0, dataset,
+provider and level. Absence means an older or unconfigured run; the first record
+stands on resume. Other run formats are unchanged.
+
+
+## Grid
+
+`tt grid --json` returns `{region, date, level, live, current, mean, yearly,
+message}`. With no region it returns `{region: null, message}`. `live` is null
+when disabled or unavailable, otherwise the cached day document. `current` and
+`mean` contain source-to-fraction `shares`, `g_co2e_per_kwh`, `method`, `basis` and
+`scope`; current is null outside a published interval. The mean is weighted by
+interval duration, over published intervals only. `yearly` is the yearly grid
+account per kWh. Notices go to stderr. Errors follow the price error envelope
+and exit codes.
+
+Optional additions to energy `grid`: `mix.status` is `live`, `live and yearly` or
+`yearly`; live mixes include `basis`, `period` (UTC day strings), `live_fraction`
+(energy fraction 0–1), provider, source, from and level. `yearly` contains the
+unchanged yearly `mix`, `by_source`, `shares`, `emissions` and `provenance` blocks.
+`by_source` permits `Imports` and `Other`; `g_co2e` is null when only total reported
+intensity is available. Live `emissions` includes weighted `g_co2e_per_kwh`, total
+`g_co2e`, `method`, `scope`, `basis`, `level`, `intervals` (counts of actual,
+forecast and estimated intervals), `source_emissions` explanation and `note`.
+A mixed scope explicitly names operational and life-cycle components. An entered
+intensity still wins; the top-level carbon fields otherwise use live at coverage
+of at least 0.5, and yearly below that; `labels.carbon_intensity` says `live`.
+`live.enabled` is false without usable intervals. Live provenance entries contain
+provider, query-free addresses, UTC day, fetched_at, attribution, complete and
+cached (whether this read reused a cache entry).
+
+`cache/grid/<source hash>.json` contains `{source, days}`. Each day has intervals
+`[start, end, shares, reported, kind]` (UTC Unix seconds, fraction map, nullable
+reported g CO2/kWh, nullable actual/forecast label); CAISO optionally adds a sixth
+source-to-intensity map. Other optional keys are fetched_at, attempted_at,
+provider, source, kind, basis, scope, attribution, licence, addresses, complete,
+other_names, note, error and answered. Retry state has the same meaning as prices.
+
+Optional `grid.json` addition `mix.at_start` contains `interval`, `shares`,
+`intensity` (value, method, scope, basis, kind, and nullable by_source factors),
+and `provenance`. It is written only from the cache when settings.live is true,
+without fetching. Schema version 1 and older optional-key readers are retained.
+
+
+Representation and SSL analysis records use schema 2 (schema 1 remains readable).
+Their data retain `samples` (examples), `dim` (feature
+width) and `effective_rank` (observed rank), and add `attainable_rank`, equal to
+`min(samples - 1, dim)`. If this bound is below 5% of the width, `collapsed` is
+null and `collapse_reason` is `insufficient_samples`; otherwise `collapsed` is a
+boolean and the reason is null. Older analysis records lack the added fields and
+remain readable.

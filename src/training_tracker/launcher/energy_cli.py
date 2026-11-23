@@ -41,13 +41,21 @@ def fmt_energy(kwh: float | None) -> str:
 def fmt_cost(cost: float | None, currency: str | None) -> str:
     if cost is None:
         return "-"
-    amount = f"{cost:.4f}" if 0 < cost < 1 else f"{cost:.2f}"
+    if 0 < abs(cost) < 0.001:
+        # A short run costs thousandths of a cent: keep two digits that mean something.
+        amount = f"{cost:.{1 - math.floor(math.log10(abs(cost)))}f}"
+    else:
+        amount = f"{cost:.4f}" if 0 < abs(cost) < 1 else f"{cost:.2f}"
     return f"{amount} {currency}".strip() if currency else amount
 
 
 def fmt_co2e(co2e_g: float | None) -> str:
     if co2e_g is None:
         return "-"
+    if 0 < co2e_g < 0.01:
+        # A short run on a clean grid emits thousandths of a gram: keep two digits that mean
+        # something instead of printing zero.
+        return f"{co2e_g:.{1 - math.floor(math.log10(co2e_g))}f} g"
     return f"{co2e_g:.2f} g" if 0 < co2e_g < 1 else f"{co2e_g:.1f} g"
 
 
@@ -65,6 +73,13 @@ def _resolve_settings(args: argparse.Namespace) -> dict[str, dict[str, Any]]:
         if val is not None and (not math.isfinite(val) or val < 0.0):
             raise ReadError(f"tt energy: {flag} must be a finite non-negative number")
 
+    if getattr(args, "region", None) is not None:
+        from ..store.regions import find
+
+        try:
+            args.region = find(args.region)["code"]
+        except ValueError as exc:
+            raise ReadError(f"tt energy: {exc}") from None
     effective = settings.load()
     cfg = effective.section("energy")
 
@@ -101,6 +116,13 @@ def _resolve_settings(args: argparse.Namespace) -> dict[str, dict[str, Any]]:
         country = _text(None, "country")
 
     return {
+        "region": _text(getattr(args, "region", None), "region"),
+        "live": {
+            "value": bool(cfg.get("live")) if getattr(args, "live", None) is None else args.live,
+            "source": "configuration" if getattr(args, "live", None) is None else "option",
+        },
+        "price_source": _text("" if args.price is not None else None, "price_source"),
+        "price_adder_per_kwh": _num(None, "price_adder_per_kwh"),
         "other_watts": other_watts,
         "price_per_kwh": price_per_kwh,
         "currency": currency,
@@ -183,6 +205,18 @@ def cmd_energy(args: argparse.Namespace) -> int:
         try:
             account = energy_account(
                 gpu,
+                reader=reader,
+                region=(
+                    None
+                    if args.country is not None and args.region is None
+                    else resolved["region"]["value"]
+                ),
+                live=resolved["live"]["value"],
+                location_override=any(v is not None for v in (args.region, args.country)),
+                intensity_override=args.intensity is not None,
+                suppress_region_price=args.price is not None,
+                price_source=resolved["price_source"]["value"] or "",
+                price_adder_per_kwh=resolved["price_adder_per_kwh"]["value"],
                 other_watts=resolved["other_watts"]["value"],
                 price_per_kwh=resolved["price_per_kwh"]["value"],
                 currency=resolved["currency"]["value"],
@@ -204,8 +238,8 @@ def cmd_energy(args: argparse.Namespace) -> int:
         return 0
 
     show_other = resolved["other_watts"]["value"] is not None
-    show_cost = resolved["price_per_kwh"]["value"] is not None
-    show_carbon = entries[0][1]["g_co2e_per_kwh"] is not None
+    show_cost = any(entry["cost"] is not None for _, _, entry in entries)
+    show_carbon = any(a["g_co2e_per_kwh"] is not None for _, a, _ in entries)
 
     any_measured = any(entry["measured"] for _, _, entry in entries)
     any_unclaimed = any(
@@ -258,9 +292,19 @@ def cmd_energy(args: argparse.Namespace) -> int:
             row.append(fmt_cost(entry["cost"], entry["currency"]))
         if show_carbon:
             row.append(fmt_co2e(entry["emissions_g_co2e"]))
+        row[1] += f" (sensor: {entry['sensor']}; GPU only, not wall power)"
         rows.append(row)
 
     print(_table(headers, rows))
+    for reader, _, entry in entries:
+        # A run that was never stopped and continued has one stretch, which is the total.
+        if len(entry["stages"]) < 2:
+            continue
+        for index, stage in enumerate(entry["stages"], 1):
+            print(
+                f"{reader.id} stage {index}: {fmt_energy(stage['kwh'])} "
+                f"(sensor: {stage['sensor']}; GPU only, not wall power)"
+            )
     print()
     for run_id, reason, samples, duration_s in unmeasured:
         if samples < 2:
@@ -293,6 +337,20 @@ def cmd_energy(args: argparse.Namespace) -> int:
                 "the tool cannot tell whether the run used the GPU (backend not verified)."
             )
 
+    from ..store.grid import describe_runs as describe_grids
+
+    for line in describe_grids(
+        [(reader.id, account.get("grid")) for reader, account, _ in entries]
+    ):
+        print(line)
+
+    from ..store.prices import describe_runs
+
+    for line in describe_runs(
+        [(reader.id, account.get("live_price")) for reader, account, _ in entries]
+    ):
+        print(line)
+
     sample_account = entries[0][1]
     statements = sample_account["statements"]
     any_other = any(entry["other_energy_kwh"] is not None for _, _, entry in entries)
@@ -308,7 +366,11 @@ def cmd_energy(args: argparse.Namespace) -> int:
         entered_bits: list[str] = []
         if any_other:
             entered_bits.append(f"rest-of-machine power ({resolved['other_watts']['value']:g} W)")
-        if any_cost:
+        if (
+            any_cost
+            and resolved["price_per_kwh"]["value"] is not None
+            and any(not account.get("live_price") for _, account, _ in entries)
+        ):
             curr = f" {resolved['currency']['value']}" if resolved["currency"]["value"] else ""
             entered_bits.append(
                 f"electricity price ({resolved['price_per_kwh']['value']:g}{curr}/kWh)"
@@ -364,6 +426,13 @@ def register(sub: Any) -> None:
         metavar="CODE",
         help="currency label for the electricity cost (such as GBP, EUR, USD)",
     )
+    p.add_argument(
+        "--live",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="use the live generation mix for this call",
+    )
+    p.add_argument("--region", metavar="CODE", help="region code for this call, such as GBR/13")
     p.add_argument(
         "--country",
         metavar="COUNTRY",

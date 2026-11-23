@@ -139,7 +139,7 @@ def test_verify_detects_tampering_and_missing_files(store):
     result = lineage.verify(pretrain)
     assert not result["ok"]
     text = "\n".join(result["problems"])
-    assert f"{checkpoint.name}: contents differ" in text
+    assert f"{checkpoint.name}: size is 8 bytes, recorded as" in text
     assert "model base v1: registry copy differs" in text
 
 
@@ -306,7 +306,7 @@ def test_cli_trace_verify_repro(store, capsys):
     assert "ok" in capsys.readouterr().out
     _checkpoint(pretrain, 1).write_bytes(b"x")
     assert _cli("verify", "pretrain") == 1
-    assert "contents differ" in capsys.readouterr().out
+    assert "size is 1 bytes, recorded as" in capsys.readouterr().out
 
     _cli("repro", "finetune", "--json")
     payload = json.loads(capsys.readouterr().out)
@@ -322,3 +322,29 @@ def test_lineage_with_torch_already_loaded(store):
     assert _checkpoint(pretrain, 2).suffix == ".pt"
     assert lineage.verify(pretrain)["ok"]
     assert lineage.declared_inputs(distil)[0]["source_run"] == finetune.id
+
+
+def test_verify_does_not_call_a_checkpoint_missing_when_a_pull_left_it_behind(store, capsys):
+    """`tt pull` copies checkpoints only when asked, so their absence is not damage."""
+    import json
+
+    from training_tracker.launcher.cli import main
+
+    run = _run("pulled")
+    run.finish()
+    reader = RunReader(run.dir)
+    assert reader.checkpoints(), "the fixture run saves a checkpoint"
+    for entry in reader.checkpoints():
+        (reader.paths.checkpoints_dir / entry["file"]).unlink()
+    assert not lineage.verify(RunReader(run.dir))["ok"]  # a local run: this is damage
+
+    # The mark `tt pull` leaves on a run it copied (a run made by the SDK alone has no file).
+    reader.paths.launch_json.write_text(
+        json.dumps({"imported": True, "pulled_from": "lab"}), encoding="utf-8"
+    )
+    result = lineage.verify(RunReader(run.dir))
+    assert result["ok"] and result["problems"] == []
+    assert result["pulled_from"] == "lab" and len(result["not_pulled"]) >= 1
+    assert main(["verify", reader.id]) == 0
+    text = capsys.readouterr().out
+    assert "not copied by the pull" in text and "tt pull --checkpoints" in text

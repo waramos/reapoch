@@ -65,6 +65,8 @@ python scripts/remote_check/job.py --config check.json
 
 `backend` is `cuda`, `rocm` or `cpu`. With no NVIDIA card the comparison with `nvidia-smi` is skipped, and `doctor.txt` shows which probe is reading the card. The results zip is written beside the work folder.
 
+The job sets `TT_PREFLIGHT=warn` unless you set it yourself: the examples' pre-flight memory check prints and records its estimate (it comes back in the bundles, beside the measured peak) and never stops a training. The check's figures have been compared with real runs on few kinds of machine ([preflight.md](preflight.md)), and this job is there to find out what a machine does.
+
 ## In a Colab notebook, in a browser
 
 Build the two files on your own machine:

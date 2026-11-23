@@ -219,11 +219,12 @@ def _last_part(path: str) -> str:
 
 
 def project_steps(project: Project, platform: str) -> list[Step]:
-    """Create a project directory with its tt.toml, train.py and .gitignore."""
+    """Create a project directory with its tt.toml, train.py, .gitignore and AGENTS.md."""
     labels = {
         settings.PROJECT_FILE: "Write tt.toml, the project's settings",
         "train.py": "Write train.py, a small instrumented training script",
         ".gitignore": "Write .gitignore, which keeps tt.local.toml and environments out of git",
+        scaffold.AGENTS_FILE: "Write AGENTS.md, instructions and a training contract for agents",
     }
     steps = [Step("mkdir", "Create the project directory", path=project.directory)]
     for name in scaffold.FILES:

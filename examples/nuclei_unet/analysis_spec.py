@@ -20,7 +20,7 @@ The spec is the segmentation factory with four things of this project's own:
 
 The factory chooses the rest: eight example images, twelve others as the background the
 SHAP methods compare with, and the number an intervention is judged by, which is the
-share of an image predicted as nucleus. `tt analyze <run> --check` prints all of it.
+Dice of each predicted mask against its true mask. `tt analyze <run> --check` prints all of it.
 """
 
 from __future__ import annotations

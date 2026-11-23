@@ -145,6 +145,13 @@ def cmd_verify(args: argparse.Namespace) -> int:
         print(f"{reader.id}: {result['files_checked']} file(s) checked, {state}")
         for problem in result["problems"]:
             print(f"  {problem}")
+        if result.get("not_pulled"):
+            print(
+                f"  {len(result['not_pulled'])} checkpoint(s) were not copied by the pull; "
+                f"they are on the machine the run was pulled from ({result['pulled_from']}) "
+                "if it still exists; "
+                "`tt pull --checkpoints` copies them"
+            )
     return 0 if result["ok"] else 1
 
 

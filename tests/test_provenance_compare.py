@@ -138,6 +138,19 @@ def test_old_dirty_runs_and_untracked_files_have_separate_cautions(tmp_path):
     assert about_code_and_data([make_reader(tmp_path, "cccc")]) == []
 
 
+def test_runs_started_outside_a_repository_are_not_shown_as_the_same_code(tmp_path):
+    bare = [make_reader(tmp_path, name, code={"available": False}) for name in ("aaaa", "bbbb")]
+    result = compare(bare)
+    cautions = [c for c in result["cautions"] if c["section"] == "code"]
+    assert [(c["run"], c["kind"]) for c in cautions] == [
+        (bare[0].id, "code_not_recorded"),
+        (bare[1].id, "code_not_recorded"),
+    ]
+    assert "outside a git repository" in cautions[0]["text"]
+    # Nothing recorded on either side is still not a difference.
+    assert "code" not in result["what_changed"]
+
+
 def test_cautions_appear_in_cli_and_both_reports(tmp_path, monkeypatch, capsys):
     readers = [make_reader(tmp_path, suffix, code={"dirty": True}) for suffix in ("aaaa", "bbbb")]
     monkeypatch.setattr(cli, "_resolve", lambda ref: readers[int(ref)])

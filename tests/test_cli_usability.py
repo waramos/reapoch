@@ -89,6 +89,10 @@ def test_ls_reports_when_runs_are_left_out_and_keeps_json_a_list(store, capsys):
     assert cli.main(["ls", "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert isinstance(payload, list) and len(payload) == 20
+    assert all(row["listing"] == {"total": 25, "limit": 20, "truncated": True} for row in payload)
+    assert cli.main(["ls", "--json", "-n", "30"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert all(row["listing"] == {"total": 25, "limit": 30, "truncated": False} for row in payload)
 
 
 def test_ls_archived_runs_are_not_counted_without_all(store, capsys):

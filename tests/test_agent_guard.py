@@ -78,20 +78,22 @@ def _script(tmp_path: Path, body: str, name: str = "train.py") -> list[str]:
 def _subparser_leaves(
     parser: argparse.ArgumentParser, prefix: tuple[str, ...] = ()
 ) -> dict[str, argparse.ArgumentParser]:
-    """Every leaf command in `parser`, keyed by its space-separated command name."""
+    """Every invocable command in `parser`, keyed by its space-separated command name."""
     leaves: dict[str, argparse.ArgumentParser] = {}
     sub_actions = [a for a in parser._actions if isinstance(a, argparse._SubParsersAction)]
     if not sub_actions:
         if prefix:
             leaves[" ".join(prefix)] = parser
         return leaves
+    if prefix and callable(parser.get_default("func")) and not any(a.required for a in sub_actions):
+        leaves[" ".join(prefix)] = parser
     for action in sub_actions:
         for name, subparser in action.choices.items():
             leaves.update(_subparser_leaves(subparser, (*prefix, name)))
     return leaves
 
 
-# Exhaustive decision lists for every leaf command defined by `cli.build_parser()`.
+# Exhaustive decision lists for every invocable command defined by `cli.build_parser()`.
 # A command that deletes, overwrites, executes a file other than the training command,
 # changes machine configuration, or reaches another machine belongs in `NEEDS_YES`.
 NEEDS_YES = guard.NEEDS_YES

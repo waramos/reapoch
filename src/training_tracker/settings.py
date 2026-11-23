@@ -205,7 +205,17 @@ _SCHEMA: dict[str, Any] = {
     # Machine energy and location settings for `tt energy`. A committed `tt.toml`
     # must not set where the machine is or what electricity costs here.
     "energy": {
+        "region": _Key("str", "", machine=True),
+        "live": _Key("bool", False, machine=True),
         "other_watts": _Key("float-or-none", None, 0.0, 1_000_000.0, machine=True),
+        "use": _Key("enum", "personal", choices=("personal", "enterprise"), machine=True),
+        "mirror": _Key(
+            "str",
+            "https://raw.githubusercontent.com/waramos/reapoch-energy-data/main",
+            machine=True,
+        ),
+        "price_source": _Key("str", "", machine=True),
+        "price_adder_per_kwh": _Key("float-or-none", None, 0.0, 1_000_000.0, machine=True),
         "price_per_kwh": _Key("float-or-none", None, 0.0, 1_000_000.0, machine=True),
         "currency": _Key("str", "", machine=True),
         "country": _Key("str", "", machine=True),

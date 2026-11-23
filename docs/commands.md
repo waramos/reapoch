@@ -170,12 +170,12 @@ A registered version is a copy of the checkpoint plus a record of where it came 
 ## Start a project
 
 ```bash
-tt project new DIR                                   # create tt.toml, train.py and .gitignore (never replaces existing files)
+tt project new DIR                                   # create tt.toml, train.py, .gitignore and AGENTS.md (never replaces existing files)
 tt project new DIR --name my-proj --git              # set the project name and initialise a git repository
 tt project new DIR --tool uv --torch cpu             # also create an environment inside DIR
 ```
 
-`tt project new` takes `--name`, `--git`, `--env-name`, and the environment options of `tt env create` (`--tool`, `--python`, `--torch`, `--gpu-target`, `--with`, `--set`, `--index-url`, `--register-as`, `--global` or `--local`, and `--dry-run`); those environment options require `--tool`. See [environments.md](environments.md).
+`tt project new` takes `--name`, `--git`, `--env-name`, `--no-agents-md`, and the environment options of `tt env create` (`--tool`, `--python`, `--torch`, `--gpu-target`, `--with`, `--set`, `--index-url`, `--register-as`, `--global` or `--local`, and `--dry-run`); those environment options require `--tool`. See [environments.md](environments.md).
 
 ## Remove a run and bring it back
 
@@ -279,6 +279,8 @@ With no `--what`, every analysis that applies is run. On a CPU that takes long f
 The same functions can be called from a training script (`from training_tracker.analysis.landscape import plane_2d`). For health monitoring during training, `GradientMonitor` logs per-layer gradient and weight norms and flags non-finite gradients; it works as a Trainer callback or by calling `monitor.observe()` after `loss.backward()`.
 
 The Hessian-based figures need a backend that can differentiate twice. Where it cannot, they are recorded as unavailable and the first-order sharpness is still reported.
+
+Segmentation factories judge interventions by per-image Dice against true masks (higher is better), falling back to mean foreground probability without targets. Ablation ranks absolute changes and keeps their sign; a thresholded mask has no gradient, so attribution patching is given the same formula on the probabilities (soft Dice). Older stored results retain their foreground-share description and should not be compared as Dice.
 
 Analyses that read the same data share one pass of the model over it: `representation` with `cka`, `probe` with `embedding`, and `top_examples`, `dead_units` and `ablation` for all their layers. On the nuclei U-Net that took those six analyses from 116 s to 37 s on the CPU.
 
@@ -483,6 +485,14 @@ With nothing running, `status` says `nothing is running` and still reports the q
 The store does not record a dashboard server PID, so dashboard status is omitted.
 No hardware probe or torch import is performed by these read commands.
 
+`tt ls --json` keeps its list on stdout and writes `showing N of M runs (-n N to show more)`
+to stderr when limited. `--all` includes archived runs; use `-n` to raise the limit.
+In `tt show`, pre-flight comparison events print binary memory sizes (GiB, MiB),
+the recorded measured-to-estimated ratio when available, the separate card comparison
+and any recorded note; their JSON is unchanged. When the pre-flight check does not
+fit but continues, its warning explains that the environment variable `TT_PREFLIGHT`
+is set to `warn`, and that leaving it unset stops the run.
+
 ### Facts about one run: `tt diagnose`
 
 ```bash
@@ -492,7 +502,7 @@ tt diagnose latest --json                 # the same, one strict JSON document
 
 `tt diagnose RUN` gives facts and no verdict. It reads the run's files and nothing else: it runs nothing, imports no framework, loads no checkpoint and touches no device. It does not say a run is good or bad, and it never guesses what a metric means from its name: a metric's direction and split are used only when the script declared them (`run.declare_metric`). A person or an agent that can see the project's code makes the judgement. Where a fact could not be established the report says so, and why. Every fact is one short sentence with its numbers and, in square brackets, the file it came from. The sections, in this order:
 
-1. **completion**: the recorded state and exit code, how long the run ran, and whether it was stopped on request. For a failed run, the exception type and message, and the innermost frame in the script's own code (file, line, function), from the captured output or from what the run recorded. For a run recorded as running whose process is gone, it says that. One line says that completion says nothing about whether the model learned.
+1. **completion**: the recorded state and exit code, how long the run ran, and whether it was stopped on request. For a failed run, the exception type and message, and the innermost frame in the script's own code (file, line, function), from the captured output or from what the run recorded. The captured exception is printed before the frame, while any recorded exit-code failure is kept. An `oom` event is reported with `events.jsonl` as its source. For a run recorded as running whose process is gone, it says that. For a stale pulled run, it names the remote and the last change to this copy, and says to pull again to see whether the run has moved on; it makes no claim about the remote process. One line says that completion says nothing about whether the model learned.
 2. **numbers**: for each metric with non-finite values, how many and the first step of one; otherwise `No non-finite values in N metrics`.
 3. **backend**: the backend the run reports, whether it was verified, whether it fell back from the one requested, whether its device check failed, and the recorded operator fallbacks to the CPU (the count and the first few operator names). A run that was not verified is never described as a GPU run.
 4. **declared metrics**: for each metric with a declared direction, its first value, its best value and step, its last value and step, and the last minus the best. For the primary metric, whether a checkpoint exists at the step of the best value; when retention removed it, it explains retention (by default only the newest few are kept; `checkpoints.best_metric` keeps the best) and names the nearest kept checkpoint and the primary metric's value at that step. A run that declares nothing is told so, with the SDK call that declares a metric.
@@ -570,6 +580,7 @@ See [energy.md](energy.md) for how GPU draw on CPU or unverified runs is labelle
 
 ```bash
 tt agent path                           # print where the packaged skill folders live
+tt agent template                       # print a project AGENTS.md training contract
 tt agent install --to PATH              # copy reapoch-read and reapoch-run into PATH
 tt agent install --to PATH --dry-run    # show what would be written without writing
 tt agent install --to PATH --force      # overwrite existing files that differ
@@ -579,4 +590,131 @@ tt agent install --to PATH --force      # overwrite existing files that differ
 linked files, linked directories (including links within the destination), or paths
 that resolve outside the destination; `--force` does not bypass this check.
 
-`tt agent install` copies only into the directory named by `--to`, stamps each installed `SKILL.md` with the installed `tt` version as a trailing comment, and refuses to overwrite a differing file unless `--force` is given. It never modifies `AGENTS.md` or agent settings files; instead it prints a short snippet you can paste if you wish.
+`tt agent install` copies only into the directory named by `--to`, stamps each installed `SKILL.md` with the installed `tt` version as a trailing comment, and refuses to overwrite a differing file unless `--force` is given. It never modifies `AGENTS.md` or agent settings files; instead it prints a short snippet you can paste if you wish and points to `tt agent template`. This command prints a full template to stdout and writes nothing. `tt project new` writes that same template as `AGENTS.md`, preserving any existing file; `--no-agents-md` omits it and `--dry-run` lists it without writing. Fill in its training contract with the user before interpreting results.
+
+## Pre-flight
+
+`tt preflight --spec analysis_spec.py --batch-size 32 [--eval-batch-size N] [--precision fp32|amp]
+[--optimizer NAME] [--backend NAME] [--env ENV] [--like RUN] [key=value ...] [--json]` builds the analysis
+spec on the CPU in the training environment and reports GPU memory, RAM and checkpoint disk
+estimates. It needs no `--yes`. Exit 0 includes tight and unknown accounts; exit 9 means a
+resource does not fit. `--backend cpu` checks system memory and disk; GPU memory is
+`not used` and cannot block CPU training. Memory counts retained storage once, the
+batch, backward working memory and a GPU context allowance. With `--eval-batch-size N`,
+a CPU no-gradient evaluation pass adds a live-storage account; the larger of
+training and evaluation decides the verdict. Evaluation shortfalls give a separate
+largest evaluation batch suggestion. See [preflight.md](preflight.md) for assumptions and script use.
+
+Pre-flight also accepts `--like RUN`, using the recorded configuration before
+`key=value` overrides. Capacities are read before hiding the GPU from the CPU spec.
+Missing settings and invalid options use exit 2 (a usage error document with `--json`).
+
+### A pulled run's checkpoints
+
+`tt pull` copies checkpoints only with `--checkpoints`. For a run that was pulled,
+`tt verify` therefore does not call a recorded checkpoint missing when it is not here:
+it says how many were not copied and that they are on the machine the run was pulled
+from if it still exists, and the run verifies as ok if nothing else is wrong. With `--json` the names are under `not_pulled`, beside
+`pulled_from`. For a run recorded on this machine, a missing checkpoint is still a problem.
+`tt diagnose` also distinguishes checkpoints not copied by a pull from missing local
+files, gives the recorded count absent from this copy and suggests `tt pull --checkpoints`.
+
+### Records after a machine stop
+
+`tt verify` reports each JSON-lines record file with an unreadable end, including
+its byte count and that a machine stopping while writing leaves this evidence.
+If the checkpoint manifest has such a tail, a recorded but missing checkpoint
+may have been removed by retention with its deletion line lost. Unrecorded
+checkpoint files are listed with their sizes. Size mismatches show the actual
+and recorded sizes before hashing; equal-size changes still fail the hash check.
+The JSON result shape and exit codes remain unchanged.
+
+`tt diagnose` adds sourced completion facts for stale runs (or failed runs with
+no exit code) whose record tails contain NUL bytes: the machine itself stopped
+through power loss, freeze or reset. A partial JSON line alone is not described
+as a machine stop. Its declared-metric checkpoint fact identifies size-damaged
+files and names the nearest intact checkpoint. It loads no checkpoint.
+Linux AMD samples include junction (`gpu/temp_hotspot_c`) and memory
+(`gpu/temp_mem_c`) temperatures when labelled sensors can be read.
+
+`tt sweep` and `tt sweep plan` accept `--cut-window N` (positive integer, default 3): rank cuts on the mean of the last N recorded metric values. The plan accepts `--audit N` and includes the epochs needed to continue candidates dropped at the first cut. Its pace comes from the named reference run; changes to model or data size can change it. `tt ls` TIME excludes pauses when complete training-stretch events exist; JSON `duration_s` remains wall-clock time.
+
+For a stale run (recorded as running, with its process gone), the duration shown is
+from its start to its last write, not to now. `tt show` and `tt diagnose` also say how
+long ago that write was; the tables of `tt ls` and `tt status` show the duration alone.
+The last write is read from the same files as the staleness check. Running, finished,
+failed and stopped runs are unchanged.
+If no activity file remains, the existing duration is shown. With no recorded
+start, the approximate duration is unknown. Future timestamps give a zero age.
+For an imported failed run without captured logs or a recorded traceback,
+`tt diagnose` explains that the bundle lacks output: export with
+`tt export --include-logs` on the original machine to include it. The recorded
+failure type and message are still shown. Linux AMD fan RPM is read from
+`fan1_input`; missing or unreadable readings are omitted and a reported zero is kept.
+These changes are covered with synthetic run files and fake sysfs, without hardware.
+
+Energy output (`tt energy`, and energy lines in `tt show` and `tt compare`) names its recorded sensor and remains GPU only, not wall power. `tt energy` lists continued training stages. `tt sweep report NAME [--json]` includes candidate energy, training/audit/confirmation totals, reusable noise separately, configured electricity cost and carbon, and an explicitly labelled estimate of energy saved by cuts. See [energy.md](energy.md) and [search.md](search.md).
+
+## The day's electricity price
+
+```sh
+tt price                                      # today, from the source in energy.price_source
+tt price --date 2026-11-18                    # another day (days are UTC days)
+tt price --source caiso:TH_NP15_GEN-APND      # look at a source without changing settings
+tt price --refresh                            # fetch again now
+tt price --json
+```
+
+`tt price` shows each source’s licence, commercial reuse, personal-only service,
+key requirement and direct-call guidance, with the date checked. With no source
+it lists these terms for every provider. `--json` includes `terms` (or a
+`providers` map). The default `energy.mirror` reads public daily files from
+`raw.githubusercontent.com/waramos/reapoch-energy-data/main` only for
+`energinet:DK1` and `energinet:DK2`, when a price fetch is already due.
+An explicit mirror URL applies to every source; an empty string disables it.
+Energinet requires an effective mirror for enterprise installations. A missing
+Energinet file or failed mirror validation/request never triggers a direct
+provider call; without cached prices, `tt price` reports the error and exits 1.
+The builder lives in [reapoch-energy-data](https://github.com/waramos/reapoch-energy-data).
+See [energy.md](energy.md).
+
+`tt price` shows a day of the price that costs are worked out with: its mean, lowest and highest, the price in force now, what kind of price it is, where it came from and when it was fetched. It fetches nothing unless a source is named, fetches a day once and keeps it, and changes nothing but that cache, so it needs no `--yes`. With no source set it says how to set one and exits 0. An unknown provider, a malformed zone or a malformed date is a usage error (exit 2); a day for which no price can be had is an error (exit 1) that says why. With `TT_OFFLINE=1` nothing is fetched, `--refresh` included. [energy.md](energy.md#a-live-price) has the sources, what each price is and is not, and how a run is priced.
+
+## Choose a grid region
+
+```sh
+tt region                         # setting in force, else country, else examples
+tt region list                    # countries with live-source metadata and zones
+tt region list London             # search all regions, including yearly-only ones
+tt region show GBR/13             # source plan and yearly generation table
+tt region set GBR/13              # write energy.region to global settings
+tt region set ""                  # clear energy.region
+tt energy latest --region WLD     # override for one account
+```
+
+Each region command accepts `--json`. Unknown regions exit 2 with up to five close
+matches. These commands never fetch data. Setting writes through the same checked
+helper as `tt config set`; in agent mode it needs `--yes` for a machine setting.
+Outside agent mode it needs no confirmation. Subsequent energy accounts may fetch
+a daily price for the chosen zone; no live mix is used by this version.
+See [energy.md](energy.md#a-region).
+
+
+## Grid
+
+```sh
+tt grid
+tt grid --region GBR/13 --live
+tt grid --date 2026-11-18 --refresh --json
+tt energy latest --live
+tt energy latest --no-live
+```
+
+`tt grid` shows the region’s live mix now and the mean of the published day:
+source shares, intensity with basis and scope, yearly comparison, fetch time,
+completeness and attribution. It fetches only with `energy.live` enabled or
+`--live` for this call; otherwise it shows yearly figures and guidance. A complete
+grid day is never fetched again. `--region` leaves settings unchanged.
+It needs no `--yes` and changes only its cache. Usage errors exit 2; requested live
+data unavailable exits 1; no configured region prints guidance and exits 0.
+`TT_OFFLINE` prevents even a refresh. See [energy.md](energy.md#a-live-generation-mix).

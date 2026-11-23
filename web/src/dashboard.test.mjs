@@ -6,7 +6,15 @@ import { build } from "esbuild";
 const result = await build({
   stdin: {
     contents: `export { BarsBlock, GalleryBlock, TableBlock } from "./Blocks";
-      export { categoricalPalette, DEFAULT_OKABE_ITO } from "./colors";
+      export { ReportSection, ScatterLegend, Result, Scatter } from "./Analysis";
+      export { EnergyView, EnergyCharts, MixBar, plain, energyText, carbonText } from "./Energy";
+      export { RegionMap, RegionPanel } from "./Region";
+      export { SettingsProvider } from "./settings";
+      export { RunResult, defaultColumns } from "./Runs";
+      export { LoggedOnce, MetricsTab } from "./RunDetail";
+      export { keysWithCurves, DiffTable } from "./Compare";
+      export { default as worldmap } from "./worldmap.json";
+      export { categoricalPalette, DEFAULT_OKABE_ITO, ELECTRICITY_COLORS } from "./colors";
       export { createElement } from "react";
       export { renderToStaticMarkup } from "react-dom/server";`,
     resolveDir: new URL(".", import.meta.url).pathname,
@@ -18,8 +26,7 @@ const result = await build({
   format: "esm",
   write: false,
 });
-const { BarsBlock, GalleryBlock, TableBlock, categoricalPalette, DEFAULT_OKABE_ITO,
-  createElement, renderToStaticMarkup } = await import(
+const { SettingsProvider, RunResult, defaultColumns, Result, Scatter, MetricsTab, EnergyView, EnergyCharts, MixBar, RegionMap, RegionPanel, LoggedOnce, keysWithCurves, DiffTable, worldmap, ELECTRICITY_COLORS, BarsBlock, GalleryBlock, TableBlock, ReportSection, ScatterLegend, categoricalPalette, DEFAULT_OKABE_ITO, createElement, renderToStaticMarkup, plain, energyText, carbonText } = await import(
   `data:text/javascript;base64,${Buffer.from(result.outputFiles[0].text).toString("base64")}`
 );
 const render = (component, props) => renderToStaticMarkup(createElement(component, props));
@@ -71,4 +78,269 @@ test("scatter retains the selected palette when it fits and has 20 distinct colo
   for (const count of [10, 20, 21]) {
     assert.equal(new Set(categoricalPalette(DEFAULT_OKABE_ITO, count)).size, 20);
   }
+});
+
+test("an analysis section starts closed and does not build its contents until opened", () => {
+  const html = renderToStaticMarkup(
+    createElement(ReportSection, { id: "analysis-report-0", heading: "Ablation: enc1", meta: "step 272" }, "BODY"),
+  );
+  assert.match(html, /<details id="analysis-report-0" class="section analysis-report">/);
+  assert.doesNotMatch(html, /<details[^>]* open/);
+  assert.match(html, /<h2>Ablation: enc1<\/h2>/);
+  assert.match(html, /step 272/);
+  assert.doesNotMatch(html, /BODY/);
+});
+
+const sources = [
+  { source: "Wind", share: 0.4, kwh: 0.04, g_co2e: 0.4 },
+  { source: "Gas", share: 0.6, kwh: 0.06, g_co2e: 30 },
+];
+const account = {
+  measured: true, status: "measured", reason: null, sensor: "example sensor", coverage_ratio: 0.92,
+  gpu_energy_kwh: 0.1, total_energy_kwh: null, other_power_w: null, other_energy_kwh: null,
+  cost: 0.025, currency: "EUR", price_per_kwh: 0.25,
+  emissions_g_co2e: 30.4, carbon_intensity_g_co2e_per_kwh: 304,
+  carbon_table: { area: "Example country", year: 2025 },
+  labels: { carbon_intensity: "table", price_per_kwh: "entered" },
+  statements: { measured: "Only the GPU was measured.", other_watts: null }, hints: [],
+  price_description: "Entered tariff.", mix_description: "Yearly mix for Example country; the zone has no yearly figures of its own.",
+  live_price: null,
+  grid: {
+    region: { code: "GBR/13", name: "London", level: "zone", path: [] },
+    mix: { status: "yearly", period: "year 2025", provider: "Example provider", level: "country" },
+    by_source: sources, shares: { fossil: 0.6, renewable: 0.4, nuclear: 0 },
+    emissions: { method: "yearly source intensities", scope: "life-cycle", g_co2e: 30.4 },
+    provenance: [{ what: "generation mix", provider: "Example provider", level: "country", year: 2025, retrieved: "bundled with the tool", licence: "Example licence" }],
+    yearly: { by_source: sources },
+  },
+};
+const energyData = (changes = {}) => ({
+  account: { ...account, ...changes },
+  settings: { region: "GBR/13", country: null, price_source: "", price_per_kwh: 0.25 }, curve: null,
+});
+
+test("yearly Energy sections show measured, entered and attributed figures", () => {
+  const html = render(EnergyView, { data: energyData({ other_power_w: 50, other_energy_kwh: 0.05, total_energy_kwh: 0.15 }) });
+  for (const text of ["Energy", "Cost", "Carbon", "Where the electricity came from", "Where these figures come from", "example sensor", "92.0 %", "50 watts, entered", "0.025 EUR", "304 g CO₂e/kWh", "Yearly average for Example country", "life-cycle", "Example licence", "bundled with the tool", "Only the GPU was measured."]) assert.ok(html.includes(text), text);
+  assert.equal((html.match(/<section/g) || []).length, 3);
+  assert.doesNotMatch(html, /Through the run/);
+});
+
+test("all source colours are fixed and widths sum to 100 with largest first", () => {
+  const rows = Object.keys(ELECTRICITY_COLORS).map((source, i) => ({ source, share: i + 1 }));
+  const html = render(MixBar, { sources: rows, label: "Example mix" });
+  const widths = [...html.matchAll(/width:([\d.]+)%/g)].map((m) => Number(m[1]));
+  assert.equal(widths.length, rows.length);
+  assert.ok(Math.abs(widths.reduce((a, b) => a + b, 0) - 100) < 1e-10);
+  assert.deepEqual(widths, [...widths].sort((a, b) => b - a));
+  for (const [source, colour] of Object.entries(ELECTRICITY_COLORS)) {
+    const segment = render(MixBar, { sources: [{ source, share: 1 }], label: source });
+    assert.ok(segment.includes(`background:${colour}`));
+    assert.ok(segment.includes(`data-source="${source}"`));
+    assert.ok(segment.includes("width:100%"));
+  }
+});
+
+test("live Energy explains fallback, forecast, operational intensity and yearly comparison", () => {
+  const data = energyData({
+    carbon_table: null, labels: { carbon_intensity: "live" },
+    mix_description: "Half-hourly, as consumed; 92 % of energy in published intervals, the rest uses yearly figures.",
+    grid: { ...account.grid, mix: { ...account.grid.mix, status: "live and yearly", live_fraction: 0.92 },
+      emissions: { method: "reported by the provider; yearly factors for uncovered energy", scope: "operational + life-cycle", basis: "consumption, forecast" } },
+    live_price: { source: "example:zone", days: { "2026-01-02": { provider: "Example price provider", fetched_at: 1767355200, licence: "Example price licence" } } },
+  });
+  const html = render(EnergyView, { data });
+  for (const text of ["92 %", "the rest uses yearly", "forecast", "operational", "Yearly mix for comparison", "Example price provider", "Example price licence"]) assert.ok(html.includes(text), text);
+  assert.match(html, /electricity-bar thin/);
+});
+
+test("no price, unmeasured energy and entered intensity retain reasons without fake zeros", () => {
+  const noPrice = render(EnergyView, { data: energyData({ cost: null, price_per_kwh: null, price_description: "" }) });
+  assert.match(noPrice, /<strong>not computed<\/strong>/);
+  assert.match(noPrice, /No price is set\. With your own tariff: <code>tt config set energy\.price_per_kwh 0\.25<\/code>/);
+  const noRegion = render(EnergyView, { data: energyData({ emissions_g_co2e: null, carbon_intensity_g_co2e_per_kwh: null, grid: null }) });
+  assert.match(noRegion, /No region is set\. Choose one in Settings, or: <code>tt region set CODE<\/code>/);
+  assert.doesNotMatch(noPrice, /0 EUR/);
+  const unmeasured = render(EnergyView, { data: energyData({ measured: false, status: "not measured", reason: "no gpu\/power_w samples were recorded", gpu_energy_kwh: null, cost: null, emissions_g_co2e: null }) });
+  assert.equal((unmeasured.match(/not measured: no gpu\/power_w samples were recorded/g) || []).length, 3);
+  assert.doesNotMatch(unmeasured, /<strong>0/);
+  const entered = render(EnergyView, { data: energyData({ labels: { carbon_intensity: "entered" }, carbon_table: null, carbon_intensity_g_co2e_per_kwh: 180 }) });
+  assert.match(entered, /180 g CO₂e\/kWh · Intensity entered by the user/);
+  assert.doesNotMatch(entered, /Yearly average for/);
+  const unknown = render(EnergyView, { data: energyData({ emissions_g_co2e: null, grid: { ...account.grid, emissions: { reason: "Missing source intensity: Other" } } }) });
+  assert.match(unknown, /Missing source intensity: Other/);
+});
+
+test("unset region notice links to the picker and imported text is escaped", () => {
+  const data = energyData({ grid: undefined, mix_description: null, sensor: "<script>unsafe</script>" });
+  data.settings = { region: "", country: null, price_source: "", price_per_kwh: null };
+  const html = render(EnergyView, { data });
+  assert.match(html, /#\/settings\?section=region/);
+  assert.match(html, /&lt;script&gt;unsafe&lt;\/script&gt;/);
+  assert.doesNotMatch(html, /<script/);
+});
+
+const curve = {
+  run: [1767355200, 1767358800], window: [1767351600, 1767362400],
+  price: { source: "example:zone", currency: "EUR", kind: "wholesale day-ahead", intervals: [[1767351600, 1767355200, -0.2], [1767355200, 1767362400, 0.4]] },
+  mix: { source: "example:mix", intervals: [[1767355200, 1767357000, { Gas: 0.6, Wind: 0.4 }, 100], [1767357000, 1767358800, { Wind: 1 }, null]] },
+};
+test("through-run charts render only cached quantities with shading and separate intensity", () => {
+  const html = render(EnergyView, { data: { ...energyData(), curve } });
+  for (const text of ["Through the run", "Published price", "wholesale day-ahead", "Carbon intensity: line", "shaded area", "-0.2"]) assert.ok(html.includes(text), text);
+  assert.equal((html.match(/<svg/g) || []).length, 2);
+  const price = render(EnergyCharts, { curve: { ...curve, mix: null } });
+  assert.equal((price.match(/<svg/g) || []).length, 1);
+  assert.doesNotMatch(price, /Live mix ·/);
+  assert.equal(render(EnergyCharts, { curve: { ...curve, price: null, mix: null } }), "");
+});
+
+const country = { code: "GBR", name: "United Kingdom", zones: [{ code: "GBR/13", name: "London", price: false, live: true }], live: true };
+const detail = {
+  region: { code: "GBR", name: "United Kingdom", level: "country", path: [{ name: "World" }, { name: "United Kingdom" }] },
+  price: null,
+  mix: { yearly: { level: "country", year: 2025 }, live: { kind: "half-hourly", level: "region", name: "Example provider", scope: "operational" } },
+  carbon: { yearly: { level: "country", g_co2e_per_kwh: 180 } },
+  yearly: { area: "United Kingdom", year: 2025, sources }, today: null,
+  description: "", provenance: {},
+  // The server words what exists at which level; the panel only lays the sentences out.
+  levels: {
+    price: "None for this region. Enter your own tariff.",
+    mix: "Yearly, for United Kingdom (2025).",
+    carbon: "Yearly average for United Kingdom (2025): 180 g CO2e/kWh, life-cycle.",
+    live: "With live data on, the mix comes from Example provider: half-hourly; operational emissions.",
+  },
+  note: "Northern Ireland is not in the live figures.",
+};
+const panel = (changes = {}, actions = true) => render(RegionPanel, {
+  detail: { ...detail, ...changes }, country, actions, live: false, saving: false,
+  choose() {}, setLive() {}, select() {},
+});
+
+test("region panels expose zones, price levels, yearly-only data and action gates", () => {
+  const html = panel();
+  for (const text of ["World &gt; United Kingdom", "London", "<dt>Price</dt><dd>None for this region. Enter your own tariff.</dd>", "<dt>Generation mix</dt><dd>Yearly, for United Kingdom (2025).</dd>", "<dt>Carbon</dt>", "<dt>Live data</dt><dd>With live data on, the mix comes from Example provider", "<dt>Note</dt><dd>Northern Ireland is not in the live figures.</dd>", "Use this region", "Use live data where it exists", "CC BY 4.0"]) assert.ok(html.includes(text), text);
+  const zone = panel({ region: { ...detail.region, code: "DNK/DK1", name: "Western Denmark", level: "zone" }, levels: { ...detail.levels, price: "A daily price for this zone from Example exchange: wholesale.", mix: "Yearly, for Denmark (2025): Western Denmark has no yearly figures of its own." } });
+  assert.match(zone, /A daily price for this zone from Example exchange/);
+  assert.match(zone, /has no yearly figures of its own/);
+  const yearly = panel({ mix: { ...detail.mix, live: null }, levels: { ...detail.levels, live: null }, note: null }, false);
+  assert.doesNotMatch(yearly, /<dt>Live data<\/dt>|<dt>Note<\/dt>/);
+  assert.match(yearly, /tt region set GBR/);
+  assert.match(yearly, /tt config set energy.live true/);
+  assert.match(yearly, /tt serve --allow-actions/);
+  assert.match(yearly, />Copy<\/button>/);
+  assert.doesNotMatch(yearly, /Use this region|type="checkbox"/);
+});
+
+test("map has every bundled shape, marks selected country and offers keyboard buttons", () => {
+  const html = render(RegionMap, { countries: [country], selected: "GBR/13", current: "GBR/13", select() {} });
+  assert.equal((html.match(/<path/g) || []).length, worldmap.countries.length);
+  assert.match(html, /data-code="GBR" data-selected="true" class="available selected current"/);
+  assert.match(html, /aria-label="United Kingdom, in force" aria-pressed="true" tabindex="0"/);
+  assert.equal((html.match(/data-selected="true"/g) || []).length, 1);
+});
+
+test("Logged once contains only single-point series and moves growing series out on refresh", () => {
+  const metrics = { size: { step: [0], t: [10], value: [42] }, loss: { step: [0, 1], t: [10, 12], value: [2, 1] } };
+  const html = render(LoggedOnce, { metrics });
+  assert.match(html, /Logged once/);
+  assert.match(html, /<td>size<\/td><td>42<\/td><td>0<\/td>/);
+  assert.doesNotMatch(html, /<td>loss/);
+  metrics.size = { step: [0, 1], t: [10, 12], value: [42, 43] };
+  assert.equal(render(LoggedOnce, { metrics }), "");
+});
+
+test("an embedding picture's legend uses the groups' names when the result has them", () => {
+  const legend = (names) => render(ScatterLegend, { classes: [0, 2], names, color: () => "#0072b2" });
+  const named = legend(["american", "asian", "british"]);
+  assert.match(named, /american/);
+  assert.match(named, /british/);
+  assert.doesNotMatch(named, /class 0|asian/);
+  assert.match(legend(null), /class 2/);
+  assert.equal(render(ScatterLegend, { classes: [], names: null, color: () => "" }), "");
+});
+
+test("a comparison draws a chart only for a metric some run logged more than once", () => {
+  const one = { step: [3], t: [0], value: [0.46] };
+  const many = { step: [1, 2, 3], t: [0, 1, 2], value: [0.4, 0.44, 0.46] };
+  const series = {
+    a: { "test/score": one, "val/score": many, "data/examples": one },
+    b: { "test/score": one, "val/score": one, "data/examples": one },
+  };
+  const keys = ["data/examples", "test/score", "val/score", "only/elsewhere"];
+  assert.deepEqual(keysWithCurves(keys, series), ["val/score"]);
+  assert.deepEqual(keysWithCurves(keys, {}), []);
+});
+
+test("a comparison says when a section was recorded for no run, not that nothing differs", () => {
+  const empty = [{ key: "commit", values: [null, null], differs: false }];
+  const same = [{ key: "commit", values: ["abc", "abc"], differs: false }];
+  const props = (rows) => ({ rows, labels: ["a", "b"], onlyDiffs: true });
+  assert.match(render(DiffTable, props(empty)), /Not recorded for any of these runs/);
+  assert.match(render(DiffTable, props(same)), /No differences/);
+  assert.match(render(DiffTable, props([])), /No differences/);
+});
+
+test("small energy and carbon figures are written out, never as an exponent", () => {
+  // A ten-second run: 0.24 Wh, and thousandths of a gram.
+  assert.equal(energyText(2.4046526e-4), "0.2405 Wh");
+  assert.equal(energyText(4.172e-8), "0.00004172 Wh");
+  assert.equal(energyText(0.5), "500 Wh");
+  assert.equal(energyText(12.3456), "12.35 kWh");
+  assert.equal(energyText(0), "0 Wh");
+  assert.equal(energyText(null), "—");
+  assert.equal(carbonText(9.024e-5), "0.0000902 g CO₂e");
+  assert.equal(carbonText(0.04868), "0.0487 g CO₂e");
+  assert.equal(carbonText(1234.6), "1.235 kg CO₂e");
+  assert.equal(plain(-0.00012345, 2), "-0.00012");
+  for (const text of [energyText(1.613e-4), carbonText(1.9e-4), plain(3e-9)]) assert.doesNotMatch(text, /e-/);
+});
+
+
+globalThis.document = { documentElement: { dataset: {}, style: { setProperty() {}, removeProperty() {} } } };
+globalThis.window = { location: { hash: "" } };
+const withSettings = (component, props) => renderToStaticMarkup(createElement(SettingsProvider, null, createElement(component, props)));
+
+test("Result defaults before metric columns and renders the declared best", () => {
+  assert.deepEqual(defaultColumns(["train/loss"]), ["result", "m:train/loss"]);
+  assert.equal(render(RunResult, { row: { result: { metric: "val/chrf", value: 44.014 } } }), "val/chrf 44.01");
+  assert.equal(render(RunResult, { row: {} }), "");
+});
+
+test("token attribution omits only trailing padding and reports each row's count", () => {
+  const html = withSettings(Result, { id: "example", theme: "light", record: { kind: "token_attribution", name: "tokens", data: {
+    pad_token: "<custom-pad>", items: [{ index: 0, label: "text", target: null, tokens: ["word", "[PAD]", "middle", "[PAD]", "<pad>", "<custom-pad>"], scores: [1, 0, 2, 0, 0, 0] }],
+  } } });
+  assert.equal((html.match(/\[PAD\]/g) || []).length, 1);
+  assert.doesNotMatch(html, /&lt;pad&gt;|&lt;custom-pad&gt;/);
+  assert.match(html, /3 trailing padding tokens omitted/);
+  assert.match(html, /middle/);
+});
+
+test("scatter fills its card up to 720 pixels with proportional height and a wrapping legend", () => {
+  const html = withSettings(Scatter, { points: [[0, 0]], labels: [0], names: ["Example group"] });
+  assert.match(html, /width:100%;max-width:720px;height:auto/);
+  assert.match(html, /width="720" height="622"/);
+  assert.match(html, /Example group/);
+  assert.match(html, /scatter-surface/);
+});
+
+test("Metrics puts every chart before closed logged-once tables with counts", () => {
+  const one = { step: [0], t: [1], value: [42] };
+  const html = withSettings(MetricsTab, { metrics: { "a/count": one, "z/loss": { step: [0, 1], t: [1, 2], value: [2, 1] } }, startedAt: 1, xMode: "step", smooth: 0, logY: false, theme: "light", running: false });
+  assert.ok(html.indexOf('class="chart-card"') < html.indexOf("<details>"));
+  assert.match(html, /<details><summary>Logged once · 1 number<\/summary>/);
+  assert.doesNotMatch(html, /<details open/);
+});
+
+
+test("representation explains a sample-limited collapse verdict", () => {
+  const html = withSettings(Result, { id: "example", theme: "light", record: {
+    kind: "representation", name: "rank", data: { layers: [{ layer: "wide", dim: 1472,
+      samples: 32, attainable_rank: 31, effective_rank: 30, participation_ratio: 29,
+      collapsed: null, collapse_reason: "insufficient_samples" }], spectrum: {} },
+  } });
+  assert.match(html, /Insufficient examples for a collapse verdict/);
+  assert.match(html, /31 attainable \(32 examples\)/);
+  assert.doesNotMatch(html, /chip warn/);
 });

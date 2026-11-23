@@ -200,6 +200,11 @@ class RunReader:
     def status(self) -> dict[str, Any]:
         return _object(self.paths.status_json)
 
+    def grid(self) -> dict[str, Any] | None:
+        """The region and the sources of its electricity figures, as recorded when the run
+        started; None for a run that recorded none (see `store/regions.py`)."""
+        return _object(self.paths.grid_json) or None
+
     def last_activity(self) -> float:
         """Most recent modification time of any file a live run keeps writing."""
         latest = 0.0

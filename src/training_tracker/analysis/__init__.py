@@ -27,9 +27,10 @@ Conventions shared by every analysis:
 
 from __future__ import annotations
 
+import inspect
 import time
 import warnings
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -49,6 +50,7 @@ __all__ = [
     "timer",
     "evaluate_loss",
     "overlay",
+    "prepare_metric",
     "tensor_to_png",
     "to_device",
 ]
@@ -56,11 +58,31 @@ __all__ = [
 LossFn = Callable[[torch.nn.Module, Any], torch.Tensor]
 
 
+def prepare_metric(metric: Callable) -> Callable:
+    """Choose once whether a metric receives its output's batch."""
+    if getattr(metric, "_analysis_metric", False):
+        return metric
+    try:
+        parameters = list(inspect.signature(metric).parameters.values())
+        takes_batch = (
+            any(p.kind == p.VAR_POSITIONAL for p in parameters)
+            or sum(p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD) for p in parameters) >= 2
+        )
+    except (TypeError, ValueError):
+        takes_batch = False
+
+    def call(output: Any, batch: Any) -> torch.Tensor:
+        return metric(output, batch) if takes_batch else metric(output)
+
+    call._analysis_metric = True
+    return call
+
+
 def to_device(batch: Any, device: Any) -> Any:
-    """Move every tensor in a batch (tensor, list, tuple or dict) to `device`."""
+    """Move every tensor in a batch (tensor, list, tuple or mapping) to `device`."""
     if isinstance(batch, torch.Tensor):
         return batch.to(device)
-    if isinstance(batch, dict):
+    if isinstance(batch, Mapping):
         return {key: to_device(value, device) for key, value in batch.items()}
     if isinstance(batch, (list, tuple)):
         return type(batch)(to_device(value, device) for value in batch)
@@ -71,7 +93,7 @@ def batch_size(batch: Any) -> int:
     """Number of examples in a batch, taken from its first tensor."""
     if isinstance(batch, torch.Tensor):
         return int(batch.shape[0]) if batch.dim() else 1
-    if isinstance(batch, dict):
+    if isinstance(batch, Mapping):
         batch = list(batch.values())
     if isinstance(batch, (list, tuple)):
         for value in batch:
@@ -346,10 +368,10 @@ class Context:
     # Earlier checkpoints of the same run, oldest first, for trajectory plots.
     trajectory: list[tuple[int, dict[str, torch.Tensor]]] = field(default_factory=list)
     # Interventions on internal activations (units, patching, steering).
-    # `metric(model_output)` is the number an intervention is judged by: one
-    # value per example, or a scalar. Without it, analyses fall back to
+    # `metric(model_output[, batch])` judges an intervention: one value per example,
+    # or a scalar. Without it, analyses fall back to
     # `forward` and `targets`, or to `loss_fn`.
-    metric: Callable[[Any], torch.Tensor] | None = None
+    metric: Callable[..., torch.Tensor] | None = None
     # Activation patching: two batches of the same shape, where the model
     # behaves as wanted on the first and differently on the second.
     clean_inputs: torch.Tensor | None = None
@@ -368,3 +390,9 @@ class Context:
     # What a pass over the data found, kept for the next analysis that asks for the same
     # pass. It holds while the model is unchanged, which every analysis leaves it.
     cache: dict[Any, Any] = field(default_factory=dict, repr=False, compare=False)
+    call: Callable[[torch.nn.Module, Any], Any] | None = None
+
+
+def call_model(model: torch.nn.Module, batch: Any, call: Callable | None = None) -> Any:
+    """Call a model with the spec adapter, or with one positional input."""
+    return model(batch) if call is None else call(model, batch)

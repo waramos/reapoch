@@ -23,11 +23,16 @@ from torch.utils.data import DataLoader, TensorDataset
 import training_tracker as tt
 from training_tracker.torch import load_checkpoint, save_checkpoint, select_device
 from training_tracker.torch.data import ShareSampler
+from training_tracker.torch.preflight import check, compare
 
 DEFAULTS = {
     "data": "bbbc038",
     "epochs": 20,
     "batch_size": 16,
+    # Evaluation holds no gradients, so it can take a larger batch than training. It can
+    # also be what runs out of memory first: the pre-flight check says so, and this is the
+    # setting to lower when it does.
+    "eval_batch_size": 32,
     "lr": 1e-3,
     # "constant" keeps `lr` throughout. "warmup_cosine" treats `lr` as the peak: a linear
     # rise from a tenth of it over the first `warmup` share of the steps, then a cosine fall.
@@ -352,18 +357,32 @@ def main() -> None:
     )
     val_loader = DataLoader(
         TensorDataset(val_images, val_masks),
-        batch_size=32,
+        batch_size=int(cfg.eval_batch_size),
         shuffle=False,
         num_workers=int(cfg.num_workers),
     )
 
     # Move the model to the device before creating the optimizer (DirectML replaces parameters).
-    model = UNet(in_channels=3, out_channels=1, base=int(cfg.base), polarity=str(cfg.polarity)).to(
-        device
-    )
-    optimizer = torch.optim.Adam(model.parameters(), lr=float(cfg.lr))
-    autocast_ctx, scaler = configure_amp(run, backend, bool(cfg.amp))
+    model = UNet(in_channels=3, out_channels=1, base=int(cfg.base), polarity=str(cfg.polarity))
+    # A separate sequential loader leaves the training shuffle generator untouched.
+    with torch.random.fork_rng(devices=[]):
+        images, masks = next(iter(DataLoader(train_set, batch_size=min(4, int(cfg.batch_size)))))
+    sample_batch = (images.float() / 255.0, masks.float())
     run.checkpoints.configure(best_metric="val/dice", mode="max")
+    autocast_ctx, scaler = configure_amp(run, backend, bool(cfg.amp))
+    report = check(
+        run,
+        model,
+        sample_batch,
+        batch_size=int(cfg.batch_size),
+        eval_batch_size=val_loader.batch_size,
+        optimizer="adam",
+        loss_fn=lambda m, b: segmentation_loss(m(b[0]), b[1]),
+        loader=train_loader,
+        precision="amp" if autocast_ctx is not nullcontext else "fp32",
+    )
+    model = model.to(device)
+    optimizer = torch.optim.Adam(model.parameters(), lr=float(cfg.lr))
     # What the numbers mean, so `tt ls`, `tt show` and `tt compare` can name the best epoch.
     run.declare_task("segmentation")
     run.declare_metric("val/dice", "max", split="val", primary=True)
@@ -472,6 +491,8 @@ def main() -> None:
         if run.should_stop(at="epoch", epoch=epoch + 1):
             print("stop requested; exiting at the end of the epoch")
             break
+    if report is not None:
+        compare(run, report)
     run.finish()
 
 

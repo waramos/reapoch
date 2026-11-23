@@ -32,6 +32,10 @@ Reapoch records each training run in a store on this machine. You read it throug
 
 `RUN` is a run id, a start or end of one of four characters or more that no other run shares (the last four are usually enough), a name that only one run has, or `latest`. Names repeat, so prefer the id.
 
+`tt ls --json` is an array; each row has `listing.total`, `listing.limit` and
+`listing.truncated`. Check the latter before treating the list as complete;
+raise `-n` to retrieve more. An empty array with a positive limit means no matches.
+
 Use `--json` instead of parsing text; non-finite numbers become `null` (listed in `nonfinite_fields`). For `ls`, `show`, `compare`, `diagnose`, `metrics`, `logs`, `wait`, `status` and `home`, exit codes are `0` success, `1` error (`error`), `2` usage (`usage`), `3` missing run/metric/match (`not_found`), `4` ambiguous run (`ambiguous`), and ordinary errors write `{"error":{"kind":"...","message":"..."}}` to stdout. `tt wait` ending `5`, `6` or `7` emits its result document, not an error document.
 
 Commands outside this allow-list are not all read-only and need separate assessment (some, such as `tt models` and `tt storage`, only read). `tt report`, `tt log-entry` and `tt export` write files. `tt analyze` runs the user's code. `tt run`, `tt resume`, `tt stop`, `tt queue`, `tt sweep`, `tt rm`, `tt tag`, `tt import`, `tt gc`, `tt env create` and `tt config set` act. For actions, use the reapoch-run skill, and only when the user asked.

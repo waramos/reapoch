@@ -499,3 +499,12 @@ const CATEGORICAL_20 = [
 export function categoricalPalette(palette: string[], count: number): string[] {
   return count > palette.length ? CATEGORICAL_20 : palette;
 }
+
+// Existing accessible palette hues with neutral and lighter variants; labels also identify every source.
+export const ELECTRICITY_COLORS: Record<string, string> = {
+  // Coal is a mid grey and not near-black: on the dark theme a black band cannot be seen.
+  Coal: "#5f5f5f", Gas: "#e69f00", "Other fossil": "#8c564b",
+  Nuclear: "#9467bd", Hydro: "#0072b2", Wind: "#56b4e9",
+  Solar: "#f0e442", Bioenergy: "#009e73", "Other renewables": "#98df8a",
+  Imports: "#a6a6a6", Other: "#d4d4d4",
+};

@@ -10,6 +10,7 @@ import math
 import subprocess
 import sys
 import urllib.error
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -288,6 +289,198 @@ def test_arxiv_fetch_rate_limits_retries_and_caches_with_sha256(tmp_path):
     assert cached_digest == digest
 
 
+def _make_fake_arxiv(
+    sources: dict[str, int | list[tuple[str, str, str, str]]],
+    *,
+    fail_once: dict[tuple[str, int], Exception] | None = None,
+    latency_s: float = 0.2,
+) -> dict[str, Any]:
+    recorded: list[tuple[str, int, int, str]] = []
+    request_times: list[float] = []
+    sleeps: list[float] = []
+    clock_now = [100.0]
+    pending_failures = dict(fail_once or {})
+
+    def fake_clock() -> float:
+        return clock_now[0]
+
+    def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        clock_now[0] += seconds
+
+    def fake_urlopen(request: Any, timeout: float = 60.0) -> _FakeResponse:
+        params = urllib.parse.parse_qs(urllib.parse.urlparse(request.full_url).query)
+        search_query = params["search_query"][0]
+        start = int(params["start"][0])
+        max_results = int(params["max_results"][0])
+        recorded.append((search_query, start, max_results, request.full_url))
+        request_times.append(clock_now[0])
+        clock_now[0] += latency_s
+
+        failure = pending_failures.pop((search_query, start), None)
+        if failure is not None:
+            raise failure
+
+        if start >= 10000:
+            raise urllib.error.HTTPError(
+                request.full_url, 500, "Internal Server Error", None, io.BytesIO()
+            )
+
+        source = sources[search_query]
+        if isinstance(source, int):
+            end = min(start + max_results, source)
+            category = search_query.removeprefix("cat:").removesuffix(".*")
+            entries = [
+                (
+                    f"http://arxiv.org/abs/{category}/{idx}",
+                    f"Title {category} {idx}",
+                    f"Abstract {category} {idx}.",
+                    category,
+                )
+                for idx in range(start, end)
+            ]
+        else:
+            entries = source[start : start + max_results]
+        return _FakeResponse(_atom_feed(entries))
+
+    return {
+        "recorded": recorded,
+        "request_times": request_times,
+        "sleeps": sleeps,
+        "urlopen": fake_urlopen,
+        "sleep_fn": fake_sleep,
+        "clock_fn": fake_clock,
+    }
+
+
+def test_arxiv_fetch_default_queries_12000_round_robin_and_rate_limit():
+    data_mod = _load_module("test_finetune_data_arxiv_default", DATA_PATH)
+    sources = {q: 10000 for q in data_mod.ARXIV_DEFAULT_QUERIES}
+    fake = _make_fake_arxiv(sources)
+
+    records = data_mod.fetch_arxiv_records(
+        12000,
+        urlopen=fake["urlopen"],
+        sleep_fn=fake["sleep_fn"],
+        clock_fn=fake["clock_fn"],
+    )
+    assert len(records) == 12000
+    assert len({r["id"] for r in records}) == 12000
+
+    recorded = fake["recorded"]
+    assert len(recorded) == 12
+    assert all(start + max_results <= 10000 for _, start, max_results, _ in recorded)
+
+    expected_order = [(q, 0) for q in data_mod.ARXIV_DEFAULT_QUERIES] + [
+        (q, 1000) for q in data_mod.ARXIV_DEFAULT_QUERIES[:4]
+    ]
+    assert [(q, start) for q, start, _, _ in recorded] == expected_order
+
+    times = fake["request_times"]
+    assert len(fake["sleeps"]) == len(recorded) - 1
+    assert all(times[i] - times[i - 1] >= 3.1 - 1e-9 for i in range(1, len(times)))
+
+
+def test_arxiv_fetch_deduplicates_across_queries():
+    data_mod = _load_module("test_finetune_data_arxiv_dedup", DATA_PATH)
+    shared = ("http://arxiv.org/abs/shared-1", "Shared Title", "Shared abstract.", "math.MP")
+    sources = {
+        "cat:math.*": [
+            shared,
+            ("http://arxiv.org/abs/math-1", "Math Title", "Math abstract.", "math.AG"),
+        ],
+        "cat:physics.*": [
+            shared,
+            ("http://arxiv.org/abs/phys-1", "Phys Title", "Phys abstract.", "physics.gen-ph"),
+        ],
+    }
+    fake = _make_fake_arxiv(sources)
+
+    records = data_mod.fetch_arxiv_records(
+        3,
+        query=["cat:math.*", "cat:physics.*"],
+        page_size=2,
+        urlopen=fake["urlopen"],
+        sleep_fn=fake["sleep_fn"],
+        clock_fn=fake["clock_fn"],
+    )
+    assert [r["id"] for r in records] == [
+        "http://arxiv.org/abs/shared-1",
+        "http://arxiv.org/abs/math-1",
+        "http://arxiv.org/abs/phys-1",
+    ]
+
+
+def test_arxiv_fetch_single_query_past_10000_limit_raises_value_error():
+    data_mod = _load_module("test_finetune_data_arxiv_limit", DATA_PATH)
+    fake = _make_fake_arxiv({"cat:math.*": 15000})
+
+    with pytest.raises(ValueError) as exc_info:
+        data_mod.fetch_arxiv_records(
+            12000,
+            query="cat:math.*",
+            page_size=3000,
+            urlopen=fake["urlopen"],
+            sleep_fn=fake["sleep_fn"],
+            clock_fn=fake["clock_fn"],
+        )
+
+    message = str(exc_info.value)
+    assert "10000" in message
+    assert "10,000" in message
+    assert [(start, max_results) for _, start, max_results, _ in fake["recorded"]] == [
+        (0, 3000),
+        (3000, 3000),
+        (6000, 3000),
+        (9000, 1000),
+    ]
+    assert all(start + max_results <= 10000 for _, start, max_results, _ in fake["recorded"])
+
+    with pytest.raises(ValueError):
+        data_mod.fetch_arxiv_records(1, query="")
+    with pytest.raises(ValueError):
+        data_mod.fetch_arxiv_records(1, query=[])
+
+
+def test_arxiv_fetch_skips_exhausted_query_and_continues_others():
+    data_mod = _load_module("test_finetune_data_arxiv_exhausted", DATA_PATH)
+    fake = _make_fake_arxiv({"cat:math.*": 4, "cat:gr-qc": 2, "cat:hep-th": 8})
+
+    records = data_mod.fetch_arxiv_records(
+        14,
+        query=["cat:math.*", "cat:gr-qc", "cat:hep-th"],
+        page_size=2,
+        urlopen=fake["urlopen"],
+        sleep_fn=fake["sleep_fn"],
+        clock_fn=fake["clock_fn"],
+    )
+    assert len(records) == 14
+    assert [start for q, start, _, _ in fake["recorded"] if q == "cat:gr-qc"] == [0, 2]
+    assert [start for q, start, _, _ in fake["recorded"] if q == "cat:math.*"] == [0, 2, 4]
+    assert [start for q, start, _, _ in fake["recorded"] if q == "cat:hep-th"] == [0, 2, 4, 6]
+
+
+def test_arxiv_fetch_retries_http_500_inside_limit():
+    data_mod = _load_module("test_finetune_data_arxiv_500", DATA_PATH)
+    err_500 = urllib.error.HTTPError("https://export.arxiv.org", 500, "err", None, io.BytesIO())
+    fake = _make_fake_arxiv({"cat:math.*": 2}, fail_once={("cat:math.*", 0): err_500})
+
+    records = data_mod.fetch_arxiv_records(
+        2,
+        query="cat:math.*",
+        page_size=2,
+        urlopen=fake["urlopen"],
+        sleep_fn=fake["sleep_fn"],
+        clock_fn=fake["clock_fn"],
+    )
+    assert len(records) == 2
+    assert [(q, start) for q, start, _, _ in fake["recorded"]] == [
+        ("cat:math.*", 0),
+        ("cat:math.*", 0),
+    ]
+    assert any(s >= 3.1 for s in fake["sleeps"])
+
+
 def test_wikitext_fetch_filters_headings_and_caches(tmp_path):
     data_mod = _load_module("test_finetune_data_wiki", DATA_PATH)
     sample_text = "The observatory published annual charts of southern skies in 1924."
@@ -391,3 +584,92 @@ def test_eval_helpers_and_synthetic_generators(monkeypatch):
 
     assert train_mod.loss_to_perplexity(2.0) == pytest.approx(math.exp(2.0))
     assert math.isinf(train_mod.loss_to_perplexity(500.0))
+
+
+def test_memory_sample_uses_token_lengths_and_preserves_pairs():
+    train_mod = _load_module("test_finetune_train_sample", TRAIN_PATH)
+
+    class Mask:
+        def __init__(self, size):
+            self.size = size
+
+        def sum(self):
+            return self.size
+
+    class Model:
+        def tokenize(self, texts):
+            return {"texts": texts, "attention_mask": Mask(sum(len(t.split()) for t in texts))}
+
+    records = [
+        {"title": "longcharacters", "abstract": "longcharacters"},
+        {"title": "a b c d", "abstract": "e"},
+        {"title": "f", "abstract": "g h i j k"},
+    ]
+    sample = train_mod.memory_sample(Model(), records, 2)
+    assert sample["anchor"]["texts"] == ["f", "a b c d"]
+    assert sample["positive"]["texts"] == ["g h i j k", "e"]
+    assert len(train_mod.memory_sample(Model(), records, 5)["anchor"]["texts"]) == 3
+
+
+def test_preflight_precedes_each_trainer_and_comparison_follows():
+    tree = ast.parse(TRAIN_PATH.read_text(encoding="utf-8"))
+    for function, trainer in [
+        ("run_embedding", "SentenceTransformerTrainer"),
+        ("run_causal_lm", "Trainer"),
+    ]:
+        node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == function)
+        calls = [
+            n for n in ast.walk(node) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+        ]
+        line = {n.func.id: n.lineno for n in calls}
+        assert line["check"] < line[trainer] < line["compare"]
+
+
+def test_arxiv_fetch_retries_a_read_that_times_out():
+    """A timed-out read is a bare TimeoutError, not a URLError: it killed a real run."""
+    data_mod = _load_module("test_finetune_data_timeout", DATA_PATH)
+    page = _atom_feed([("http://arxiv.org/abs/1", "Title One", "Abstract one.", "math.AG")])
+    responses = iter(
+        [TimeoutError("The read operation timed out"), ConnectionResetError("reset"), page]
+    )
+    sleeps: list[float] = []
+    clock_now = [0.0]
+
+    def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        clock_now[0] += seconds
+
+    def fake_urlopen(request, timeout=60.0):
+        item = next(responses)
+        if isinstance(item, Exception):
+            raise item
+        return _FakeResponse(item)
+
+    records = data_mod.fetch_arxiv_records(
+        1,
+        query="cat:math.AG",
+        page_size=1,
+        min_interval_s=3.1,
+        urlopen=fake_urlopen,
+        sleep_fn=fake_sleep,
+        clock_fn=lambda: clock_now[0],
+    )
+    assert [record["title"] for record in records] == ["Title One"]
+    assert len([s for s in sleeps if s >= 3.0]) >= 2  # a backoff after each failed attempt
+
+
+def test_arxiv_fetch_gives_up_on_a_read_that_keeps_timing_out():
+    data_mod = _load_module("test_finetune_data_timeout_final", DATA_PATH)
+
+    def always_times_out(request, timeout=60.0):
+        raise TimeoutError("The read operation timed out")
+
+    with pytest.raises(TimeoutError):
+        data_mod.fetch_arxiv_records(
+            1,
+            query="cat:math.AG",
+            urlopen=always_times_out,
+            sleep_fn=lambda seconds: None,
+            clock_fn=lambda: 0.0,
+            max_retries=2,
+        )

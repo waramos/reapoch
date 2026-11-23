@@ -313,11 +313,30 @@ All times are seconds. Top-level figures include only the current backend and fr
 
 The `code` section has the rows `commit`, `dirty`, `patch_sha256` (hash of the uncommitted diff), `untracked_count` and `untracked_sha256` (a hash over the names and sizes of untracked files; their names and contents are not recorded). A run from before these were recorded has null in the last three unless it was clean, and a null is not counted as a difference. The `data` section has, for each dataset alias any of the runs used, the rows `<alias>.present`, `<alias>.sha256` and `<alias>.method` (`stat` or `content`).
 
-Code and data cautions: `missing_patch_hash` (the run had uncommitted changes and no hash of them), `untracked_files` (untracked files, whose contents are not read) and `stat_fingerprint` (the dataset fingerprint did not read file contents). Each means two runs cannot be shown to have used the same code or data, whatever `what_changed` says.
+Code and data cautions: `code_not_recorded` (the run was started outside a git repository, so nothing about its code was recorded), `missing_patch_hash` (the run had uncommitted changes and no hash of them), `untracked_files` (untracked files, whose contents are not read) and `stat_fingerprint` (the dataset fingerprint did not read file contents). Each means two runs cannot be shown to have used the same code or data, whatever `what_changed` says.
 
 `values` arrays are in the same order as `runs`.
 
 Backend cautions have `section: "backend"` and `kind` equal to `unverified`, `mixed`, or `fallback`, one per qualifying run. `text` is one plain sentence explaining the limitation. Backend status is present in each comparison run and each run-list/detail row. Capability descriptors may include `capabilities.device_checked` (device string or null); older descriptors can omit it. Provenance may include `backend_sessions: [{session: integer, backend: descriptor|null, requested: string|null}]` so an unregistered resume cannot inherit an earlier session's confirmation.
+
+`select_device` adds optional `capabilities.bf16_native` (`true`, `false` or `null`)
+to the backend descriptor. `bf16: true` means the small correctness probe computed
+correctly, not that bfloat16 is native. Native support is a declaration read on
+every selection, including with an older capability cache and with `probe=False`;
+a missing or failed declaration is null. On NVIDIA CUDA builds, optional
+`compute_capability` in the backend details (and at the top of its serialised
+descriptor) records a string such as `"7.5"`; native bfloat16 starts at `"8.0"`.
+ROCm's unconditional bfloat16 support flag declares no native capability. XPU's
+conversion flag does not establish native arithmetic, and MPS and DirectML have
+no clear installed PyTorch declaration, so these return null. The CPU backend
+declares nothing: what a processor's instruction flags mean for memory or speed has not
+been measured here. No tensor or kernel is used
+by these declarations.
+
+`BackendInfo.autocast_dtype()` returns `torch.bfloat16` when its probe passed and
+native support is true or unknown, otherwise `torch.float16` if its probe passed,
+otherwise `None`. A script can pass the result to `torch.autocast`; float16
+training also needs a gradient scaler.
 
 ### Settings
 
@@ -507,10 +526,10 @@ Comment lines (starting with `:`) are sent every 15 seconds to keep the connecti
 | `gpu/mps_driver_allocated_mb` | MPS driver allocated memory, MB (Apple Silicon) |
 | `gpu/temp_c` | GPU temperature, °C; edge temperature for AMD (Windows ADL or Linux sysfs), GPU sensor for NVIDIA (NVML, Windows/Linux) |
 | `gpu/power_w` | W; AMD ASIC power via ADL or Linux hwmon power; NVML GPU plus associated circuitry (instantaneous or averaged, depending on generation) |
-| `gpu/temp_hotspot_c`, `gpu/temp_mem_c` | Hotspot and memory temperature, °C (Windows AMD ADL) |
+| `gpu/temp_hotspot_c`, `gpu/temp_mem_c` | Hotspot (junction) and memory temperature, °C (AMD: ADL on Windows, sysfs on Linux) |
 | `gpu/temp_vrvddc_c`, `gpu/temp_vrmvdd_c`, `gpu/temp_vrsoc_c` | VDDC, MVDD and SoC regulator temperatures, °C (Windows AMD ADL) |
 | `gpu/temp_vrmvdd0_c`, `gpu/temp_vrmvdd1_c` | MVDD0 and MVDD1 regulator temperatures, °C (Windows AMD ADL) |
-| `gpu/fan_rpm` | Fan RPM (Windows AMD ADL only) |
+| `gpu/fan_rpm` | Fan RPM (AMD: ADL on Windows, hwmon fan1_input on Linux) |
 | `gpu/fan_pct` | Fan speed percentage (ADL or NVML) |
 | `gpu/clock_mhz`, `gpu/mem_clock_mhz` | Graphics and memory clocks, MHz (ADL or NVML) |
 | `gpu/gfx_voltage_mv`, `gpu/mem_voltage_mv`, `gpu/soc_voltage_mv` | Graphics, memory and SoC voltage, mV (Windows AMD ADL) |
@@ -526,6 +545,7 @@ Source precedence, selection limits and CUDA mask handling are described in [arc
 A training script can declare what its metrics mean and what kind of task the run performs, so readers never have to guess direction from a metric's name:
 
 - `run.declare_metric(name, direction, *, split=None, primary=False, reduction=None, unit=None)`: `direction` is `"min"` or `"max"` and `split` is `"train"`, `"val"`, `"test"` or `None` (anything else raises `ValueError`). `primary=True` marks the headline metric and replaces any earlier primary. `reduction` and `unit` are short free text truncated to 200 characters. Changing a metric's direction later takes effect and writes a `metric_redeclared` event with the previous and new directions.
+- `run.declarations`: read-only property returning a copy of what `declarations.json` holds (`metrics` keyed by metric name, `primary` naming the primary metric or `None`, `task`, and `schema`).
 - `run.declare_task(task)`: short free text such as `"classification"`, `"regression"`, `"segmentation"`, `"language-model"` or `"embedding"`, truncated to 80 characters.
 
 Both may be called at any time and more than once; repeating the same declaration changes nothing.
@@ -561,3 +581,97 @@ the store's file lock. Independent processes declaring different metrics or a
 task preserve each other's declarations; a later declaration of the same field
 takes precedence. The single-writer rule for scalar logs and other run files
 still applies. No run-file keys or schema versions change.
+
+## Dashboard electricity accounts and region settings
+
+The server never fetches from an electricity price or generation provider. All
+accounts, including `GET /api/compare`, and all curves use cached days only;
+missing days use the account's normal entered-price or yearly-mix fallback.
+A page refresh or an open tab cannot initiate a provider request. Use `tt price`
+or `tt grid` in a terminal to populate the cache.
+
+`GET /api/runs/{id}/energy` returns:
+
+```json
+{
+  "account": {"measured": false, "status": "not measured", "reason": "no system telemetry samples were recorded"},
+  "settings": {"region": "GBR/13", "live": false, "price_source": "", "price_per_kwh": null},
+  "curve": null
+}
+```
+
+`account` is the full unrounded `account_payload` energy document used by the CLI,
+with `statements`, `hints`, `price_description` and `mix_description` added from
+the existing account descriptions. `settings` contains all configured energy
+settings, as used by `tt show`; the account honours the run's own `grid.json`
+location when present. An unknown run returns 404. Without enough power samples,
+the account explains why it is not measured and `curve` is null.
+
+With cached intervals, `curve` has the following shape (either quantity can be
+null independently):
+
+```text
+{
+  run: [first_sample_unix_s, last_sample_unix_s],
+  window: [start_unix_s, end_unix_s],
+  price: {intervals: [[start, end, price_per_kwh]], currency, source, kind} | null,
+  mix: {intervals: [[start, end, {source: share}, g_co2e_per_kwh | null]], source} | null
+}
+```
+
+The window starts an hour before the first sample and ends an hour after the
+last, capped at three days from its start. Intervals are clipped to that window;
+the run span retains its actual end. Prices are the published rates (including
+negative prices), before an entered adder. The account's cost includes the adder.
+When neither quantity has cached intervals, `curve` is null. Times are Unix
+seconds; cache days are UTC days.
+
+`GET /api/regions` returns:
+
+```text
+{
+  current: {code, name, level} | null, live: boolean, actions: boolean,
+  countries: [{code, name, zones: [{code, name, price: boolean, live: boolean}],
+    live: boolean, year: integer | null, g_co2e_per_kwh: number | null,
+    shares: {fossil, renewable, nuclear} | null}]
+}
+```
+
+Countries are sorted by name, with the world (`WLD`) also available as a choice.
+Every catalogue country is present, including those without map shapes. Shares
+and carbon intensity are bundled yearly figures, not live observations. No map
+paths are sent. `current` uses `energy.region`, falling back to `energy.country`.
+`actions` reflects the server's `--allow-actions` flag.
+
+`GET /api/regions/{code:path}` accepts catalogue codes (including a slash for a
+zone) or exact names. It returns the `regions.resolve` plan (`region` with its
+`path`, `price`, `mix`, `carbon`), plus `yearly` (`area`, `iso3`, `year`, `sources:
+[{source, share, g_co2e_per_kwh}]`), `provenance` grouped by quantity, and
+`description`, the text of `tt region show`, including its live fetch plan and
+attribution. `today` is null without a cached live day, otherwise:
+
+```text
+{date, mean: {source: share}, g_co2e_per_kwh: number | null,
+ kind: [actual | forecast | estimated], complete: boolean, fetched_at: unix_seconds}
+```
+
+Means are weighted by published interval duration, not by a run's energy, and
+can describe a partial day. Unknown codes return 404 with close matches.
+
+`PUT /api/settings/energy` accepts `{"region": "CODE or empty string", "live":
+true}`; either key may be absent. Names resolve to canonical codes; an empty
+region clears `energy.region`. Other keys, non-string regions, non-boolean live
+values and unknown regions return 400 before writing. Values are written only
+to global settings through the same `write_setting` function as `tt region set`
+and `tt config set`, preserving unrelated settings and comments. The response
+is the refreshed `/api/regions` document, showing the settings actually in force
+(a higher-priority local setting can still override the global value).
+
+This machine-setting write requires `tt serve --allow-actions`; otherwise it
+returns 403 with `tt region set CODE` and `tt config set energy.live true` as
+terminal alternatives. It uses the same loopback host, origin, fetch-site and
+JSON content-type checks as the other writes. Actions cannot be enabled with
+`--allow-any-host`. Choosing a region or enabling live data never fetches data
+in the server; it changes what subsequent terminal commands may fetch.
+
+Run rows include `result`: `{metric, value, step, kind: "best"}` for the declared primary metric, or `null` without a primary metric with a best value. This uses the same declared direction and best-value lookup as `tt ls`; it does not fall back to loss. Cached summaries are refreshed automatically.

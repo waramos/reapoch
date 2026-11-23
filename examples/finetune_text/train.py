@@ -224,6 +224,22 @@ def loss_to_perplexity(eval_loss: float) -> float:
     return math.exp(eval_loss) if eval_loss < 100.0 else float("inf")
 
 
+def memory_sample(model: Any, records: list[dict[str, Any]], count: int) -> dict[str, Any]:
+    """Collate intact pairs ranked by their combined tokenised length."""
+
+    def length(record: dict[str, Any]) -> int:
+        return sum(
+            int(model.tokenize([str(record[key])])["attention_mask"].sum())
+            for key in ("title", "abstract")
+        )
+
+    selected = sorted(records, key=length, reverse=True)[:count]
+    return {
+        "anchor": model.tokenize([str(row["title"]) for row in selected]),
+        "positive": model.tokenize([str(row["abstract"]) for row in selected]),
+    }
+
+
 def build_whitespace_tokenizer(texts: list[str], max_length: int) -> Any:
     """Train an in-memory WordLevel whitespace tokeniser wrapped in `PreTrainedTokenizerFast`."""
     from tokenizers import Tokenizer
@@ -323,7 +339,7 @@ def _build_tiny_sentence_transformer(texts: list[str], max_seq_length: int, mode
         if legacy_pooling
         else Pooling(embedding_dimension=hidden_size, pooling_mode="mean")
     )
-    return SentenceTransformer(modules=[word_model, pooling, Normalize()])
+    return SentenceTransformer(modules=[word_model, pooling, Normalize()], device="cpu")
 
 
 def run_embedding(
@@ -395,7 +411,7 @@ def run_embedding(
         all_texts = [r["title"] for r in records] + [r["abstract"] for r in records]
         model = _build_tiny_sentence_transformer(all_texts, max_seq_length, out_dir / "tiny_st")
     else:
-        model = SentenceTransformer(str(cfg.model_name))
+        model = SentenceTransformer(str(cfg.model_name), device="cpu")
         model.max_seq_length = max_seq_length
 
     run.declare_task("embedding")
@@ -429,6 +445,19 @@ def run_embedding(
         data_seed=seed,
         dataloader_pin_memory=(backend.name in ("cuda", "rocm")),
     )
+    from training_tracker.torch.preflight import check, compare
+
+    count = min(2, int(cfg.batch_size))
+    sample_batch = memory_sample(model, train_records, count)
+    report = check(
+        run,
+        model,
+        sample_batch,
+        batch_size=int(cfg.batch_size),
+        optimizer="adamw",
+        loss_fn=lambda m, b: loss([dict(b["anchor"]), dict(b["positive"])], None),
+        precision="amp" if bool(cfg.fp16) or bool(cfg.bf16) else "fp32",
+    )
     trainer = SentenceTransformerTrainer(
         model=model,
         args=training_args,
@@ -437,6 +466,8 @@ def run_embedding(
         callbacks=[TrackerCallback(project=PROJECT)],
     )
     trainer.train()
+    if report is not None:
+        compare(run, report)
 
     final_step = int(getattr(trainer.state, "global_step", int(cfg.max_steps)))
     after_metrics = extract_ir_metrics(ir_evaluator(model))
@@ -583,6 +614,19 @@ def run_causal_lm(
         remove_unused_columns=False,
         dataloader_pin_memory=(backend.name in ("cuda", "rocm")),
     )
+    from training_tracker.torch.preflight import check, compare
+
+    sample_batch = default_data_collator(
+        [train_dataset[i] for i in range(min(2, int(cfg.batch_size), len(train_dataset)))]
+    )
+    report = check(
+        run,
+        model,
+        sample_batch,
+        batch_size=int(cfg.batch_size),
+        optimizer="adamw",
+        precision="amp" if bool(cfg.fp16) or bool(cfg.bf16) else "fp32",
+    )
     trainer = Trainer(
         model=model,
         args=training_args,
@@ -609,6 +653,8 @@ def run_causal_lm(
     )
 
     trainer.train()
+    if report is not None:
+        compare(run, report)
 
     final_step = int(getattr(trainer.state, "global_step", int(cfg.max_steps)))
     after_metrics = _eval_perplexities()

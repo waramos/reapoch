@@ -85,10 +85,53 @@ def _validate_non_negative(name: str, value: float | None) -> float | None:
     return number
 
 
+def training_stages(reader: RunReader) -> list[tuple[float, float]]:
+    """Read complete training stretches, falling back when their history is incomplete."""
+    stages = []
+    start = None
+    for event in reader.events():
+        kind = event.get("type")
+        if kind not in ("run_start", "resume", "run_end"):
+            continue
+        stamp = event.get("t")
+        if (
+            isinstance(stamp, bool)
+            or not isinstance(stamp, (int, float))
+            or not math.isfinite(stamp)
+        ):
+            return []
+        if kind in ("run_start", "resume"):
+            if start is not None:
+                return []
+            start = stamp
+        else:
+            if start is None or stamp < start:
+                return []
+            stages.append((start, stamp))
+            start = None
+    if start is not None:
+        if reader.state() != "running":
+            return []
+        import time
+
+        stages.append((start, max(start, time.time())))
+    return stages
+
+
+_SENSOR_NAMES = {
+    "gpu_nvml": "NVML (NVIDIA)",
+    "gpu_linux_amd": "amdgpu hwmon power file (Linux)",
+    "gpu_adl": "ADL (Windows)",
+}
+
+
 def gpu_energy(reader: RunReader) -> dict[str, Any]:
     """Integrate `gpu/power_w` in `metrics/system.jsonl` using the trapezoid rule."""
     records = reader.system()
     samples: list[tuple[float, float]] = []
+    sensors: set[str] = set()
+    sample_sensors: list[tuple[float, str]] = []
+    stretches = training_stages(reader)
     for record in records:
         if not isinstance(record, dict):
             continue
@@ -106,6 +149,10 @@ def gpu_energy(reader: RunReader) -> dict[str, Any]:
         if not math.isfinite(w) or w < 0.0:
             continue
         samples.append((t, w))
+        source = record.get("sensor", "not recorded")
+        label = _SENSOR_NAMES.get(source, source) if isinstance(source, str) else "not recorded"
+        sensors.add(label)
+        sample_sensors.append((t, label))
 
     if len(samples) < 2:
         if not records:
@@ -115,6 +162,8 @@ def gpu_energy(reader: RunReader) -> dict[str, Any]:
         else:
             reason = "only one gpu/power_w sample was recorded; at least two are needed"
         return {
+            "sensor": ", ".join(sorted(sensors)) if sensors else "none",
+            "stages": [],
             "measured": False,
             "status": "not measured",
             "reason": reason,
@@ -134,16 +183,43 @@ def gpu_energy(reader: RunReader) -> dict[str, Any]:
     median_dt = statistics.median(dts) if dts else 0.0
     gap_limit = max(_MIN_GAP_SECONDS, _GAP_MEDIAN_FACTOR * median_dt)
 
+    price_samples = []
+    grid_samples = []
     joules = 0.0
     seconds_covered = 0.0
     seconds_not_covered = 0.0
+    stage_joules = [0.0 for _ in stretches]
+    stage_seconds = [0.0 for _ in stretches]
     for (t0, w0), (t1, w1) in itertools.pairwise(samples):
         dt = t1 - t0
-        if dt > gap_limit:
-            seconds_not_covered += dt
-        else:
-            seconds_covered += dt
-            joules += 0.5 * (w0 + w1) * dt
+        if dt <= 0.0:
+            continue
+        # A pair of samples that reaches past the start or the end of a training stretch
+        # counts for the part inside it, with the power between the two taken as a straight
+        # line. Leaving such a pair out lost up to a sampling interval at each end of a
+        # stretch, which is most of a run that lasts a few seconds.
+        parts = (
+            [(i, max(t0, a), min(t1, b)) for i, (a, b) in enumerate(stretches)]
+            if stretches
+            else [(None, t0, t1)]
+        )
+        for stage, s0, s1 in parts:
+            span = s1 - s0
+            if span <= 0.0:
+                continue
+            if dt > gap_limit:
+                seconds_not_covered += span
+                continue
+            p0 = w0 + (w1 - w0) * (s0 - t0) / dt
+            p1 = w0 + (w1 - w0) * (s1 - t0) / dt
+            amount = 0.5 * (p0 + p1) * span
+            seconds_covered += span
+            joules += amount
+            grid_samples.append((s0, s1, p0, p1))
+            price_samples.extend(((s0, p0 * span / 2, span / 2), (s1, p1 * span / 2, span / 2)))
+            if stage is not None:
+                stage_joules[stage] += amount
+                stage_seconds[stage] += span
 
     peak_watts = max(w for _, w in samples)
     mean_watts = (
@@ -152,6 +228,21 @@ def gpu_energy(reader: RunReader) -> dict[str, Any]:
         else sum(w for _, w in samples) / len(samples)
     )
     return {
+        "_price_samples": price_samples,
+        "_grid_samples": grid_samples,
+        "sensor": ", ".join(sorted(sensors)),
+        "stages": [
+            {
+                "started_at": a,
+                "ended_at": b,
+                "joules": j,
+                "kwh": j / _JOULES_PER_KWH,
+                "sensor": ", ".join(sorted({label for t, label in sample_sensors if a <= t <= b}))
+                or "none",
+                "seconds_covered": seconds,
+            }
+            for (a, b), j, seconds in zip(stretches, stage_joules, stage_seconds, strict=True)
+        ],
         "measured": True,
         "status": "measured",
         "reason": None,
@@ -183,14 +274,53 @@ def energy_account(
     currency: str | None = None,
     country: str | None = None,
     g_co2e_per_kwh: float | None = None,
+    price_source: str = "",
+    price_adder_per_kwh: float | None = None,
+    region: str | None = None,
+    live: bool = False,
+    reader: RunReader | None = None,
+    location_override: bool = False,
+    intensity_override: bool = False,
+    suppress_region_price: bool = False,
 ) -> dict[str, Any]:
     """Turn GPU energy into a full energy, cost and carbon account with provenance labels."""
+    from . import grid, regions
+
+    if isinstance(gpu_or_reader, RunReader):
+        reader = gpu_or_reader
     gpu = gpu_energy(gpu_or_reader) if isinstance(gpu_or_reader, RunReader) else dict(gpu_or_reader)
+    settings_from = "option" if location_override or intensity_override else "configuration"
+    if reader is not None and not location_override:
+        recorded = reader.grid()
+        if (
+            isinstance(recorded, dict)
+            and recorded.get("schema_version") in (1, 2)
+            and isinstance(recorded.get("settings"), dict)
+        ):
+            stored = recorded["settings"]
+            region, country = stored.get("region"), stored.get("country")
+            settings_from = "option" if intensity_override else "run"
+    plan = None
+    region_problem = None
+    if region or country:
+        try:
+            plan = regions.resolve(region or country)
+        except ValueError as exc:
+            if not region:
+                raise
+            region_problem = str(exc)
+    ignored_country = bool(plan and region and country)
+    from_region = bool(plan and plan["price"] and not price_source and not suppress_region_price)
+    if from_region:
+        price_source = plan["price"]["source"]
     other_w = _validate_non_negative("other_watts", other_watts)
     price = _validate_non_negative("price_per_kwh", price_per_kwh)
+    adder = _validate_non_negative("price_adder_per_kwh", price_adder_per_kwh)
     manual_intensity = _validate_non_negative("g_co2e_per_kwh", g_co2e_per_kwh)
     currency_text = (currency or "").strip()
     country_text = (country or "").strip()
+    if plan:
+        country_text = plan["carbon"]["yearly"]["source"].split(":", 1)[1]
 
     table_entry: dict[str, Any] | None = None
     intensity: float | None = None
@@ -220,6 +350,42 @@ def energy_account(
 
     accounted_kwh = total_kwh if total_kwh is not None else (gpu.get("kwh") if measured else None)
     cost = accounted_kwh * price if (accounted_kwh is not None and price is not None) else None
+    live_price = None
+    if price_source and measured:
+        from .prices import price_samples
+
+        samples = [
+            (t, j + (other_w or 0) * seconds, seconds)
+            for t, j, seconds in gpu.get("_price_samples", [])
+        ]
+        live_price = price_samples(samples, price_source, price, currency_text or None, adder)
+        if from_region:
+            live_price["from_region"] = True
+        cost = live_price["cost"]
+        price = live_price["mean_price_per_kwh"]
+        currency_text = live_price["currency"] or ""
+    grid_account = (
+        grid.account(
+            plan,
+            accounted_kwh,
+            settings_from,
+            live,
+            manual_intensity,
+            [
+                (a, b, p0 + (other_w or 0), p1 + (other_w or 0))
+                for a, b, p0, p1 in gpu.get("_grid_samples", [])
+            ],
+        )
+        if plan
+        else None
+    )
+    if (
+        manual_intensity is None
+        and grid_account
+        and grid_account["mix"].get("live_fraction", 0) >= 0.5
+    ):
+        intensity = grid_account["emissions"]["g_co2e_per_kwh"]
+        intensity_label = "live"
     co2e_g = (
         accounted_kwh * intensity if (accounted_kwh is not None and intensity is not None) else None
     )
@@ -233,6 +399,22 @@ def energy_account(
             raise ValueError(f"{name} is too large for this run's energy calculation")
 
     hints: list[str] = []
+    if region_problem:
+        hints.append(region_problem)
+    if ignored_country:
+        hints.append("energy.country is ignored in favour of energy.region.")
+    if (
+        reader is not None
+        and settings_from == "configuration"
+        and (plan is not None or price is not None)
+        and reader.is_imported()
+    ):
+        # Runs pulled from rented machines in two American states were accounted, without a
+        # word, with the region of the desk they were pulled to (2026-11-18).
+        hints.append(
+            "This run was recorded on another machine: the region and the price are this "
+            "machine's settings, which may not be where it ran (tt energy RUN --region CODE)."
+        )
     if other_w is None:
         hints.append("Rest of machine: not included (set energy.other_watts to add an estimate).")
     if price is None:
@@ -259,6 +441,16 @@ def energy_account(
         else None,
     }
 
+    if live_price:
+        labels["price_per_kwh"] = (
+            ("fetched + entered" if adder is not None else "fetched")
+            if live_price["days"]
+            else "entered fallback"
+        )
+        if live_price["days"] and live_price["fallback_kwh"]:
+            labels["price_per_kwh"] += " + entered fallback"
+        labels["cost"] = "measured + " + labels["price_per_kwh"]
+
     statements = {
         "measured": (
             "Only the GPU was measured (via its gpu/power_w sensor). "
@@ -280,8 +472,20 @@ def energy_account(
         "cost_caveat": "A rental or cloud fee is not an electricity cost.",
     }
 
+    if intensity_label == "live":
+        statements["carbon_source"] = grid_account["emissions"]["method"]
+        statements["carbon_caveat"] = (
+            grid_account["emissions"]["basis"]
+            + "; "
+            + grid_account["emissions"]["scope"]
+            + ". Not a marginal figure."
+        )
+    gpu.pop("_grid_samples", None)
+    gpu.pop("_price_samples", None)
     return {
         "gpu": gpu,
+        **({"grid": grid_account} if plan else {}),
+        "live_price": live_price,
         "other_watts": other_w,
         "other_joules": other_joules,
         "other_kwh": other_kwh,
@@ -372,6 +576,10 @@ def configured_energy_settings() -> dict[str, Any]:
 
     cfg = settings.load(quiet=True).section("energy")
     return {
+        "region": cfg.get("region") or "",
+        "live": bool(cfg.get("live")),
+        "price_source": cfg.get("price_source") or "",
+        "price_adder_per_kwh": cfg.get("price_adder_per_kwh"),
         "other_watts": float(cfg["other_watts"]) if cfg.get("other_watts") is not None else None,
         "price_per_kwh": float(cfg["price_per_kwh"])
         if cfg.get("price_per_kwh") is not None
@@ -393,6 +601,9 @@ def account_payload(
 ) -> dict[str, Any]:
     """Flatten a run's energy account into the unrounded JSON schema."""
     return {
+        **({"grid": account["grid"]} if "grid" in account else {}),
+        "sensor": gpu.get("sensor", "not recorded"),
+        "stages": gpu.get("stages", []),
         "measured": gpu["measured"],
         "status": gpu["status"],
         "reason": gpu["reason"],
@@ -413,6 +624,7 @@ def account_payload(
         "other_energy_kwh": account["other_kwh"],
         "total_energy_joules": account["total_joules"],
         "total_energy_kwh": account["total_kwh"],
+        "live_price": account.get("live_price"),
         "price_per_kwh": account["price_per_kwh"],
         "currency": account["currency"],
         "cost": account["cost"],
@@ -431,6 +643,10 @@ def run_energy(
     currency: str | None = None,
     country: str | None = None,
     g_co2e_per_kwh: float | None = None,
+    price_source: str = "",
+    price_adder_per_kwh: float | None = None,
+    region: str | None = None,
+    live: bool = False,
     strict_country: bool = True,
 ) -> dict[str, Any]:
     """Compute a run's unrounded energy account, reading `metrics/system.jsonl` once."""
@@ -438,6 +654,11 @@ def run_energy(
     try:
         account = energy_account(
             gpu,
+            reader=reader,
+            region=region,
+            live=live,
+            price_source=price_source,
+            price_adder_per_kwh=price_adder_per_kwh,
             other_watts=other_watts,
             price_per_kwh=price_per_kwh,
             currency=currency,
@@ -449,6 +670,11 @@ def run_energy(
             raise
         account = energy_account(
             gpu,
+            reader=reader,
+            region=region,
+            live=live,
+            price_source=price_source,
+            price_adder_per_kwh=price_adder_per_kwh,
             other_watts=other_watts,
             price_per_kwh=price_per_kwh,
             currency=currency,

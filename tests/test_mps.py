@@ -150,10 +150,19 @@ def test_job_without_mps_records_failure_and_skips(tmp_path, monkeypatch):
     monkeypatch.setattr(job, "_step_machine_info", lambda *a: ("fake machine", False))
     monkeypatch.setattr(job, "_step_install_wheel", lambda *a: ("fake installed", False))
     monkeypatch.setattr(job, "_step_probes", lambda *a: ("fake probes", False))
-    monkeypatch.setattr(job, "_stream_command", lambda *a, **k: (1, ["MPS unavailable"]))
+    seen_env = {}
+
+    def stream(*a, **k):
+        seen_env.update(k.get("env") or {})
+        return 1, ["MPS unavailable"]
+
+    monkeypatch.delenv("TT_PREFLIGHT", raising=False)
+    monkeypatch.setattr(job, "_stream_command", stream)
     monkeypatch.setattr(job, "_query_show_json", lambda *a: None)
     monkeypatch.setattr(job, "_locate_nuclei_dir", fail)
     assert job.main() == 1
+    # The check kit lets the pre-flight memory check report without stopping a training.
+    assert seen_env["TT_PREFLIGHT"] == "warn"
     summary = json.loads((tmp_path / "work/results/summary.json").read_text())
     steps = {s["name"]: s for s in summary["steps"]}
     assert not steps["4_smoke_test"]["passed"]

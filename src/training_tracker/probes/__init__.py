@@ -79,7 +79,9 @@ def default_probes() -> list[Probe]:
     return active
 
 
-def sample_once(probes: list[Probe], pid: int | None = None) -> dict[str, float]:
+def sample_once(
+    probes: list[Probe], pid: int | None = None, *, sources: dict[str, str] | None = None
+) -> dict[str, float]:
     """Merge readings using the source/precedence rules in `default_probes`."""
     merged: dict[str, float] = {}
     nvml_active = False
@@ -92,7 +94,10 @@ def sample_once(probes: list[Probe], pid: int | None = None) -> dict[str, float]
         try:
             if nvml_active and probe.name in ("gpu_adl", "gpu_linux_amd"):
                 continue
-            merged.update(probe.sample(pid))
+            values = probe.sample(pid)
+            merged.update(values)
+            if sources is not None:
+                sources.update(dict.fromkeys(values, probe.name))
         except Exception:  # noqa: BLE001 - probes promise not to raise; do not trust it
             continue
     return merged
@@ -128,7 +133,8 @@ class Sampler:
         return self._pid() if callable(self._pid) else self._pid
 
     def sample(self) -> dict[str, float]:
-        reading = sample_once(self.probes, self._current_pid())
+        self._sources: dict[str, str] = {}
+        reading = sample_once(self.probes, self._current_pid(), sources=self._sources)
         if self._extra is not None:
             try:
                 reading.update(self._extra())
@@ -141,6 +147,7 @@ class Sampler:
             "gpu/torch_peak_mb",
             "gpu/temp_c",
             "gpu/temp_hotspot_c",
+            "gpu/temp_mem_c",
             "gpu/power_w",
         ):
             if key in reading:
@@ -155,7 +162,10 @@ class Sampler:
         try:
             reading = self.sample()
             if reading:
-                self._emit({"t": now(), "m": reading})
+                record = {"t": now(), "m": reading}
+                if "gpu/power_w" in reading:
+                    record["sensor"] = self._sources.get("gpu/power_w", "not recorded")
+                self._emit(record)
             if self._on_tick is not None:
                 self._on_tick()
         except Exception as exc:  # noqa: BLE001 - telemetry must never stop a run

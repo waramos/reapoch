@@ -1,0 +1,13 @@
+# Reapoch: settings for the energy-budgeted experiment loop example. This file
+# is committed.
+#
+# It holds portable project settings only. Machine-specific values (the store
+# path, rest-of-machine power draw and electricity tariffs) belong in your
+# global settings or an approved tt.local.toml, never here.
+
+project = "experiment-loop"
+
+[checkpoints]
+keep_last = 1
+best_metric = "val/accuracy"
+mode = "max"

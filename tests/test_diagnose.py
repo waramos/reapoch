@@ -441,3 +441,24 @@ def test_split_gap_reduction_wording_not_assessed_labels_and_next_line(store, ca
         reduced.log({"train/loss": 1.0 - step * 0.2, "val/loss": 1.1 - step * 0.1}, step=step)
     reduced.finish()
     assert "may not be comparable" not in _text(capsys, reduced.id)
+
+
+@pytest.mark.parametrize("imported", [False, True])
+def test_missing_output_explanation_for_bundle(store, imported):
+    reader = _run()
+    atomic_write_json(
+        reader.paths.status_json,
+        {"state": "failed", "failure": {"type": "OutOfMemoryError", "message": "out of memory"}},
+    )
+    atomic_write_json(reader.paths.launch_json, {"imported": imported})
+    report = diagnose(reader)["completion"]
+    text = " ".join(item["reason"] for item in report["not_assessed"])
+    if imported:
+        assert "bundle that does not hold its output" in text
+        assert "tt export --include-logs" in text
+        assert "probably not started" not in text
+    else:
+        assert "probably not started" in text
+    failure = _fact(report, "failure")
+    assert failure["type"] == "OutOfMemoryError"
+    assert failure["message"] == "out of memory"

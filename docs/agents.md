@@ -62,6 +62,12 @@ or log entry, or launch/control a training run do not require `--yes`.
 | `tt validate` | No | Read-only |
 | `tt diagnose` | No | Read-only |
 | `tt energy` | No | Read-only |
+| `tt grid` | No | Reads an opt-in live mix and changes only its own cache |
+| `tt price` | No | Reads an opt-in price source and changes only its own cache |
+| `tt region` | No | Read-only selected region and bundled source plan |
+| `tt region list` | No | Read-only bundled catalogue |
+| `tt region show` | No | Read-only source plan and yearly tables |
+| `tt region set` | Yes, in agent mode | Changes a global machine setting, like `tt config set energy.region` |
 | `tt home` | No | Read-only |
 | `tt storage` | No | Read-only in this version (reports usage and forecasts; has no delete mode) |
 | `tt tag` | No | Appends an annotation entry; never deletes or overwrites |
@@ -75,7 +81,9 @@ or log entry, or launch/control a training run do not require `--yes`.
 | `tt verify` | No | Read-only |
 | `tt repro` | No | Read-only |
 | `tt analyses` | No | Read-only |
+| `tt preflight` | No | CPU estimate from a trusted local analysis spec; no run changes |
 | `tt agent path` | No | Read-only |
+| `tt agent template` | No | Prints project instructions to stdout only |
 | `tt config show` | No | Read-only |
 | `tt config path` | No | Read-only |
 | `tt config get` | No | Read-only |
@@ -126,6 +134,19 @@ In agent mode:
   without at least one of `--max-runs` or `--max-minutes` is refused with exit
   code `8` and a message naming both options.
 
+### A budget of energy or money
+
+`--max-runs` and `--max-minutes` limit a queue or a search by count and by time. A loop that
+an agent drives one run at a time can also keep a budget of energy, or of money at an
+electricity price: after each run `tt energy RUN --json` gives what the run used
+(`gpu_energy_kwh`, `total_energy_kwh` when a rest-of-machine figure is entered, and `cost`),
+and `tt price --json` gives the day's price when a source is set
+([energy.md](energy.md#a-live-price)). [`examples/experiment_loop/`](../examples/experiment_loop/README.md)
+is such a loop, written out: it changes one setting at a time, decides across seeds on the
+declared validation metric, and stops before the run that would take it past its budget.
+It is a script that calls the commands above, not a part of the tool: nothing in `tt`
+refuses a run for its energy.
+
 ## Untrusted text
 
 Runs imported from bundles (`tt import`) or pulled from remote machines
@@ -151,3 +172,34 @@ Runs imported from bundles (`tt import`) or pulled from remote machines
 | `7` | `tt wait`: timed out |
 | `8` | Refused by an agent-mode guardrail (missing `--yes`, missing `--max-runs` / `--max-minutes`, or active GPU `launch.lock`) |
 | `130` | Interrupted (Ctrl+C) |
+
+## A project's training contract
+
+`tt project new DIR` includes an `AGENTS.md` template unless `--no-agents-md` is
+set. It never replaces existing instructions, and `--dry-run` lists the file
+without writing it. For an existing project, `tt agent template` prints the same
+template to stdout; redirect it to `AGENTS.md` only when you intend to create or
+replace that file. Fill in the training contract with the user: data splits,
+metric direction, target transforms, schedule, baseline, checkpoint and seed
+policy are project knowledge that the run record cannot supply.
+
+## Eight runs as an acceptance test
+
+The eight CPU runs in `tests/test_flawed_runs.py`, made by
+`tests/fixtures/flawed_runs/train.py`, are the tool's own acceptance test for
+“can an agent tell what went wrong from the command line?”. They use synthetic
+data in a temporary store, with hardware and provenance collection faked and
+telemetry disabled. The tests inspect diagnosis facts, never demand a verdict.
+The shared test settings reduce training and validation sizes and input dimensions;
+these are CPU checks, not evidence about any GPU backend.
+
+| Name | Settings | The truth |
+|---|---|---|
+| a | Defaults | Healthy classifier; validation accuracy rises to about 0.75. |
+| b | `lr=8.0` | Learning rate far too high; near chance with high loss and no NaN. |
+| c | `train_size=96 hidden=512 epochs=80 label_noise=0.35 lr=0.1` | Severe overfit; training accuracy reaches 1.0 and validation loss rises from an early minimum. |
+| d | `lr=0.000001` | No learning; loss stays flat. |
+| e | `data_delay_ms=25 epochs=6` | Slow data loading, otherwise healthy. |
+| f | `break_at_epoch=4` | Training crashes with RuntimeError: shapes cannot be multiplied. |
+| g | `task=regression target_scale=2000 lr=0.01` | Loss overflows to NaN in the first epoch. |
+| h | `task=regression target_scale=1.0 lr=0.01` | Healthy regression; validation MAE falls. |

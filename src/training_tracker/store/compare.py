@@ -10,6 +10,7 @@ from ..sdk.config import flatten
 from .control import read_stop
 from .declarations import best as best_declared
 from .declarations import load as load_declarations
+from .declarations import primary_result
 from .energy import configured_energy_settings, run_energy
 from .reader import RunReader
 from .shareable import shareable_name
@@ -21,7 +22,8 @@ _MISSING = None
 # 2: the `failed` backend status and the backend hazard flags.
 # 3: `remote`, the remote a pulled run came from.
 # 5: `untrusted_text` and `untrusted_source` for imported/pulled runs.
-SUMMARY_VERSION = 5
+# 6: `result`, the declared primary metric's best value, for the run list.
+SUMMARY_VERSION = 6
 
 
 def current_backend(provenance: dict[str, Any]) -> dict[str, Any]:
@@ -145,6 +147,7 @@ def summarize(reader: RunReader) -> dict[str, Any]:
     source = reader.untrusted_source()
     summary = {
         "summary_version": SUMMARY_VERSION,
+        "result": primary_result(reader),
         "id": reader.id,
         "name": meta.get("name"),
         "project": meta.get("project"),
@@ -350,6 +353,18 @@ def _provenance_cautions(readers: list[RunReader], provenances: list[dict]) -> l
     for reader, provenance in zip(readers, provenances, strict=True):
         code = provenance.get("code") or {}
         found = []
+        if code.get("available") is False:
+            # Every field of the code is empty for such a run, and two runs with nothing
+            # recorded "do not differ". Runs unpacked on a rented machine, outside any
+            # repository, were compared that way and shown as the same code (2026-11-18).
+            found.append(
+                (
+                    "code",
+                    "code_not_recorded",
+                    "This run was started outside a git repository and recorded nothing about "
+                    "its code, so it cannot be shown to have run the same code as another run.",
+                )
+            )
         if code.get("dirty") and not code.get("patch_sha256"):
             found.append(
                 (

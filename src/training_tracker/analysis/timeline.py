@@ -10,12 +10,24 @@ import copy
 import math
 import time
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from itertools import islice
 from typing import Any
 
 import torch
 
-from . import Context, Sink, Skip, batch_size, blocks, require, timer, to_device
+from . import (
+    Context,
+    Sink,
+    Skip,
+    batch_size,
+    blocks,
+    call_model,
+    prepare_metric,
+    require,
+    timer,
+    to_device,
+)
 from .hooks import capture, intervene, preserved, unit_axis
 from .patching import _limit, _score
 
@@ -37,7 +49,7 @@ def _batches(ctx: Context, max_batches: int, max_samples: int) -> list[Any]:
     if loader is None:
         if ctx.inputs is None:
             raise Skip("timeline needs loader or inputs in the analysis context")
-        loader = [ctx.inputs if ctx.targets is None else (ctx.inputs, ctx.targets)]
+        loader = [(ctx.inputs, ctx.targets)]
     batches, count = [], 0
     for batch in islice(loader, max_batches):
         size = batch_size(batch)
@@ -86,22 +98,23 @@ def _evaluate(ctx: Context, batches: list[Any], kind: str, notes: list[str]) -> 
     for batch in batches:
         size = batch_size(batch)
         if kind == "loss":
-            value = float(_score(ctx.loss_fn(ctx.model, batch), lambda output: output, notes))
+            value = float(
+                _score(ctx.loss_fn(ctx.model, batch), lambda output, batch: output, notes, batch)
+            )
         else:
             if ctx.metric is not None:
-                output = ctx.model(_inputs(batch))
-                value = float(_score(output, ctx.metric, notes))
+                output = call_model(ctx.model, _inputs(batch), ctx.call)
+                value = float(_score(output, ctx.metric, notes, batch))
             else:
                 # _batches pairs context targets only with context inputs. Loader
                 # batches must carry their own labels, checked before measurement.
                 output = ctx.forward(_inputs(batch))
-                targets = batch[1]
-                targets = to_device(targets, ctx.device)
                 value = float(
                     _score(
                         output,
-                        lambda out, targets=targets: out.gather(1, targets.long().reshape(-1, 1)),
+                        lambda out, batch: out.gather(1, batch[1].long().reshape(-1, 1)),
                         notes,
+                        batch,
                     )
                 )
         total += value * size
@@ -115,7 +128,7 @@ def _dead(
     live: dict[str, torch.Tensor] = {}
     for batch in batches:
         with capture(ctx.model, layers, to_cpu=True) as seen:
-            ctx.model(_inputs(batch))
+            call_model(ctx.model, _inputs(batch), ctx.call)
         if set(seen) != set(layers):
             raise ValueError("a selected layer did not run")
         for layer, value in seen.items():
@@ -139,7 +152,7 @@ def _ablation(
     kind = _measurement_kind(ctx, batches)
     baseline = _evaluate(ctx, batches, kind, notes)
     with capture(ctx.model, layers, to_cpu=True) as seen:
-        ctx.model(_inputs(batches[0]))
+        call_model(ctx.model, _inputs(batches[0]), ctx.call)
     if set(seen) != set(layers):
         raise ValueError("a selected layer did not run")
     values = {}
@@ -193,6 +206,7 @@ def timeline(
     A time limit is checked between checkpoints, never halfway through one.
     """
     require(ctx, "trajectory")
+    ctx = replace(ctx, metric=prepare_metric(ctx.metric)) if ctx.metric is not None else ctx
     chosen = list(dict.fromkeys(analyses))
     if not chosen or any(name not in _CHEAP for name in chosen):
         raise ValueError(f"timeline analyses must be chosen from {', '.join(_CHEAP)}")
@@ -224,6 +238,21 @@ def timeline(
     rows, notes = [], []
     with timer() as clock:
         batches = _batches(ctx, max_batches, max_samples)
+        if (
+            ctx.metric is not None
+            and len(
+                {
+                    isinstance(batch, (tuple, list)) and len(batch) >= 2 and batch[1] is not None
+                    for batch in batches
+                }
+            )
+            > 1
+        ):
+            notes.append(
+                "Mixed target availability: a target-dependent metric may combine different "
+                "measures, such as Dice with masks and foreground share without masks. "
+                "Do not compare this combined measurement as Dice."
+            )
         measured_kind = _measurement_kind(ctx, batches) if "metric" in chosen else None
         original = copy.deepcopy(ctx.model.state_dict())
         started = time.perf_counter()

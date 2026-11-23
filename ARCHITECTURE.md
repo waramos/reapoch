@@ -208,6 +208,7 @@ The store holds command lines, uncommitted diffs, logs and checkpoints. On Linux
 | `config.json` | Once at init | Fully resolved configuration, frozen, with credential values replaced (section 19) |
 | `provenance.json` | Once at init | Git, environment, packages, hardware, backend, command, seed, dataset fingerprints, the settings in effect, and the `local` block (section 10) |
 | `status.json` | On state change only | Current state, PIDs, host, start and end times, exit code, failure summary, and `epochs`: how many epochs the script said it completed (`should_stop(at="epoch", epoch=...)`), absent when it never said. `failure` is `{type, message}`; for an unhandled exception the SDK's handler adds an optional `traceback` (string, the traceback as Python prints it, cut from the front to its last 8,000 characters and marked `[truncated]` when cut; absent in older runs and when the failure came from the launcher or a handled exception). The `run_end` event carries `failure` without it |
+| `grid.json` | Optional; atomically written at first SDK init with energy.region or energy.country; never replaced on resume | Schema (`2`, reader also accepts `1`), price provenance includes the checked provider `terms`; `created_at` (Unix seconds), region path, price/mix/carbon plan with per-quantity provenance, and creation-time energy `settings` (`region`, `country`, `price_source`, `live`, `g_co2e_per_kwh`). No fetch; a failed write warns without failing training. Old runs lack it and use configuration |
 | `declarations.json` | Optional; read, merged and atomically replaced under the store lock on `declare_metric` or `declare_task` | Schema (`1`), declared `task`, `primary` metric, and per-metric `direction` (`min` or `max`), `split`, `reduction`, and `unit`. Absent when nothing is declared; old runs lack it and old readers ignore it |
 | `metrics/scalars.jsonl` | Appended | One line per `log` call |
 | `metrics/system.jsonl` | Appended | Telemetry samples; also serves as the heartbeat |
@@ -223,6 +224,18 @@ The store holds command lines, uncommitted diffs, logs and checkpoints. On Linux
 | `analysis/` | By `tt analyze` | One JSON record per analysis result and `manifest.jsonl`; images go under `artifacts/analysis/` |
 | `control/stop` | Atomically replaced to request stop; removed to cancel | JSON `{"kind":"step"}` or `{"kind":"epoch"}`; an empty legacy file means `step` |
 
+Electricity prices use a validated static daily mirror before allowed provider
+requests. The default `energy.mirror` is
+`https://raw.githubusercontent.com/waramos/reapoch-energy-data/main`, scoped by
+`DEFAULT_MIRROR_SOURCES` to Energinet DK1 and DK2. Settings provenance distinguishes
+this default from an explicit URL (all sources); an empty string disables it.
+The existing price-selection, cache, retry, offline and cache-only gates apply;
+`energy.live` controls generation separately. Invalid or unreachable mirrors
+fail without provider fallback; only HTTP 404 permits fallback, never for
+Energinet. The builder is maintained in
+[reapoch-energy-data](https://github.com/waramos/reapoch-energy-data).
+
+
 `config.json` is JSON rather than YAML because the standard library cannot write YAML and the SDK takes no dependencies. Hand-written configuration files may be TOML, read with `tomllib`.
 
 XPU backend descriptors may include optional `has_fp64`, `has_fp16`,
@@ -237,6 +250,19 @@ checkpoint `rng_state.xpu` list contains one CPU RNG tensor per device; it is
 captured only when a model parameter or buffer is on XPU. No schema change is
 needed for these optional descriptor and metric keys.
 
+Pre-flight adds optional events only, without changing the run schema or files.
+`preflight` holds a `report`, optionally with `mode`, `cpu_pass_bytes` and
+`sources.system`. `preflight_refused` holds the failing `resources` and recorded
+`suggestions`; it means the model was stopped before moving to the GPU.
+`preflight_skipped` holds a `reason` and the `dtype` of weights that were not measured.
+New `preflight_comparison` events use `estimated_allocator_bytes`,
+`measured_peak_bytes`, `allocator_measured_to_estimated_ratio` and `source`,
+excluding context on both sides. Legacy `estimated_bytes` and
+`measured_to_estimated_ratio` are absent in new events. Optional `card` gives
+`measured_peak_bytes`, `estimated_low_bytes`, `estimated_high_bytes` (including
+context) and the measurement `source`. Old readers ignore these optional fields;
+new text readers still accept legacy comparisons. See docs/json.md for details.
+
 ### Scalar line format
 
 ```json
@@ -247,6 +273,29 @@ needed for these optional descriptor and metric keys.
 - Metric keys use `/` for grouping, which the dashboard turns into chart sections.
 - NaN and infinities are written as the strings `"NaN"`, `"Infinity"`, `"-Infinity"`, since JSON has no literals for them. The first occurrence per key also writes a `nonfinite_metric` event.
 - Writers buffer and flush at most once per second. Readers ignore a trailing partial line, which is what a crash leaves behind.
+
+### Machine stops and checkpoint durability
+
+Checkpoint saves and derived tensor artifacts (`analysis/activations.py` and
+`analysis/sae.py`) sync the temporary file through a writable handle before
+renaming it, then sync the directory on POSIX before hashing and recording the
+manifest entry. Windows skips directory sync. Unsupported sync operations warn
+once per manager and saving continues; durability then depends on the file system.
+A process crash cannot expose a partially written temporary file at its final
+name; surviving a machine stop additionally depends on successful sync and the
+storage honouring it. Metric and log writes are not synced on every write.
+
+On reopening, checkpoints whose size differs from the manifest are excluded
+from resume selection and retention, but left on disk as evidence. Older entries
+without a size remain eligible. The optional `checkpoint_damaged` event has
+`file`, `step`, `recorded_size` and `size_found`; old readers ignore this event.
+The manager's `damaged()` entries retain the original manifest fields and add
+`size_found`. Equal-size corruption still needs `tt verify`'s hash check.
+
+Linux AMD telemetry reads labelled edge, junction and memory sensors as
+`gpu/temp_c`, `gpu/temp_hotspot_c` and `gpu/temp_mem_c` (degrees Celsius), matching
+Windows. Without labels, `temp1_input` supplies `gpu/temp_c`. Unreadable sensors
+are omitted. These optional sample keys require no schema version change.
 
 ### Single writer rule
 
@@ -278,6 +327,12 @@ processes preserve each other's declarations; scalar logs still require one writ
 `tt resume <run_id>` relaunches the command recorded in `launch.json`, with `TT_RUN_DIR` pointing at the existing run directory and `TT_RESUME=1`. A script that was started by hand is resumed by running it again with `TT_RESUME_FROM=<run_id>`. Either way `tt.init()` reopens the existing run instead of creating a new one and appends a `resume` event carrying the checkpoint step. Readers discard earlier points at or after that step, so a resumed run shows one continuous series.
 
 `tt resume` refuses two kinds of run. An imported run is never relaunched, because its command, environment and directory were written on another machine. A run whose command held a credential cannot be relaunched from its record, because the record holds `<redacted>` in its place (section 19).
+
+Representation and SSL analysis results now use analysis schema 2: rank data
+includes the attainable rank and a nullable collapse verdict with its reason.
+The analysis reader continues to accept schema 1 records unchanged; the dashboard
+accepts their boolean verdict and missing attainable rank. Other analysis kinds
+retain schema 1.
 
 ### Schema versioning
 
@@ -680,6 +735,8 @@ With `--cuts`, `tt sweep` runs a search in the foreground (`launcher/sweep.py`; 
 - **The search holds the queue worker's lock** (`queue.worker_lock`), so it, a second search and `tt queue run` exclude each other.
 - **The record is the only state.** `sweeps/<name>.json` (`schema` 1, `kind` `search`) is rewritten atomically after every run: the candidates with their settings, run ids, and `value`, `step`, `epochs`, `rank` and `kept` at each cut, the final value, the confirmation runs, the seconds spent and the notes printed. A search in the state `out_of_time` or `stopped` is continued from it; `done` and `failed` are final. Like a waiting job's file, the record of a search that can still go on holds the real command and the working directory; in a final state the command is stored with credential values replaced and the directory is dropped.
 - **Time.** `--within` sets a deadline. A timer writes an epoch stop request for the run that is training when it passes, so the run ends at a checkpoint and resumes later.
+Search record optional keys (section 11): `cut_window` is the positive integer count of metric values averaged at cuts, default 1 for older records. Each candidate cut optionally holds `score`, the ranking mean, alongside the unchanged last `value`; readers fall back to `value`. Noise records optionally hold the redacted `config` used for measurement. Per-seed values in `evaluations[].values` supply matching windowed spreads. These additions retain schema 1 and older records remain readable.
+
 - **Noise.** `tt sweep noise` stores the spread of a metric between runs that differ only in their seed (`kind` `noise`). The report sets each cut's margin against it. The arithmetic of noise, cuts, forecast and report is `store/search.py`, which starts nothing.
 - **Optuna is an adapter, not a dependency** (`launcher/sweep_optuna.py`). It is imported on use from the Python that runs `tt`. For each batch a study is rebuilt in memory from the record, so nothing of Optuna's is stored and its pruners are not used.
 
@@ -867,6 +924,10 @@ Linux CI is set up from the first milestone for everything that needs no GPU, so
 
 ## 18. Repository layout and packaging
 
+`torch/preflight.py` performs CPU-only training memory accounts;
+`launcher/preflight_cli.py` launches `analysis/preflight_runner.py` in the project
+environment through the analysis-spec standard. Reports use existing events only.
+
 ```
 training-tracker/
   ARCHITECTURE.md
@@ -973,7 +1034,7 @@ The server binds to `127.0.0.1` and has no authentication. Binding elsewhere req
 ### The repository
 
 - `scripts/scan_secrets.py` scans tracked/staged/untracked files and git history (fail-closed) for token shapes, forbidden filenames, high-entropy strings against `.secrets.baseline`, and `.secrets.local`; see [docs/privacy.md](docs/privacy.md#before-you-push) for commands and pre-push hook setup.
-- CI (`.github/workflows/ci.yml`) runs for every pull request, whatever branch it targets, and for every push to `main`. On Ubuntu and Windows: lint, the tests, and the tree and history scans; the torch tests against a CPU build; the SDK tests on Python 3.11, 3.12 and 3.13. On Ubuntu only: the format check, and a rebuild of the dashboard that fails if the committed bundle differs from what `web/` produces, followed by the dashboard's render tests. A new push to a pull request stops the run for the push before it. Jobs have read-only permissions, and actions and pixi are pinned to exact versions.
+- CI (`.github/workflows/ci.yml`) runs for a pull request into `main` and when started by hand (`gh workflow run ci.yml --ref BRANCH`); a pull request into another branch runs nothing by itself, to spare a free plan's minutes. On Ubuntu and Windows: lint, the tests, and the tree and history scans; the torch tests against a CPU build; the SDK tests on Python 3.11, 3.12 and 3.13. On Ubuntu only: the format check, and a rebuild of the dashboard that fails if the committed bundle differs from what `web/` produces, followed by the dashboard's render tests. A new push to a pull request stops the run for the push before it. Jobs have read-only permissions, and actions and pixi are pinned to exact versions.
 - The SDK has no dependencies. The dashboard's bundled libraries are listed in THIRD_PARTY_NOTICES.md.
 
 ---

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 
 import pytest
@@ -308,11 +309,13 @@ def test_representation_report_flags_collapse(tmp_path):
     feats = {"healthy": randn(500, 20), "flat": collapsed}
     data = rep.representation_report(sink, feats, top=8)
     record = _read(tmp_path, "representation-step5")
+    assert record["schema"] == 2
     assert record["kind"] == "representation" and record["seconds"] is not None
     assert set(record["data"]) == {"layers", "spectrum"} and record["data"] == data
     by_name = {entry["layer"]: entry for entry in data["layers"]}
     assert set(by_name["flat"]) == {
-        "layer", "dim", "samples", "effective_rank", "participation_ratio", "collapsed"
+        "layer", "dim", "samples", "effective_rank", "participation_ratio", "collapsed",
+        "attainable_rank", "collapse_reason"
     }  # fmt: skip
     assert by_name["flat"]["collapsed"] is True and by_name["healthy"]["collapsed"] is False
     assert len(data["spectrum"]["healthy"]) == 8
@@ -362,6 +365,26 @@ def test_embedding_report(tmp_path):
     again = rep.embedding_report(None, {"first": x[:, :3], "last": x}, y, max_points=50, seed=1)
     assert again == data
     assert rep.embedding_report(None, {"a": x}, layer="a")["labels"] is None
+    # The names of the groups go into the result, where the dashboard's legend reads them.
+    named = rep.embedding_report(None, {"a": x}, y, label_names=["plain", "sweet", "sour"])
+    assert named["label_names"] == ["plain", "sweet", "sour"]
+    assert "label_names" not in rep.embedding_report(None, {"a": x}, label_names=["plain"])
+
+
+def test_the_embedding_picture_is_given_the_groups_names(tmp_path):
+    x, y = blobs()
+    model = torch.nn.Sequential(torch.nn.Linear(x.shape[1], 4))
+    batches = [(x[:90], y[:90]), (x[90:], y[90:])]
+    for extra, expected in (
+        ({"class_names": ["a", "b", "c"]}, ["a", "b", "c"]),
+        # A spec whose `forward` scores something else than its groups names them apart.
+        ({"class_names": ["one", "two"], "group_names": ["x", "y", "z"]}, ["x", "y", "z"]),
+        ({}, None),
+    ):
+        root = tmp_path / str(len(extra))
+        ctx = Context(model=model, device="cpu", layers=["0"], labelled_loader=batches, extra=extra)
+        rep.ANALYSES["embedding"](ctx, Sink(root / "run", step=1), {})
+        assert _read(root, "embedding-step1")["data"].get("label_names") == expected
 
 
 def test_ssl_report_detects_collapse(tmp_path):
@@ -370,7 +393,8 @@ def test_ssl_report_detects_collapse(tmp_path):
     good = rep.ssl_report(sink, z, z + 0.05 * randn(300, 32, seed=1))
     record = _read(tmp_path, "ssl-step5")
     assert record["kind"] == "ssl" and set(record["data"]) == {
-        "alignment", "uniformity", "effective_rank", "dim", "samples", "collapsed"
+        "alignment", "uniformity", "effective_rank", "dim", "samples", "collapsed",
+        "attainable_rank", "collapse_reason"
     }  # fmt: skip
     assert good["collapsed"] is False and good["dim"] == 32 and good["samples"] == 300
     direction = randn(1, 32, seed=2)
@@ -652,3 +676,35 @@ def test_gradient_monitor_as_a_trainer_callback(store):
     series = RunReader(run.dir).series()
     assert len(series["grad/norm"]) == 2 and "weights/norm" in series and "dead/1" in series
     assert all(len(m._forward_hooks) == 0 for m in model.modules()), "hooks removed at run end"
+
+
+@pytest.mark.parametrize("samples", [2, 32, 80, 160])
+def test_collapse_respects_sample_rank(samples):
+    width = 1472
+    noise = randn(samples, width)
+    low_rank = randn(samples, 1) @ randn(1, width, seed=1)
+    layers = rep.representation_report(None, {"noise": noise, "low": low_rank})["layers"]
+    for row in layers:
+        assert row["samples"] == samples
+        assert row["attainable_rank"] == min(samples - 1, width)
+        if samples - 1 < 0.05 * width:
+            assert row["collapsed"] is None
+            assert row["collapse_reason"] == "insufficient_samples"
+        else:
+            assert row["collapsed"] is (row["layer"] == "low")
+            assert row["collapse_reason"] is None
+    ssl = rep.ssl_report(None, noise, noise)
+    assert ssl["attainable_rank"] == samples - 1
+    assert ssl["collapsed"] is (None if samples < 75 else False)
+
+
+def test_old_rank_record_remains_readable(tmp_path):
+    directory = tmp_path / "analysis"
+    directory.mkdir()
+    old = {
+        "schema": 1,
+        "kind": "representation",
+        "data": {"layers": [{"samples": 32, "dim": 1472, "effective_rank": 30, "collapsed": True}]},
+    }
+    (directory / "old.json").write_text(json.dumps(old), encoding="utf-8")
+    assert load_result(tmp_path, "old") == old

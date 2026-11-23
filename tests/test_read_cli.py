@@ -674,3 +674,67 @@ def test_compare_primary_lead_and_single_run_seed_caution(store, capsys):
 def test_ls_short_project_flag(runs, capsys):
     assert cli.main(["ls", "-p", "absent"]) == 0
     assert capsys.readouterr().out == "no runs in project absent\n"
+
+
+def test_ls_time_excludes_pause_but_json_keeps_wall_time(runs, capsys):
+    reader = runs[0]
+    reader.paths.status_json.write_text(
+        json.dumps({"state": "finished", "started_at": 10, "ended_at": 120}),
+        encoding="utf-8",
+    )
+    (reader.paths.root / "events.jsonl").write_text(
+        "".join(
+            json.dumps({"type": kind, "t": stamp}) + "\n"
+            for kind, stamp in [
+                ("run_start", 10),
+                ("run_end", 20),
+                ("resume", 100),
+                ("run_end", 120),
+            ]
+        ),
+        encoding="utf-8",
+    )
+    assert cli.main(["ls"]) == 0
+    assert "30s" in capsys.readouterr().out
+    assert cli.main(["ls", "--json"]) == 0
+    rows = strict(capsys)
+    assert next(row for row in rows if row["id"] == reader.id)["duration_s"] == 110
+
+
+@pytest.mark.parametrize("command", ["show", "ls", "status", "diagnose"])
+def test_stale_duration_ends_at_last_activity(command, runs, monkeypatch, capsys):
+    reader = runs[0]
+    reader.paths.status_json.write_text(
+        json.dumps({"state": "running", "started_at": 100, "pid": 123}), encoding="utf-8"
+    )
+    monkeypatch.setattr("training_tracker.store.reader.run_process_alive", lambda *args: False)
+    monkeypatch.setattr("time.time", lambda: 1000)
+    for path in (reader.paths.status_json, reader.paths.scalars):
+        os.utime(path, (200, 200))
+    reader.paths.stdout.write_text("last output\n", encoding="utf-8")
+    os.utime(reader.paths.stdout, (300, 300))
+    words = [command] if command == "ls" else [command, reader.id]
+    assert cli.main(words) == 0
+    text = capsys.readouterr().out
+    assert "about" in text
+    # A table cell holds the duration alone, so the other columns stay on the screen;
+    # the age of the last write is in the sentence that `show` and `diagnose` print.
+    assert ("last wrote" in text) == (command in ("show", "diagnose"))
+    if command in ("ls", "status"):
+        assert max(len(line) for line in text.splitlines()) < 140
+    assert "3m20s" in text or "3m 20s" in text or "3 min 20 s" in text
+    assert cli.main([*words, "--json"]) == 0
+    result = strict(capsys)
+    row = (
+        next(item for item in result if item["id"] == reader.id)
+        if command == "ls"
+        else result["runs"][0]
+        if command == "status"
+        else result["completion"]
+        if command == "diagnose"
+        else result
+    )
+    if command == "show":
+        row = row["run"]
+    assert row["last_write_at"] == 300
+    assert row["elapsed_s" if command == "status" else "duration_s"] == 900

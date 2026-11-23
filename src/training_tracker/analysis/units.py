@@ -5,12 +5,12 @@ from __future__ import annotations
 import copy
 import re
 import time
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any
 
 import torch
 
-from . import Context, Sink, Skip, batch_size, require, timer, to_device
+from . import Context, Sink, Skip, batch_size, call_model, prepare_metric, require, timer, to_device
 from . import blocks as b
 from .hooks import capture, expand_units, intervene, preserved, unit_activations, unit_count
 
@@ -27,7 +27,7 @@ def _inputs(batch: Any) -> Any:
 def _slice(batch: Any, count: int) -> Any:
     if isinstance(batch, torch.Tensor):
         return batch[:count]
-    if isinstance(batch, dict):
+    if isinstance(batch, Mapping):
         return {key: _slice(value, count) for key, value in batch.items()}
     if isinstance(batch, (tuple, list)):
         return type(batch)(_slice(value, count) for value in batch)
@@ -120,7 +120,7 @@ def _images(inputs: Any, render: Callable | None = None) -> torch.Tensor | None:
     return None
 
 
-def _collect_all(model, batches, layers, device) -> dict[str, dict[str, torch.Tensor]]:
+def _collect_all(model, batches, layers, device, call=None) -> dict[str, dict[str, torch.Tensor]]:
     """What the batches do to each layer, in one pass of the model.
 
     For each layer that ran: `mean` and `max`, every example's activation of every unit
@@ -131,7 +131,7 @@ def _collect_all(model, batches, layers, device) -> dict[str, dict[str, torch.Te
     with preserved(model), torch.no_grad(), capture(model, layers, to_cpu=True) as seen:
         for batch in batches:
             seen.clear()
-            model(to_device(_inputs(batch), device))
+            call_model(model, to_device(_inputs(batch), device), call)
             for layer, output in seen.items():
                 found = parts.setdefault(layer, {"mean": [], "max": [], "abs_max": [], "sum": []})
                 magnitude = output.float().abs()
@@ -155,6 +155,7 @@ def collect(
     device: Any = "cpu",
     max_batches: int = 4,
     max_samples: int = 256,
+    call: Callable | None = None,
 ) -> dict:
     """One pass over the data for several layers, to hand to `top_examples`, `dead_units`
     and `ablation` as `shared`, so that they do not each run the model again."""
@@ -164,7 +165,7 @@ def collect(
         "capped": capped,
         "max_batches": max_batches,
         "max_samples": max_samples,
-        "stats": _collect_all(model, batches, list(layers), device),
+        "stats": _collect_all(model, batches, list(layers), device, call=call),
     }
 
 
@@ -175,8 +176,12 @@ def _data(shared, loader, max_batches, max_samples):  # noqa: ANN202
     return shared["batches"], shared["capped"], shared["max_batches"], shared["max_samples"]
 
 
-def _collect(model, batches, layer, device, reduce="mean", shared=None):
-    stats = shared["stats"] if shared is not None else _collect_all(model, batches, [layer], device)
+def _collect(model, batches, layer, device, reduce="mean", shared=None, call=None):
+    stats = (
+        shared["stats"]
+        if shared is not None
+        else _collect_all(model, batches, [layer], device, call=call)
+    )
     if layer not in stats:
         if shared is None and not sum(batch_size(batch) for batch in batches):
             raise ValueError("the analysis inputs contain no examples")
@@ -206,6 +211,7 @@ def top_examples(
     reduce: str = "mean",
     render: Callable | None = None,
     shared: dict | None = None,
+    call: Callable | None = None,
 ) -> dict:
     """Rank examples by a unit's mean (or maximum) activation across positions.
 
@@ -217,7 +223,7 @@ def top_examples(
         raise ValueError("reduce must be 'mean' or 'max'")
     with timer() as clock:
         batches, capped, max_batches, max_samples = _data(shared, loader, max_batches, max_samples)
-        values, activity = _collect(model, batches, layer, device, reduce, shared)
+        values, activity = _collect(model, batches, layer, device, reduce, shared, call=call)
         selected, unit_cap, selection_note = _chosen(units, activity, max_units, values.shape[0])
         if not activity.any():
             return _inactive_report(sink, "top-examples", layer, selection_note)
@@ -272,6 +278,7 @@ def dead_units(
     max_samples: int = 512,
     max_units: int = 200,
     shared: dict | None = None,
+    call: Callable | None = None,
 ) -> dict:
     """Count every unit; `max_units` only caps the displayed least-active units.
 
@@ -284,7 +291,9 @@ def dead_units(
     display_limit = min(max_units, 50)
     with timer() as clock:
         batches, capped, max_batches, max_samples = _data(shared, loader, max_batches, max_samples)
-        stats = shared["stats"] if shared else _collect_all(model, batches, [layer], device)
+        stats = (
+            shared["stats"] if shared else _collect_all(model, batches, [layer], device, call=call)
+        )
         if layer not in stats:
             raise ValueError("the selected layer did not run")
         active = stats[layer]["abs_max"] > threshold
@@ -342,12 +351,16 @@ def dead_units(
     )
 
 
-def _score(model, batches, device, loss_fn=None, metric=None):
+def _score(model, batches, device, loss_fn=None, metric=None, call=None):
     total, count = 0.0, 0
     with torch.no_grad():
         for batch in batches:
             batch = to_device(batch, device)
-            value = metric(model(_inputs(batch))) if metric is not None else loss_fn(model, batch)
+            value = (
+                metric(call_model(model, _inputs(batch), call), batch)
+                if metric is not None
+                else loss_fn(model, batch)
+            )
             size = batch_size(batch)
             total += float(torch.as_tensor(value).detach().float().cpu().mean()) * size
             count += size
@@ -369,25 +382,27 @@ def ablation(
     max_samples: int = 256,
     max_units: int = 16,
     shared: dict | None = None,
+    call: Callable | None = None,
 ) -> dict:
     """Replace one unit at a time (or a whole layer) by zero or its dataset mean.
 
     `shared` is what `collect` returned for these layers; its data and limits are then used.
     """
+    metric = prepare_metric(metric) if metric is not None else None
     if mode not in ("zero", "mean"):
         raise ValueError("mode must be zero or mean")
     if loss_fn is None and metric is None:
         raise ValueError("ablation needs loss_fn or metric")
     with timer() as clock:
         batches, capped, max_batches, max_samples = _data(shared, loader, max_batches, max_samples)
-        values, activity = _collect(model, batches, layer, device, shared=shared)
+        values, activity = _collect(model, batches, layer, device, shared=shared, call=call)
         selected, unit_cap, selection_note = _chosen(units, activity, max_units, values.shape[0])
         if not activity.any():
             return _inactive_report(sink, "ablation", layer, selection_note)
         replacement = values.mean(dim=0) if mode == "mean" else torch.zeros(values.shape[1])
         rows = []
         with preserved(model):
-            baseline = _score(model, batches, device, loss_fn, metric)
+            baseline = _score(model, batches, device, loss_fn, metric, call=call)
             for unit in [None] if whole_layer else selected:
                 mask = torch.zeros(values.shape[1])
                 if unit is None:
@@ -400,7 +415,7 @@ def ablation(
                     return output * (1 - weight) + expand_units(replacement, output) * weight
 
                 with intervene(model, {layer: edit}):
-                    score = _score(model, batches, device, loss_fn, metric)
+                    score = _score(model, batches, device, loss_fn, metric, call=call)
                 label = f"layer {layer}" if unit is None else f"unit {unit} of layer {layer}"
                 rows.append([label, score, score - baseline])
         rows.sort(key=lambda row: abs(row[2]), reverse=True)
@@ -437,9 +452,9 @@ def ablation(
     )
 
 
-def _gradient(model, inputs, layer, unit):
+def _gradient(model, inputs, layer, unit, call=None):
     with capture(model, [layer], detach=False) as seen:
-        model(inputs)
+        call_model(model, inputs, call)
         if layer not in seen:
             raise ValueError("the selected layer did not run")
         if not 0 <= unit < unit_count(seen[layer]):
@@ -461,6 +476,7 @@ def unit_attribution(
     steps: int = 32,
     max_samples: int = 8,
     max_features: int = 50,
+    call: Callable | None = None,
 ) -> dict:
     """Input gradients, or integrated gradients along a straight path from a baseline."""
     if steps < 1 or steps > 512 or max_samples < 1 or not 1 <= max_features <= 200:
@@ -470,7 +486,7 @@ def unit_attribution(
     values = inputs[:max_samples].detach()
     base = None if baseline is None else torch.broadcast_to(baseline.to(values), inputs.shape)
     base = None if base is None else base[:max_samples]
-    _, activity = _collect(model, [values], layer, values.device)
+    _, activity = _collect(model, [values], layer, values.device, call=call)
     if unit is not None and not 0 <= unit < len(activity):
         raise ValueError("unit is outside the layer's unit dimension")
     selected, _, note = _chosen(None if unit is None else [unit], activity, 1, len(values))
@@ -481,11 +497,13 @@ def unit_attribution(
     def compute(active_model, x, start):
         with preserved(active_model), torch.enable_grad():
             if start is None:
-                return _gradient(active_model, x.clone().requires_grad_(True), layer, unit)[0].cpu()
+                return _gradient(
+                    active_model, x.clone().requires_grad_(True), layer, unit, call=call
+                )[0].cpu()
             total = torch.zeros_like(x, device="cpu")
             for index in range(steps + 1):
                 point = (start + (x - start) * (index / steps)).detach().requires_grad_(True)
-                gradient = _gradient(active_model, point, layer, unit)[0].cpu()
+                gradient = _gradient(active_model, point, layer, unit, call=call)[0].cpu()
                 total += gradient * (0.5 if index in (0, steps) else 1.0)
             return (x - start).cpu() * (total / steps)
 
@@ -593,6 +611,7 @@ def feature_visualization(
     seed: int = 0,
     inputs: torch.Tensor | None = None,
     max_samples: int = 256,
+    call: Callable | None = None,
 ) -> dict:
     """Find bounded images that activate chosen units, using regularised input ascent.
 
@@ -623,7 +642,7 @@ def feature_visualization(
     else:
         probe = inputs[:max_samples]
         source_note = ""
-    _, activity = _collect(model, [probe], layer, device)
+    _, activity = _collect(model, [probe], layer, device, call=call)
     selected, unit_cap, note = _chosen(units, activity, max_units, len(probe))
     note += source_note
     if not activity.any():
@@ -643,7 +662,9 @@ def feature_visualization(
                     offsets = torch.randint(-jitter, jitter + 1, (2,), generator=generator).tolist()
                     shifted = _rolled(_rolled(x, offsets[0], -2), offsets[1], -1)
                     try:
-                        gradient, activation = _gradient(active_model, shifted, layer, unit)
+                        gradient, activation = _gradient(
+                            active_model, shifted, layer, unit, call=call
+                        )
                     except (RuntimeError, NotImplementedError):
                         if x.device.type == "cpu":
                             raise
@@ -651,7 +672,9 @@ def feature_visualization(
                         active_model.eval()
                         x = x.detach().cpu().requires_grad_(True)
                         shifted = _rolled(_rolled(x, offsets[0], -2), offsets[1], -1)
-                        gradient, activation = _gradient(active_model, shifted, layer, unit)
+                        gradient, activation = _gradient(
+                            active_model, shifted, layer, unit, call=call
+                        )
                         note += " Input ascent used a CPU copy after a device operation failed."
                     # Statistics and image regularisers run on CPU, including their gradients.
                     cpu = x.cpu()
@@ -673,7 +696,7 @@ def feature_visualization(
                     x = (x.detach().cpu() + learning_rate * gradient).clamp(0, 1).to(active_device)
                     completed = index + 1
                 with torch.no_grad(), capture(active_model, [layer], to_cpu=True) as seen:
-                    active_model(x)
+                    call_model(active_model, x, call)
                     activation = float(unit_activations(seen[layer])[0, unit])
             key = f"unit-{unit}"
             images[key] = _images(x)[0]
@@ -721,7 +744,14 @@ def _run(kind: str, ctx: Context, sink: Sink, options: dict) -> None:
     if kind in ("top_examples", "ablation", "dead_units"):
         require(ctx, "loader")
         # The three read the same data at the same layers, so the model runs over it once.
-        key = ("units", id(ctx.loader), tuple(layers), common["max_batches"], common["max_samples"])
+        key = (
+            "units",
+            id(ctx.loader),
+            tuple(layers),
+            common["max_batches"],
+            common["max_samples"],
+            id(ctx.call),
+        )
         if key not in ctx.cache:
             ctx.cache[key] = collect(
                 ctx.model,
@@ -730,6 +760,7 @@ def _run(kind: str, ctx: Context, sink: Sink, options: dict) -> None:
                 ctx.device,
                 common["max_batches"],
                 common["max_samples"],
+                call=ctx.call,
             )
         shared = ctx.cache[key]
     for layer in layers:
@@ -747,6 +778,7 @@ def _run(kind: str, ctx: Context, sink: Sink, options: dict) -> None:
                     render=ctx.render,
                     shared=shared,
                     **common,
+                    call=ctx.call,
                 )
             elif kind == "dead_units":
                 dead_units(
@@ -758,6 +790,7 @@ def _run(kind: str, ctx: Context, sink: Sink, options: dict) -> None:
                     threshold=float(options.get("threshold", 1e-8)),
                     shared=shared,
                     **common,
+                    call=ctx.call,
                 )
             else:
                 if ctx.metric is None and ctx.loss_fn is None:
@@ -775,6 +808,7 @@ def _run(kind: str, ctx: Context, sink: Sink, options: dict) -> None:
                     whole_layer=bool(options.get("whole_layer", False)),
                     shared=shared,
                     **common,
+                    call=ctx.call,
                 )
         else:
             if ctx.inputs is None:
@@ -792,6 +826,7 @@ def _run(kind: str, ctx: Context, sink: Sink, options: dict) -> None:
                     steps=int(options.get("steps", 32)),
                     max_samples=int(options.get("max_samples", 8)),
                     max_features=int(options.get("max_features", 50)),
+                    call=ctx.call,
                 )
             else:
                 if ctx.inputs.dim() != 4 or ctx.inputs.shape[1] not in (1, 3):
@@ -813,6 +848,7 @@ def _run(kind: str, ctx: Context, sink: Sink, options: dict) -> None:
                     total_variation=float(options.get("total_variation", 0.01)),
                     norm_penalty=float(options.get("norm_penalty", 0.001)),
                     seed=int(options.get("seed", 0)),
+                    call=ctx.call,
                 )
 
 

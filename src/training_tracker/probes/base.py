@@ -22,8 +22,8 @@ platform-specific code:
     proc/gpu_util       GPU utilisation attributable to the tracked process
     gpu/temp_c          GPU temperature
     gpu/power_w         GPU power draw
-    gpu/temp_hotspot_c  GPU hotspot temperature (AMD ADL)
-    gpu/temp_mem_c      GPU memory temperature (AMD ADL)
+    gpu/temp_hotspot_c  GPU hotspot (junction) temperature (AMD: ADL, and sysfs on Linux)
+    gpu/temp_mem_c      GPU memory temperature (AMD: ADL, and sysfs on Linux)
     gpu/fan_rpm         GPU fan RPM (AMD ADL)
     gpu/fan_pct         GPU fan percentage
     gpu/clock_mhz       GPU graphics clock

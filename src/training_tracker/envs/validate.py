@@ -261,12 +261,14 @@ def _index_url(value: Any, dashboard: bool, problems: list[str]) -> str | None:
     return value
 
 
-def _project_fields(value: Any, dashboard: bool, problems: list[str]) -> tuple[str | None, bool]:
-    """The project's name and whether a git repository was asked for."""
+def _project_fields(
+    value: Any, dashboard: bool, problems: list[str]
+) -> tuple[str | None, bool, bool]:
+    """The project's name, whether a git repository was asked for, and whether AGENTS.md is."""
     if not isinstance(value, dict):
         problems.append("the project must be empty or a table with a name")
-        return None, False
-    allowed = ("name",) if dashboard else ("name", "git")
+        return None, False, True
+    allowed = ("name",) if dashboard else ("name", "git", "agents_md")
     problems += [f"unknown project field {_show(key)}" for key in value if key not in allowed]
     name = value.get("name")
     git = False if dashboard else value.get("git", False)
@@ -279,7 +281,11 @@ def _project_fields(value: Any, dashboard: bool, problems: list[str]) -> tuple[s
     if not isinstance(git, bool):
         problems.append("the project's git field must be true or false")
         git = False
-    return name, git
+    agents_md = True if dashboard else value.get("agents_md", True)
+    if not isinstance(agents_md, bool):
+        problems.append("the project's agents_md field must be true or false")
+        agents_md = True
+    return name, git, agents_md
 
 
 # --- where it goes --------------------------------------------------------------------
@@ -525,12 +531,16 @@ def _project(
     machine: Machine,
     problems: list[str],
     warnings: list[str],
+    agents_md: bool = True,
 ) -> Project | None:
     if git and machine.git is None:
         problems.append("git is not installed: it was not found on PATH")
     if directory is None or name is None:
         return None
     kept = _check_project(directory, problems, warnings)
+    if not agents_md and scaffold.AGENTS_FILE not in kept:
+        # Asked to leave it out: planned like a file that is there already, without the warning.
+        kept = (*kept, scaffold.AGENTS_FILE)
     return Project(name, str(directory), machine.git if git else None, kept)
 
 
@@ -673,7 +683,7 @@ def _gpu_target(
 
 
 def validate_project(
-    directory: Any, name: Any, git: bool, machine: Machine
+    directory: Any, name: Any, git: bool, machine: Machine, agents_md: bool = True
 ) -> tuple[Project | None, list[str], list[str]]:
     """Check a request for a project without an environment: `tt project new DIR`.
 
@@ -687,8 +697,8 @@ def validate_project(
         name = place.name
     checked = None
     if name is not None:
-        checked, _ = _project_fields({"name": name}, False, problems)
-    project = _project(checked, git, place, machine, problems, warnings)
+        checked, _, _ = _project_fields({"name": name}, False, problems)
+    project = _project(checked, git, place, machine, problems, warnings, agents_md)
     return (None if problems else project), problems, warnings
 
 
@@ -750,8 +760,8 @@ def validate_request(
         )
     project = None
     if wants_project:
-        project_name, git = _project_fields(data["project"], dashboard, problems)
-        project = _project(project_name, git, directory, machine, problems, warnings)
+        project_name, git, agents_md = _project_fields(data["project"], dashboard, problems)
+        project = _project(project_name, git, directory, machine, problems, warnings, agents_md)
     register = _registration(
         data, machine, dashboard, directory if wants_project else None, problems
     )

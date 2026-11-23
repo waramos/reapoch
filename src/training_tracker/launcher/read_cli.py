@@ -27,7 +27,7 @@ from ..store.reader import (
     list_runs,
     run_process_alive,
 )
-from ..store.summary import summarize
+from ..store.summary import stale_duration_text, summarize
 from .guard import agent_mode
 
 
@@ -450,7 +450,7 @@ def _status_cells(row: dict) -> list[str]:
         row["project"],
         row["state"],
         datetime.fromtimestamp(started).strftime("%Y-%m-%d %H:%M:%S") if started else "-",
-        _duration_text(row["elapsed_s"]),
+        stale_duration_text(row, _duration_text, short=True) or _duration_text(row["elapsed_s"]),
         row["last_step"],
         # How long ago the run last wrote a metric; a long time means it is stuck.
         _duration_text(row["metric_age_s"]) + (" ago" if row["metric_age_s"] is not None else ""),
@@ -518,6 +518,7 @@ def cmd_status(args: argparse.Namespace) -> int:
                         "backend",
                     )
                 },
+                **({"last_write_at": info["last_write_at"]} if "last_write_at" in info else {}),
                 "elapsed_s": info["duration_s"],
                 "metric_age_s": age,
                 "pid": status.get("pid"),
