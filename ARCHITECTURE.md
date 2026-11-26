@@ -976,7 +976,8 @@ training-tracker/
                             interpretability analyses; spec: ready-made specs for
                             classification, segmentation and regression
   web/                      dashboard source
-  examples/                 mnist_vae/, nuclei_unet/
+  examples/                 mnist_vae/, nuclei_unet/, vessel_3d/, lausanne_mra/,
+                            experiment_loop/, finetune_text/
   scripts/scan_secrets.py   the secret scanner
   .githooks/pre-push        runs the scanner before a push
   .github/workflows/ci.yml

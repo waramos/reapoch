@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [0.1.0] - unreleased
 
+- `examples/lausanne_mra/` trains a small 3D U-Net to find intracranial aneurysms in TOF-MRA (OpenNeuro ds003949), split by subject, with detection metrics per lesion and per subject on whole held-out scans, and a driver that runs it on a Colab GPU and follows it with `tt pull`. Tested offline on synthetic scans; not yet run on Colab. `examples/vessel_3d/` gained a test.
+
 - Removed the duplicate electricity-price mirror builder and its tests. The public mirror at `raw.githubusercontent.com/waramos/reapoch-energy-data/main` is now the default for Energinet DK1 and DK2 only, within existing price lookup gates. Explicit mirror URLs still apply to all sources; an empty string disables the default. Mirror failures retain the existing behaviour, including no direct Energinet fallback.
 
 - CI runs for a pull request into `main` and when started by hand, no longer for every pull request: a stack of pull requests spent a free plan's minutes several times over.

@@ -1,0 +1,267 @@
+#!/usr/bin/env bash
+# Train the Lausanne TOF-MRA example on a Google Colab GPU and follow it from here.
+# Linux or macOS (Google's colab CLI does not run on native Windows).
+#
+# It builds Reapoch's wheel, starts a Colab session, sends the wheel and this example, runs
+# job.py there (prepare.py, then train.py under `tt run`), pulls the runs into the local store
+# while they train, brings the results home, and always stops the session at the end, also
+# after a failure or Ctrl+C. It reads, stores and sends no credential: the colab CLI holds its
+# own sign-in, and `colab ssh` (which the live pull uses) its own key, or the key file named
+# with --identity, whose path alone is passed on to `tt pull`.
+
+set -euo pipefail
+
+GPU="T4"
+QUICK="false"
+FOLLOW="true"
+SEEDS="0"
+EPOCHS=""
+IDENTITY="${REAPOCH_COLAB_KEY:-}"
+
+usage() {
+    cat <<'EOF'
+Usage: colab.sh [--gpu NAME] [--quick] [--seeds LIST] [--epochs N] [--no-follow]
+                [--identity KEY]
+
+Options:
+  --gpu NAME      Colab GPU runtime: T4, L4, G4, A100 or H100 (default: T4)
+  --quick         A few subjects and two epochs, to see the whole path work
+  --seeds LIST    Seeds to train, comma-separated (default: 0), e.g. 0,1,2
+  --epochs N      Epochs per run (default: 40, or 2 with --quick)
+  --no-follow     Do not pull the runs into the local store while they train
+  --identity KEY  SSH key file for `colab ssh`, which the live pull uses
+                  (default: $REAPOCH_COLAB_KEY, else colab's own default key)
+  -h, --help      Show this help and exit
+EOF
+}
+
+needs_value() {
+    if [[ $# -lt 2 || -z "$2" ]]; then
+        echo "Error: $1 requires a value" >&2
+        exit 2
+    fi
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --gpu) needs_value "$@"; GPU="$2"; shift 2 ;;
+        --gpu=*) GPU="${1#--gpu=}"; shift ;;
+        --quick) QUICK="true"; shift ;;
+        --seeds) needs_value "$@"; SEEDS="$2"; shift 2 ;;
+        --seeds=*) SEEDS="${1#--seeds=}"; shift ;;
+        --epochs) needs_value "$@"; EPOCHS="$2"; shift 2 ;;
+        --epochs=*) EPOCHS="${1#--epochs=}"; shift ;;
+        --no-follow) FOLLOW="false"; shift ;;
+        --identity) needs_value "$@"; IDENTITY="$2"; shift 2 ;;
+        --identity=*) IDENTITY="${1#--identity=}"; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "Error: unknown argument: $1" >&2; usage >&2; exit 2 ;;
+    esac
+done
+
+if [[ ! "$SEEDS" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
+    echo "Error: --seeds takes numbers separated by commas, e.g. 0,1,2" >&2
+    exit 2
+fi
+if [[ -n "$EPOCHS" && ! "$EPOCHS" =~ ^[1-9][0-9]*$ ]]; then
+    echo "Error: --epochs takes a positive whole number" >&2
+    exit 2
+fi
+if [[ -z "$GPU" ]]; then
+    echo "Error: --gpu needs a name" >&2
+    exit 2
+fi
+
+if ! command -v colab >/dev/null 2>&1; then
+    cat >&2 <<'EOF'
+Error: 'colab' command not found on PATH.
+Install Google's Colab CLI on Linux or macOS with:
+  uv tool install google-colab-cli
+then sign in once with 'colab sessions' before running this script.
+EOF
+    exit 1
+fi
+
+PYTHON_BIN="${PYTHON:-}"
+if [[ -z "$PYTHON_BIN" ]]; then
+    if command -v python3 >/dev/null 2>&1; then
+        PYTHON_BIN="python3"
+    elif command -v python >/dev/null 2>&1; then
+        PYTHON_BIN="python"
+    else
+        echo "Error: python3 or python not found on PATH." >&2
+        exit 1
+    fi
+fi
+
+if command -v uv >/dev/null 2>&1; then
+    BUILD_WITH="uv"
+elif "$PYTHON_BIN" -m build --version >/dev/null 2>&1; then
+    BUILD_WITH="build"
+else
+    echo "Error: neither uv nor Python's 'build' module is available (pip install build)." >&2
+    exit 1
+fi
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+SESSION_NAME="reapoch-lausanne"
+REMOTE="/content/lausanne"
+DATE_TAG="$(date +%Y%m%d-%H%M%S)"
+OUT_ZIP="./lausanne-results-${DATE_TAG}.zip"
+OUT_DIR="./lausanne-results-${DATE_TAG}"
+FOLLOW_LOG="./lausanne-results-${DATE_TAG}-follow.log"
+
+TMP_DIR="$(mktemp -d)"
+SESSION_ACTIVE=0
+NEW_SUCCEEDED=0
+FOLLOW_PID=""
+PULLED=0
+
+cleanup() {
+    local status=$?
+    set +e
+    if [[ -n "$FOLLOW_PID" ]]; then
+        kill -TERM "$FOLLOW_PID" 2>/dev/null
+        wait "$FOLLOW_PID" 2>/dev/null
+    fi
+    if [[ "$SESSION_ACTIVE" -eq 1 ]]; then
+        echo "Stopping Colab session '$SESSION_NAME'..."
+        if colab stop -s "$SESSION_NAME"; then
+            echo "Confirmed: session '$SESSION_NAME' stopped and its GPU runtime released."
+        elif [[ "$NEW_SUCCEEDED" -eq 1 ]]; then
+            echo "WARNING: could not stop '$SESSION_NAME'; run 'colab stop -s $SESSION_NAME'." >&2
+        fi
+    fi
+    rm -rf "$TMP_DIR"
+    return "$status"
+}
+
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+echo "Building the wheel..."
+mkdir -p "$TMP_DIR/dist"
+if [[ "$BUILD_WITH" == "uv" ]]; then
+    uv build --wheel --out-dir "$TMP_DIR/dist" "$REPO_ROOT"
+else
+    "$PYTHON_BIN" -m build --wheel --outdir "$TMP_DIR/dist" "$REPO_ROOT"
+fi
+WHEEL_PATH="$(ls -1 "$TMP_DIR"/dist/*.whl 2>/dev/null | head -n 1 || true)"
+if [[ -z "$WHEEL_PATH" || ! -f "$WHEEL_PATH" ]]; then
+    echo "Error: the wheel build produced no .whl file" >&2
+    exit 1
+fi
+WHEEL_NAME="$(basename "$WHEEL_PATH")"
+
+# Only the example's own source and text go: data, weights or outputs left in the folder
+# would otherwise be uploaded with it.
+echo "Packing examples/lausanne_mra..."
+"$PYTHON_BIN" - "$REPO_ROOT" "$TMP_DIR/example.zip" <<'PY'
+import sys
+import zipfile
+from pathlib import Path
+
+root, out = Path(sys.argv[1]), Path(sys.argv[2])
+folder = root / "examples" / "lausanne_mra"
+with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+    for path in sorted(folder.iterdir()):
+        if path.is_file() and path.suffix in (".py", ".md", ".sh"):
+            archive.write(path, arcname=path.relative_to(root).as_posix())
+PY
+
+"$PYTHON_BIN" - "$TMP_DIR/config.json" "$REMOTE" "$WHEEL_NAME" "$QUICK" "$SEEDS" "$EPOCHS" <<'PY'
+import json
+import sys
+
+out, remote, wheel, quick, seeds, epochs = sys.argv[1:7]
+settings = {
+    "root": remote,
+    "wheel": f"{remote}/{wheel}",
+    "example_zip": f"{remote}/example.zip",
+    "backend": "cuda",
+    "quick": quick == "true",
+    "seeds": [int(s) for s in seeds.split(",")],
+}
+if epochs:
+    settings["epochs"] = int(epochs)
+with open(out, "w", encoding="utf-8") as handle:
+    json.dump(settings, handle, indent=2)
+    handle.write("\n")
+PY
+
+echo "Starting Colab session '$SESSION_NAME' (GPU: $GPU)..."
+# Set before the call, so that a session half made by a failed call is still stopped.
+SESSION_ACTIVE=1
+colab new -s "$SESSION_NAME" --gpu "$GPU"
+NEW_SUCCEEDED=1
+
+printf 'import os; os.makedirs("%s", exist_ok=True)\n' "$REMOTE" | colab exec -s "$SESSION_NAME"
+echo "Uploading the wheel, the example and the settings..."
+colab upload -s "$SESSION_NAME" "$WHEEL_PATH" "$REMOTE/$WHEEL_NAME"
+colab upload -s "$SESSION_NAME" "$TMP_DIR/example.zip" "$REMOTE/example.zip"
+colab upload -s "$SESSION_NAME" "$TMP_DIR/config.json" "$REMOTE/config.json"
+
+TT_CMD=()
+if command -v tt >/dev/null 2>&1; then
+    TT_CMD=(tt)
+elif command -v pixi >/dev/null 2>&1 && [[ -f "$REPO_ROOT/pixi.toml" ]]; then
+    TT_CMD=(pixi run --manifest-path "$REPO_ROOT/pixi.toml" tt)
+fi
+FOLLOW_URL="colab://$SESSION_NAME$REMOTE/work/tt_home"
+if [[ -n "$IDENTITY" ]]; then
+    # Quoted as the kit's driver does, so a path with spaces or '&' stays one query value.
+    QUOTED="$("$PYTHON_BIN" -c \
+        'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1]))' "$IDENTITY")"
+    FOLLOW_URL="$FOLLOW_URL?identity=$QUOTED"
+fi
+if [[ "$FOLLOW" == "true" && ${#TT_CMD[@]} -gt 0 ]]; then
+    echo "Following the runs into the local store as they train (log: $FOLLOW_LOG)..."
+    "${TT_CMD[@]}" pull "$FOLLOW_URL" --follow --interval 15 >"$FOLLOW_LOG" 2>&1 &
+    FOLLOW_PID=$!
+elif [[ "$FOLLOW" == "true" ]]; then
+    echo "No 'tt' here, so the runs are not followed; import the bundles afterwards."
+fi
+
+echo "Running the job (download, patches, training; this takes a while)..."
+JOB_RC=0
+colab exec -s "$SESSION_NAME" --timeout 0 -f "$SCRIPT_DIR/job.py" || JOB_RC=$?
+
+if [[ -n "$FOLLOW_PID" ]]; then
+    kill -TERM "$FOLLOW_PID" 2>/dev/null || true
+    wait "$FOLLOW_PID" 2>/dev/null || true
+    FOLLOW_PID=""
+    echo "Pulling the runs' final state..."
+    if "${TT_CMD[@]}" pull "$FOLLOW_URL" >>"$FOLLOW_LOG" 2>&1; then
+        PULLED=1
+    else
+        echo "Warning: the final pull failed; see $FOLLOW_LOG. Import the bundles instead." >&2
+    fi
+fi
+
+echo "Downloading the results archive to $OUT_ZIP..."
+DL_RC=0
+colab download -s "$SESSION_NAME" "$REMOTE/results.zip" "$OUT_ZIP" || DL_RC=$?
+
+RUNS="$(printf 'lausanne-seed%s ' ${SEEDS//,/ })"
+if [[ "$DL_RC" -eq 0 && -f "$OUT_ZIP" ]]; then
+    echo
+    echo "Results saved to $OUT_ZIP"
+    if [[ "$PULLED" -eq 1 ]]; then
+        echo "The runs are in your local store already ('tt ls' marks them @colab):"
+        echo "  tt compare $RUNS"
+    else
+        echo "To bring the runs into your local store:"
+        echo "  unzip $OUT_ZIP -d $OUT_DIR"
+        echo "  for b in $OUT_DIR/bundles/*.ttrun.zip; do tt import \"\$b\"; done"
+        echo "  tt compare $RUNS"
+    fi
+else
+    echo "Warning: could not download $REMOTE/results.zip (exit $DL_RC)." >&2
+fi
+
+if [[ "$JOB_RC" -ne 0 ]]; then
+    exit "$JOB_RC"
+fi
+exit "$DL_RC"
