@@ -29,6 +29,16 @@ tt run --backend cpu -- python train.py seed=2
 
 For a quick check that everything is wired up, `python train.py epochs=2 limit=96 base=8` runs in under a minute on a CPU.
 
+## When batch normalisation fails on the GPU
+
+Some ROCm builds cannot compile the vendor library's batch-normalisation kernel for a card, and the first forward pass then stops with `miopenStatusUnknownError` ([docs/environments.md](../../docs/environments.md)). `train_native_bn.py` runs the same training with that one layer computed by PyTorch's own kernel, and convolutions still go through the vendor library:
+
+```bash
+tt run --backend rocm -- python train_native_bn.py seed=0
+```
+
+On a Radeon RX 5700 XT under Windows, with a ROCm 10.1.0 build, the plain script failed this way on 256-pixel images and the wrapper trained: its forward pass matched the CPU to within 2e-6 on a small network, and one run reached a validation Dice of 0.89 after seven epochs at 23 images per second before it was cut off. No full run has finished on that setup.
+
 ## Analyse a run
 
 `analysis_spec.py` in this folder tells `tt analyze` how to rebuild the model. It is the segmentation factory with the four things only this project knows: the two kinds of image, the layers, what patching undoes and which way steering goes ([docs/analysis-spec.md](../../docs/analysis-spec.md)).
