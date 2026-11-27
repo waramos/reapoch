@@ -10,13 +10,15 @@ from pathlib import Path
 
 import pytest
 
+from training_tracker import init, settings
 from training_tracker._util import atomic_write_json, sha256_text
-from training_tracker.launcher import cli
-from training_tracker.probes import provenance
+from training_tracker.launcher import cli, supervisor
+from training_tracker.probes import hardware, provenance
 from training_tracker.report.page import build_html
 from training_tracker.report.text import build_markdown
-from training_tracker.store import RunReader
+from training_tracker.store import RunPaths, RunReader, lineage
 from training_tracker.store.compare import compare
+from training_tracker.store.shareable import shareable_provenance
 
 
 @pytest.fixture
@@ -94,12 +96,101 @@ def test_untracked_hash_reads_only_names_and_sizes_and_retains_no_names(
     assert all(cwd == tmp_path for args, cwd in calls if args[0] == "ls-files")
 
 
+@pytest.fixture
+def outside_checkout(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("TT_HOME", str(tmp_path / "store"))
+    for key in ("TT_RUN_DIR", "TT_RESUME_FROM", "TT_SUPERVISED", "TT_BACKEND"):
+        monkeypatch.delenv(key, raising=False)
+    settings.global_config_path().write_text(
+        "[capture]\ntelemetry = false\nhost_details = false\n", encoding="utf-8", newline="\n"
+    )
+    monkeypatch.setattr(provenance, "run_git", lambda args, cwd: None)
+    monkeypatch.setattr(provenance, "environment_info", lambda: {})
+    monkeypatch.setattr(provenance, "system_info", lambda: {})
+    monkeypatch.setattr(hardware, "system_info", lambda: {})
+
+
+@pytest.mark.parametrize(
+    ("commit", "dirty", "expected_dirty"),
+    [
+        ("a" * 40, "true", True),
+        ("b" * 64, "false", False),
+        (None, None, None),
+        ("private/file.py", "true", None),
+        ("a" * 40, None, None),
+    ],
+)
+def test_a_run_records_valid_reported_code_outside_a_checkout(
+    outside_checkout, monkeypatch, commit, dirty, expected_dirty
+):
+    for key, value in (("REAPOCH_LAUNCH_GIT_COMMIT", commit), ("REAPOCH_LAUNCH_GIT_DIRTY", dirty)):
+        if value is None:
+            monkeypatch.delenv(key, raising=False)
+        else:
+            monkeypatch.setenv(key, value)
+    run = init(project="example", argv=[])
+    run.finish()
+    reader = RunReader(run.dir)
+    expected = {"available": False}
+    cautions = ["code_not_recorded"]
+    if expected_dirty is not None:
+        expected.update(available=True, commit=commit, dirty=expected_dirty, source="launcher")
+        cautions = ["missing_patch_hash"] if expected_dirty else []
+    record = reader.provenance()
+    assert record["code"] == expected
+    assert shareable_provenance(record)["code"] == expected
+    assert not any(key.startswith("REAPOCH_LAUNCH_GIT_") for key in record["env_vars"])
+    assert not (reader.paths.artifacts_dir / "dirty.patch").exists()
+    assert [c["kind"] for c in compare([reader])["cautions"] if c["section"] == "code"] == cautions
+
+
+def test_a_checkout_takes_precedence_over_reported_code(
+    outside_checkout, git_readings, monkeypatch
+):
+    monkeypatch.setenv("REAPOCH_LAUNCH_GIT_COMMIT", "b" * 40)
+    monkeypatch.setenv("REAPOCH_LAUNCH_GIT_DIRTY", "false")
+    run = init(project="example", argv=[])
+    run.finish()
+    reader = RunReader(run.dir)
+    code = reader.provenance()["code"]
+    assert code["commit"] == "a" * 40 and code["dirty"] is True and code["available"] is True
+    assert "source" not in code
+    assert (reader.paths.artifacts_dir / "dirty.patch").is_file()
+
+
+def test_an_uninstrumented_run_keeps_reported_code(outside_checkout, tmp_path, monkeypatch):
+    monkeypatch.setenv("REAPOCH_LAUNCH_GIT_COMMIT", "a" * 40)
+    monkeypatch.setenv("REAPOCH_LAUNCH_GIT_DIRTY", "true")
+    paths = RunPaths(tmp_path / "20260101-000000-aaaa")
+    paths.ensure()
+    request = supervisor.LaunchRequest(["python", "train.py"])
+    supervisor._finalize_uninstrumented(paths, request, code_at_start=supervisor._code_now())
+    reader = RunReader(paths.root)
+    assert reader.provenance()["code"] == {
+        "available": True,
+        "commit": "a" * 40,
+        "dirty": True,
+        "source": "launcher",
+    }
+
+
 def make_reader(tmp_path, suffix, **record):
     root = tmp_path / f"20260101-000000-{suffix}"
     atomic_write_json(root / "run.json", {"name": suffix, "project": "p"})
     atomic_write_json(root / "status.json", {"state": "finished"})
     atomic_write_json(root / "provenance.json", record)
     return RunReader(root)
+
+
+def test_reproducing_reported_dirty_code_does_not_promise_a_patch(outside_checkout, tmp_path):
+    code = {"available": True, "commit": "a" * 40, "dirty": True, "source": "launcher"}
+    reader = make_reader(tmp_path, "aaaa", code=code)
+    checks = lineage.reproduce(reader, cwd=tmp_path)["checks"]
+    dirty = next(check for check in checks if check["name"] == "uncommitted changes")
+    assert dirty["recorded"] is True
+    assert "launching machine" in dirty["note"]
+    assert "artifacts/dirty.patch" not in dirty["note"]
 
 
 @pytest.mark.parametrize("field", ["patch_sha256", "untracked_sha256", "untracked_count"])

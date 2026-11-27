@@ -129,3 +129,7 @@ tt-report_*.md
 # raw output from another machine, to read before passing on.
 remote-check-results-*.zip
 remote-check-results-*/
+
+# Previous Lausanne results should not mark the next launch as dirty.
+lausanne-results-*.zip
+lausanne-results-*/

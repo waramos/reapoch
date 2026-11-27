@@ -111,6 +111,22 @@ fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+
+# The build itself can change the tree, so take the reading before it starts.
+GIT_COMMIT=""
+GIT_DIRTY=""
+if GIT_ROOT="$(git -C "$REPO_ROOT" rev-parse --show-toplevel 2>/dev/null)" &&
+    [[ -n "$GIT_ROOT" ]] &&
+    GIT_ROOT="$(cd -- "$GIT_ROOT" 2>/dev/null && pwd -P)" &&
+    [[ "$GIT_ROOT" == "$(cd -- "$REPO_ROOT" && pwd -P)" ]] &&
+    GIT_COMMIT="$(git -C "$REPO_ROOT" rev-parse --verify HEAD 2>/dev/null)" &&
+    [[ "$GIT_COMMIT" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] &&
+    GIT_STATUS="$(GIT_OPTIONAL_LOCKS=0 git -C "$REPO_ROOT" -c core.fsmonitor=false \
+        status --porcelain --untracked-files=normal 2>/dev/null)"; then
+    GIT_DIRTY="false"
+    [[ -z "$GIT_STATUS" ]] || GIT_DIRTY="true"
+fi
+
 SESSION_NAME="reapoch-lausanne"
 REMOTE="/content/lausanne"
 DATE_TAG="$(date +%Y%m%d-%H%M%S)"
@@ -182,11 +198,12 @@ with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as archive:
             archive.write(path, arcname=path.relative_to(root).as_posix())
 PY
 
-"$PYTHON_BIN" - "$TMP_DIR/config.json" "$REMOTE" "$WHEEL_NAME" "$QUICK" "$SEEDS" "$EPOCHS" <<'PY'
+"$PYTHON_BIN" - "$TMP_DIR/config.json" "$REMOTE" "$WHEEL_NAME" "$QUICK" "$SEEDS" "$EPOCHS" \
+    "$GIT_COMMIT" "$GIT_DIRTY" <<'PY'
 import json
 import sys
 
-out, remote, wheel, quick, seeds, epochs = sys.argv[1:7]
+out, remote, wheel, quick, seeds, epochs, commit, dirty = sys.argv[1:]
 settings = {
     "root": remote,
     "wheel": f"{remote}/{wheel}",
@@ -197,6 +214,8 @@ settings = {
 }
 if epochs:
     settings["epochs"] = int(epochs)
+if dirty:
+    settings.update(git_commit=commit, git_dirty=dirty == "true")
 with open(out, "w", encoding="utf-8") as handle:
     json.dump(settings, handle, indent=2)
     handle.write("\n")

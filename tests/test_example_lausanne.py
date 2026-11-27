@@ -1261,10 +1261,46 @@ def test_the_remote_job_refuses_an_archive_that_leads_outside(tmp_path):
     assert job.unpack_example(good, tmp_path / "dest").name == "lausanne_mra"
 
 
+@pytest.mark.parametrize("dirty", [True, False, None])
+def test_the_remote_job_passes_checkout_settings_to_each_run(tmp_path, monkeypatch, dirty):
+    commit = "a" * 40
+    config = tmp_path / "config.json"
+    archive = tmp_path / "example.zip"
+    with zipfile.ZipFile(archive, "w") as handle:
+        handle.writestr("examples/lausanne_mra/train.py", "")
+    settings = {"root": str(tmp_path), "example_zip": str(archive), "seeds": [0, 2]}
+    expected = (None, None)
+    if dirty is not None:
+        settings.update(git_commit=commit, git_dirty=dirty)
+        expected = (commit, str(dirty).lower())
+    config.write_text(json.dumps(settings), encoding="utf-8", newline="\n")
+    monkeypatch.setattr(sys, "argv", ["job.py", "--config", str(config)])
+    monkeypatch.setenv("REAPOCH_LAUNCH_GIT_COMMIT", "b" * 40)
+    monkeypatch.setenv("REAPOCH_LAUNCH_GIT_DIRTY", "true")
+    recorded = []
+
+    def checked(cmd, env, cwd=None):
+        if "prepare.py" in cmd:
+            meta = tmp_path / "prepared" / "meta.json"
+            meta.parent.mkdir()
+            meta.write_text('{"counts": {}}', encoding="utf-8", newline="\n")
+        if cmd[3:4] == ["run"]:
+            recorded.append(
+                (env.get("REAPOCH_LAUNCH_GIT_COMMIT"), env.get("REAPOCH_LAUNCH_GIT_DIRTY"))
+            )
+        return ["stand-in"]
+
+    monkeypatch.setattr(job, "_checked", checked)
+    assert job.main() == 0
+    assert recorded == [expected, expected]
+
+
 FAKE_COLAB = """#!/usr/bin/env bash
 echo "colab $*" >> "$FAKE_LOG"
 case "$1" in
     new) [[ -z "${FAKE_NEW_FAIL:-}" ]] || exit 4 ;;
+    upload)
+        if [[ "${@: -1}" == */config.json ]]; then cp "${@: -2:1}" "$FAKE_SETTINGS"; fi ;;
     exec)
         if [[ "$*" == *" -f "* ]]; then
             # A real job outlasts the start of the follower; one that ended first would have
@@ -1297,10 +1333,32 @@ esac
 exit 0
 """
 FAKE_UV = """#!/usr/bin/env bash
+: > "$FAKE_SETTINGS.wheel-built"
 while [[ $# -gt 0 ]]; do
     if [[ "$1" == "--out-dir" ]]; then : > "$2/reapoch-0.1.0-py3-none-any.whl"; fi
     shift
 done
+"""
+FAKE_GIT = """#!/usr/bin/env bash
+[[ -n "${FAKE_GIT_STATE:-}" && ! -e "$FAKE_SETTINGS.wheel-built" ]] || exit 128
+[[ "$1" == "-C" && -f "$2/examples/lausanne_mra/colab.sh" ]] || exit 128
+root="$2"
+shift 2
+case "$*" in
+    'rev-parse --show-toplevel')
+        if [[ -n "${FAKE_GIT_TOPLEVEL:-}" ]]; then
+            printf '%s\\n' "$FAKE_GIT_TOPLEVEL"
+        else
+            (cd -- "$root" && pwd -P)
+        fi ;;
+    'rev-parse --verify HEAD') printf '%040d\\n' 1 ;;
+    *'status --porcelain --untracked-files=normal')
+        case "$FAKE_GIT_STATE" in
+            tracked) printf ' M train.py\\n' ;;
+            untracked) printf '?? scratch.txt\\n' ;;
+        esac ;;
+    *) exit 128 ;;
+esac
 """
 FAKE_TT = """#!/usr/bin/env bash
 echo "tt $*" >> "$FAKE_LOG"
@@ -1335,7 +1393,7 @@ def launcher(tmp_path):
         pytest.skip("needs a POSIX shell (on Windows, set LAUSANNE_TEST_BASH)")
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    for name, text in (("colab", FAKE_COLAB), ("uv", FAKE_UV), ("tt", FAKE_TT)):
+    for name, text in (("colab", FAKE_COLAB), ("uv", FAKE_UV), ("tt", FAKE_TT), ("git", FAKE_GIT)):
         (bin_dir / name).write_text(text, encoding="utf-8", newline="\n")
     (bin_dir / "fakepython").write_text(FAKE_PYTHON, encoding="utf-8", newline="\n")
     for path in bin_dir.iterdir():
@@ -1347,15 +1405,19 @@ def launcher(tmp_path):
         **{k: v for k, v in os.environ.items() if k != "REAPOCH_COLAB_KEY"},
         "PATH": os.pathsep.join([str(bin_dir), str(Path(bash).parent), os.environ["PATH"]]),
         "FAKE_LOG": log.as_posix(),
+        "FAKE_GIT_STATE": "",
+        "FAKE_SETTINGS": (tmp_path / "work" / "uploaded.json").as_posix(),
         "REAL_PYTHON": Path(sys.executable).as_posix(),
         "PYTHON": (bin_dir / "fakepython").as_posix(),
     }
     work = tmp_path / "work"
     work.mkdir()
 
-    def start(*args: str, **extra: str) -> subprocess.Popen:
+    def start(
+        *args: str, script: Path = EXAMPLE_DIR / "colab.sh", **extra: str
+    ) -> subprocess.Popen:
         return subprocess.Popen(
-            [bash, (EXAMPLE_DIR / "colab.sh").as_posix(), *args],
+            [bash, script.as_posix(), *args],
             cwd=work,
             env={**env, **extra},
             stdout=subprocess.PIPE,
@@ -1390,6 +1452,75 @@ def test_the_launcher_runs_the_job_follows_it_and_releases_the_runtime(launcher)
     assert log[-1] == "colab stop -s reapoch-lausanne"
     assert "tt compare lausanne-seed0 lausanne-seed2" in output
     assert list(work.glob("lausanne-results-*.zip"))
+
+
+@pytest.mark.parametrize("state", ["clean", "tracked", "untracked", ""])
+def test_the_launcher_uploads_only_the_checkout_commit_and_dirty_flag(launcher, state):
+    start, _, work = launcher
+    proc = start(FAKE_GIT_STATE=state)
+    output, _ = proc.communicate(timeout=120)
+    assert proc.returncode == 0, output
+    uploaded = json.loads((work / "uploaded.json").read_text(encoding="utf-8"))
+    ordinary_settings = {"root", "wheel", "example_zip", "backend", "quick", "seeds"}
+    checkout = {key: value for key, value in uploaded.items() if key not in ordinary_settings}
+    expected = {"git_commit": "1".zfill(40), "git_dirty": state != "clean"} if state else {}
+    assert checkout == expected
+    if state:
+        assert type(checkout["git_dirty"]) is bool
+
+
+@pytest.fixture
+def git(tmp_path):
+    executable = shutil.which("git")
+    if executable is None:
+        pytest.skip("Git is unavailable")
+    env = {
+        **{name: value for name, value in os.environ.items() if not name.startswith("GIT_")},
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+    }
+
+    def run(*args: str, check: bool = True) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [executable, "-c", f"core.excludesFile={os.devnull}", *args],
+            cwd=tmp_path,
+            env=env,
+            check=check,
+            capture_output=True,
+            encoding="utf-8",
+        )
+
+    return run
+
+
+def test_the_repository_ignores_lausanne_launcher_results(tmp_path, git):
+    git("init", "--quiet", "--template=")
+    shutil.copyfile(EXAMPLE_DIR.parents[1] / ".gitignore", tmp_path / ".gitignore")
+    archive = "lausanne-results-20260101-123456.zip"
+    extracted = "lausanne-results-20260101-123456"
+    (tmp_path / archive).touch()
+    (tmp_path / extracted).mkdir()
+    names = [archive, f"{extracted}/"]
+    result = git("check-ignore", "--", *names, check=False)
+    assert result.stdout.splitlines() == names
+    assert result.returncode == 0
+
+
+def test_the_launcher_omits_checkout_settings_inside_an_enclosing_repository(
+    tmp_path, launcher, git
+):
+    start, _, work = launcher
+    git("init", "--quiet", "--template=")
+    (tmp_path / ".gitignore").write_text("/release/\n", encoding="utf-8", newline="\n")
+    script = tmp_path / "release" / "examples" / "lausanne_mra" / "colab.sh"
+    script.parent.mkdir(parents=True)
+    shutil.copyfile(EXAMPLE_DIR / "colab.sh", script)
+    top = git("-C", str(script.parents[2]), "rev-parse", "--show-toplevel").stdout.rstrip("\n")
+    proc = start(script=script, FAKE_GIT_STATE="clean", FAKE_GIT_TOPLEVEL=top)
+    output, _ = proc.communicate(timeout=120)
+    assert proc.returncode == 0, output
+    uploaded = json.loads((work / "uploaded.json").read_text(encoding="utf-8"))
+    assert {"git_commit", "git_dirty"}.isdisjoint(uploaded)
 
 
 def test_the_launcher_releases_the_runtime_when_the_job_fails(launcher):

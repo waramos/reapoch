@@ -68,6 +68,12 @@ bash examples/lausanne_mra/colab.sh --gpu L4 --epochs 60
 
 The driver builds a wheel of this checkout, creates the session `reapoch-lausanne`, uploads the wheel, this folder's `.py`, `.md` and `.sh` files and a settings file, and runs `job.py` there: `prepare.py` with `--download`, then `tt run --backend cuda --name lausanne-seedN -- python train.py ...` for each seed, then `tt export` of each run. While it trains, `tt pull --follow` copies the runs into your local store over `colab ssh` (`--no-follow` turns that off); afterwards a last pull, which also brings the checkpoints home (the last epoch's and the best), and `lausanne-results-<date>.zip` with the bundles (checkpoints included), `prepared-meta.json` and a step summary. The session is **always stopped at the end**, also when a step fails, on Ctrl+C, or when the job has sent no line for five minutes (the Colab tool can lose its connection and then wait for ever; `REAPOCH_JOB_SILENCE` sets the seconds); if the driver is killed outright, run `colab stop -s reapoch-lausanne`. The driver reads, stores and sends no credential: the Colab tool keeps its own sign-in and `colab ssh` its own key (or the one named with `--identity`, whose path alone the driver passes on).
 
+Before building the wheel, the driver reads the checkout's full Git commit hash and whether its
+working tree has uncommitted changes or non-ignored untracked files. Only the hash and dirty flag
+are sent as code provenance. The run records them with `provenance.code.source` set to `launcher`
+when the training machine has no checkout. The driver omits both settings when Git or the checkout
+is unavailable.
+
 At home:
 
 ```bash

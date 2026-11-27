@@ -225,6 +225,11 @@ SDK-specific JSON values. No provenance section is required. See ARCHITECTURE.md
 sections 6 and 10 for recording semantics. `local` is omitted unless `--local` is
 supplied, and home-directory text is shortened to `~` by default.
 
+`provenance.code.source` is `launcher` when the launching machine supplied the full Git commit
+hash and working-tree dirty flag. That record has `available: true`, `commit` and `dirty`. A
+checkout probed on the training machine takes precedence. The launcher report carries no branch,
+checkout path, diff or untracked-file details.
+
 Checkpoint entries normally have `file` (string, relative path), `step` (integer),
 `t` (Unix seconds), `size` (integer bytes); additional writer keys, such as metric
 and retention information, pass through unchanged. Artifact entries normally have

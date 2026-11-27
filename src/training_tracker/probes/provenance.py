@@ -98,6 +98,22 @@ def git_info(cwd: Path | None = None) -> tuple[dict[str, Any], str | None]:
     return info, patch
 
 
+def capture_code(cwd: Path | None = None) -> tuple[dict[str, Any], str | None]:
+    """Record code for a run, accepting a launcher's report outside a checkout."""
+    code, patch = git_info(cwd)
+    if not code["available"]:
+        commit = os.environ.get("REAPOCH_LAUNCH_GIT_COMMIT", "")
+        dirty = os.environ.get("REAPOCH_LAUNCH_GIT_DIRTY")
+        if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit) and dirty in ("true", "false"):
+            code = {
+                "available": True,
+                "commit": commit,
+                "dirty": dirty == "true",
+                "source": "launcher",
+            }
+    return code, patch
+
+
 def command_info(git_root: str | None = None) -> dict[str, Any]:
     """The command line of this process, with credential values replaced.
 
@@ -208,7 +224,7 @@ def capture(
     """Full provenance snapshot and the dirty patch, if any."""
     effective = effective or settings.load(cwd)
     capture_settings = effective.section("capture")
-    code, patch = git_info(cwd)
+    code, patch = capture_code(cwd)
     git_root = code.pop("root", None)
     provenance = {
         "code": code,

@@ -412,10 +412,15 @@ def reproduce(reader: RunReader, cwd: Path | None = None) -> dict[str, Any]:
     now_code, _ = git_info(cwd or (Path(recorded_cwd) if recorded_cwd else None))
     check("commit", code.get("commit"), now_code.get("commit"))
     if code.get("dirty"):
+        note = (
+            "the launching machine reported a dirty working tree"
+            if code.get("source") == "launcher"
+            else "the run had uncommitted changes; they are saved as artifacts/dirty.patch"
+        )
         checks.append({
             "name": "uncommitted changes", "recorded": True, "current": now_code.get("dirty"),
             "status": "differs" if not now_code.get("dirty") else "unknown",
-            "note": "the run had uncommitted changes; they are saved as artifacts/dirty.patch",
+            "note": note,
         })  # fmt: skip
     else:
         check(

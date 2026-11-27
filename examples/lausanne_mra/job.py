@@ -203,7 +203,8 @@ def main() -> int:
     config_path = Path(DEFAULT_CONFIG)
     if "--config" in sys.argv[1:]:
         config_path = Path(sys.argv[sys.argv.index("--config") + 1])
-    settings = load_settings(json.loads(config_path.read_text(encoding="utf-8")))
+    raw = json.loads(config_path.read_text(encoding="utf-8"))
+    settings = load_settings(raw)
     results = settings.work / "results"
     for directory in (results, settings.tt_home, settings.work / "tt_config"):
         directory.mkdir(parents=True, exist_ok=True)
@@ -222,6 +223,13 @@ def main() -> int:
     # The pre-flight estimate is recorded but never stops a run: it has not been compared
     # with this machine yet.
     env.setdefault("TT_PREFLIGHT", "warn")
+    commit, dirty = raw.get("git_commit"), raw.get("git_dirty")
+    if isinstance(commit, str) and isinstance(dirty, bool):
+        env["REAPOCH_LAUNCH_GIT_COMMIT"] = commit
+        env["REAPOCH_LAUNCH_GIT_DIRTY"] = "true" if dirty else "false"
+    else:
+        env.pop("REAPOCH_LAUNCH_GIT_COMMIT", None)
+        env.pop("REAPOCH_LAUNCH_GIT_DIRTY", None)
     steps: list[dict[str, Any]] = []
     state: dict[str, Any] = {"example": None, "runs": []}
 
