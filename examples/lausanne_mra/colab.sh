@@ -8,6 +8,11 @@
 # after a failure or Ctrl+C. It reads, stores and sends no credential: the colab CLI holds its
 # own sign-in, and `colab ssh` (which the live pull uses) its own key, or the key file named
 # with --identity, whose path alone is passed on to `tt pull`.
+#
+# With --score FILE nothing is trained: the saved weights in FILE are sent too, with their
+# SHA-256, and job.py runs score.py on them over the whole validation and test scans, once for
+# each way of combining the sliding windows. job.py looks at the file before it fetches any
+# data, so that a wrong or damaged one does not cost the download.
 
 set -euo pipefail
 
@@ -15,7 +20,10 @@ GPU="T4"
 QUICK="false"
 FOLLOW="true"
 SEEDS="0"
+SEEDS_GIVEN="false"
 EPOCHS=""
+SCORE=""
+SCORE_GIVEN="false"
 IDENTITY="${REAPOCH_COLAB_KEY:-}"
 # Seconds without a line from the job before its connection is taken for lost.
 SILENCE_LIMIT="${REAPOCH_JOB_SILENCE:-300}"
@@ -24,13 +32,20 @@ usage() {
     cat <<'EOF'
 Usage: colab.sh [--gpu NAME] [--quick] [--seeds LIST] [--epochs N] [--no-follow]
                 [--identity KEY]
+       colab.sh --score FILE [--gpu NAME] [--quick] [--no-follow] [--identity KEY]
 
 Options:
   --gpu NAME      Colab GPU runtime: T4, L4, G4, A100 or H100 (default: T4)
   --quick         A few subjects and two epochs, to see the whole path work
+                  (with --score: a few subjects' scans, scored)
   --seeds LIST    Seeds to train, comma-separated (default: 0), e.g. 0,1,2
   --epochs N      Epochs per run (default: 40, or 2 with --quick)
-  --no-follow     Do not pull the runs into the local store while they train
+  --score FILE    Train nothing: score the saved weights in FILE (a checkpoint of an
+                  earlier run) again on the whole validation and test scans, with each
+                  way of combining the windows. Not with --seeds or --epochs. When FILE
+                  lies in the checkpoints folder of a run in a store, the run's id is
+                  sent with it
+  --no-follow     Do not pull the runs into the local store while the job runs
   --identity KEY  SSH key file for `colab ssh`, which the live pull uses
                   (default: $REAPOCH_COLAB_KEY, else colab's own default key)
   -h, --help      Show this help and exit
@@ -49,8 +64,10 @@ while [[ $# -gt 0 ]]; do
         --gpu) needs_value "$@"; GPU="$2"; shift 2 ;;
         --gpu=*) GPU="${1#--gpu=}"; shift ;;
         --quick) QUICK="true"; shift ;;
-        --seeds) needs_value "$@"; SEEDS="$2"; shift 2 ;;
-        --seeds=*) SEEDS="${1#--seeds=}"; shift ;;
+        --seeds) needs_value "$@"; SEEDS="$2"; SEEDS_GIVEN="true"; shift 2 ;;
+        --seeds=*) SEEDS="${1#--seeds=}"; SEEDS_GIVEN="true"; shift ;;
+        --score) needs_value "$@"; SCORE="$2"; SCORE_GIVEN="true"; shift 2 ;;
+        --score=*) SCORE="${1#--score=}"; SCORE_GIVEN="true"; shift ;;
         --epochs) needs_value "$@"; EPOCHS="$2"; shift 2 ;;
         --epochs=*) EPOCHS="${1#--epochs=}"; shift ;;
         --no-follow) FOLLOW="false"; shift ;;
@@ -72,6 +89,32 @@ fi
 if [[ -z "$GPU" ]]; then
     echo "Error: --gpu needs a name" >&2
     exit 2
+fi
+# Checked here, before anything is built or started: a mistyped path must not cost a session.
+SOURCE_RUN=""
+if [[ "$SCORE_GIVEN" == "true" ]]; then
+    if [[ "$SEEDS_GIVEN" == "true" || -n "$EPOCHS" ]]; then
+        echo "Error: --score trains nothing, so it takes neither --seeds nor --epochs" >&2
+        exit 2
+    fi
+    if [[ ! -f "$SCORE" || ! -r "$SCORE" ]]; then
+        echo "Error: --score needs a readable file of saved weights: $SCORE" >&2
+        exit 2
+    fi
+    # A checkpoint in a run's own folder says which run it came from. Only that folder's name
+    # is sent, and only if it has the shape of the tracker's own ids (`_RUN_ID` in
+    # src/training_tracker/store/layout.py): any other folder above `checkpoints` was named
+    # by a person, or is the `run` of an unzipped bundle, and stays on this machine with the
+    # rest of the path.
+    SCORE_DIR="$(CDPATH='' cd -- "$(dirname -- "$SCORE")" && pwd -P)"
+    # Absolute from here on, so that a name starting with a dash is not read as an option.
+    SCORE="$SCORE_DIR/$(basename -- "$SCORE")"
+    if [[ "$(basename -- "$SCORE_DIR")" == "checkpoints" ]]; then
+        SOURCE_RUN="$(basename -- "$(dirname -- "$SCORE_DIR")")"
+        # In the C locale: elsewhere a range such as 0-9 also takes digits of other scripts.
+        (LC_ALL=C; [[ "$SOURCE_RUN" =~ ^[0-9]{8}-[0-9]{6}-[0-9a-z]{4}(-[0-9]+)?$ ]]) \
+            || SOURCE_RUN=""
+    fi
 fi
 if [[ ! "$SILENCE_LIMIT" =~ ^[1-9][0-9]*$ ]]; then
     echo "Error: REAPOCH_JOB_SILENCE takes a positive whole number of seconds" >&2
@@ -199,11 +242,12 @@ with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as archive:
 PY
 
 "$PYTHON_BIN" - "$TMP_DIR/config.json" "$REMOTE" "$WHEEL_NAME" "$QUICK" "$SEEDS" "$EPOCHS" \
-    "$GIT_COMMIT" "$GIT_DIRTY" <<'PY'
+    "$GIT_COMMIT" "$GIT_DIRTY" "$SOURCE_RUN" "$SCORE" <<'PY'
+import hashlib
 import json
 import sys
 
-out, remote, wheel, quick, seeds, epochs, commit, dirty = sys.argv[1:]
+out, remote, wheel, quick, seeds, epochs, commit, dirty, source_run, score = sys.argv[1:]
 settings = {
     "root": remote,
     "wheel": f"{remote}/{wheel}",
@@ -216,6 +260,19 @@ if epochs:
     settings["epochs"] = int(epochs)
 if dirty:
     settings.update(git_commit=commit, git_dirty=dirty == "true")
+if score:
+    # Hashed here, before the session exists: job.py compares it with what the upload
+    # brought, and stops before the download if the two differ.
+    digest = hashlib.sha256()
+    with open(score, "rb") as handle:
+        while block := handle.read(1 << 22):
+            digest.update(block)
+    settings["score"] = {
+        # Where the weights will lie on the remote machine, not where they lie here.
+        "weights": f"{remote}/weights.pt",
+        "source_run": source_run,
+        "sha256": digest.hexdigest(),
+    }
 with open(out, "w", encoding="utf-8") as handle:
     json.dump(settings, handle, indent=2)
     handle.write("\n")
@@ -228,9 +285,16 @@ colab new -s "$SESSION_NAME" --gpu "$GPU"
 NEW_SUCCEEDED=1
 
 printf 'import os; os.makedirs("%s", exist_ok=True)\n' "$REMOTE" | colab exec -s "$SESSION_NAME"
-echo "Uploading the wheel, the example and the settings..."
+if [[ "$SCORE_GIVEN" == "true" ]]; then
+    echo "Uploading the wheel, the example, the weights to score and the settings..."
+else
+    echo "Uploading the wheel, the example and the settings..."
+fi
 colab upload -s "$SESSION_NAME" "$WHEEL_PATH" "$REMOTE/$WHEEL_NAME"
 colab upload -s "$SESSION_NAME" "$TMP_DIR/example.zip" "$REMOTE/example.zip"
+if [[ "$SCORE_GIVEN" == "true" ]]; then
+    colab upload -s "$SESSION_NAME" "$SCORE" "$REMOTE/weights.pt"
+fi
 colab upload -s "$SESSION_NAME" "$TMP_DIR/config.json" "$REMOTE/config.json"
 
 TT_CMD=()
@@ -247,14 +311,22 @@ if [[ -n "$IDENTITY" ]]; then
     FOLLOW_URL="$FOLLOW_URL?identity=$QUOTED"
 fi
 if [[ "$FOLLOW" == "true" && ${#TT_CMD[@]} -gt 0 ]]; then
-    echo "Following the runs into the local store as they train (log: $FOLLOW_LOG)..."
+    if [[ "$SCORE_GIVEN" == "true" ]]; then
+        echo "Following the runs into the local store as they are scored (log: $FOLLOW_LOG)..."
+    else
+        echo "Following the runs into the local store as they train (log: $FOLLOW_LOG)..."
+    fi
     "${TT_CMD[@]}" pull "$FOLLOW_URL" --follow --interval 15 >"$FOLLOW_LOG" 2>&1 &
     FOLLOW_PID=$!
 elif [[ "$FOLLOW" == "true" ]]; then
     echo "No 'tt' here, so the runs are not followed; import the bundles afterwards."
 fi
 
-echo "Running the job (download, patches, training; this takes a while)..."
+if [[ "$SCORE_GIVEN" == "true" ]]; then
+    echo "Running the job (download, whole scans, scoring; this takes a while)..."
+else
+    echo "Running the job (download, patches, training; this takes a while)..."
+fi
 JOB_RC=0
 JOB_LOG="$TMP_DIR/job.log"
 : >"$JOB_LOG"
@@ -323,7 +395,15 @@ echo "Downloading the results archive to $OUT_ZIP..."
 DL_RC=0
 colab download -s "$SESSION_NAME" "$REMOTE/results.zip" "$OUT_ZIP" || DL_RC=$?
 
-RUNS="$(printf 'lausanne-seed%s ' ${SEEDS//,/ })"
+if [[ "$SCORE_GIVEN" == "true" ]]; then
+    # One run for each aggregate job.py scores with when the settings name none, by the names
+    # job.py's score_name gives them: a quick pass's are not a full pass's.
+    PASS=""
+    [[ "$QUICK" != "true" ]] || PASS="quick-"
+    RUNS="lausanne-score-${PASS}mean lausanne-score-${PASS}centre "
+else
+    RUNS="$(printf 'lausanne-seed%s ' ${SEEDS//,/ })"
+fi
 if [[ "$DL_RC" -eq 0 && -f "$OUT_ZIP" ]]; then
     echo
     echo "Results saved to $OUT_ZIP"

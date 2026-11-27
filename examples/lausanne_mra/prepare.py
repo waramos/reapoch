@@ -3,6 +3,8 @@
     python prepare.py RAW_DIR OUT_DIR --download             # every usable subject
     python prepare.py RAW_DIR OUT_DIR --download --limit 6   # six subjects, for a quick pass
     python prepare.py RAW_DIR OUT_DIR                        # cut again from files already there
+    python prepare.py RAW_DIR OUT_DIR --val-scans            # validation scans kept whole as well
+    python prepare.py RAW_DIR OUT_DIR --scans-only           # whole scans alone, for score.py
 
 The dataset is OpenNeuro ds003949 (CC0). Only the raw angiograms, the lesion masks and two small
 text files are fetched, from the public S3 listing, never the derivatives as a whole (about
@@ -12,6 +14,10 @@ can be started again with the same command.
 OUT_DIR receives `patches.npz` (training and validation patches with the subject of each),
 `meta.json` (counts, splits and what was checked) and `test/`, one file per held-out scan. The
 split is by subject, from a hash of the subject id, so no person is on two sides.
+
+`--val-scans` also keeps the validation scans whole, under `val/`, so that a choice about the
+detection can be made on them and not on the test scans. `--scans-only` writes the whole scans
+and nothing else: no patch is cut and no training scan is opened, which is most of the work.
 
 Needs the standard library and numpy; `nifti1.py` beside this file reads the images.
 """
@@ -666,9 +672,17 @@ def cut(
     sessions: list[Session],
     groups: dict[str, str],
     settings: dict[str, Any],
+    val_scans: bool = False,
+    scans_only: bool = False,
 ) -> dict[str, Any]:
-    """Read each scan, resample and normalise it, and cut patches or keep it whole for test."""
+    """Read each scan, resample and normalise it, and cut patches or keep it whole for test.
+
+    With `val_scans` the validation scans are kept whole too, beside their patches. With
+    `scans_only` only whole scans are written: no patch is cut, and a training scan, which
+    would give nothing else, is not opened at all.
+    """
     size = int(settings["patch"])
+    whole_splits = ("val", "test") if val_scans or scans_only else ("test",)
     salt, fractions = settings["salt"], settings["split"]
     headers = check_headers(raw, sessions)
     spacings = np.array([headers[s.name]["spacing"] for s in sessions])
@@ -680,11 +694,38 @@ def cut(
     check_grids(headers, target)
 
     images, masks, subjects, scans, splits, positive = [], [], [], [], [], []
-    test_files, lesions_seen, scan_records = [], [], []
-    (out / "test").mkdir(parents=True, exist_ok=True)
+    lesions_seen, scan_records = [], []
+    whole_files: dict[str, list[dict[str, Any]]] = {split: [] for split in whole_splits}
+    for split in whole_splits:
+        (out / split).mkdir(parents=True, exist_ok=True)
     for number, session in enumerate(sessions, start=1):
         started = time.perf_counter()
         split = split_of(session.subject, salt, fractions)
+        header = headers[session.name]
+        if scans_only and split not in whole_splits:
+            # Its header has already given its voxel size to the median, which is all a
+            # folder of whole scans needs of it. The masks are counted as listed, unopened.
+            scan_records.append(
+                {
+                    "scan": session.name,
+                    "subject": session.subject,
+                    "group": groups[session.subject],
+                    "split": split,
+                    "lesions": len(session.lesions),
+                    "source_shape": list(header["shape"]),
+                    "source_spacing": [round(v, 4) for v in header["spacing"]],
+                    "shape": list(output_shape(header["shape"], header["spacing"], target)),
+                    "positive": 0,
+                    "negative": 0,
+                    "read": False,
+                }
+            )
+            print(
+                f"{number}/{len(sessions)} {session.name} ({split}, "
+                f"{groups[session.subject]}): not read, only whole scans are wanted",
+                flush=True,
+            )
+            continue
         scan = read_nifti(local_path(raw, session.angio))
         image = normalise(resample(scan.data, scan.spacing, target))
         del scan
@@ -702,22 +743,22 @@ def cut(
                     "sphere_iou": round(sphere_iou(source), 4),
                 }
             )
-            resampled = resample_mask(source, headers[session.name]["spacing"], target)
+            resampled = resample_mask(source, header["spacing"], target)
             label[resampled & (label == 0)] = index
             boxes.append(lesion_box(resampled))
         rng = _rng(int(settings["seed"]), session.name)
         made = {"positive": 0, "negative": 0}
-        if split == "test":
+        if split in whole_splits:
             name = f"{session.name}.npz"
             np.savez_compressed(
-                out / "test" / name,
+                out / split / name,
                 image=image,
                 lesions=label,
                 spacing=np.array(target),
                 subject=np.array(session.subject),
                 scan=np.array(session.name),
             )
-            test_files.append(
+            whole_files[split].append(
                 {
                     "file": name,
                     "subject": session.subject,
@@ -726,7 +767,7 @@ def cut(
                     "lesions": len(boxes),
                 }
             )
-        else:
+        if split != "test" and not scans_only:
             chosen = [(c, True) for c in positive_centres(boxes, settings["positives"], size, rng)]
             chosen += [
                 (c, False)
@@ -752,8 +793,8 @@ def cut(
                 "group": groups[session.subject],
                 "split": split,
                 "lesions": len(boxes),
-                "source_shape": list(headers[session.name]["shape"]),
-                "source_spacing": [round(v, 4) for v in headers[session.name]["spacing"]],
+                "source_shape": list(header["shape"]),
+                "source_spacing": [round(v, 4) for v in header["spacing"]],
                 "shape": list(image.shape),
                 **made,
             }
@@ -770,20 +811,21 @@ def cut(
         for split in SPLITS
     }
     check_disjoint(by_split)
-    if not images:
-        raise RuntimeError("no training or validation patches were cut")
-    partial = out / "patches.partial.npz"
-    np.savez(
-        partial,
-        images=np.stack(images),
-        masks=np.stack(masks),
-        subject=np.array(subjects),
-        scan=np.array(scans),
-        split=np.array(splits),
-        positive=np.array(positive, dtype=bool),
-        patch=np.array(size),
-    )
-    os.replace(partial, out / "patches.npz")
+    if not scans_only:
+        if not images:
+            raise RuntimeError("no training or validation patches were cut")
+        partial = out / "patches.partial.npz"
+        np.savez(
+            partial,
+            images=np.stack(images),
+            masks=np.stack(masks),
+            subject=np.array(subjects),
+            scan=np.array(scans),
+            split=np.array(splits),
+            positive=np.array(positive, dtype=bool),
+            patch=np.array(size),
+        )
+        os.replace(partial, out / "patches.npz")
 
     counts = {}
     for split in SPLITS:
@@ -798,18 +840,24 @@ def cut(
             "negative_patches": sum(r["negative"] for r in records),
         }
     measured = [x for x in lesions_seen if not x.get("empty")]
-    return {
+    result = {
         "target_spacing": list(target),
         "counts": counts,
         "subjects": by_split,
         "scans": scan_records,
-        "test_files": test_files,
+        "test_files": whole_files["test"],
         "lesion_masks": lesions_seen,
         "sphere_like_masks": sum(1 for x in measured if x["sphere_iou"] >= SPHERE_IOU),
         "measured_masks": len(measured),
         "empty_masks": len(lesions_seen) - len(measured),
         "unknown_spacing_unit": sum(1 for h in headers.values() if h["unit_code"] == 0),
     }
+    # Only when asked for: without the new options the record is what it always was.
+    if "val" in whole_files:
+        result["val_files"] = whole_files["val"]
+    if scans_only:
+        result["scans_only"] = True
+    return result
 
 
 # --- the command --------------------------------------------------------------------------
@@ -859,6 +907,14 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--salt", default="lausanne-v1", help="mixed into the split's hash")
     parser.add_argument("--seed", type=int, default=0, help="for the choice of patches")
     parser.add_argument("--connections", type=int, default=4, help="parallel downloads")
+    parser.add_argument(
+        "--val-scans", action="store_true", help="also keep the validation scans whole, in val/"
+    )
+    parser.add_argument(
+        "--scans-only",
+        action="store_true",
+        help="write the whole validation and test scans and no patches (for score.py)",
+    )
     return parser.parse_args(argv)
 
 
@@ -926,7 +982,7 @@ def main(argv: list[str] | None = None, opener: Opener | None = None) -> dict[st
         "warnings": description_warnings(description),
         "excluded": excluded,
         "download": downloaded,
-        **cut(raw, out, sessions, groups, settings),
+        **cut(raw, out, sessions, groups, settings, args.val_scans, args.scans_only),
     }
     (out / "meta.json").write_text(json.dumps(meta, indent=1) + "\n", encoding="utf-8")
     print_counts(meta)

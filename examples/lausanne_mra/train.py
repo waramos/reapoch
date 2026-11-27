@@ -7,6 +7,8 @@ it finds are counted per lesion and per subject:
 
     tt run --backend cuda -- python train.py data=DATA/prepared seed=0 amp=true
     tt run --backend cpu -- python train.py data=DATA/prepared epochs=2 base=4
+
+score.py beside this file runs the same detection again on weights that were saved.
 """
 
 from __future__ import annotations
@@ -59,10 +61,17 @@ DEFAULTS = {
     # (0..1) a window is taken to be air and skipped.
     "overlap": 0.5,
     "skip_below": 0.1,
+    # How the overlapping windows become one probability per voxel. "mean" averages every
+    # window that covers the voxel. "centre" takes the one window whose centre is nearest:
+    # prepare.py cuts every lesion patch with its lesion near the middle, so a window may
+    # have learnt to answer only there, and one yes in eight stays under the threshold.
+    # Both exist so that validation scans can choose between them.
+    "aggregate": "mean",
     # The final detection over whole test scans. A search turns it off.
     "test": True,
 }
 FORMAT = 1
+AGGREGATES = ("mean", "centre")
 
 
 # --- the model ----------------------------------------------------------------------------
@@ -376,8 +385,13 @@ def roc_auc(scores: np.ndarray, labels: np.ndarray) -> float:
     return float((ranks[positive].sum() - n_pos * (n_pos + 1) / 2.0) / (n_pos * n_neg))
 
 
-def detection_metrics(subjects: list[dict[str, Any]], threshold: float) -> dict[str, float]:
+def detection_metrics(
+    subjects: list[dict[str, Any]], threshold: float, prefix: str = "test"
+) -> dict[str, float]:
     """Sensitivity per lesion and per subject, false positives per subject, subject AUC.
+
+    The names start with `prefix`, the split the scans came from, so that whole validation
+    scans are logged beside the test scans and not over them.
 
     A subject's score is the highest probability anywhere in any of its scans, and a subject
     is positive when one of its scans has a lesion. The patients and controls with no voxel
@@ -395,17 +409,18 @@ def detection_metrics(subjects: list[dict[str, Any]], threshold: float) -> dict[
     # at the threshold rounded to float32 is not above it there and must not be here either.
     limit = float(np.float32(threshold))
     below = [p for score, p in zip(scores, labels, strict=True) if score <= limit]
-    return {
-        "test/lesion_sensitivity": detected / lesions if lesions else float("nan"),
-        "test/subject_sensitivity": len(found) / len(with_lesion) if with_lesion else float("nan"),
-        "test/fp_per_subject": false_positives / len(subjects) if subjects else float("nan"),
-        "test/subject_auc": roc_auc(np.array(scores), np.array(labels)),
-        "test/subjects": float(len(subjects)),
-        "test/lesions": float(lesions),
-        "test/patients": float(len(with_lesion)),
-        "test/patients_below_threshold": float(sum(below)),
-        "test/controls_below_threshold": float(len(below) - sum(below)),
+    figures = {
+        "lesion_sensitivity": detected / lesions if lesions else float("nan"),
+        "subject_sensitivity": len(found) / len(with_lesion) if with_lesion else float("nan"),
+        "fp_per_subject": false_positives / len(subjects) if subjects else float("nan"),
+        "subject_auc": roc_auc(np.array(scores), np.array(labels)),
+        "subjects": float(len(subjects)),
+        "lesions": float(lesions),
+        "patients": float(len(with_lesion)),
+        "patients_below_threshold": float(sum(below)),
+        "controls_below_threshold": float(len(below) - sum(below)),
     }
+    return {f"{prefix}/{name}": value for name, value in figures.items()}
 
 
 def window_starts(length: int, size: int, stride: int) -> list[int]:
@@ -417,6 +432,29 @@ def window_starts(length: int, size: int, stride: int) -> list[int]:
     return starts
 
 
+def check_aggregate(aggregate: str) -> str:
+    """`aggregate` if it names a way of combining windows, else an error that lists them."""
+    if aggregate not in AGGREGATES:
+        raise ValueError(f"aggregate must be one of {', '.join(AGGREGATES)}, not {aggregate!r}")
+    return aggregate
+
+
+def owned_spans(starts: list[int], size: int, length: int) -> list[tuple[int, int]]:
+    """For each window along one axis, the voxels that lie nearest its centre: [low, high).
+
+    Two neighbouring windows meet halfway between their centres, wherever the starts fall
+    (the last one is usually closer than a stride); a voxel exactly halfway goes to the later
+    window. The first window owns from voxel 0 and the last to `length`, so the spans cover
+    the axis once. A span never leaves its window: were the windows spaced further apart than
+    they are wide, the voxels between them would belong to none, as they are covered by none.
+    """
+    edges = [0, *((a + b + size) // 2 for a, b in zip(starts, starts[1:], strict=False)), length]
+    return [
+        (max(low, start), min(high, start + size))
+        for start, low, high in zip(starts, edges[:-1], edges[1:], strict=True)
+    ]
+
+
 def sliding_window(
     predict: Callable[[np.ndarray], np.ndarray],
     volume: np.ndarray,
@@ -424,40 +462,68 @@ def sliding_window(
     overlap: float,
     batch: int,
     skip_below: float,
+    aggregate: str = "mean",
 ) -> np.ndarray:
-    """A probability for every voxel of a scan, averaged over the windows that cover it.
+    """A probability for every voxel of a scan, from the windows that cover it.
+
+    With `aggregate` "mean" it is the average over every window that covers the voxel. With
+    "centre" it is the answer of one window alone, the one whose centre is nearest, so that
+    each window counts only in its middle, where the training patches had their lesions.
 
     A window darker everywhere than `skip_below` (0..1) is air outside the head; it counts as
     probability 0 and is not given to the model, which saves about a third of the windows.
     """
+    check_aggregate(aggregate)
     shape = volume.shape
     padded = np.pad(volume, [(0, max(0, size - n)) for n in shape])
     stride = max(1, int(round(size * (1.0 - overlap))))
+    starts = [window_starts(n, size, stride) for n in padded.shape]
     total = np.zeros(padded.shape, dtype=np.float32)
-    covered = np.zeros(padded.shape, dtype=np.uint16)
     level = skip_below * 255.0
-    pending: list[tuple[slice, ...]] = []
+    pending: list[tuple[int, ...]] = []
+    if aggregate == "centre":
+        covered = None
+        owned = [
+            dict(zip(along, owned_spans(along, size, n), strict=True))
+            for along, n in zip(starts, padded.shape, strict=True)
+        ]
+    else:
+        covered = np.zeros(padded.shape, dtype=np.uint16)
+
+    def cube(corner: tuple[int, ...]) -> tuple[slice, ...]:
+        return tuple(slice(start, start + size) for start in corner)
+
+    def place(corner: tuple[int, ...], prob: np.ndarray) -> None:
+        if covered is not None:
+            total[cube(corner)] += prob
+            return
+        spans = [owned[axis][start] for axis, start in enumerate(corner)]
+        inside = tuple(
+            slice(low - start, high - start)
+            for (low, high), start in zip(spans, corner, strict=True)
+        )
+        total[tuple(slice(low, high) for low, high in spans)] = prob[inside]
 
     def flush() -> None:
         if not pending:
             return
-        probs = predict(np.stack([padded[w] for w in pending]))
-        for window, prob in zip(pending, probs, strict=True):
-            total[window] += prob
-            covered[window] += 1
+        probs = predict(np.stack([padded[cube(corner)] for corner in pending]))
+        for corner, prob in zip(pending, probs, strict=True):
+            place(corner, prob)
         pending.clear()
 
-    starts = [window_starts(n, size, stride) for n in padded.shape]
-    for z, y, x in product(*starts):
-        window = (slice(z, z + size), slice(y, y + size), slice(x, x + size))
-        if padded[window].max() < level:
-            covered[window] += 1
+    for corner in product(*starts):
+        if covered is not None:
+            covered[cube(corner)] += 1
+        # A skipped window adds nothing: in the mean it counts as a 0, and the voxels it
+        # owns keep the 0 they started with.
+        if padded[cube(corner)].max() < level:
             continue
-        pending.append(window)
+        pending.append(corner)
         if len(pending) == batch:
             flush()
     flush()
-    probs = total / np.maximum(covered, 1)
+    probs = total if covered is None else total / np.maximum(covered, 1)
     return probs[: shape[0], : shape[1], : shape[2]]
 
 
@@ -476,14 +542,25 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def load_prepared(directory: Path) -> dict[str, Any]:
-    """The patches and the record prepare.py wrote, checked before any training starts."""
+def read_meta(directory: Path) -> dict[str, Any]:
+    """The record prepare.py wrote beside its patches and scans."""
     meta_path = directory / "meta.json"
     if not meta_path.is_file():
         raise FileNotFoundError(f"{meta_path} is missing: run prepare.py first")
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
     if meta.get("format") != FORMAT:
         raise ValueError(f"{meta_path} is format {meta.get('format')}, this script reads {FORMAT}")
+    return meta
+
+
+def load_prepared(directory: Path) -> dict[str, Any]:
+    """The patches and the record prepare.py wrote, checked before any training starts."""
+    meta = read_meta(directory)
+    if meta.get("scans_only"):
+        raise ValueError(
+            f"{directory} holds whole scans and no patches (prepare.py --scans-only): score "
+            "saved weights on it with score.py, or run prepare.py without --scans-only to train"
+        )
     with np.load(directory / "patches.npz", allow_pickle=False) as archive:
         data = {name: archive[name] for name in archive.files}
     sides = {split: set(data["subject"][data["split"] == split]) for split in ("train", "val")}
@@ -595,16 +672,22 @@ def evaluate(
 
 
 @torch.no_grad()
-def test_detection(
+def detect_scans(
     model: nn.Module,
     directory: Path,
     meta: dict[str, Any],
     device: Any,
     autocast_ctx: Callable[[], AbstractContextManager[Any]],
     cfg: Any,
+    split: str = "test",
 ) -> list[dict[str, Any]]:
-    """Run the model over every held-out test scan and score what it finds, per subject."""
+    """Run the model over every whole scan of one split and score what it finds, per subject.
+
+    The split is "test", or "val" where prepare.py kept the validation scans whole. One line
+    is printed per scan: a launcher that watches for silence takes a quiet job for a lost one.
+    """
     model.eval()
+    files = meta[f"{split}_files"]
     size = int(meta["settings"]["patch"])
 
     def predict(windows: np.ndarray) -> np.ndarray:
@@ -613,9 +696,9 @@ def test_detection(
         return torch.sigmoid(logits.float()).squeeze(1).cpu().numpy()
 
     subjects: dict[str, dict[str, Any]] = {}
-    for number, entry in enumerate(meta["test_files"], start=1):
+    for number, entry in enumerate(files, start=1):
         started = time.perf_counter()
-        with np.load(directory / "test" / entry["file"], allow_pickle=False) as archive:
+        with np.load(directory / split / entry["file"], allow_pickle=False) as archive:
             image, label = archive["image"], archive["lesions"]
             spacing = tuple(float(s) for s in archive["spacing"])
         probs = sliding_window(
@@ -625,6 +708,7 @@ def test_detection(
             float(cfg.overlap),
             int(cfg.eval_batch_size),
             float(cfg.skip_below),
+            str(cfg.aggregate),
         )
         record = detect_scan(
             probs, label, spacing, float(cfg.threshold), int(cfg.min_voxels), int(cfg.connectivity)
@@ -634,7 +718,7 @@ def test_detection(
         )
         subject["scans"].append({"scan": entry["scan"], **record})
         print(
-            f"test {number}/{len(meta['test_files'])} {entry['scan']}: {record['detected']}/"
+            f"{split} {number}/{len(files)} {entry['scan']}: {record['detected']}/"
             f"{record['lesions']} lesions found, {record['false_positives']} false positives, "
             f"{time.perf_counter() - started:.1f} s",
             flush=True,
@@ -650,6 +734,8 @@ def _finite(metrics: dict[str, Any]) -> dict[str, float]:
 def main() -> None:
     run = tt.init(project="lausanne-mra", config=DEFAULTS)
     cfg = run.config
+    # Before anything else: a mistyped value must not cost the training it would fail after.
+    aggregate = check_aggregate(str(cfg.aggregate))
     seed = int(cfg.seed)
     tt.seed_everything(seed)
     if int(cfg.threads) > 0:
@@ -822,12 +908,16 @@ def main() -> None:
         model.load_state_dict(state["model"])
         chosen_epoch = int(state["epoch"])
         print(f"test: the weights of epoch {chosen_epoch}, chosen on val/score alone")
-        subjects = test_detection(model, directory, meta, device, autocast_ctx, cfg)
+        subjects = detect_scans(model, directory, meta, device, autocast_ctx, cfg)
         results = detection_metrics(subjects, float(cfg.threshold))
         run.log(results, step=max(0, step - 1))
         results_file = run.dir / "test_subjects.json"
         results_file.write_text(
-            json.dumps({"chosen_epoch": chosen_epoch, "subjects": subjects}, indent=1) + "\n",
+            json.dumps(
+                {"chosen_epoch": chosen_epoch, "aggregate": aggregate, "subjects": subjects},
+                indent=1,
+            )
+            + "\n",
             encoding="utf-8",
         )
         run.log_artifact(results_file, kind="predictions")
@@ -836,6 +926,7 @@ def main() -> None:
             "result",
             chosen_on="val/score",
             epoch=chosen_epoch,
+            aggregate=aggregate,
             val=state.get("val", {}),
             **{key.removeprefix("test/"): value for key, value in _finite(results).items()},
         )

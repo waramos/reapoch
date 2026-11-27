@@ -23,6 +23,7 @@ import urllib.parse
 import warnings
 import zipfile
 from collections import deque
+from itertools import product
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -33,6 +34,7 @@ torch = pytest.importorskip("torch")
 
 from training_tracker.launcher import cli  # noqa: E402
 from training_tracker.store import RunReader, list_runs  # noqa: E402
+from training_tracker.store.layout import valid_run_id  # noqa: E402
 
 EXAMPLE_DIR = Path(__file__).resolve().parents[1] / "examples" / "lausanne_mra"
 SALT = "lausanne-v1"
@@ -63,6 +65,17 @@ nifti1 = _load("nifti1", "nifti1.py")
 prepare = _load("lausanne_prepare", "prepare.py")
 job = _load("lausanne_job", "job.py")
 train = _load("lausanne_train", "train.py")
+# score.py imports train.py by the name it has beside it; the name is lent only while it loads,
+# because other examples' tests load a train.py of their own.
+_other_train = sys.modules.get("train")
+sys.modules["train"] = train
+try:
+    score = _load("lausanne_score", "score.py")
+finally:
+    if _other_train is None:
+        del sys.modules["train"]
+    else:
+        sys.modules["train"] = _other_train
 
 
 # --- a synthetic cohort and a stand-in for the bucket ---------------------------------------
@@ -223,8 +236,8 @@ def bucket_files(tmp_path_factory):
 
 
 @pytest.fixture(scope="module")
-def prepared(bucket_files, tmp_path_factory):
-    """Every usable subject cut from files already on disk, as a second run of prepare.py does."""
+def raw_files(bucket_files, tmp_path_factory):
+    """The cohort's files on disk, as a download leaves them."""
     files, _ = bucket_files
     raw = tmp_path_factory.mktemp("raw")
     for key, content in files.items():
@@ -232,8 +245,30 @@ def prepared(bucket_files, tmp_path_factory):
             path = raw.joinpath(*key[len(prepare.PREFIX) :].split("/"))
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(content)
+    return raw
+
+
+@pytest.fixture(scope="module")
+def prepared(raw_files, tmp_path_factory):
+    """Every usable subject cut from files already on disk, as a second run of prepare.py does."""
     out = tmp_path_factory.mktemp("prepared")
-    meta = prepare.main([str(raw), str(out), *TINY_PREPARE])
+    meta = prepare.main([str(raw_files), str(out), *TINY_PREPARE])
+    return out, meta
+
+
+@pytest.fixture(scope="module")
+def prepared_val(raw_files, tmp_path_factory):
+    """The same preparation with the validation scans kept whole beside their patches."""
+    out = tmp_path_factory.mktemp("prepared-val")
+    meta = prepare.main([str(raw_files), str(out), *TINY_PREPARE, "--val-scans"])
+    return out, meta
+
+
+@pytest.fixture(scope="module")
+def prepared_scans(raw_files, tmp_path_factory):
+    """Whole validation and test scans and no patches, as scoring on Colab prepares them."""
+    out = tmp_path_factory.mktemp("prepared-scans")
+    meta = prepare.main([str(raw_files), str(out), *TINY_PREPARE, "--scans-only"])
     return out, meta
 
 
@@ -733,6 +768,78 @@ def test_patches_are_cut_by_subject_and_say_what_they_hold(prepared, bucket_file
     assert meta["target_spacing"] == pytest.approx(np.median(sources, axis=0))
 
 
+def _arrays(path: Path) -> dict[str, np.ndarray]:
+    with np.load(path, allow_pickle=False) as archive:
+        return {name: archive[name] for name in archive.files}
+
+
+def test_validation_scans_are_kept_whole_only_when_asked_for(prepared, prepared_val):
+    out, meta = prepared
+    val_out, val_meta = prepared_val
+    assert "val_files" not in meta and "scans_only" not in meta
+    assert sorted(p.name for p in out.iterdir()) == ["meta.json", "patches.npz", "test"]
+    # The option adds the scans and their list, and changes nothing that was there.
+    assert {key: value for key, value in val_meta.items() if key != "val_files"} == meta
+    plain, kept = _arrays(out / "patches.npz"), _arrays(val_out / "patches.npz")
+    assert plain.keys() == kept.keys()
+    for name in plain:
+        np.testing.assert_array_equal(kept[name], plain[name])
+    assert (kept["split"] == "val").any()
+    entries = val_meta["val_files"]
+    assert sorted(e["subject"] for e in entries) == val_meta["subjects"]["val"]
+    assert set(entries[0]) == set(meta["test_files"][0])
+    assert sum(e["lesions"] for e in entries) == val_meta["counts"]["val"]["lesions"] == 1
+    assert sorted(p.name for p in (val_out / "val").iterdir()) == sorted(e["file"] for e in entries)
+    for entry in entries:
+        scan = _arrays(val_out / "val" / entry["file"])
+        assert scan["image"].dtype == np.uint8
+        assert int(scan["lesions"].max() > 0) == entry["lesions"]
+        record = next(r for r in val_meta["scans"] if r["scan"] == entry["scan"])
+        assert list(scan["image"].shape) == record["shape"]
+        assert str(scan["subject"]) == entry["subject"]
+
+
+def test_scans_only_writes_the_same_whole_scans_and_opens_no_training_scan(
+    raw_files, prepared_val, tmp_path, monkeypatch
+):
+    full_out, full = prepared_val
+    opened, headers = [], []
+    read_nifti, read_header = prepare.read_nifti, prepare.read_header
+    monkeypatch.setattr(prepare, "read_nifti", lambda p: opened.append(Path(p)) or read_nifti(p))
+    monkeypatch.setattr(prepare, "read_header", lambda p: headers.append(Path(p)) or read_header(p))
+    out = tmp_path / "scans"
+    meta = prepare.main([str(raw_files), str(out), *TINY_PREPARE, "--scans-only"])
+    assert meta["scans_only"] is True
+    assert json.loads((out / "meta.json").read_text("utf-8"))["scans_only"] is True
+    assert sorted(p.name for p in out.iterdir()) == ["meta.json", "test", "val"]
+    # The voxel size is the median over every scan, the training scans too, so every header
+    # is still read; only then are the scans those of a full preparation.
+    assert len({p for p in headers if p.name.endswith("_angio.nii.gz")}) == len(meta["scans"])
+    assert meta["target_spacing"] == full["target_spacing"]
+    assert meta["subjects"] == full["subjects"]
+    for split in ("val", "test"):
+        assert meta[f"{split}_files"] == full[f"{split}_files"]
+        names = sorted(p.name for p in (out / split).iterdir())
+        assert names == sorted(e["file"] for e in meta[f"{split}_files"]) and len(names) == 2
+        for name in names:
+            ours, theirs = _arrays(out / split / name), _arrays(full_out / split / name)
+            assert ours.keys() == theirs.keys()
+            for key in ours:
+                np.testing.assert_array_equal(ours[key], theirs[key])
+    training = meta["subjects"]["train"]
+    assert training and opened
+    assert not [p for p in opened if any(p.name.startswith(f"{s}_") for s in training)]
+    unread = [r for r in meta["scans"] if r.get("read") is False]
+    assert {r["split"] for r in unread} == {"train"}
+    assert len(unread) == full["counts"]["train"]["scans"]
+    assert all(r["positive"] == r["negative"] == 0 for r in meta["scans"])
+    shapes = {r["scan"]: r["shape"] for r in full["scans"]}
+    assert all(r["shape"] == shapes[r["scan"]] for r in meta["scans"])
+    # Nothing to train on: the refusal says what such a folder is for.
+    with pytest.raises(ValueError, match=r"--scans-only.*score\.py"):
+        train.load_prepared(out)
+
+
 def test_a_mask_on_another_grid_stops_the_run_before_any_cutting(tmp_path):
     raw, out = tmp_path / "raw", tmp_path / "out"
     folder = raw / "sub-001" / "ses-1" / "anat"
@@ -900,6 +1007,23 @@ def test_detection_metrics_per_lesion_and_per_subject():
     assert metrics["test/subject_auc"] == pytest.approx(0.75)
 
 
+def test_detection_metrics_take_the_name_of_the_split_their_scans_came_from():
+    def scan(lesions, detected, fps, top):
+        return {"lesions": lesions, "detected": detected, "false_positives": fps, "max_prob": top}
+
+    subjects = [
+        {"subject": "a", "scans": [scan(2, 1, 1, 0.9)]},
+        {"subject": "b", "scans": [scan(0, 0, 2, 0.6)]},
+    ]
+    held_out = train.detection_metrics(subjects, 0.5)
+    validation = train.detection_metrics(subjects, 0.5, prefix="val")
+    assert all(name.startswith("test/") for name in held_out)
+    assert {name.removeprefix("val/"): v for name, v in validation.items()} == {
+        name.removeprefix("test/"): v for name, v in held_out.items()
+    }
+    assert validation["val/lesion_sensitivity"] == 0.5 and validation["val/fp_per_subject"] == 1.5
+
+
 def test_detection_metrics_count_the_subjects_ranked_below_the_threshold():
     # On the first full run 19 of 39 subjects had no voxel above the threshold, their highest
     # probabilities within 0.01 of each other, and most of an AUC of 0.58 was their order.
@@ -964,6 +1088,176 @@ def test_the_sliding_window_covers_every_voxel_and_skips_air():
     assert starts[0] == [0, 2, 4, 6] and starts[1] == [0, 2, 4, 5] and starts[2] == [0, 2, 3]
     small = train.sliding_window(predict, np.full((2, 3, 1), 99, np.uint8), 4, 0.5, 8, 0.1)
     assert small.shape == (2, 3, 1) and (small == 1).all()
+
+
+def test_a_lesion_one_window_in_eight_answers_for_is_found_by_centre_and_not_by_mean():
+    # What the first full run's weights were seen to do: a window says yes to a lesion near
+    # its own middle, where every training patch had one, and no to the same lesion anywhere
+    # else. Of the eight windows over a voxel one says yes, and the mean stays under 0.5.
+    size, lesion = 8, (13, 13, 13)
+    volume = np.full((24, 24, 24), 120, np.uint8)
+    volume[lesion] = 255
+
+    def predict(windows):
+        probs = np.zeros(windows.shape, np.float32)
+        for window, *where in np.argwhere(windows == 255):
+            if all(abs(v + 0.5 - size / 2) < 2 for v in where):
+                probs[(window, *where)] = 0.754
+        return probs
+
+    mean = train.sliding_window(predict, volume, size, 0.5, 4, 0.1)
+    centre = train.sliding_window(predict, volume, size, 0.5, 4, 0.1, aggregate="centre")
+    assert mean[lesion] == pytest.approx(0.754 / 8) and mean.max() < 0.5
+    assert centre[lesion] == pytest.approx(0.754)
+    assert np.argwhere(centre > 0.5).tolist() == [list(lesion)]
+    label = np.zeros(volume.shape, np.uint8)
+    label[lesion] = 1
+    found = [
+        train.detect_scan(probs, label, (1.0, 1.0, 1.0), 0.5, 1, 26)["detected"]
+        for probs in (mean, centre)
+    ]
+    assert found == [0, 1]
+
+
+def _nearest_start(starts: list[int], size: int, voxel: int) -> int:
+    """The window whose centre is nearest a voxel's, the later one when two are as near."""
+    return min(reversed(starts), key=lambda start: abs(voxel + 0.5 - (start + size / 2)))
+
+
+@pytest.mark.parametrize(
+    ("shape", "size", "overlap"),
+    [
+        ((10, 9, 7), 4, 0.5),  # the last start of two axes is closer than a stride
+        ((2, 3, 1), 4, 0.5),  # smaller than the window on every axis
+        ((11, 6, 9), 4, 0.25),
+        ((9, 7, 5), 4, 0.75),
+        ((9, 8, 5), 4, 0.0),
+        ((13, 10, 3), 6, 0.5),
+    ],
+)
+def test_centre_aggregation_gives_each_voxel_to_the_one_window_nearest_it(shape, size, overlap):
+    volume = np.full(shape, 200, np.uint8)
+    answered = []
+
+    def predict(windows):
+        # Each window answers with a number of its own, so the map says whose every voxel is.
+        numbers = [len(answered) + k + 1 for k in range(len(windows))]
+        answered.extend(numbers)
+        return np.stack(
+            [np.full(w.shape, n, np.float32) for w, n in zip(windows, numbers, strict=True)]
+        )
+
+    probs = train.sliding_window(predict, volume, size, overlap, 3, 0.0, aggregate="centre")
+    padded = [max(n, size) for n in shape]
+    stride = max(1, int(round(size * (1.0 - overlap))))
+    starts = [train.window_starts(n, size, stride) for n in padded]
+    corners = list(product(*starts))
+    assert len(answered) == len(corners)
+    expected = np.zeros(shape, np.float32)
+    for voxel in np.ndindex(*shape):
+        owner = tuple(_nearest_start(starts[axis], size, voxel[axis]) for axis in range(3))
+        expected[voxel] = corners.index(owner) + 1
+    np.testing.assert_array_equal(probs, expected)
+    for along, n in zip(starts, padded, strict=True):
+        spans = train.owned_spans(along, size, n)
+        # End to end with no gap and no overlap, and each inside its own window.
+        assert spans[0][0] == 0 and spans[-1][1] == n
+        assert all(a[1] == b[0] for a, b in zip(spans, spans[1:], strict=False))
+        assert all(
+            start <= low < high <= start + size
+            for start, (low, high) in zip(along, spans, strict=True)
+        )
+
+
+def test_the_voxels_a_window_owns_at_an_irregular_last_start():
+    # Starts 0, 2, 4 and then 5, not 6: centres at 2, 4, 6 and 7. The last two meet at 6.5,
+    # the middle of voxel 6, which goes to the later window.
+    assert train.owned_spans([0, 2, 4, 5], 4, 9) == [(0, 3), (3, 5), (5, 6), (6, 9)]
+    assert train.owned_spans([0], 4, 4) == [(0, 4)]
+    # Windows further apart than they are wide leave the voxels between them to no window.
+    assert train.owned_spans([0, 6], 4, 10) == [(0, 4), (6, 10)]
+
+
+def _mean_as_it_was(predict, volume, size, overlap, batch, skip_below):
+    """The sliding window before `aggregate` existed, kept to hold "mean" to its numbers."""
+    shape = volume.shape
+    padded = np.pad(volume, [(0, max(0, size - n)) for n in shape])
+    stride = max(1, int(round(size * (1.0 - overlap))))
+    total = np.zeros(padded.shape, dtype=np.float32)
+    covered = np.zeros(padded.shape, dtype=np.uint16)
+    pending = []
+
+    def flush():
+        if pending:
+            probs = predict(np.stack([padded[w] for w in pending]))
+            for window, prob in zip(pending, probs, strict=True):
+                total[window] += prob
+                covered[window] += 1
+            pending.clear()
+
+    for corner in product(*(train.window_starts(n, size, stride) for n in padded.shape)):
+        window = tuple(slice(start, start + size) for start in corner)
+        if padded[window].max() < skip_below * 255.0:
+            covered[window] += 1
+            continue
+        pending.append(window)
+        if len(pending) == batch:
+            flush()
+    flush()
+    return (total / np.maximum(covered, 1))[: shape[0], : shape[1], : shape[2]]
+
+
+def test_both_aggregates_agree_when_the_answer_does_not_depend_on_the_window():
+    rng = np.random.default_rng(3)
+    volume = rng.integers(0, 256, (11, 9, 6)).astype(np.uint8)
+
+    def by_value(windows):
+        return (windows / 255.0).astype(np.float32)
+
+    mean = train.sliding_window(by_value, volume, 4, 0.5, 5, 0.0)
+    centre = train.sliding_window(by_value, volume, 4, 0.5, 5, 0.0, aggregate="centre")
+    np.testing.assert_array_equal(centre, by_value(volume))
+    np.testing.assert_allclose(mean, centre, rtol=1e-6)
+
+    # And "mean", named or not, is to the last bit what it was before there was a choice.
+    def by_place(windows):
+        return np.random.default_rng(int(windows.sum())).random(windows.shape, dtype=np.float32)
+
+    volume[:, 5:, :] = 3
+    before = _mean_as_it_was(by_place, volume, 4, 0.5, 5, 0.1)
+    assert 0 < np.count_nonzero(before) < before.size
+    for arguments in ((), ("mean",)):
+        after = train.sliding_window(by_place, volume, 4, 0.5, 5, 0.1, *arguments)
+        assert after.dtype == before.dtype and np.array_equal(after, before)
+
+
+def test_centre_aggregation_leaves_zeros_where_the_window_that_owns_them_was_air():
+    volume = np.full((10, 9, 7), 200, np.uint8)
+    volume[:, 5:, :] = 0
+    calls = []
+
+    def predict(windows):
+        calls.append(len(windows))
+        return np.ones(windows.shape, np.float32)
+
+    probs = train.sliding_window(predict, volume, 4, 0.5, 3, 0.1, aggregate="centre")
+    # Along the second axis the windows start at 0, 2, 4 and 5 and own rows 0-2, 3-4, 5 and
+    # 6-8. The last is all air: its rows are 0 although the window before it covers two.
+    assert (probs[:, :6] == 1).all() and (probs[:, 6:] == 0).all()
+    # The same windows are skipped either way.
+    predicted = sum(calls)
+    train.sliding_window(predict, volume, 4, 0.5, 3, 0.1)
+    assert sum(calls) == 2 * predicted
+
+
+def test_an_unknown_aggregate_is_refused_before_any_window_is_predicted():
+    def predict(windows):
+        raise AssertionError("a window was predicted")
+
+    volume = np.full((4, 4, 4), 200, np.uint8)
+    with pytest.raises(ValueError, match="one of mean, centre, not 'median'"):
+        train.sliding_window(predict, volume, 4, 0.5, 1, 0.1, aggregate="median")
+    assert train.DEFAULTS["aggregate"] == "mean"
 
 
 def test_validation_scores_lesion_patches_and_lesion_free_patches():
@@ -1165,6 +1459,7 @@ def test_prepare_and_train_through_the_launchers_commands(
     saved = json.loads((run.paths.artifacts_dir / "test_subjects.json").read_text("utf-8"))
     assert sorted(s["subject"] for s in saved["subjects"]) == sorted(meta["subjects"]["test"])
     assert saved["chosen_epoch"] == result["epoch"]
+    assert saved["aggregate"] == result["aggregate"] == "mean"
     assert len(list(run.paths.checkpoints_dir.glob("*.pt"))) <= 2
     # The bundle is all that outlives the Colab machine when nothing was pulled, so it holds
     # the weights the test figures came from.
@@ -1223,6 +1518,342 @@ def test_training_refuses_prepared_data_that_mixes_subjects(store, monkeypatch, 
     (broken / "meta.json").write_text(json.dumps(meta), "utf-8")
     with pytest.raises(ValueError, match="both the train and test"):
         train_on(monkeypatch, broken, epochs=1)
+
+
+def test_training_refuses_an_unknown_aggregate_before_it_reads_any_data(
+    store, monkeypatch, tmp_path
+):
+    # The value is first used after the last epoch; a mistyped one must not cost the epochs.
+    monkeypatch.setenv("TT_BACKEND", "cpu")
+    with pytest.raises(ValueError, match="aggregate must be one of mean, centre"):
+        train_on(monkeypatch, tmp_path / "nothing-prepared", aggregate="median")
+
+
+# --- scoring saved weights again ----------------------------------------------------------
+
+
+def score_on(monkeypatch, data: Path, weights: Path, **overrides) -> RunReader:
+    names = ("eval_batch_size", "amp", "threads", "min_voxels")
+    settings = {**{name: TINY_TRAIN[name] for name in names}, **overrides}
+    arguments = [f"weights={weights}", f"data={data}", *(f"{k}={v}" for k, v in settings.items())]
+    monkeypatch.setattr(sys, "argv", ["score.py", *arguments])
+    score.main()
+    return newest()
+
+
+def _values(reader: RunReader, prefix: str) -> dict[str, list[float]]:
+    series = reader.series()
+    return {name: [v for _, _, v in series[name]] for name in series if name.startswith(prefix)}
+
+
+def _checkpoint(path: Path, base: int = 4, levels: int = 2) -> Path:
+    """A checkpoint with what train.py puts in one, of a model that has learnt nothing."""
+    torch.manual_seed(0)
+    state = {"model": train.UNet3d(base=base, levels=levels).state_dict(), "epoch": 3, "step": 12}
+    torch.save({**state, "val": {"val/score": 0.25}}, path)
+    return path
+
+
+def _chosen_weights(trained: RunReader) -> Path:
+    """The checkpoint of the epoch a finished run chose for its test."""
+    result = next(e for e in trained.events() if e["type"] == "result")
+    return next(
+        path
+        for path in trained.paths.checkpoints_dir.glob("*.pt")
+        if torch.load(path, weights_only=True)["epoch"] == result["epoch"]
+    )
+
+
+def _subjects(reader: RunReader, split: str = "test") -> list[dict]:
+    saved = reader.paths.artifacts_dir / f"{split}_subjects.json"
+    return json.loads(saved.read_text("utf-8"))["subjects"]
+
+
+@pytest.mark.parametrize("aggregate", ["mean", "centre"])
+def test_scoring_a_runs_chosen_weights_repeats_the_figures_the_run_logged(
+    store, tmp_path, monkeypatch, prepared, aggregate
+):
+    monkeypatch.setenv("TT_BACKEND", "cpu")
+    monkeypatch.setenv("TT_PREFLIGHT", "off")
+    data, meta = prepared
+    used = []
+    sliding_window = train.sliding_window
+
+    def recording(*args, **kwargs):
+        used.append(args[6] if len(args) > 6 else kwargs.get("aggregate", "mean"))
+        return sliding_window(*args, **kwargs)
+
+    monkeypatch.setattr(train, "sliding_window", recording)
+    # Left out for "mean", so that the default is what a run without the setting scores with.
+    asked = {} if aggregate == "mean" else {"aggregate": aggregate}
+    trained = train_on(monkeypatch, data, epochs=2, **asked)
+    assert used == [aggregate] * len(meta["test_files"])
+    result = next(e for e in trained.events() if e["type"] == "result")
+    assert result["aggregate"] == aggregate
+    weights = _chosen_weights(trained)
+
+    scored = score_on(monkeypatch, data, weights, source_run=trained.id, **asked)
+    assert scored.id != trained.id and scored.status()["state"] == "finished"
+    assert used == [aggregate] * 2 * len(meta["test_files"])
+    # The property that makes a second scoring worth anything: with the run's own settings
+    # it gives the run's own figures, to the last digit, and the same record of every scan.
+    assert _values(scored, "test/") == _values(trained, "test/")
+    assert len(_values(scored, "test/")) == 9
+    artefacts = {a["file"]: a for a in scored.artifacts()}
+    saved = [
+        json.loads((run.paths.artifacts_dir / "test_subjects.json").read_text("utf-8"))
+        for run in (scored, trained)
+    ]
+    assert saved[0] == saved[1]
+    assert saved[0]["aggregate"] == aggregate and saved[0]["chosen_epoch"] == result["epoch"]
+    assert artefacts["test_subjects.json"]["kind"] == "predictions"
+    assert artefacts["score.py"]["kind"] == artefacts["train.py"]["kind"] == "source"
+    assert "prepared-meta.json" in artefacts
+    # This folder has no whole validation scans: none is scored and no metric leads.
+    assert not _values(scored, "val/") and "val_subjects.json" not in artefacts
+    declarations = scored.declarations()
+    assert declarations["task"] == "detection" and declarations["primary"] is None
+    assert declarations["metrics"]["test/fp_per_subject"]["direction"] == "min"
+    events = scored.events()
+    recorded = next(e for e in events if e["type"] == "weights")
+    assert recorded["sha256"] == hashlib.sha256(weights.read_bytes()).hexdigest()
+    assert recorded["source_run"] == trained.id and recorded["epoch"] == result["epoch"]
+    assert recorded["val"] == result["val"] and recorded["val"]["val/score"] >= 0
+    assert (recorded["base"], recorded["levels"]) == (TINY_TRAIN["base"], TINY_TRAIN["levels"])
+    again = next(e for e in events if e["type"] == "result")
+    assert again["aggregate"] == aggregate and again["weights_sha256"] == recorded["sha256"]
+    assert again["lesion_sensitivity"] == result["lesion_sensitivity"]
+    assert "base" not in scored.config() and "epochs" not in scored.config()
+    bundles = tmp_path / "bundles"
+    bundles.mkdir()
+    assert cli.main(job.export_arguments(scored.id, bundles)) == 0
+
+
+def test_scoring_reads_the_width_from_the_weights_and_takes_validation_scans_where_kept(
+    store, tmp_path, monkeypatch, prepared_scans
+):
+    monkeypatch.setenv("TT_BACKEND", "cpu")
+    data, meta = prepared_scans
+    # Neither the width nor the depth that score.py's or train.py's settings would give.
+    weights = _checkpoint(tmp_path / "other.pt", base=6, levels=1)
+    assert score.model_shape(torch.load(weights, weights_only=True)["model"]) == (6, 1)
+    assert score.model_shape(train.UNet3d(base=8, levels=3).state_dict()) == (8, 3)
+    with pytest.raises(ValueError, match="not those of this example"):
+        score.model_shape({"layer.weight": torch.zeros(2, 2)})
+
+    scored = score_on(monkeypatch, data, weights, aggregate="centre")
+    recorded = next(e for e in scored.events() if e["type"] == "weights")
+    assert (recorded["base"], recorded["levels"], recorded["epoch"]) == (6, 1, 3)
+    assert recorded["source_run"] == "" and recorded["val"] == {"val/score": 0.25}
+    figures = {**_values(scored, "val/"), **_values(scored, "test/")}
+    assert len(figures) == 18 and all(len(points) == 1 for points in figures.values())
+    assert figures["val/subjects"] == [2.0] and figures["val/lesions"] == [1.0]
+    assert figures["test/subjects"] == [2.0] and figures["test/patients"] == [1.0]
+    artefacts = {a["file"]: a for a in scored.artifacts()}
+    for split in ("val", "test"):
+        assert artefacts[f"{split}_subjects.json"]["kind"] == "predictions"
+        saved = json.loads(
+            (scored.paths.artifacts_dir / f"{split}_subjects.json").read_text("utf-8")
+        )
+        assert saved["aggregate"] == "centre" and saved["chosen_epoch"] == 3
+        assert sorted(s["subject"] for s in saved["subjects"]) == meta["subjects"][split]
+    declarations = scored.declarations()
+    # A choice between the aggregates is made on the validation scans, so they lead.
+    assert declarations["primary"] == "val/lesion_sensitivity"
+    assert declarations["metrics"]["val/fp_per_subject"] == {
+        **declarations["metrics"]["test/fp_per_subject"],
+        "split": "val",
+    }
+    result = next(e for e in scored.events() if e["type"] == "result")
+    assert result["val_scans"]["subjects"] == 2.0 and result["subjects"] == 2.0
+
+
+@pytest.mark.parametrize(
+    ("arguments", "error", "message"),
+    [
+        ({"weights": "missing.pt"}, FileNotFoundError, "not a file"),
+        ({"weights": ""}, FileNotFoundError, "not a file"),
+        ({"aggregate": "median"}, ValueError, "aggregate must be one of mean, centre"),
+    ],
+)
+def test_scoring_refuses_weights_that_are_not_there_and_an_unknown_aggregate(
+    store, tmp_path, monkeypatch, prepared, arguments, error, message
+):
+    monkeypatch.setenv("TT_BACKEND", "cpu")
+    data, _ = prepared
+    weights = tmp_path / arguments.pop("weights", "weights.pt")
+    with pytest.raises(error, match=message):
+        score_on(monkeypatch, data, weights, **arguments)
+
+
+def test_scoring_under_mixed_precision_repeats_a_run_that_trained_under_it(
+    store, monkeypatch, prepared
+):
+    monkeypatch.setenv("TT_BACKEND", "cpu")
+    monkeypatch.setenv("TT_PREFLIGHT", "off")
+    data, _ = prepared
+    # On the processor autocast is bfloat16, which is enough to tell the two paths apart.
+    trained = train_on(monkeypatch, data, epochs=2, amp=True)
+    assert not [e for e in trained.events() if e["type"] == "amp_unavailable"]
+    weights = _chosen_weights(trained)
+    as_trained = score_on(monkeypatch, data, weights, amp=True)
+    assert not [e for e in as_trained.events() if e["type"] == "amp_unavailable"]
+    assert _values(as_trained, "test/") == _values(trained, "test/")
+    assert _subjects(as_trained) == _subjects(trained)
+    # In full precision the same weights give other probabilities: a scoring that left the
+    # setting out, or one that always took it, would agree with the wrong one of the two.
+    full = score_on(monkeypatch, data, weights, amp=False)
+    highest = [
+        [scan["max_prob"] for subject in _subjects(run) for scan in subject["scans"]]
+        for run in (as_trained, full)
+    ]
+    assert len(highest[0]) == len(highest[1]) == 2
+    assert all(a != b for a, b in zip(*highest, strict=True))
+
+
+def test_scoring_counts_with_the_threshold_it_was_given(store, monkeypatch, prepared):
+    monkeypatch.setenv("TT_BACKEND", "cpu")
+    monkeypatch.setenv("TT_PREFLIGHT", "off")
+    data, _ = prepared
+    threshold = 0.9
+    trained = train_on(monkeypatch, data, epochs=2, threshold=threshold)
+    scored = score_on(monkeypatch, data, _chosen_weights(trained), threshold=threshold)
+    figures = _values(scored, "test/")
+    assert figures == _values(trained, "test/")
+    assert _subjects(scored) == _subjects(trained)
+    # The comparison bites only if the two thresholds part these subjects, so that is held
+    # too: figures taken at train.py's own threshold would be other figures.
+    at_default = train.detection_metrics(_subjects(scored), train.DEFAULTS["threshold"])
+    at_given = train.detection_metrics(_subjects(scored), threshold)
+    for name in ("test/patients_below_threshold", "test/controls_below_threshold"):
+        assert figures[name] == [at_given[name]] != [at_default[name]]
+
+
+@pytest.mark.parametrize(
+    ("moved", "onto", "sides"),
+    [("val_files", "test", "test and val"), ("test_files", "train", "test and train")],
+)
+def test_scoring_refuses_scans_of_a_subject_who_is_on_another_side(
+    store, tmp_path, monkeypatch, prepared_scans, moved, onto, sides
+):
+    monkeypatch.setenv("TT_BACKEND", "cpu")
+    source, _ = prepared_scans
+    broken = tmp_path / "broken"
+    shutil.copytree(source, broken)
+    meta = json.loads((broken / "meta.json").read_text("utf-8"))
+    meta[moved][0]["subject"] = meta["subjects"][onto][0]
+    (broken / "meta.json").write_text(json.dumps(meta), "utf-8")
+    predicted = []
+    monkeypatch.setattr(train, "sliding_window", lambda *a, **k: predicted.append(a))
+    with pytest.raises(ValueError, match=f"both the {sides} sides"):
+        score_on(monkeypatch, broken, _checkpoint(tmp_path / "weights.pt"))
+    assert predicted == []
+
+
+def test_a_look_at_saved_weights_says_what_they_are_and_starts_no_run(
+    store, tmp_path, monkeypatch, capsys
+):
+    weights = _checkpoint(tmp_path / "weights.pt", base=6, levels=1)
+    line = score.probe(weights)
+    # One line, with what tells this checkpoint from the run's other one: a run keeps the
+    # last epoch's file and the best one, and the files are named only by their step.
+    assert line == "epoch 3, step 12, 6 channels, 1 poolings, val/score 0.25"
+    state = torch.load(weights, weights_only=True)
+    # As train.py saves it: every validation figure, and its speed among them.
+    state["val"] = {"val/score": 0.125, "train/patches_per_s": 20.0, "val/dice": 0.5}
+    torch.save(state, tmp_path / "full.pt")
+    assert score.probe(tmp_path / "full.pt").endswith("poolings, val/dice 0.5, val/score 0.125")
+    torch.save({key: value for key, value in state.items() if key != "val"}, tmp_path / "bare.pt")
+    assert score.probe(tmp_path / "bare.pt").endswith("poolings, no validation figures")
+    monkeypatch.setattr(sys, "argv", ["score.py", "--probe", str(weights)])
+    capsys.readouterr()
+    score.main()
+    assert capsys.readouterr().out == line + "\n"
+    assert list_runs() == []
+    monkeypatch.setattr(sys, "argv", ["score.py", "--probe"])
+    with pytest.raises(SystemExit, match="--probe takes one file"):
+        score.main()
+
+
+def test_a_look_at_saved_weights_refuses_what_score_could_not_load(tmp_path):
+    import pickle
+
+    state = torch.load(_checkpoint(tmp_path / "good.pt"), weights_only=True)
+    # The first layer alone gives a width and a depth; the rest must be there as well.
+    partial = tmp_path / "partial.pt"
+    first = "down.0.block.0.weight"
+    torch.save({**state, "model": {first: state["model"][first]}}, partial)
+    with pytest.raises(RuntimeError, match="Missing key"):
+        score.probe(partial)
+    for name, content in (("bare.pt", state["model"]), ("list.pt", [1, 2])):
+        torch.save(content, tmp_path / name)
+        with pytest.raises(ValueError, match="holds no model"):
+            score.probe(tmp_path / name)
+    other = tmp_path / "other.pt"
+    torch.save({**state, "model": {"layer.weight": torch.zeros(2, 2)}}, other)
+    with pytest.raises(ValueError, match="not those of this example"):
+        score.probe(other)
+    # A file that needs more than tensors and plain values is never unpickled.
+    unsafe = tmp_path / "unsafe.pt"
+    torch.save({**state, "made_by": Path("somewhere")}, unsafe)
+    with pytest.raises(pickle.UnpicklingError, match="not a weights-only checkpoint"):
+        score.probe(unsafe)
+
+
+def test_prepare_and_score_through_the_launchers_commands(
+    store, tmp_path, monkeypatch, bucket_files, capsys
+):
+    """The command lines job.py gives score.py and prepare.py, against the stand-in bucket."""
+    files, _ = bucket_files
+    monkeypatch.setenv("TT_BACKEND", "cpu")
+    monkeypatch.setattr(prepare.time, "sleep", no_sleep)
+    weights = _checkpoint(tmp_path / "weights.pt")
+    run_id = "20260101-000000-abcd"
+    settings = job.load_settings(
+        {
+            "root": str(tmp_path / "colab"),
+            "quick": True,
+            "prepare_options": TINY_PREPARE,
+            "score": {"weights": str(weights), "source_run": run_id},
+        }
+    )
+    # In the job's order: the look at the weights comes before any data is fetched.
+    monkeypatch.setattr(sys, "argv", job.probe_arguments(settings))
+    score.main()
+    assert capsys.readouterr().out.startswith("epoch 3, step 12, 4 channels, 2 poolings")
+    assert not settings.prepared.exists() and list_runs() == []
+
+    prepare_args = job.prepare_arguments(settings)
+    assert prepare_args[0] == "prepare.py" and "--download" in prepare_args
+    meta = prepare.main(prepare_args[1:], opener=FakeBucket(files))
+    assert meta["scans_only"] is True and not (settings.prepared / "patches.npz").exists()
+    assert len({s for split in meta["subjects"].values() for s in split}) == 6
+
+    assert settings.score["aggregates"] == ["mean", "centre"]
+    for aggregate in settings.score["aggregates"]:
+        score_args = job.score_arguments(settings, aggregate)
+        assert score_args[:3] == ["score.py", f"weights={weights}", f"data={settings.prepared}"]
+        monkeypatch.setattr(sys, "argv", score_args)
+        score.main()
+        run = newest()
+        assert run.status()["state"] == "finished"
+        # The settings name a CUDA machine, so the job asks for mixed precision as it does
+        # for training; here the processor gives it.
+        assert run.config()["aggregate"] == aggregate and run.config()["amp"] is True
+        assert not [e for e in run.events() if e["type"] == "amp_unavailable"]
+        recorded = next(e for e in run.events() if e["type"] == "weights")
+        assert (recorded["source_run"], recorded["epoch"], recorded["step"]) == (run_id, 3, 12)
+        assert recorded["sha256"] == hashlib.sha256(weights.read_bytes()).hexdigest()
+        figures = {**_values(run, "val/"), **_values(run, "test/")}
+        assert len(figures) == 18 and all(len(points) == 1 for points in figures.values())
+        for split in ("val", "test"):
+            saved = json.loads(
+                (run.paths.artifacts_dir / f"{split}_subjects.json").read_text("utf-8")
+            )
+            assert saved["aggregate"] == aggregate
+            assert sorted(s["subject"] for s in saved["subjects"]) == meta["subjects"][split]
+        assert run.declarations()["primary"] == "val/lesion_sensitivity"
+    assert len(list_runs()) == 2
 
 
 # --- the remote job and the launcher ------------------------------------------------------
@@ -1295,12 +1926,254 @@ def test_the_remote_job_passes_checkout_settings_to_each_run(tmp_path, monkeypat
     assert recorded == [expected, expected]
 
 
+def test_the_remote_job_takes_settings_for_scoring_and_refuses_bad_ones():
+    settings = job.load_settings(
+        {
+            "root": "/r",
+            "quick": True,
+            "score": {"weights": "/r/weights.pt", "source_run": "20260101-000000-abcd"},
+        }
+    )
+    assert settings.score == {
+        "weights": "/r/weights.pt",
+        "source_run": "20260101-000000-abcd",
+        "sha256": "",
+        "aggregates": ["mean", "centre"],
+    }
+    # job.py cannot import train.py (it has no torch yet), so it names the aggregates itself.
+    assert job.AGGREGATES == train.AGGREGATES
+    assert job.prepare_arguments(settings)[-3:] == ["--limit", "6", "--scans-only"]
+    assert job.score_arguments(settings, "centre") == [
+        "score.py",
+        "weights=/r/weights.pt",
+        f"data={Path('/r') / 'prepared'}",
+        "aggregate=centre",
+        "source_run=20260101-000000-abcd",
+        "amp=true",
+    ]
+    assert job.probe_arguments(settings) == ["score.py", "--probe", "/r/weights.pt"]
+    # A quick pass and a full one both land in the store at home: runs of one name there
+    # could not be told apart by it, and `tt compare` refuses a name two runs share.
+    assert job.score_name("centre") == "lausanne-score-centre"
+    assert job.score_name("centre", quick=True) == "lausanne-score-quick-centre"
+    digest = hashlib.sha256(b"saved weights").hexdigest()
+    one = {"weights": "w.pt", "aggregates": ["centre"], "sha256": digest}
+    cpu = job.load_settings({"root": "/r", "backend": "cpu", "score": one})
+    assert cpu.score["aggregates"] == ["centre"] and cpu.score["source_run"] == ""
+    assert cpu.score["sha256"] == digest
+    assert job.score_arguments(cpu, "centre") == [
+        "score.py",
+        "weights=w.pt",
+        f"data={Path('/r') / 'prepared'}",
+        "aggregate=centre",
+    ]
+    training = job.load_settings({"root": "/r", "score": None})
+    assert training.score is None and "--scans-only" not in job.prepare_arguments(training)
+    for bad, message in (
+        ({}, "score.weights"),
+        ({"weights": " "}, "score.weights"),
+        ({"weights": 3}, "score.weights"),
+        ("weights.pt", "must be an object"),
+        ({"weights": "w.pt", "aggregates": ["mean", "median"]}, "'median' is not one of"),
+        ({"weights": "w.pt", "aggregates": []}, "one or more of: mean, centre"),
+        ({"weights": "w.pt", "aggregates": "centre"}, "one or more of: mean, centre"),
+        ({"weights": "w.pt", "aggregates": ["mean", "mean"]}, "twice"),
+        ({"weights": "w.pt", "sha256": "abc123"}, "score.sha256"),
+        ({"weights": "w.pt", "sha256": "Z" * 64}, "score.sha256"),
+        ({"weights": "w.pt", "sha256": 7}, "score.sha256"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            job.load_settings({"root": "/r", "score": bad})
+
+
+def test_the_remote_job_scores_once_for_each_aggregate_and_trains_nothing(tmp_path, monkeypatch):
+    config = tmp_path / "config.json"
+    archive = tmp_path / "example.zip"
+    with zipfile.ZipFile(archive, "w") as handle:
+        handle.writestr("examples/lausanne_mra/train.py", "")
+        handle.writestr("examples/lausanne_mra/score.py", "")
+    # No digest came with these settings, as from a driver older than the check: the file
+    # is still looked at.
+    (tmp_path / "weights.pt").write_bytes(b"saved weights")
+    settings = {
+        "root": str(tmp_path),
+        "example_zip": str(archive),
+        "seeds": [0, 1],
+        "score": {"weights": str(tmp_path / "weights.pt"), "source_run": "20260101-000000-abcd"},
+    }
+    config.write_text(json.dumps(settings), encoding="utf-8", newline="\n")
+    monkeypatch.setattr(sys, "argv", ["job.py", "--config", str(config)])
+    commands = []
+
+    def checked(cmd, env, cwd=None):
+        commands.append(cmd)
+        if "prepare.py" in cmd:
+            meta = tmp_path / "prepared" / "meta.json"
+            meta.parent.mkdir()
+            meta.write_text('{"counts": {}}', encoding="utf-8", newline="\n")
+        return ["stand-in"]
+
+    monkeypatch.setattr(job, "_checked", checked)
+    assert job.main() == 0
+    with zipfile.ZipFile(tmp_path / "results.zip") as results:
+        summary = json.loads(results.read("summary.json"))
+    assert [step["name"] for step in summary["steps"]] == [
+        "install",
+        "unpack",
+        "weights",
+        "prepare",
+        "score mean",
+        "score centre",
+        "export",
+    ]
+    assert summary["passed"] and summary["settings"]["score"]["aggregates"] == ["mean", "centre"]
+    assert not any("train.py" in cmd for cmd in commands)
+    (prepared_with,) = [cmd for cmd in commands if "prepare.py" in cmd]
+    assert prepared_with[-1] == "--scans-only"
+    (looked,) = [cmd for cmd in commands if "--probe" in cmd]
+    assert looked[1:] == job.probe_arguments(job.load_settings(settings))
+    # Before the download and the resampling, which are what a bad file would waste.
+    assert commands.index(looked) < commands.index(prepared_with)
+    runs = [cmd for cmd in commands if cmd[3:4] == ["run"]]
+    assert [cmd[cmd.index("--name") + 1] for cmd in runs] == [
+        "lausanne-score-mean",
+        "lausanne-score-centre",
+    ]
+    for cmd, aggregate in zip(runs, ("mean", "centre"), strict=True):
+        script = cmd[cmd.index("--") + 2 :]
+        assert script == job.score_arguments(job.load_settings(settings), aggregate)
+        assert f"aggregate={aggregate}" in script and cmd[cmd.index("--backend") + 1] == "cuda"
+    exported = [cmd[4] for cmd in commands if cmd[3:4] == ["export"]]
+    assert exported == ["lausanne-score-mean", "lausanne-score-centre"]
+    order = [commands.index(cmd) for cmd in (prepared_with, runs[0], runs[1])]
+    assert order == sorted(order) and order[-1] < min(
+        commands.index(cmd) for cmd in commands if cmd[3:4] == ["export"]
+    )
+    # An archive without score.py stops the job at once, before the data is fetched for it.
+    with zipfile.ZipFile(archive, "w") as handle:
+        handle.writestr("examples/lausanne_mra/train.py", "")
+    settings["root"] = str(tmp_path / "again")
+    config.write_text(json.dumps(settings), encoding="utf-8", newline="\n")
+    commands.clear()
+    assert job.main() == 1
+    assert not any("prepare.py" in cmd or cmd[3:4] == ["run"] for cmd in commands)
+    with zipfile.ZipFile(tmp_path / "again" / "results.zip") as results:
+        failed = [s for s in json.loads(results.read("summary.json"))["steps"] if not s["passed"]]
+    assert [s["name"] for s in failed] == ["unpack"]
+    assert "score.py is not in" in failed[0]["failure"]
+
+
+def _score_job(tmp_path: Path, monkeypatch, weights: Path, **settings) -> tuple[int, dict, list]:
+    """job.py in score mode: its look at the weights is real, every other command a stand-in."""
+    root = tmp_path / "colab"
+    root.mkdir()
+    archive = root / "example.zip"
+    with zipfile.ZipFile(archive, "w") as handle:
+        for name in ("train.py", "score.py"):
+            handle.write(EXAMPLE_DIR / name, f"{job.EXAMPLE}/{name}")
+    config = root / "config.json"
+    raw = {"root": str(root), "example_zip": str(archive), "backend": "cpu", **settings}
+    raw["score"] = {"weights": str(weights), **raw.get("score", {})}
+    config.write_text(json.dumps(raw), encoding="utf-8", newline="\n")
+    monkeypatch.setattr(sys, "argv", ["job.py", "--config", str(config)])
+    commands = []
+    really = job._checked
+
+    def checked(cmd, env, cwd=None):
+        commands.append(cmd)
+        if "--probe" in cmd:
+            return really(cmd, env, cwd)
+        if "prepare.py" in cmd:
+            meta = root / "prepared" / "meta.json"
+            meta.parent.mkdir()
+            meta.write_text('{"counts": {}}', encoding="utf-8", newline="\n")
+        return ["stand-in"]
+
+    monkeypatch.setattr(job, "_checked", checked)
+    code = job.main()
+    # Written and readable whatever happened: it is how the driver learns of a failure.
+    with zipfile.ZipFile(root / "results.zip") as results:
+        summary = json.loads(results.read("summary.json"))
+    return code, summary, commands
+
+
+@pytest.mark.parametrize("fault", ["missing", "damaged", "not a checkpoint"])
+def test_the_remote_job_stops_at_weights_it_cannot_score_before_any_data_is_fetched(
+    tmp_path, monkeypatch, fault
+):
+    # The file is first needed after the download and the resampling. On a paid machine a
+    # wrong one must be found before them, not after.
+    weights = tmp_path / "weights.pt"
+    sent = {}
+    if fault == "damaged":
+        _checkpoint(weights)
+        sent["sha256"] = hashlib.sha256(weights.read_bytes()).hexdigest()
+        weights.write_bytes(weights.read_bytes()[:-1])
+    elif fault == "not a checkpoint":
+        weights.write_bytes(b"saved weights")
+        sent["sha256"] = hashlib.sha256(b"saved weights").hexdigest()
+    code, summary, commands = _score_job(tmp_path, monkeypatch, weights, score=sent)
+    assert code == 1 and summary["passed"] is False
+    assert [step["name"] for step in summary["steps"]] == ["install", "unpack", "weights"]
+    assert [step["passed"] for step in summary["steps"]] == [True, True, False]
+    assert not any("prepare.py" in cmd or cmd[3:4] in (["run"], ["export"]) for cmd in commands)
+    failure = summary["steps"][-1]["failure"]
+    looked = [cmd for cmd in commands if "--probe" in cmd]
+    if fault == "missing":
+        assert "weights.pt is not there" in failure and not looked
+    elif fault == "damaged":
+        # Both digests, so that the log says which file arrived.
+        assert sent["sha256"] in failure and "not the file that was sent" in failure
+        assert hashlib.sha256(weights.read_bytes()).hexdigest() in failure and not looked
+    else:
+        assert len(looked) == 1 and "exit 1" in failure
+        assert any("Error" in line for line in summary["steps"][-1]["tail"])
+
+
+def test_the_remote_job_looks_at_the_weights_first_and_says_which_epoch_they_are(
+    tmp_path, monkeypatch
+):
+    weights = _checkpoint(tmp_path / "weights.pt")
+    digest = hashlib.sha256(weights.read_bytes()).hexdigest()
+    code, summary, commands = _score_job(
+        tmp_path, monkeypatch, weights, quick=True, score={"sha256": digest}
+    )
+    assert code == 0 and summary["passed"] is True
+    steps = {step["name"]: step for step in summary["steps"]}
+    assert list(steps) == [
+        "install",
+        "unpack",
+        "weights",
+        "prepare",
+        "score mean",
+        "score centre",
+        "export",
+    ]
+    # The epoch is what tells a run's best checkpoint from its last, so the step says it.
+    assert steps["weights"]["detail"] == score.probe(weights)
+    assert steps["weights"]["detail"].startswith("epoch 3, step 12, 4 channels, 2 poolings")
+    assert summary["settings"]["score"]["sha256"] == digest
+    looked, prepared_with = (
+        next(i for i, cmd in enumerate(commands) if word in cmd)
+        for word in ("--probe", "prepare.py")
+    )
+    assert looked < prepared_with
+    # A quick pass names its runs apart from a full one's.
+    runs = [cmd[cmd.index("--name") + 1] for cmd in commands if cmd[3:4] == ["run"]]
+    assert runs == ["lausanne-score-quick-mean", "lausanne-score-quick-centre"]
+    assert runs == [job.score_name(a, quick=True) for a in job.AGGREGATES]
+
+
 FAKE_COLAB = """#!/usr/bin/env bash
 echo "colab $*" >> "$FAKE_LOG"
 case "$1" in
     new) [[ -z "${FAKE_NEW_FAIL:-}" ]] || exit 4 ;;
     upload)
-        if [[ "${@: -1}" == */config.json ]]; then cp "${@: -2:1}" "$FAKE_SETTINGS"; fi ;;
+        case "${@: -1}" in
+            */config.json) cp "${@: -2:1}" "$FAKE_SETTINGS" ;;
+            */example.zip) cp "${@: -2:1}" "$FAKE_SETTINGS.example.zip" ;;
+            */weights.pt) cp "${@: -2:1}" "$FAKE_SETTINGS.weights.pt" ;;
+        esac ;;
     exec)
         if [[ "$*" == *" -f "* ]]; then
             # A real job outlasts the start of the follower; one that ended first would have
@@ -1386,8 +2259,26 @@ def _bash() -> str | None:
     return shutil.which("bash")
 
 
-@pytest.fixture
-def launcher(tmp_path):
+def _end(proc: subprocess.Popen) -> None:
+    """Kill a driver a test started and everything it started in turn, if it still runs."""
+    if proc.poll() is None:
+        if hasattr(os, "killpg"):
+            # The whole group: killed alone, the driver leaves its job and its follower
+            # behind. Only while the driver is still there, for its number is the group's
+            # and could be another's once it has been collected.
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+    if proc.stdout is not None:
+        proc.stdout.close()
+    proc.wait(timeout=30)
+
+
+def _launcher(tmp_path: Path):
+    """Stand-ins for the driver's tools and a way to start it; ends what it started.
+
+    A test leaves a driver that hangs to this teardown and does not kill it itself.
+    """
     bash = _bash()
     if bash is None:
         pytest.skip("needs a POSIX shell (on Windows, set LAUSANNE_TEST_BASH)")
@@ -1413,22 +2304,72 @@ def launcher(tmp_path):
     work = tmp_path / "work"
     work.mkdir()
 
+    started: list[subprocess.Popen] = []
+
     def start(
-        *args: str, script: Path = EXAMPLE_DIR / "colab.sh", **extra: str
+        *args: str, script: Path = EXAMPLE_DIR / "colab.sh", cwd: Path = work, **extra: str
     ) -> subprocess.Popen:
-        return subprocess.Popen(
+        proc = subprocess.Popen(
             [bash, script.as_posix(), *args],
-            cwd=work,
+            cwd=cwd,
             env={**env, **extra},
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            # A session, and so a group, of its own: the teardown can then end all of it.
+            start_new_session=True,
         )
+        started.append(proc)
+        return proc
 
     def calls() -> list[str]:
         return log.read_text(encoding="utf-8").splitlines()
 
-    return start, calls, work
+    try:
+        yield start, calls, work
+    finally:
+        for proc in started:
+            _end(proc)
+
+
+@pytest.fixture
+def launcher(tmp_path):
+    yield from _launcher(tmp_path)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="looks for a POSIX process group")
+def test_the_launcher_fixture_ends_what_a_test_left_running(tmp_path):
+    harness = _launcher(tmp_path)
+    start, calls, _ = next(harness)
+    # As a test that timed out leaves it: the driver waiting on a job that says nothing
+    # (for five minutes, by default), with the follower beside it.
+    proc = start(FAKE_EXEC_HANG="1")
+
+    def under_way() -> bool:
+        log = calls()
+        return any("--follow" in line for line in log) and any(" -f " in line for line in log)
+
+    try:
+        deadline = time.monotonic() + 60
+        while not under_way() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert under_way() and proc.poll() is None
+        harness.close()
+        assert proc.poll() is not None
+        # The job and the follower were in the driver's group, and a group that can no
+        # longer be signalled has no process left in it. Signal 0 only asks.
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            try:
+                os.killpg(proc.pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.1)
+        else:
+            pytest.fail("the driver's job or follower outlived the fixture")
+    finally:
+        # Whatever the fixture did, this test is not the one to leave them running.
+        _end(proc)
 
 
 def test_the_launcher_runs_the_job_follows_it_and_releases_the_runtime(launcher):
@@ -1559,7 +2500,7 @@ def test_the_launcher_does_not_wait_on_a_job_that_has_gone_silent(launcher):
     try:
         output, _ = proc.communicate(timeout=60)
     except subprocess.TimeoutExpired:
-        proc.kill()
+        # Not killed here: alone, it would leave its job and follower; the fixture ends all.
         pytest.fail("the launcher was still waiting on a silent job after a minute")
     assert proc.returncode == 1, output
     assert "Connection was lost." in output
@@ -1586,6 +2527,177 @@ def test_the_launcher_refuses_bad_options_before_starting_anything(launcher):
     silence.communicate(timeout=60)
     assert silence.returncode == 2
     assert calls() == []
+
+
+def test_the_launcher_sends_saved_weights_to_be_scored_and_names_only_their_run(launcher):
+    start, calls, work = launcher
+    run_id = "20260101-000000-abcd"
+    weights = work / "store" / "runs" / run_id / "checkpoints" / "step-9.pt"
+    weights.parent.mkdir(parents=True)
+    weights.write_bytes(b"saved weights")
+    # A few subjects, scored: the cheap check of the whole path.
+    proc = start("--quick", "--score", f"store/runs/{run_id}/checkpoints/step-9.pt")
+    output, _ = proc.communicate(timeout=120)
+    assert proc.returncode == 0, output
+    log = calls()
+    uploads = [line.split()[-1] for line in log if line.startswith("colab upload")]
+    assert uploads == [
+        "/content/lausanne/reapoch-0.1.0-py3-none-any.whl",
+        "/content/lausanne/example.zip",
+        "/content/lausanne/weights.pt",
+        "/content/lausanne/config.json",
+    ]
+    assert (work / "uploaded.json.weights.pt").read_bytes() == b"saved weights"
+    sent = (work / "uploaded.json").read_text(encoding="utf-8")
+    uploaded = json.loads(sent)
+    assert uploaded["score"] == {
+        "weights": "/content/lausanne/weights.pt",
+        "source_run": run_id,
+        # Of the file as it lies here, for the other side to compare with what arrived.
+        "sha256": hashlib.sha256(b"saved weights").hexdigest(),
+    }
+    assert uploaded["quick"] is True and "epochs" not in uploaded
+    # The run's id goes, and nothing else of where the file lies on this machine.
+    for local in (work.parent.as_posix(), "store", "checkpoints", "step-9"):
+        assert local not in sent
+    assert job.load_settings(uploaded).score["aggregates"] == ["mean", "centre"]
+    with zipfile.ZipFile(work / "uploaded.json.example.zip") as archive:
+        names = set(archive.namelist())
+    assert {f"examples/lausanne_mra/{n}" for n in ("score.py", "train.py", "job.py")} <= names
+    assert "weights to score" in output and "scoring" in output
+    # The names job.py gives a quick pass's runs, which are not a full pass's.
+    names = [job.score_name(aggregate, quick=True) for aggregate in job.AGGREGATES]
+    assert names == ["lausanne-score-quick-mean", "lausanne-score-quick-centre"]
+    assert f"tt compare {' '.join(names)} \n" in output + "\n"
+    follow = "tt pull colab://reapoch-lausanne/content/lausanne/work/tt_home"
+    assert f"{follow} --follow --interval 15" in log and f"{follow} --checkpoints" in log
+    assert log[-1] == "colab stop -s reapoch-lausanne"
+
+
+@pytest.mark.parametrize(
+    ("folder", "run_id"),
+    [
+        ("kept weights", ""),  # in no checkpoints folder at all
+        ("a private name/checkpoints", ""),
+        ("run/checkpoints", ""),  # an unzipped bundle
+        ("seed0-best/checkpoints", ""),  # a folder someone named
+        ("20260101-000000-abcd.bak/checkpoints", ""),
+        ("copy-20260101-000000-abcd/checkpoints", ""),
+        ("20260101-000000-abcd/kept", ""),  # an id, but the file is not among its checkpoints
+        # Digits of another script are digits to a pattern read in the user's own locale.
+        ("20260101-000000-abc\u0663/checkpoints", ""),
+        ("20260101-000000-abcd-2/checkpoints", "20260101-000000-abcd-2"),
+    ],
+)
+def test_the_launcher_names_a_run_only_by_an_id_of_the_trackers_shape(
+    launcher, tmp_path, folder, run_id
+):
+    # The folder above `checkpoints` is a run's id in a store and anything at all elsewhere,
+    # and a name someone chose is not to leave the machine.
+    start, _, work = launcher
+    weights = tmp_path / folder / "best.pt"
+    weights.parent.mkdir(parents=True)
+    weights.write_bytes(b"w")
+    above = weights.parent.parent.name
+    if weights.parent.name == "checkpoints":
+        assert valid_run_id(above) is (run_id != "") and run_id in ("", above)
+    # In a locale with collation rules, as a user's shell usually is; where it is not installed
+    # bash falls back to C and the last-but-one case proves nothing.
+    proc = start(f"--score={weights}", LC_ALL="en_US.UTF-8")
+    output, _ = proc.communicate(timeout=120)
+    assert proc.returncode == 0, output
+    sent = (work / "uploaded.json").read_text(encoding="utf-8")
+    uploaded = json.loads(sent)
+    assert uploaded["score"] == {
+        "weights": "/content/lausanne/weights.pt",
+        "source_run": run_id,
+        "sha256": hashlib.sha256(b"w").hexdigest(),
+    }
+    assert uploaded["quick"] is False
+    for local in ("private", "kept", "seed0", "bak", "best", tmp_path.as_posix()):
+        assert local not in sent
+    # A full pass's runs, by the names job.py gives them.
+    names = [job.score_name(aggregate) for aggregate in job.AGGREGATES]
+    assert f"tt compare {' '.join(names)} \n" in output + "\n"
+
+
+def test_the_launcher_refuses_weights_it_cannot_send_before_starting_anything(launcher, tmp_path):
+    start, calls, work = launcher
+    weights = tmp_path / "best.pt"
+    weights.write_bytes(b"w")
+    for args, message in (
+        (["--score", str(tmp_path / "missing.pt")], "readable file of saved weights"),
+        (["--score", str(tmp_path)], "readable file of saved weights"),
+        (["--score="], "readable file of saved weights"),
+        (["--score"], "--score requires a value"),
+        (["--score", str(weights), "--seeds", "0"], "neither --seeds nor --epochs"),
+        (["--epochs=3", f"--score={weights}"], "neither --seeds nor --epochs"),
+    ):
+        proc = start(*args)
+        output, _ = proc.communicate(timeout=60)
+        assert proc.returncode == 2, output
+        assert message in output
+    assert calls() == []
+    # Not even the wheel was built.
+    assert not (work / "uploaded.json.wheel-built").exists()
+
+
+@pytest.mark.skipif(
+    not hasattr(os, "geteuid") or os.geteuid() == 0, reason="every file is readable to root"
+)
+def test_the_launcher_refuses_weights_it_may_not_read_before_starting_anything(launcher, tmp_path):
+    start, calls, work = launcher
+    weights = tmp_path / "best.pt"
+    weights.write_bytes(b"w")
+    weights.chmod(0)
+    try:
+        proc = start("--score", str(weights))
+        output, _ = proc.communicate(timeout=60)
+    finally:
+        # So that the temporary folder can be cleared away.
+        weights.chmod(0o600)
+    assert proc.returncode == 2, output
+    assert "readable file of saved weights" in output
+    assert calls() == [] and not (work / "uploaded.json.wheel-built").exists()
+
+
+def test_the_launcher_sends_weights_named_like_an_option_by_their_whole_path(launcher, tmp_path):
+    # `colab upload` would read a bare `-w.pt` as an option of its own.
+    start, calls, _ = launcher
+    folder = tmp_path / "kept"
+    folder.mkdir()
+    (folder / "-w.pt").write_bytes(b"w")
+    proc = start("--score", "-w.pt", cwd=folder)
+    output, _ = proc.communicate(timeout=120)
+    assert proc.returncode == 0, output
+    (upload,) = [line for line in calls() if line.endswith(" /content/lausanne/weights.pt")]
+    source = upload.removeprefix("colab upload -s reapoch-lausanne ").rsplit(" ", 1)[0]
+    assert Path(source).is_absolute() and Path(source) == (folder / "-w.pt").resolve()
+
+
+def test_the_launchers_help_is_true_of_a_scoring_session_too(launcher):
+    start, calls, _ = launcher
+    proc = start("--help")
+    output, _ = proc.communicate(timeout=60)
+    assert proc.returncode == 0 and calls() == []
+    (line,) = [line for line in output.splitlines() if line.startswith("  --no-follow")]
+    # Nothing trains under --score, and its runs are followed all the same.
+    assert "while they train" not in line and line.endswith("while the job runs")
+
+
+def test_the_text_says_what_was_measured_and_names_the_runs_as_the_job_does():
+    readme = (EXAMPLE_DIR / "README.md").read_text(encoding="utf-8")
+    # A full run exists, so the text may no longer say that none does; and what it says of
+    # a scoring session's length is marked as the estimate it is.
+    assert "Nothing here has been run on Colab yet" not in readme
+    assert "One full run exists" in readme and "costs minutes" not in readme
+    (row,) = [line for line in readme.splitlines() if line.startswith("| Scoring (`--score`)")]
+    assert "measured once, on the T4" in row and "an estimate from those figures" in row
+    assert "the last epoch's and the best one's" in readme
+    assert f"--name {job.score_name('<aggregate>')} " in readme
+    assert f"`{job.score_name('<aggregate>', quick=True)}` with `--quick`" in readme
+    # One yes among eight windows is a mean under 0.5, not under every threshold there is.
+    assert "any threshold" not in (EXAMPLE_DIR / "train.py").read_text(encoding="utf-8")
 
 
 def test_the_launcher_hands_a_named_key_to_the_pull(launcher):

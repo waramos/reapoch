@@ -2,7 +2,7 @@
 
 This example trains a small 3D U-Net to find unruptured intracranial aneurysms in time-of-flight MR angiography, launches it on a Google Colab GPU from a Linux machine, and follows it from home with `tt pull`. It is the volumetric companion of [`nuclei_unet`](../nuclei_unet/) (a 2D U-Net) and [`vessel_3d`](../vessel_3d/) (3D classification of small vessel crops).
 
-**Nothing here has been run on Colab yet.** The scripts are tested offline, on the CPU, against small synthetic scans and a stand-in for the bucket (see `tests/test_example_lausanne.py`). The first real run is still to come, and the figures under "What to expect" are estimates. Not yet run at all: the real bucket and its files, a real scan or mask, training on a GPU, mixed precision on CUDA, Google's Colab tool, `colab ssh`, the live pull (with or without `--identity`) and `tt export` of these runs.
+**One full run exists**: on a Colab T4, seed 0, 40 epochs. With the `mean` aggregate it found 1 of the 28 test lesions, for the reason given under "The two aggregates"; `centre` has not been measured. Beyond that run, the scripts are tested offline, on the CPU, against small synthetic scans and a stand-in for the bucket (see `tests/test_example_lausanne.py`). Under "What to expect", only the row on `--score` holds figures from that run; the others are estimates made before it. In it the job trained with mixed precision on CUDA, the live pull went through `colab ssh` with `--identity`, and `tt export` wrote the bundle; the live pull without `--identity` has not been tried.
 
 ## The data
 
@@ -28,7 +28,7 @@ Things the data does not say, which the scripts check at run time instead of ass
 5. keeps the test scans whole, for the final detection;
 6. writes `patches.npz` (bytes, masks packed to bits, the subject and scan of every patch), `meta.json` (counts per split, the subjects on each side, what was left out and why) and `test/`, and prints the counts.
 
-`--limit N` keeps N subjects, taken in turn from each split and group, for a quick pass.
+`--limit N` keeps N subjects, taken in turn from each split and group, for a quick pass. `--val-scans` also keeps the validation scans whole, under `val/` and listed as `val_files` in `meta.json`, beside their patches. `--scans-only` writes the whole validation and test scans and nothing else, for `score.py`: no patch is cut and no training scan is opened, though every header is still read, because the common voxel size is the median over every scan. `train.py` refuses such a folder.
 
 `train.py` trains a 3D U-Net (three poolings, `base=16`, group normalisation so that nothing depends on the batch size) with Dice plus cross-entropy, random flips on every axis, and mixed precision when asked for with `amp=true` (off by default; `job.py` asks for it on CUDA, where a T4 gets float16 with a gradient scaler; a run records `amp_unavailable` when the backend cannot give it). It makes the tracker calls the nuclei example makes: settings on the command line, `seed_everything`, `select_device`, the pre-flight memory check, declared task and metrics, `timed` and `phase`, a checkpoint each epoch keeping only the last and the best (`keep_last=1`), `tt stop` honoured at a step and at the end of an epoch, and a resume that restores the shuffle and flip generators.
 
@@ -40,7 +40,7 @@ Each epoch it scores the validation patches: `val/dice` on the patches with a le
 - `test/subject_auc`: ROC AUC of each subject's highest probability anywhere, patients against controls;
 - `test/patients_below_threshold` and `test/controls_below_threshold`: the patients and controls with no voxel above `threshold`, of `test/patients` patients and `test/subjects` subjects. The AUC still ranks them, on probabilities the detection never acts on, so when they are many, much of the AUC is the order of values that may differ only in the third decimal.
 
-The per-subject results, each region with its centre, size and probability, are kept as the run's `test_subjects.json` artefact. A run that stops before its last epoch (by `tt stop`, or at a search's epoch budget) skips the test and says so.
+The per-subject results, each region with its centre, size and probability, are kept as the run's `test_subjects.json` artefact, with the `aggregate` that produced them (see "Score saved weights again"). A run that stops before its last epoch (by `tt stop`, or at a search's epoch budget) skips the test and says so.
 
 ## Run it on Colab from Ubuntu
 
@@ -85,19 +85,47 @@ tt serve                                # the dashboard
 
 Without the live pull, unzip the results and `tt import` each `bundles/*.ttrun.zip`.
 
+## Score saved weights again
+
+`score.py` runs the final detection again on weights a run has saved. It trains nothing, so a change to the detection is tried without training again (how long a session takes is under "What to expect"):
+
+```bash
+bash examples/lausanne_mra/colab.sh --score RUN_DIR/checkpoints/FILE.pt
+bash examples/lausanne_mra/colab.sh --quick --score FILE.pt     # a few subjects, to see the path work
+```
+
+`--score` takes a checkpoint that a pull brought home and does not go with `--seeds` or `--epochs`. The driver checks that the file can be read before it builds or starts anything, and uploads it as `weights.pt`, with its SHA-256 in the settings. When the file lies in a `checkpoints` folder and the folder above is named as the tracker names its runs (`YYYYMMDD-HHMMSS-xxxx`), that id is sent with it, and nothing else of the path; a folder of any other name (the `run` of an unzipped bundle, a name of your own) is not sent. On Colab `job.py` first looks at the file, in a step named `weights`, before any data is fetched: it is there, its SHA-256 is the one sent, and `python score.py --probe` loads it and prints its epoch, so a wrong or damaged file stops the job before the download and the resampling. Then it runs `prepare.py --scans-only`, then `tt run --name lausanne-score-<aggregate> -- python score.py ...` once for each aggregate (`lausanne-score-quick-<aggregate>` with `--quick`, so that at home a quick pass's runs and a full pass's do not share a name), then the exports as for training.
+
+Which checkpoint to pass: a run keeps two, the last epoch's and the best one's, and their files are named only by step, so a name does not say which is which. The one the run chose for its test is the one whose epoch is in the run's `result` event. The `weights` step, and the `weights` event of each scoring run, print the epoch of the file that was sent, so the two can be compared.
+
+`score.py` reads the model's width and depth from the weights, so no setting can disagree with the checkpoint. It records the file's SHA-256, the source run's id, the checkpoint's epoch and the validation figures stored in it. Where the folder has whole validation scans it scores them first, as `val/lesion_sensitivity`, `val/fp_per_subject` and the rest, with `val_subjects.json`; then the test scans, under the same `test/` names as a training run, with `test_subjects.json`. With the settings of the run that saved the weights, on the same device, and with the checkpoint that run chose for its test, `aggregate=mean` gives the figures the run logged at its end; with the run's other checkpoint it gives other figures. Tested on the processor with synthetic scans, not yet on a GPU.
+
+### The two aggregates
+
+The sliding window moves by half a window, so away from the edges eight windows cover each voxel. `aggregate` says how they become one probability:
+
+- `mean` (the default): the average over every window that covers the voxel. A window skipped as air counts as 0.
+- `centre`: the answer of one window alone, the one whose centre is nearest the voxel. A window skipped as air gives 0 to the voxels it owns.
+
+`centre` exists because of how the training patches are cut: `prepare.py` places every lesion within a quarter of a patch of the patch's middle, so a model can learn to answer for a lesion only when it lies near the middle of what it is shown. Of the eight windows over a lesion then one may say yes and seven no, and their mean stays under the threshold however sure the one is. `centre` asks each window only about its middle. Nothing has been measured with it yet: whether it finds more lesions, and how many false positives it adds, is not known.
+
+The choice between the two belongs to the validation scans. Once a run's test figures have been read, a choice made on the test scans would make them an estimate chosen to look good. So `score.py` declares `val/lesion_sensitivity` its primary metric, the test figures only report what the choice gave, and the default stays `mean` until validation scans have been scored with both.
+
 ## Run it elsewhere
 
 ```bash
 python prepare.py DATA/raw DATA/prepared --download --limit 6
 tt run --backend cuda -- python train.py data=DATA/prepared amp=true
 tt run --backend cpu -- python train.py data=DATA/prepared epochs=2 base=4 threads=4
+python prepare.py DATA/raw DATA/scans --scans-only
+tt run --backend cuda -- python score.py weights=FILE.pt data=DATA/scans aggregate=centre amp=true
 ```
 
-`prepare.py` needs numpy; `train.py` needs torch and numpy. `test=false` skips the final detection (for a search), `limit=N` trains on N patches, and `threshold`, `min_voxels`, `connectivity`, `overlap` and `skip_below` set the detection.
+`prepare.py` needs numpy; `train.py` and `score.py` need torch and numpy. `test=false` skips the final detection (for a search), `limit=N` trains on N patches, and `threshold`, `min_voxels`, `connectivity`, `overlap`, `skip_below` and `aggregate` set the detection, in `train.py` and `score.py` alike.
 
-## What to expect (estimates, not measurements)
+## What to expect
 
-All of these are estimates from the dataset's listing and from the size of the model; none has been measured. The GPU figures come from the activations the model keeps for the backward pass (about 0.9 to 1.2 GB in float32 at `base=8`, batch 8, and twice that at `base=16`), plus the CUDA context; the pre-flight comparison of the first run will record the real figure.
+Apart from the last row, these are estimates made before the first full run, from the dataset's listing and from the size of the model; none of them has been measured, and that run has not been used to correct them. The GPU figures come from the activations the model keeps for the backward pass (about 0.9 to 1.2 GB in float32 at `base=8`, batch 8, and twice that at `base=16`), plus the CUDA context; the pre-flight comparison of the first run will record the real figure.
 
 | | Quick pass (`--quick`) | Full run, one seed |
 | --- | --- | --- |
@@ -106,6 +134,7 @@ All of these are estimates from the dataset's listing and from the size of the m
 | System memory | under 2 GB | peaks of 3 to 4 GB while cutting the largest scans, ~1 GB of patches while training |
 | GPU memory | about 1 to 1.5 GB | 2 to 4 GB on a T4 with mixed precision |
 | Time | about 10 to 15 minutes | 1.5 to 3 hours: download 5 to 20 min, cutting 25 to 75 min, training 20 to 40 min, test 10 to 45 min |
+| Scoring (`--score`) | not measured | about half an hour, an estimate from figures measured once, on the T4 of the first full run: the 493 files (11.25 GB) were downloaded in about 3 minutes; the 89 validation and test scans were read and resampled in about 6 minutes (the 206 training scans took another 11, which `--scans-only` skips); one detection pass over the 39 test scans took about 4 minutes. A scoring session makes four passes (validation and test, once for each aggregate), 89 scans for each aggregate, so about 18 minutes of detection, which is an estimate from those figures and not a measurement |
 
 Each further seed adds the training and the test, not the download or the cutting. A free Colab session can end before a long job does; the runs pulled so far stay in your store, and the job can be started again (files already downloaded are skipped only within the same session, since the session's disk goes with it).
 
@@ -123,5 +152,6 @@ Each further seed adds the training and the test, not the download or the cuttin
 - `prepare.py`: download, split, resampling, patches.
 - `nifti1.py`: a NIfTI-1 reader and writer with the standard library and numpy only.
 - `train.py`: model, training, validation, final detection.
+- `score.py`: the final detection again, on saved weights (uses `train.py`).
 - `job.py`: the steps run on Colab (standard library only).
 - `colab.sh`: the driver, run on Linux or macOS.

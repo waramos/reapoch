@@ -7,15 +7,26 @@ still run, so the results archive always says what happened:
     install the wheel -> unpack this example -> prepare.py -> tt run train.py per seed
     -> tt export each run -> results.zip
 
+With a `score` object in the settings nothing is trained. Saved weights, uploaded beside the
+wheel, are scored again on whole scans, once for each way of combining the windows:
+
+    install the wheel -> unpack this example -> look at the weights -> prepare.py --scans-only
+    -> tt run score.py per aggregate -> tt export each run -> results.zip
+
+The look at the weights comes before the data: the file is there, it is the file that was
+sent, and score.py can load it. A wrong one stops the job before the download it would waste.
+
 The store is /content/lausanne/work/tt_home, the path colab.sh gives `tt pull --follow`.
 """
 
 from __future__ import annotations
 
 import builtins
+import hashlib
 import json
 import os
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -30,6 +41,9 @@ DEFAULT_CONFIG = "/content/lausanne/config.json"
 EXAMPLE = "examples/lausanne_mra"
 HEARTBEAT_S = 15.0
 TAIL_LINES = 40
+# train.py's AGGREGATES, repeated: this file keeps to the standard library and train.py
+# imports torch. A test holds the two together.
+AGGREGATES = ("mean", "centre")
 
 
 @dataclass
@@ -47,6 +61,9 @@ class Settings:
     base: int
     prepare_options: list[str] = field(default_factory=list)
     train_overrides: dict[str, Any] = field(default_factory=dict)
+    # Set to score saved weights instead of training: weights, source_run, sha256 and
+    # aggregates.
+    score: dict[str, Any] | None = None
 
     @property
     def work(self) -> Path:
@@ -70,6 +87,39 @@ class Settings:
         return self.root / "results.zip"
 
 
+def load_score(raw: Any) -> dict[str, Any] | None:
+    """The `score` object of the settings, checked here so that no step runs on a bad one."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("score must be an object with the weights to score")
+    weights = raw.get("weights")
+    if not isinstance(weights, str) or not weights.strip():
+        raise ValueError("score.weights must be the path of the saved weights on this machine")
+    aggregates = raw.get("aggregates")
+    if aggregates is None:
+        aggregates = list(AGGREGATES)
+    allowed = ", ".join(AGGREGATES)
+    if not isinstance(aggregates, list) or not aggregates:
+        raise ValueError(f"score.aggregates must be a list of one or more of: {allowed}")
+    for aggregate in aggregates:
+        if aggregate not in AGGREGATES:
+            raise ValueError(f"score.aggregates: {aggregate!r} is not one of: {allowed}")
+    if len(set(aggregates)) != len(aggregates):
+        # Each aggregate is one run, named after it.
+        raise ValueError(f"score.aggregates names one twice: {aggregates}")
+    # What the file hashed to where it was sent from. Optional: not every sender has it.
+    digest = raw.get("sha256") or ""
+    if not isinstance(digest, str) or (digest and not re.fullmatch("[0-9a-f]{64}", digest)):
+        raise ValueError("score.sha256 must be the weights' SHA-256, as 64 lower-case hex digits")
+    return {
+        "weights": weights,
+        "source_run": str(raw.get("source_run") or ""),
+        "sha256": digest,
+        "aggregates": list(aggregates),
+    }
+
+
 def load_settings(raw: dict[str, Any]) -> Settings:
     quick = bool(raw.get("quick", False))
     seeds = [int(s) for s in raw.get("seeds") or [0]]
@@ -87,6 +137,7 @@ def load_settings(raw: dict[str, Any]) -> Settings:
         base=int(raw.get("base") or (8 if quick else 16)),
         prepare_options=[str(o) for o in raw.get("prepare_options") or []],
         train_overrides=dict(raw.get("train_overrides") or {}),
+        score=load_score(raw.get("score")),
     )
 
 
@@ -95,6 +146,9 @@ def prepare_arguments(settings: Settings) -> list[str]:
     args = ["prepare.py", str(settings.raw), str(settings.prepared), "--download"]
     if settings.limit > 0:
         args += ["--limit", str(settings.limit)]
+    if settings.score:
+        # Scoring reads whole scans alone; the patches are two thirds of the preparation.
+        args.append("--scans-only")
     return args + settings.prepare_options
 
 
@@ -113,6 +167,30 @@ def train_arguments(settings: Settings, seed: int) -> list[str]:
     return ["train.py", *(f"{key}={value}" for key, value in overrides.items())]
 
 
+def score_arguments(settings: Settings, aggregate: str) -> list[str]:
+    """The command line of score.py, after the interpreter, as `tt run` is given it."""
+    if not settings.score:
+        raise ValueError("the settings have no score object")
+    overrides: dict[str, Any] = {
+        "weights": settings.score["weights"],
+        "data": str(settings.prepared),
+        "aggregate": aggregate,
+    }
+    if settings.score["source_run"]:
+        overrides["source_run"] = settings.score["source_run"]
+    # As for training: the figures are to be compared with a run that trained with it.
+    if settings.backend == "cuda":
+        overrides["amp"] = "true"
+    return ["score.py", *(f"{key}={value}" for key, value in overrides.items())]
+
+
+def probe_arguments(settings: Settings) -> list[str]:
+    """The command line that has score.py look at the weights, after the interpreter."""
+    if not settings.score:
+        raise ValueError("the settings have no score object")
+    return ["score.py", "--probe", settings.score["weights"]]
+
+
 def export_arguments(run: str, bundles: Path) -> list[str]:
     """The command line of `tt export` for one run, after `tt`."""
     # With the checkpoints: without a pull, the bundle is all that outlives this machine.
@@ -121,6 +199,20 @@ def export_arguments(run: str, bundles: Path) -> list[str]:
 
 def run_name(seed: int) -> str:
     return f"lausanne-seed{seed}"
+
+
+def score_name(aggregate: str, quick: bool = False) -> str:
+    # A quick pass and a full one end in the same store at home, where two runs of one name
+    # cannot be told apart by it.
+    return f"lausanne-score-{'quick-' if quick else ''}{aggregate}"
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while block := handle.read(1 << 22):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def _log(message: str) -> None:
@@ -182,8 +274,14 @@ def _tt(*args: str) -> list[str]:
     return [sys.executable, "-m", "training_tracker.launcher.cli", *args]
 
 
-def unpack_example(zip_path: Path, destination: Path) -> Path:
-    """Extract the example archive, refusing entries that would land outside `destination`."""
+def unpack_example(
+    zip_path: Path, destination: Path, scripts: tuple[str, ...] = ("train.py",)
+) -> Path:
+    """Extract the example archive, refusing entries that would land outside `destination`.
+
+    `scripts` are the files the steps to come will run; one that is missing stops the job
+    here, before the data is fetched for it.
+    """
     destination = destination.resolve()
     destination.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(zip_path) as archive:
@@ -194,8 +292,9 @@ def unpack_example(zip_path: Path, destination: Path) -> Path:
                 raise StepFailed(f"unsafe entry in {zip_path.name}: {member.filename}")
         archive.extractall(destination)
     example = destination / EXAMPLE
-    if not (example / "train.py").is_file():
-        raise StepFailed(f"{EXAMPLE}/train.py is not in {zip_path.name}")
+    for script in scripts:
+        if not (example / script).is_file():
+            raise StepFailed(f"{EXAMPLE}/{script} is not in {zip_path.name}")
     return example
 
 
@@ -258,8 +357,27 @@ def main() -> int:
     def unpack() -> str:
         if not settings.example_zip:
             raise StepFailed("no example_zip in the settings")
-        state["example"] = unpack_example(Path(settings.example_zip), settings.work / "src")
+        scripts = ("train.py", "score.py") if settings.score else ("train.py",)
+        state["example"] = unpack_example(
+            Path(settings.example_zip), settings.work / "src", scripts
+        )
         return str(state["example"])
+
+    def weights() -> str:
+        path = Path(settings.score["weights"])
+        if not path.is_file():
+            raise StepFailed(f"the weights to score did not arrive: {path} is not there")
+        sent = settings.score["sha256"]
+        if sent:
+            found = _sha256(path)
+            if found != sent:
+                raise StepFailed(
+                    f"{path.name} is not the file that was sent: its SHA-256 is {found}, not {sent}"
+                )
+        # score.py and not this file loads it: that takes torch, and the same code will
+        # load it again for the scoring.
+        looked = [sys.executable, *probe_arguments(settings)]
+        return _checked(looked, env, cwd=state["example"])[-1]
 
     def prepare() -> str:
         _checked([sys.executable, *prepare_arguments(settings)], env, cwd=state["example"])
@@ -274,6 +392,13 @@ def main() -> int:
         state["runs"].append(name)
         return name
 
+    def score(aggregate: str) -> str:
+        name = score_name(aggregate, settings.quick)
+        cmd = _tt("run", "--backend", settings.backend, "--name", name, "--", sys.executable)
+        _checked(cmd + score_arguments(settings, aggregate), env, cwd=state["example"])
+        state["runs"].append(name)
+        return name
+
     def export() -> str:
         bundles = results / "bundles"
         bundles.mkdir(exist_ok=True)
@@ -281,8 +406,16 @@ def main() -> int:
             _checked(_tt(*export_arguments(name, bundles)), env)
         return f"{len(state['runs'])} bundles"
 
-    ready = step("install", install) and step("unpack", unpack) and step("prepare", prepare)
-    if ready:
+    ready = step("install", install) and step("unpack", unpack)
+    if ready and settings.score:
+        # Before the download and the resampling, which a file that cannot be scored would
+        # waste: the weights are otherwise first opened after both.
+        ready = step("weights", weights)
+    ready = ready and step("prepare", prepare)
+    if ready and settings.score:
+        for aggregate in settings.score["aggregates"]:
+            step(f"score {aggregate}", lambda aggregate=aggregate: score(aggregate))
+    elif ready:
         for seed in settings.seeds:
             step(f"train seed {seed}", lambda seed=seed: train(seed))
     if state["runs"]:
