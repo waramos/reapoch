@@ -1257,7 +1257,8 @@ def test_an_unknown_aggregate_is_refused_before_any_window_is_predicted():
     volume = np.full((4, 4, 4), 200, np.uint8)
     with pytest.raises(ValueError, match="one of mean, centre, not 'median'"):
         train.sliding_window(predict, volume, 4, 0.5, 1, 0.1, aggregate="median")
-    assert train.DEFAULTS["aggregate"] == "mean"
+    # The default since validation scans were scored with both; score.py takes train.py's.
+    assert train.DEFAULTS["aggregate"] == score.DEFAULTS["aggregate"] == "centre"
 
 
 def test_validation_scores_lesion_patches_and_lesion_free_patches():
@@ -1459,7 +1460,8 @@ def test_prepare_and_train_through_the_launchers_commands(
     saved = json.loads((run.paths.artifacts_dir / "test_subjects.json").read_text("utf-8"))
     assert sorted(s["subject"] for s in saved["subjects"]) == sorted(meta["subjects"]["test"])
     assert saved["chosen_epoch"] == result["epoch"]
-    assert saved["aggregate"] == result["aggregate"] == "mean"
+    # Nothing named an aggregate, so this is the default at work.
+    assert saved["aggregate"] == result["aggregate"] == "centre"
     assert len(list(run.paths.checkpoints_dir.glob("*.pt"))) <= 2
     # The bundle is all that outlives the Colab machine when nothing was pulled, so it holds
     # the weights the test figures came from.
@@ -1584,8 +1586,9 @@ def test_scoring_a_runs_chosen_weights_repeats_the_figures_the_run_logged(
         return sliding_window(*args, **kwargs)
 
     monkeypatch.setattr(train, "sliding_window", recording)
-    # Left out for "mean", so that the default is what a run without the setting scores with.
-    asked = {} if aggregate == "mean" else {"aggregate": aggregate}
+    # Left out for "centre", so that the default is what a run without the setting scores
+    # with; "mean" is asked for by name and must still repeat its run.
+    asked = {} if aggregate == "centre" else {"aggregate": aggregate}
     trained = train_on(monkeypatch, data, epochs=2, **asked)
     assert used == [aggregate] * len(meta["test_files"])
     result = next(e for e in trained.events() if e["type"] == "result")
@@ -2233,13 +2236,57 @@ case "$*" in
     *) exit 128 ;;
 esac
 """
+# What `colab ssh` said when Colab refused the final pull of a real session.
+REFUSAL = (
+    "exit code 255: [colab] Already-active SSH session (HTTP 429): another `colab ssh` is "
+    "connected to this runtime. Disconnect it and retry."
+)
 FAKE_TT = """#!/usr/bin/env bash
 echo "tt $*" >> "$FAKE_LOG"
 if [[ "$*" == *--follow* ]]; then
-    trap 'exit 0' TERM
-    while true; do sleep 0.1; done
+    if [[ -n "${FAKE_FOLLOW_CHILD:-}" ]]; then
+        # As the `colab ssh` of a pull that is under way: it does not end with the follower.
+        # A minute at most, so that one a broken launcher leaves behind goes by itself.
+        sleep 60 &
+        echo "$!" > "$FAKE_LOG.child"
+    fi
+    if [[ -n "${FAKE_FOLLOW_READS:-}" ]] && read -r -t 5 line; then
+        echo "tt: the follower read $line" >> "$FAKE_LOG"
+    fi
+    if [[ -n "${FAKE_FOLLOW_PULLING:-}" ]]; then
+        # A pull that is under way when the follower is asked to end and takes a second
+        # more. As `tt pull --follow` does, the follower waits for it and then leaves.
+        (
+            trap 'exit 1' TERM
+            while [[ ! -e "$FAKE_LOG.asked" ]]; do sleep 0.1; done
+            sleep 1
+            echo "tt: the pull under way ended by itself" >> "$FAKE_LOG"
+        ) &
+        trap ': > "$FAKE_LOG.asked"; wait; exit 0' TERM
+    elif [[ -n "${FAKE_FOLLOW_DEAF:-}" ]]; then
+        trap '' TERM
+    else
+        trap 'exit 0' TERM
+    fi
+    # Not for ever: it leads a process group of its own, which outlives a launcher that
+    # fails to end it.
+    while ((SECONDS < 300)); do sleep 0.1; done
 fi
-"""
+if [[ "$*" == *--checkpoints* ]]; then
+    if [[ -f "$FAKE_LOG.child" ]] && kill -0 "$(cat "$FAKE_LOG.child")" 2>/dev/null; then
+        echo "tt: what the follower started is still running" >> "$FAKE_LOG"
+    fi
+    # The refusal as `tt pull` passes it on, for the first FAKE_PULL_FAILS attempts.
+    if (($(grep -c -- "--checkpoints" "$FAKE_LOG") <= ${FAKE_PULL_FAILS:-0})); then
+        [[ -z "${FAKE_PULL_SLOW:-}" ]] || sleep "$FAKE_PULL_SLOW"
+        [[ -z "${FAKE_PULL_SILENT:-}" ]] || exit 1
+        echo "[tt] connecting" >&2
+        echo 'tt pull: reapoch-lausanne: REFUSAL' >&2
+        echo >&2
+        exit 1
+    fi
+fi
+""".replace("REFUSAL", REFUSAL)
 # The packing and settings steps run the real interpreter; on Windows the shell's paths are
 # translated for it first.
 FAKE_PYTHON = """#!/usr/bin/env bash
@@ -2259,14 +2306,36 @@ def _bash() -> str | None:
     return shutil.which("bash")
 
 
+def _groups(session: int) -> set[int]:
+    """The process groups that have a process in a session, as `ps` lists them now."""
+    listing = subprocess.run(
+        ["ps", "-A", "-o", "pid=", "-o", "pgid="], capture_output=True, text=True, check=False
+    )
+    groups = set()
+    for line in listing.stdout.splitlines():
+        pid, group = (int(field) for field in line.split())
+        try:
+            if os.getsid(pid) == session:
+                groups.add(group)
+        except OSError:
+            # Gone since the listing, or not ours to ask about.
+            continue
+    return groups
+
+
 def _end(proc: subprocess.Popen) -> None:
     """Kill a driver a test started and everything it started in turn, if it still runs."""
     if proc.poll() is None:
         if hasattr(os, "killpg"):
-            # The whole group: killed alone, the driver leaves its job and its follower
-            # behind. Only while the driver is still there, for its number is the group's
-            # and could be another's once it has been collected.
-            os.killpg(proc.pid, signal.SIGKILL)
+            # Every group of the driver's session: killed alone, the driver leaves its job
+            # and its follower behind, and the follower leads a group of its own. Only
+            # while the driver is still there, for its number is the session's and could
+            # be another's once it has been collected.
+            for group in _groups(proc.pid) | {proc.pid}:
+                try:
+                    os.killpg(group, signal.SIGKILL)
+                except ProcessLookupError:
+                    continue
         else:
             proc.kill()
     if proc.stdout is not None:
@@ -2307,12 +2376,17 @@ def _launcher(tmp_path: Path):
     started: list[subprocess.Popen] = []
 
     def start(
-        *args: str, script: Path = EXAMPLE_DIR / "colab.sh", cwd: Path = work, **extra: str
+        *args: str,
+        script: Path = EXAMPLE_DIR / "colab.sh",
+        cwd: Path = work,
+        stdin: int | None = None,
+        **extra: str,
     ) -> subprocess.Popen:
         proc = subprocess.Popen(
             [bash, script.as_posix(), *args],
             cwd=cwd,
             env={**env, **extra},
+            stdin=stdin,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -2354,18 +2428,16 @@ def test_the_launcher_fixture_ends_what_a_test_left_running(tmp_path):
         while not under_way() and time.monotonic() < deadline:
             time.sleep(0.1)
         assert under_way() and proc.poll() is None
+        # The job is in the driver's group and the follower leads one of its own.
+        assert len(_groups(proc.pid)) == 2
         harness.close()
         assert proc.poll() is not None
-        # The job and the follower were in the driver's group, and a group that can no
-        # longer be signalled has no process left in it. Signal 0 only asks.
+        # Both were in the driver's session, and a session no process answers for has
+        # none left in it.
         deadline = time.monotonic() + 30
-        while time.monotonic() < deadline:
-            try:
-                os.killpg(proc.pid, 0)
-            except ProcessLookupError:
-                break
+        while _groups(proc.pid) and time.monotonic() < deadline:
             time.sleep(0.1)
-        else:
+        if _groups(proc.pid):
             pytest.fail("the driver's job or follower outlived the fixture")
     finally:
         # Whatever the fixture did, this test is not the one to leave them running.
@@ -2523,9 +2595,18 @@ def test_the_launcher_refuses_bad_options_before_starting_anything(launcher):
         proc = start(*args)
         proc.communicate(timeout=60)
         assert proc.returncode == 2
-    silence = start(REAPOCH_JOB_SILENCE="soon")
-    silence.communicate(timeout=60)
-    assert silence.returncode == 2
+    for variable, value in (
+        ("REAPOCH_JOB_SILENCE", "soon"),
+        ("REAPOCH_PULL_ATTEMPTS", "0"),
+        ("REAPOCH_PULL_ATTEMPTS", "a few"),
+        ("REAPOCH_PULL_PAUSE", "0"),
+        ("REAPOCH_PULL_PAUSE", "1.5"),
+        ("REAPOCH_PULL_PAUSE", "-1"),
+    ):
+        proc = start(**{variable: value})
+        output, _ = proc.communicate(timeout=60)
+        assert proc.returncode == 2, (variable, value, output)
+        assert f"Error: {variable} takes a positive whole number" in output
     assert calls() == []
 
 
@@ -2687,12 +2768,29 @@ def test_the_launchers_help_is_true_of_a_scoring_session_too(launcher):
 
 def test_the_text_says_what_was_measured_and_names_the_runs_as_the_job_does():
     readme = (EXAMPLE_DIR / "README.md").read_text(encoding="utf-8")
-    # A full run exists, so the text may no longer say that none does; and what it says of
-    # a scoring session's length is marked as the estimate it is.
+    # A full run exists, so the text may no longer say that none does; and a scoring session
+    # has been timed, so its length is no longer given as an estimate.
     assert "Nothing here has been run on Colab yet" not in readme
     assert "One full run exists" in readme and "costs minutes" not in readme
     (row,) = [line for line in readme.splitlines() if line.startswith("| Scoring (`--score`)")]
-    assert "measured once, on the T4" in row and "an estimate from those figures" in row
+    assert "measured once, on a T4" in row and "estimate" not in row
+    assert "about 28 minutes" in row and "0.57 compute units" in row
+    # Both aggregates have been measured, on validation scans first, and the default is the
+    # one the text says it is.
+    assert "has not been measured" not in readme and "Nothing has been measured" not in readme
+    rows = [line.split("|")[1:6] for line in readme.splitlines() if " of 35 |" in line]
+    rows += [line.split("|")[1:6] for line in readme.splitlines() if " of 28 |" in line]
+    assert [[cell.strip() for cell in row[1:]] for row in rows] == [
+        ["`mean`", "2 of 35", "0.64", "0.452"],
+        ["`centre`", "27 of 35", "15.09", "0.503"],
+        ["`mean`", "1 of 28", "0.38", "0.582"],
+        ["`centre`", "20 of 28", "13.79", "0.522"],
+    ]
+    assert rows[0][0].strip().startswith("Validation") and rows[2][0].strip().startswith("Test")
+    assert f"- `{train.DEFAULTS['aggregate']}` (the default)" in readme
+    assert "has **not** been tried" in readme
+    changelog = (EXAMPLE_DIR.parents[1] / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert "not yet run on Colab" not in changelog
     assert "the last epoch's and the best one's" in readme
     assert f"--name {job.score_name('<aggregate>')} " in readme
     assert f"`{job.score_name('<aggregate>', quick=True)}` with `--quick`" in readme
@@ -2724,3 +2822,217 @@ def test_the_launcher_releases_the_runtime_on_ctrl_c(launcher):
     proc.communicate(timeout=60)
     assert proc.returncode == 130
     assert calls()[-1] == "colab stop -s reapoch-lausanne"
+
+
+def test_the_launcher_does_not_try_again_a_final_pull_that_was_slow_to_fail(launcher):
+    # Colab's refusal comes at once. A pull that waits before it fails has lost its
+    # connection (`tt pull` gives one five minutes), and each further attempt would keep the
+    # paid runtime open as long again.
+    start, calls, _ = launcher
+    proc = start(
+        FAKE_PULL_FAILS="9", FAKE_PULL_SLOW="3", REAPOCH_PULL_ATTEMPTS="2", REAPOCH_PULL_PAUSE="1"
+    )
+    output, _ = proc.communicate(timeout=120)
+    assert proc.returncode == 0, output
+    log = calls()
+    assert len([line for line in log if line.endswith(" --checkpoints")]) == 1
+    assert "Warning: the final pull failed 1 time(s), the last with: tt pull: " in output
+    assert "too long to be tried again" in output and "Trying again" not in output
+    assert 'tt import --force "$b"' in output
+    assert log[-1] == "colab stop -s reapoch-lausanne"
+
+
+def test_the_launcher_lets_a_pull_that_is_under_way_end_by_itself(launcher):
+    # Cut off, the pull's `colab ssh` would not close its connection as it does after every
+    # other pull, and the final pull is the next to ask Colab for one.
+    start, calls, work = launcher
+    proc = start(FAKE_FOLLOW_PULLING="1")
+    output, _ = proc.communicate(timeout=60)
+    assert proc.returncode == 0, output
+    log = calls()
+    ended = log.index("tt: the pull under way ended by itself")
+    (final,) = [number for number, line in enumerate(log) if line.endswith(" --checkpoints")]
+    assert ended < final
+    (follow_log,) = work.glob("lausanne-results-*-follow.log")
+    assert "[launcher]" not in follow_log.read_text(encoding="utf-8")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="looks for POSIX processes")
+def test_the_launcher_leaves_nothing_of_its_follower_behind_on_ctrl_c(launcher):
+    # The follower leads a process group of its own, which the terminal's Ctrl+C does not
+    # reach: only the launcher's own tidying up ends it and what it started.
+    start, calls, work = launcher
+    proc = start(FAKE_EXEC_SLEEP="10", FAKE_FOLLOW_CHILD="1")
+    child_file = work.parent / "calls.log.child"
+    deadline = time.monotonic() + 60
+    while not (child_file.is_file() and child_file.read_text("utf-8").strip()) and (
+        time.monotonic() < deadline
+    ):
+        time.sleep(0.1)
+    while not any(" -f " in line for line in calls()) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    child = int(child_file.read_text("utf-8"))
+    os.kill(child, 0)
+    (followers,) = _groups(proc.pid) - {proc.pid}
+    proc.send_signal(signal.SIGINT)
+    proc.communicate(timeout=60)
+    assert proc.returncode == 130
+    assert calls()[-1] == "colab stop -s reapoch-lausanne"
+    # Asked only, never signalled: the numbers may be another's by now.
+    assert followers not in _groups(proc.pid)
+    with pytest.raises(ProcessLookupError):
+        os.kill(child, 0)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="looks for POSIX processes")
+def test_a_second_ctrl_c_does_not_cut_the_tidying_up_short(launcher):
+    # Someone who has pressed Ctrl+C presses it again when nothing seems to happen. The
+    # tidying up takes seconds here, with a follower that ignores TERM, and must still end
+    # with the session stopped and nothing of the follower left.
+    start, calls, work = launcher
+    proc = start(FAKE_EXEC_SLEEP="10", FAKE_FOLLOW_CHILD="1", FAKE_FOLLOW_DEAF="1")
+    child_file = work.parent / "calls.log.child"
+    deadline = time.monotonic() + 60
+    while not (child_file.is_file() and child_file.read_text("utf-8").strip()) and (
+        time.monotonic() < deadline
+    ):
+        time.sleep(0.1)
+    while not any(" -f " in line for line in calls()) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    child = int(child_file.read_text("utf-8"))
+    (followers,) = _groups(proc.pid) - {proc.pid}
+    proc.send_signal(signal.SIGINT)
+    time.sleep(2)
+    proc.send_signal(signal.SIGINT)
+    proc.communicate(timeout=60)
+    assert proc.returncode == 130
+    assert calls()[-1] == "colab stop -s reapoch-lausanne"
+    assert followers not in _groups(proc.pid)
+    with pytest.raises(ProcessLookupError):
+        os.kill(child, 0)
+
+
+def test_the_follower_is_not_given_the_launchers_own_input(launcher):
+    # A background job that reads the terminal is stopped by it, and would then follow nothing.
+    start, calls, _ = launcher
+    proc = start(stdin=subprocess.PIPE, FAKE_FOLLOW_READS="1")
+    output, _ = proc.communicate("typed at the launcher\n", timeout=120)
+    assert proc.returncode == 0, output
+    assert any("--follow" in line for line in calls())
+    assert not [line for line in calls() if line.startswith("tt: the follower read")]
+
+
+def test_the_launcher_tries_the_final_pull_again_when_colab_refuses_it(launcher):
+    # On a real scoring session Colab refused the final pull, which the launcher ran the
+    # moment the follower had ended, and the runs stayed half pulled in the store.
+    start, calls, work = launcher
+    began = time.monotonic()
+    proc = start(FAKE_PULL_FAILS="2", REAPOCH_PULL_PAUSE="2")
+    output, _ = proc.communicate(timeout=120)
+    assert proc.returncode == 0, output
+    # Two pauses: tried again at once, Colab would have had no time to let go.
+    assert time.monotonic() - began >= 4
+    log = calls()
+    assert len([line for line in log if line.endswith(" --checkpoints")]) == 3
+    assert log[-1] == "colab stop -s reapoch-lausanne"
+    # Each time it says that it tries again, and why: the last line of the failure, whole.
+    reason = f"The final pull failed: tt pull: reapoch-lausanne: {REFUSAL}\n"
+    assert output.count(reason) == 2
+    for attempt in (2, 3):
+        assert f"Trying again in 2 s (attempt {attempt} of 5)..." in output
+    # It worked in the end, so nothing is left to do by hand.
+    assert "The runs are in your local store already" in output
+    assert "Warning" not in output and "tt import" not in output
+    (follow_log,) = work.glob("lausanne-results-*-follow.log")
+    assert follow_log.read_text(encoding="utf-8").count(REFUSAL) == 2
+
+
+def test_the_launcher_says_how_to_import_over_what_a_failed_final_pull_left(
+    launcher, store, monkeypatch, capsys
+):
+    import training_tracker as tt
+
+    start, calls, _ = launcher
+    proc = start(FAKE_PULL_FAILS="9", REAPOCH_PULL_ATTEMPTS="3", REAPOCH_PULL_PAUSE="1")
+    output, _ = proc.communicate(timeout=120)
+    # The job passed and its archive came home, so the exit code is what it was.
+    assert proc.returncode == 0, output
+    log = calls()
+    assert len([line for line in log if line.endswith(" --checkpoints")]) == 3
+    assert log[-1] == "colab stop -s reapoch-lausanne"
+    warning = "Warning: the final pull failed 3 time(s), the last with: tt pull: "
+    assert f"{warning}reapoch-lausanne: {REFUSAL}\n" in output
+    assert output.count(REFUSAL) == 3 and "(attempt 3 of 3)" in output
+    assert "attempt 4" not in output and "too long to be tried again" not in output
+    assert "in your local store already" not in output
+    assert "in your local store is incomplete" in output
+    (line,) = [line for line in output.splitlines() if " tt import " in line]
+    before, _, after = line.partition(" do tt ")
+    assert before.endswith("/bundles/*.ttrun.zip;") and after.endswith(' "$b"; done')
+    command = after.removesuffix(' "$b"; done').split()
+
+    # The command as printed and as a person types it (an agent is asked to confirm what
+    # replaces a run), on a store that holds a part of the run under the run's own id: what
+    # the follower had pulled before the final pull failed.
+    monkeypatch.delenv("TT_AGENT", raising=False)
+    monkeypatch.setattr(sys, "argv", ["score.py"])
+    run = tt.init(project="lausanne-mra", config={})
+    run.log({"test/lesion_sensitivity": 0.5}, step=0)
+    run.finish()
+    reader = newest()
+    bundles = store.parent / "bundles"
+    bundles.mkdir()
+    assert cli.main(job.export_arguments(reader.id, bundles)) == 0
+    (bundle,) = bundles.glob("*.ttrun.zip")
+    reader.paths.scalars.unlink()
+    assert "test/lesion_sensitivity" not in RunReader(reader.paths.root).series()
+    with pytest.raises(SystemExit, match="already in the store"):
+        cli.main(["import", str(bundle)])
+    capsys.readouterr()
+    assert cli.main([*command, str(bundle)]) == 0
+    assert f"the copy of {reader.id} that was in the store is in the trash" in (
+        capsys.readouterr().out
+    )
+    assert len(RunReader(reader.paths.root).series()["test/lesion_sensitivity"]) == 1
+
+    # Whatever the pull did, a job that failed still ends the launcher with its own code;
+    # and a pull that fails without a word is still given a reason.
+    failed = start(
+        FAKE_EXEC_FAIL="1", FAKE_PULL_FAILS="9", FAKE_PULL_SILENT="1", REAPOCH_PULL_ATTEMPTS="1"
+    )
+    output, _ = failed.communicate(timeout=120)
+    assert failed.returncode == 3, output
+    assert "the final pull failed 1 time(s), the last with: exit code 1 and no message" in output
+    assert "Trying again" not in output
+    assert calls()[-1] == "colab stop -s reapoch-lausanne"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="looks for POSIX processes")
+@pytest.mark.parametrize("deaf", [False, True])
+def test_the_launcher_ends_what_the_follower_started_before_the_final_pull(launcher, deaf):
+    # Colab lets one `colab ssh` into a session at a time: one that the follower started
+    # and that outlives it shuts the final pull out.
+    start, calls, work = launcher
+    extra = {"FAKE_FOLLOW_DEAF": "1"} if deaf else {}
+    proc = start(FAKE_FOLLOW_CHILD="1", **extra)
+    try:
+        output, _ = proc.communicate(timeout=60)
+    except subprocess.TimeoutExpired:
+        pytest.fail("the launcher was still waiting on its follower after a minute")
+    assert proc.returncode == 0, output
+    log = calls()
+    child = int((work.parent / "calls.log.child").read_text(encoding="utf-8"))
+    # The final pull looked for it when it started, and it was gone by then.
+    assert any(line.endswith(" --checkpoints") for line in log)
+    assert "tt: what the follower started is still running" not in log
+    with pytest.raises(ProcessLookupError):
+        os.kill(child, 0)
+    assert "The runs are in your local store already" in output
+    # The follower's log names what had to be stopped, for whoever asks why later.
+    (follow_log,) = work.glob("lausanne-results-*-follow.log")
+    said = follow_log.read_text(encoding="utf-8")
+    assert "[launcher] still running of what the follower started" in said
+    assert f"{child} sleep 60" in said
+    assert ("the follower had not ended 5 s after it was asked to" in said) is deaf
+    # Nothing of this reaches the terminal, the shell's own word on a killed job included.
+    assert "Killed" not in output and "[launcher]" not in output

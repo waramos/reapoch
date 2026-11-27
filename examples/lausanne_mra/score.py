@@ -8,7 +8,8 @@ that has ended: over the whole validation scans where prepare.py kept them (`--v
 belongs to the validation scans; the test scans only report what the choice gave.
 
 With the settings of the run that saved the weights (`amp=true` if it trained with mixed
-precision), on the same device, `aggregate=mean` gives the figures that run logged at its end.
+precision, and the `aggregate` its result names: `mean` for a run from before the setting
+existed), on the same device, it gives the figures that run logged at its end.
 
     python score.py --probe FILE.pt
 

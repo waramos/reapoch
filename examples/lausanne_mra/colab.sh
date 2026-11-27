@@ -27,6 +27,13 @@ SCORE_GIVEN="false"
 IDENTITY="${REAPOCH_COLAB_KEY:-}"
 # Seconds without a line from the job before its connection is taken for lost.
 SILENCE_LIMIT="${REAPOCH_JOB_SILENCE:-300}"
+# How many times the final pull is tried, and the seconds between two tries: Colab lets one
+# `colab ssh` at a time into a session and can go on refusing the next for a while after the
+# follower's last one has closed.
+PULL_ATTEMPTS="${REAPOCH_PULL_ATTEMPTS:-5}"
+PULL_PAUSE="${REAPOCH_PULL_PAUSE:-15}"
+# Seconds the follower has to end once it is asked to, and then what it started likewise.
+FOLLOW_GRACE=5
 
 usage() {
     cat <<'EOF'
@@ -120,6 +127,14 @@ if [[ ! "$SILENCE_LIMIT" =~ ^[1-9][0-9]*$ ]]; then
     echo "Error: REAPOCH_JOB_SILENCE takes a positive whole number of seconds" >&2
     exit 2
 fi
+if [[ ! "$PULL_ATTEMPTS" =~ ^[1-9][0-9]*$ ]]; then
+    echo "Error: REAPOCH_PULL_ATTEMPTS takes a positive whole number of attempts" >&2
+    exit 2
+fi
+if [[ ! "$PULL_PAUSE" =~ ^[1-9][0-9]*$ ]]; then
+    echo "Error: REAPOCH_PULL_PAUSE takes a positive whole number of seconds" >&2
+    exit 2
+fi
 
 if ! command -v colab >/dev/null 2>&1; then
     cat >&2 <<'EOF'
@@ -183,18 +198,64 @@ NEW_SUCCEEDED=0
 FOLLOW_PID=""
 JOB_PID=""
 PULLED=0
+PULL_FAILED=0
+
+# Whether the process "$2", or with a leading dash every process of that group, has ended
+# within "$1" seconds.
+ended_within() {
+    local deadline=$((SECONDS + $1))
+    while kill -0 -- "$2" 2>/dev/null; do
+        ((SECONDS < deadline)) || return 1
+        # A whole second where `sleep` takes no fractions.
+        sleep 0.2 2>/dev/null || sleep 1
+    done
+}
+
+# End the follower and whatever it started, in a bounded time. `colab ssh` lets one connection
+# at a time into a session, so a process the follower leaves behind can shut the final pull
+# out. The follower is asked first and alone: `tt pull --follow` answers TERM by finishing
+# the pull it is in, and its connection then closes as it does after every pull. Only what is
+# still there afterwards, in the process group the follower was started in, is stopped by
+# force, and the follower's log says what that was.
+stop_follower() {
+    [[ -n "$FOLLOW_PID" ]] || return 0
+    local pid="$FOLLOW_PID"
+    kill -TERM "$pid" 2>/dev/null || true
+    ended_within "$FOLLOW_GRACE" "$pid" ||
+        echo "[launcher] the follower had not ended $FOLLOW_GRACE s after it was asked to" \
+            >>"$FOLLOW_LOG" || true
+    if kill -0 -- "-$pid" 2>/dev/null; then
+        {
+            echo "[launcher] still running of what the follower started, and stopped now:"
+            # The command lines through ps: pgrep's own option for them differs by system.
+            ps -o pid= -o args= -p "$(pgrep -g "$pid" | paste -sd, -)"
+        } >>"$FOLLOW_LOG" 2>/dev/null || true
+        # Waited for after KILL too: a killed process is there until it has been collected.
+        local signal
+        for signal in TERM KILL; do
+            kill "-$signal" -- "-$pid" 2>/dev/null || true
+            if ended_within "$FOLLOW_GRACE" "-$pid"; then break; fi
+        done
+    fi
+    # Where the follower has no group of its own the stage above found nothing to kill, and
+    # the wait below would never end.
+    if kill -0 "$pid" 2>/dev/null; then kill -KILL "$pid" 2>/dev/null || true; fi
+    # Collected quietly: the shell would otherwise report a killed follower on the terminal.
+    wait "$pid" 2>/dev/null || true
+    FOLLOW_PID=""
+}
 
 cleanup() {
     local status=$?
+    # Once the tidying up has begun nothing may cut it short: a second Ctrl+C would
+    # otherwise leave the session running and the follower with it.
+    trap '' INT TERM HUP
     set +e
     if [[ -n "$JOB_PID" ]]; then
         kill -TERM "$JOB_PID" 2>/dev/null
         wait "$JOB_PID" 2>/dev/null
     fi
-    if [[ -n "$FOLLOW_PID" ]]; then
-        kill -TERM "$FOLLOW_PID" 2>/dev/null
-        wait "$FOLLOW_PID" 2>/dev/null
-    fi
+    stop_follower
     if [[ "$SESSION_ACTIVE" -eq 1 ]]; then
         echo "Stopping Colab session '$SESSION_NAME'..."
         if colab stop -s "$SESSION_NAME"; then
@@ -316,8 +377,13 @@ if [[ "$FOLLOW" == "true" && ${#TT_CMD[@]} -gt 0 ]]; then
     else
         echo "Following the runs into the local store as they train (log: $FOLLOW_LOG)..."
     fi
-    "${TT_CMD[@]}" pull "$FOLLOW_URL" --follow --interval 15 >"$FOLLOW_LOG" 2>&1 &
+    # Under job control a background job leads a process group of its own, which is what lets
+    # stop_follower reach everything the follower started. It also leaves the job the
+    # terminal as its input, which a background job must not read: hence /dev/null.
+    set -m
+    "${TT_CMD[@]}" pull "$FOLLOW_URL" --follow --interval 15 </dev/null >"$FOLLOW_LOG" 2>&1 &
     FOLLOW_PID=$!
+    set +m
 elif [[ "$FOLLOW" == "true" ]]; then
     echo "No 'tt' here, so the runs are not followed; import the bundles afterwards."
 fi
@@ -378,17 +444,42 @@ if [[ "$STALLED" -eq 1 ]]; then
 fi
 
 if [[ -n "$FOLLOW_PID" ]]; then
-    kill -TERM "$FOLLOW_PID" 2>/dev/null || true
-    wait "$FOLLOW_PID" 2>/dev/null || true
-    FOLLOW_PID=""
+    stop_follower
     echo "Pulling the runs' final state, with their checkpoints..."
     # Only here, not while following: each epoch's file would be copied and then dropped.
     # After the session is stopped the weights are nowhere else.
-    if "${TT_CMD[@]}" pull "$FOLLOW_URL" --checkpoints >>"$FOLLOW_LOG" 2>&1; then
-        PULLED=1
-    else
-        echo "Warning: the final pull failed; see $FOLLOW_LOG. Import the bundles instead." >&2
-    fi
+    PULL_OUT="$TMP_DIR/pull.out"
+    ATTEMPT=1
+    SPENT=0
+    while true; do
+        PULL_RC=0
+        BEGAN=$SECONDS
+        "${TT_CMD[@]}" pull "$FOLLOW_URL" --checkpoints >"$PULL_OUT" 2>&1 || PULL_RC=$?
+        SPENT=$((SPENT + SECONDS - BEGAN))
+        cat "$PULL_OUT" >>"$FOLLOW_LOG" || true
+        if [[ "$PULL_RC" -eq 0 ]]; then
+            PULLED=1
+            break
+        fi
+        # The reason is the last thing a failed pull says.
+        WHY="$(awk 'NF { last = $0 } END { print last }' "$PULL_OUT")"
+        WHY="${WHY:-exit code $PULL_RC and no message}"
+        # A refusal comes at once. A pull that is slow to fail has lost its connection, and
+        # trying that again would keep the paid runtime open for as long each time: so the
+        # failed attempts together get no longer than attempts times the pause.
+        if ((ATTEMPT >= PULL_ATTEMPTS || SPENT >= PULL_ATTEMPTS * PULL_PAUSE)); then
+            PULL_FAILED=1
+            echo "Warning: the final pull failed $ATTEMPT time(s), the last with: $WHY" >&2
+            ((ATTEMPT >= PULL_ATTEMPTS)) ||
+                echo "It took $SPENT s to fail, too long to be tried again." >&2
+            echo "See $FOLLOW_LOG. The runs also come home as bundles, in the results archive." >&2
+            break
+        fi
+        ATTEMPT=$((ATTEMPT + 1))
+        echo "The final pull failed: $WHY" >&2
+        echo "Trying again in $PULL_PAUSE s (attempt $ATTEMPT of $PULL_ATTEMPTS)..." >&2
+        sleep "$PULL_PAUSE"
+    done
 fi
 
 echo "Downloading the results archive to $OUT_ZIP..."
@@ -409,6 +500,16 @@ if [[ "$DL_RC" -eq 0 && -f "$OUT_ZIP" ]]; then
     echo "Results saved to $OUT_ZIP"
     if [[ "$PULLED" -eq 1 ]]; then
         echo "The runs are in your local store already ('tt ls' marks them @colab):"
+        echo "  tt compare $RUNS"
+    elif [[ "$PULL_FAILED" -eq 1 ]]; then
+        # What the follower pulled before is in the store under the runs' own ids, and a
+        # plain `tt import` refuses a run whose id is there already.
+        echo "Any copy of these runs in your local store is incomplete: the final pull"
+        echo "failed, so their checkpoints were not copied and a run may lack its last"
+        echo "results ('tt ls' can show it as stale). The bundles hold the runs whole; with"
+        echo "--force each takes the place of the incomplete copy, which goes to the trash:"
+        echo "  unzip $OUT_ZIP -d $OUT_DIR"
+        echo "  for b in $OUT_DIR/bundles/*.ttrun.zip; do tt import --force \"\$b\"; done"
         echo "  tt compare $RUNS"
     else
         echo "To bring the runs into your local store:"

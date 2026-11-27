@@ -61,12 +61,10 @@ DEFAULTS = {
     # (0..1) a window is taken to be air and skipped.
     "overlap": 0.5,
     "skip_below": 0.1,
-    # How the overlapping windows become one probability per voxel. "mean" averages every
-    # window that covers the voxel. "centre" takes the one window whose centre is nearest:
-    # prepare.py cuts every lesion patch with its lesion near the middle, so a window may
-    # have learnt to answer only there, and one yes in eight stays under the threshold.
-    # Both exist so that validation scans can choose between them.
-    "aggregate": "mean",
+    # How overlapping windows become one voxel's probability: "mean" averages them, "centre"
+    # takes the nearest one's. "centre", because "mean" hid what the model does: on the first
+    # run's validation scans 27 of 35 lesions to 2, and 15.09 false positives a subject to 0.64.
+    "aggregate": "centre",
     # The final detection over whole test scans. A search turns it off.
     "test": True,
 }
