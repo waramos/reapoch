@@ -17,6 +17,8 @@ FOLLOW="true"
 SEEDS="0"
 EPOCHS=""
 IDENTITY="${REAPOCH_COLAB_KEY:-}"
+# Seconds without a line from the job before its connection is taken for lost.
+SILENCE_LIMIT="${REAPOCH_JOB_SILENCE:-300}"
 
 usage() {
     cat <<'EOF'
@@ -71,6 +73,10 @@ if [[ -z "$GPU" ]]; then
     echo "Error: --gpu needs a name" >&2
     exit 2
 fi
+if [[ ! "$SILENCE_LIMIT" =~ ^[1-9][0-9]*$ ]]; then
+    echo "Error: REAPOCH_JOB_SILENCE takes a positive whole number of seconds" >&2
+    exit 2
+fi
 
 if ! command -v colab >/dev/null 2>&1; then
     cat >&2 <<'EOF'
@@ -116,11 +122,16 @@ TMP_DIR="$(mktemp -d)"
 SESSION_ACTIVE=0
 NEW_SUCCEEDED=0
 FOLLOW_PID=""
+JOB_PID=""
 PULLED=0
 
 cleanup() {
     local status=$?
     set +e
+    if [[ -n "$JOB_PID" ]]; then
+        kill -TERM "$JOB_PID" 2>/dev/null
+        wait "$JOB_PID" 2>/dev/null
+    fi
     if [[ -n "$FOLLOW_PID" ]]; then
         kill -TERM "$FOLLOW_PID" 2>/dev/null
         wait "$FOLLOW_PID" 2>/dev/null
@@ -226,14 +237,63 @@ fi
 
 echo "Running the job (download, patches, training; this takes a while)..."
 JOB_RC=0
-colab exec -s "$SESSION_NAME" --timeout 0 -f "$SCRIPT_DIR/job.py" || JOB_RC=$?
+JOB_LOG="$TMP_DIR/job.log"
+: >"$JOB_LOG"
+SHOWN=0
+
+# Print what the job has written since the last call, each byte once.
+show_new() {
+    local size
+    size=$(($(wc -c <"$JOB_LOG")))
+    if ((size > SHOWN)); then
+        tail -c "+$((SHOWN + 1))" "$JOB_LOG" | head -c "$((size - SHOWN))"
+        SHOWN=$size
+        return 0
+    fi
+    return 1
+}
+
+# In the background and through a file, so that this script and not `colab exec` decides when
+# to stop waiting: the tool can lose its connection, say so, and then never exit, with the
+# paid runtime open all the while. job.py prints a line at least every 15 s while a step
+# runs, so a long silence means that nothing is coming any more.
+colab exec -s "$SESSION_NAME" --timeout 0 -f "$SCRIPT_DIR/job.py" >"$JOB_LOG" 2>&1 &
+JOB_PID=$!
+STALLED=0
+LAST_LINE=$SECONDS
+while kill -0 "$JOB_PID" 2>/dev/null; do
+    sleep 1
+    if show_new; then
+        LAST_LINE=$SECONDS
+    elif ((SECONDS - LAST_LINE >= SILENCE_LIMIT)); then
+        STALLED=1
+        kill -TERM "$JOB_PID" 2>/dev/null || true
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
+            kill -0 "$JOB_PID" 2>/dev/null || break
+            sleep 1
+        done
+        kill -KILL "$JOB_PID" 2>/dev/null || true
+        break
+    fi
+done
+wait "$JOB_PID" || JOB_RC=$?
+JOB_PID=""
+show_new || true
+if [[ "$STALLED" -eq 1 ]]; then
+    echo >&2
+    echo "Error: no output from the job for $SILENCE_LIMIT s; its connection is taken for lost." >&2
+    echo "What reached this machine is kept, and the session is stopped." >&2
+    JOB_RC=1
+fi
 
 if [[ -n "$FOLLOW_PID" ]]; then
     kill -TERM "$FOLLOW_PID" 2>/dev/null || true
     wait "$FOLLOW_PID" 2>/dev/null || true
     FOLLOW_PID=""
-    echo "Pulling the runs' final state..."
-    if "${TT_CMD[@]}" pull "$FOLLOW_URL" >>"$FOLLOW_LOG" 2>&1; then
+    echo "Pulling the runs' final state, with their checkpoints..."
+    # Only here, not while following: each epoch's file would be copied and then dropped.
+    # After the session is stopped the weights are nowhere else.
+    if "${TT_CMD[@]}" pull "$FOLLOW_URL" --checkpoints >>"$FOLLOW_LOG" 2>&1; then
         PULLED=1
     else
         echo "Warning: the final pull failed; see $FOLLOW_LOG. Import the bundles instead." >&2

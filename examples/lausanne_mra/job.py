@@ -113,6 +113,12 @@ def train_arguments(settings: Settings, seed: int) -> list[str]:
     return ["train.py", *(f"{key}={value}" for key, value in overrides.items())]
 
 
+def export_arguments(run: str, bundles: Path) -> list[str]:
+    """The command line of `tt export` for one run, after `tt`."""
+    # With the checkpoints: without a pull, the bundle is all that outlives this machine.
+    return ["export", run, "-o", str(bundles), "--checkpoints"]
+
+
 def run_name(seed: int) -> str:
     return f"lausanne-seed{seed}"
 
@@ -264,7 +270,7 @@ def main() -> int:
         bundles = results / "bundles"
         bundles.mkdir(exist_ok=True)
         for name in state["runs"]:
-            _checked(_tt("export", name, "-o", str(bundles)), env)
+            _checked(_tt(*export_arguments(name, bundles)), env)
         return f"{len(state['runs'])} bundles"
 
     ready = step("install", install) and step("unpack", unpack) and step("prepare", prepare)

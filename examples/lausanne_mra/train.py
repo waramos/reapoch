@@ -291,8 +291,14 @@ def regions(
     ]
 
 
-def lesions_of(label: np.ndarray, spacing: tuple[float, float, float]) -> list[dict[str, Any]]:
-    """Centre and largest extent (mm) of each lesion of a lesion-number volume."""
+def lesions_of(
+    label: np.ndarray, spacing: tuple[float, float, float], probs: np.ndarray | None = None
+) -> list[dict[str, Any]]:
+    """Centre and largest extent (mm) of each lesion of a lesion-number volume.
+
+    With `probs`, also the highest probability inside the lesion's mask, which tells a lesion
+    the model nearly marked from one it gave nothing.
+    """
     found = []
     for number in np.unique(label[label > 0]):
         coords = np.nonzero(label == number)
@@ -307,6 +313,8 @@ def lesions_of(label: np.ndarray, spacing: tuple[float, float, float]) -> list[d
                 "extent_mm": round(float(extent), 2),
             }
         )
+        if probs is not None:
+            found[-1]["max_prob"] = round(float(probs[coords].max()), 4)
     return found
 
 
@@ -339,7 +347,7 @@ def detect_scan(
     """The candidates of one scan's probability map, scored against its lesions."""
     labels, count = label_components(probs > threshold, connectivity)
     candidates = regions(labels, count, probs, spacing, min_voxels)
-    lesions = lesions_of(label, spacing)
+    lesions = lesions_of(label, spacing, probs)
     found, useful = match(candidates, lesions)
     for candidate, hit in zip(candidates, useful, strict=True):
         candidate["hit"] = hit

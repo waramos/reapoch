@@ -31,6 +31,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
+from training_tracker.launcher import cli  # noqa: E402
 from training_tracker.store import RunReader, list_runs  # noqa: E402
 
 EXAMPLE_DIR = Path(__file__).resolve().parents[1] / "examples" / "lausanne_mra"
@@ -865,12 +866,16 @@ def test_detection_counts_hits_false_positives_and_small_noise():
     probs[4:7, 5:8, 4:7] = 0.9
     probs[15:18, 2:5, 2:5] = 0.8
     probs[0, 19, 9] = 0.95
+    probs[15, 15, 5] = 0.3
     record = train.detect_scan(probs, label, (1.0, 1.0, 2.0), 0.5, 2, 26)
     assert record["lesions"] == 2 and record["detected"] == 1
     assert record["false_positives"] == 1
     assert record["max_prob"] == pytest.approx(0.95)
     assert [c["hit"] for c in record["candidates"]] == [True, False]
     assert [lesion["found"] for lesion in record["lesion_list"]] == [True, False]
+    # A missed lesion says how close it came: on the first full run 27 of 28 were missed and
+    # nothing recorded told a lesion the model nearly marked from one it never saw.
+    assert [lesion["max_prob"] for lesion in record["lesion_list"]] == pytest.approx([0.9, 0.3])
     near = {"centre_mm": [0.0, 3.0, 0.0]}
     far = {"centre_mm": [0.0, 5.0, 0.0]}
     lesion = {"centre_mm": [0.0, 0.0, 0.0], "extent_mm": 4.0}
@@ -1118,6 +1123,15 @@ def test_prepare_and_train_through_the_launchers_commands(
     assert sorted(s["subject"] for s in saved["subjects"]) == sorted(meta["subjects"]["test"])
     assert saved["chosen_epoch"] == result["epoch"]
     assert len(list(run.paths.checkpoints_dir.glob("*.pt"))) <= 2
+    # The bundle is all that outlives the Colab machine when nothing was pulled, so it holds
+    # the weights the test figures came from.
+    bundles = tmp_path / "bundles"
+    bundles.mkdir()
+    assert cli.main(job.export_arguments(run.id, bundles)) == 0
+    (bundle,) = bundles.glob("*.ttrun.zip")
+    with zipfile.ZipFile(bundle) as archive:
+        kept = [n for n in archive.namelist() if n.startswith("run/checkpoints/step-")]
+    assert kept
     declarations = run.declarations()
     assert declarations["primary"] == "val/score" and declarations["task"] == "detection"
 
@@ -1217,6 +1231,11 @@ case "$1" in
                 sleep 0.05
             done
             [[ -z "${FAKE_EXEC_SLEEP:-}" ]] || sleep "$FAKE_EXEC_SLEEP"
+            if [[ -n "${FAKE_EXEC_HANG:-}" ]]; then
+                echo "RuntimeError: Connection was lost."
+                exec sleep 120
+            fi
+            [[ -z "${FAKE_EXEC_SAYS:-}" ]] || printf "$FAKE_EXEC_SAYS"
             [[ -z "${FAKE_EXEC_FAIL:-}" ]] || exit 3
         else
             cat >/dev/null
@@ -1321,7 +1340,9 @@ def test_the_launcher_runs_the_job_follows_it_and_releases_the_runtime(launcher)
         "/content/lausanne/config.json",
     ]
     follow = "tt pull colab://reapoch-lausanne/content/lausanne/work/tt_home"
-    assert f"{follow} --follow --interval 15" in log and follow in log
+    # Only the last pull takes the checkpoints: while following they would be copied each
+    # epoch, and without them the weights go when the runtime is released.
+    assert f"{follow} --follow --interval 15" in log and f"{follow} --checkpoints" in log
     assert any(line.startswith("colab exec -s reapoch-lausanne --timeout 0 -f") for line in log)
     assert log[-1] == "colab stop -s reapoch-lausanne"
     assert "tt compare lausanne-seed0 lausanne-seed2" in output
@@ -1356,12 +1377,40 @@ def test_the_launcher_takes_the_jobs_own_summary_over_the_exit_code_of_exec(laun
     assert calls()[-1] == "colab stop -s reapoch-lausanne"
 
 
+def test_the_launcher_does_not_wait_on_a_job_that_has_gone_silent(launcher):
+    # On a real run `colab exec` lost its connection, said so and then never exited: the
+    # launcher waited on it for over an hour with the paid runtime open.
+    start, calls, _ = launcher
+    proc = start(FAKE_EXEC_HANG="1", REAPOCH_JOB_SILENCE="2")
+    try:
+        output, _ = proc.communicate(timeout=60)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        pytest.fail("the launcher was still waiting on a silent job after a minute")
+    assert proc.returncode == 1, output
+    assert "Connection was lost." in output
+    assert "no output from the job for 2 s" in output
+    assert calls()[-1] == "colab stop -s reapoch-lausanne"
+
+
+def test_the_launcher_shows_the_jobs_output_once_and_whole(launcher):
+    start, _, _ = launcher
+    proc = start(FAKE_EXEC_SAYS="first line\nlast line without a newline")
+    output, _ = proc.communicate(timeout=120)
+    assert proc.returncode == 0, output
+    assert output.count("first line") == 1
+    assert output.count("last line without a newline") == 1
+
+
 def test_the_launcher_refuses_bad_options_before_starting_anything(launcher):
     start, calls, _ = launcher
     for args in (["--seeds", "zero"], ["--epochs", "0"], ["--identity"], ["--gpu"], ["--key"]):
         proc = start(*args)
         proc.communicate(timeout=60)
         assert proc.returncode == 2
+    silence = start(REAPOCH_JOB_SILENCE="soon")
+    silence.communicate(timeout=60)
+    assert silence.returncode == 2
     assert calls() == []
 
 
@@ -1375,7 +1424,7 @@ def test_the_launcher_hands_a_named_key_to_the_pull(launcher):
     from_env = start(REAPOCH_COLAB_KEY="keys/other")
     output, _ = from_env.communicate(timeout=120)
     assert from_env.returncode == 0, output
-    assert f"{follow}?identity=keys/other" in calls()
+    assert f"{follow}?identity=keys/other --checkpoints" in calls()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="sends a POSIX signal")
