@@ -738,3 +738,115 @@ def test_stale_duration_ends_at_last_activity(command, runs, monkeypatch, capsys
         row = row["run"]
     assert row["last_write_at"] == 300
     assert row["elapsed_s" if command == "status" else "duration_s"] == 900
+
+
+T0 = 1_000_000  # an arbitrary start; the tests freeze the clock relative to it
+
+
+def _live_run(tmp_path, *, epochs=40, logged=(1,), state="running", events=None, first_at=63):
+    """A run that started at T0 and trained 63 s by the frozen clock (T0 + 63)."""
+    root = tmp_path / "runs" / "live"
+    (root / "metrics").mkdir(parents=True)
+    (root / "run.json").write_text(json.dumps({"name": "live", "created": T0}), encoding="utf-8")
+    (root / "config.json").write_text(
+        json.dumps({} if epochs is None else {"epochs": epochs}), encoding="utf-8"
+    )
+    (root / "status.json").write_text(
+        json.dumps({"state": state, "started_at": T0, "last_step": 5}), encoding="utf-8"
+    )
+    stored = events or [{"type": "run_start", "t": T0}]
+    (root / "events.jsonl").write_text(
+        "".join(json.dumps(event) + "\n" for event in stored), encoding="utf-8"
+    )
+    (root / "metrics" / "scalars.jsonl").write_text(
+        "".join(
+            json.dumps({"step": i, "t": T0 + first_at + i, "m": {"epoch": n}}) + "\n"
+            for i, n in enumerate(logged)
+        ),
+        encoding="utf-8",
+    )
+    for path in root.rglob("*"):
+        os.utime(path, (T0 + 60, T0 + 60))
+    return RunReader(root)
+
+
+@pytest.fixture
+def frozen(tmp_path, monkeypatch):
+    monkeypatch.setenv("TT_HOME", str(tmp_path))
+    monkeypatch.setattr(cli.Path, "home", classmethod(lambda cls: tmp_path / "fake-home"))
+    monkeypatch.setattr("training_tracker.store.summary.time.time", lambda: T0 + 63)
+
+
+def test_show_estimates_time_left_from_epochs_done(frozen, tmp_path, capsys):
+    _live_run(tmp_path)
+    assert cli.main(["show", "live"]) == 0
+    # 63 s for one epoch, 39 to go: 2457 s, which rounds to 41 minutes.
+    assert "about 41 min left (1 of 40 epochs took 1m03s; a rough guess)" in capsys.readouterr().out
+    assert cli.main(["show", "live", "--json"]) == 0
+    assert strict(capsys)["remaining"] == {
+        "seconds": 2457.0,
+        "epochs_done": 1,
+        "epochs_total": 40,
+        "training_s": 63.0,
+    }
+
+
+def test_estimate_ignores_a_pause_before_a_resume(frozen, tmp_path, capsys):
+    # A 300 s pause before the resume: training time is 100 s before it and 63 s since, 163 s in
+    # all, however long the run has been alive on the wall clock.
+    events = [
+        {"type": "run_start", "t": T0 - 400},
+        {"type": "run_end", "t": T0 - 300},
+        {"type": "resume", "t": T0},
+    ]
+    _live_run(tmp_path, logged=(1, 2), events=events)
+    assert cli.main(["show", "live", "--json"]) == 0
+    remaining = strict(capsys)["remaining"]
+    assert remaining["training_s"] == 163.0
+    assert remaining["seconds"] == pytest.approx(163 / 2 * 38)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"state": "finished"},
+        {"state": "failed"},
+        {"epochs": None},
+        {"logged": ()},
+        {"logged": (40,)},
+        {"logged": (1, 41)},
+    ],
+)
+def test_no_estimate_when_it_cannot_be_known(options, frozen, tmp_path, capsys):
+    _live_run(tmp_path, **options)
+    assert cli.main(["show", "live"]) == 0
+    assert "left (" not in capsys.readouterr().out
+    assert cli.main(["show", "live", "--json"]) == 0
+    assert strict(capsys)["remaining"] is None
+
+
+def test_no_estimate_for_a_stale_run(frozen, tmp_path, monkeypatch, capsys):
+    _live_run(tmp_path)
+    # Now far past the stale limit with no process to vouch for it.
+    monkeypatch.setattr("training_tracker.store.reader.time.time", lambda: T0 + 10**6)
+    assert cli.main(["show", "live", "--json"]) == 0
+    assert strict(capsys)["remaining"] is None
+
+
+def test_estimate_discounts_the_epoch_in_progress(frozen, tmp_path, monkeypatch, capsys):
+    # Epoch 1 closed at 63 s; the look comes 62 s into epoch 2, so 125 s have been trained.
+    _live_run(tmp_path)
+    monkeypatch.setattr("training_tracker.store.summary.time.time", lambda: T0 + 125)
+    for path in (tmp_path / "runs" / "live").rglob("*"):
+        os.utime(path, (T0 + 120, T0 + 120))  # recent enough not to read as stale
+    assert cli.main(["show", "live", "--json"]) == 0
+    remaining = strict(capsys)["remaining"]
+    assert remaining["training_s"] == 63.0
+    assert remaining["seconds"] == 39 * 63 - 62
+
+
+def test_no_estimate_when_the_clock_gives_no_training_time(frozen, tmp_path, capsys):
+    # A run_start later than the local clock (another machine, clock ahead) clamps to zero.
+    _live_run(tmp_path, events=[{"type": "run_start", "t": T0 + 500}])
+    assert cli.main(["show", "live", "--json"]) == 0
+    assert strict(capsys)["remaining"] is None

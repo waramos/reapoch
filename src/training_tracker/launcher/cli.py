@@ -46,7 +46,12 @@ from ..store.energy import configured_energy_settings, run_energy
 from ..store.layout import TERMINAL_STATES
 from ..store.read_output import SafeStream, safe_text
 from ..store.reader import run_process_alive
-from ..store.summary import stale_duration_text, summarize, training_duration
+from ..store.summary import (
+    remaining_estimate,
+    stale_duration_text,
+    summarize,
+    training_duration,
+)
 from ..store.usage import PARTS, run_usage
 from . import detach, envspec
 from .demo_cli import OVERVIEW, env_label, print_hint
@@ -83,6 +88,15 @@ def _fmt_duration(seconds: float | None) -> str:
     if seconds < 3600:
         return f"{seconds // 60}m{seconds % 60:02d}s"
     return f"{seconds // 3600}h{(seconds % 3600) // 60:02d}m"
+
+
+def _remaining_text(remaining: dict[str, Any]) -> str:
+    minutes = round(remaining["seconds"] / 60)
+    left = f"{minutes // 60}h{minutes % 60:02d}m" if minutes >= 60 else f"{max(minutes, 1)} min"
+    return (
+        f"about {left} left ({remaining['epochs_done']} of {remaining['epochs_total']} epochs "
+        f"took {_fmt_duration(remaining['training_s'])}; a rough guess)"
+    )
 
 
 def _fmt_number(value: Any) -> str:
@@ -752,6 +766,7 @@ def cmd_show(args: argparse.Namespace) -> int:
             "summary": reader.summary(),
             "declarations": _declarations_payload(reader),
             "timing": timing_breakdown(reader),
+            "remaining": remaining_estimate(reader, info),
             "energy": energy,
             "checkpoints": reader.checkpoints(),
             "artifacts": reader.artifacts(),
@@ -859,6 +874,8 @@ def _show_text(
     )
     duration = stale_duration_text(info, _fmt_duration) or _fmt_duration(info["duration_s"])
     print(f"  started      {_fmt_time(info['started_at'])}   ran {duration}")
+    if remaining := remaining_estimate(reader, info):
+        print(f"  estimate     {_remaining_text(remaining)}")
     print(f"  directory    {reader.paths.root}")
     result_text = primary_result_text(reader)
     if result_text:

@@ -53,6 +53,45 @@ def training_duration(reader: RunReader, wall_seconds: float | None) -> float | 
     return total if stretches else wall_seconds
 
 
+def remaining_estimate(reader: RunReader, info: dict[str, Any]) -> dict[str, float | int] | None:
+    """A rough time left for a running run: training time per epoch done, times epochs to go.
+
+    None whenever it cannot be known: the run is not running, the config holds no whole
+    number of epochs, no `epoch` metric was logged, or the epochs are already done.
+    """
+    if info["state"] != "running":
+        return None
+    total = reader.config().get("epochs")
+    if isinstance(total, bool) or not isinstance(total, int) or total < 1:
+        return None
+    points = reader.series(["epoch"]).get("epoch")
+    if not points:
+        return None
+    done = points[-1][2]
+    if done != done or done < 1 or done >= total or done != int(done):
+        return None
+    # The tracker's own training time, not wall time since the start: a run that was paused
+    # and resumed would otherwise count the pause as slow epochs.
+    trained = training_duration(reader, info["duration_s"])
+    if trained is None or trained <= 0:
+        return None
+    # The run is partway through a later epoch, whose time is not an epoch's cost. Take the
+    # pace from the moment the last epoch was first logged and subtract what the current epoch
+    # has already used.
+    logged_at = next(t for _, t, value in points if value == done)
+    into_epoch = max(0.0, min(trained, time.time() - logged_at)) if logged_at else 0.0
+    done = int(done)
+    per_epoch = (trained - into_epoch) / done
+    if per_epoch <= 0:
+        return None
+    return {
+        "seconds": max(0.0, per_epoch * (total - done) - into_epoch),
+        "epochs_done": done,
+        "epochs_total": total,
+        "training_s": per_epoch * done,
+    }
+
+
 def stale_duration_text(info: dict[str, Any], formatter, short: bool = False) -> str | None:
     """Describe a stale run's observed duration and the age of its last write.
 
