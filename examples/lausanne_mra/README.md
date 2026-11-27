@@ -37,7 +37,8 @@ Each epoch it scores the validation patches: `val/dice` on the patches with a le
 - `test/lesion_sensitivity`: the share of lesions with a region whose centre lies within the lesion's largest extent of the lesion's centre (the paper's rule);
 - `test/subject_sensitivity`: the share of patients with at least one lesion found;
 - `test/fp_per_subject`: regions that found no lesion, per test subject;
-- `test/subject_auc`: ROC AUC of each subject's highest probability anywhere, patients against controls.
+- `test/subject_auc`: ROC AUC of each subject's highest probability anywhere, patients against controls;
+- `test/patients_below_threshold` and `test/controls_below_threshold`: the patients and controls with no voxel above `threshold`, of `test/patients` patients and `test/subjects` subjects. The AUC still ranks them, on probabilities the detection never acts on, so when they are many, much of the AUC is the order of values that may differ only in the third decimal.
 
 The per-subject results, each region with its centre, size and probability, are kept as the run's `test_subjects.json` artefact. A run that stops before its last epoch (by `tt stop`, or at a search's epoch budget) skips the test and says so.
 

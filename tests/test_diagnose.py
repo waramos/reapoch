@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import subprocess
@@ -300,6 +301,125 @@ def test_curve_numbers_match_values_worked_by_hand(store):
     # The validation loss is best at step 3 (0.6); the training loss there is 0.5.
     assert gap["at_val_best"]["step"] == 3
     assert gap["at_val_best"]["val_minus_train"] == pytest.approx(0.6 - 0.5)
+
+
+def test_a_declared_metric_that_did_not_move_for_a_long_stretch(store, capsys):
+    # The run that asked for it: Dice exactly 0 for 16 of 40 evaluations, then a rise to 0.39,
+    # which first, best and last values alone made look like any other run.
+    rise = [round(0.39 * (i + 1) / 24, 4) for i in range(24)]
+    reader = _run(
+        declare=[("val/loss", "min", "val"), ("val/dice", "max", "val")],
+        primary="val/dice",
+        values={"val/dice": [0.0] * 16 + rise, "val/loss": [1.0 - i / 100 for i in range(40)]},
+    )
+    report = diagnose(reader)
+    assert report["curves"]["constant"] == [
+        {"metric": "val/dice", "value": 0.0, "count": 16, "of": 40, "from_step": 0, "to_step": 15}
+    ]
+    fact = _fact(report["curves"], "constant")
+    assert fact["text"] == "val/dice was exactly 0 for the first 16 of 40 points, steps 0 to 15."
+    assert fact["source"] == "metrics/scalars.jsonl"
+    out = _text(capsys, reader.id)
+    assert "val/dice was exactly 0 for the first 16 of 40 points" in " ".join(out.split())
+    assert not BANNED.search(out)
+    assert max(len(line) for line in out.splitlines()) <= 80
+
+
+def test_constant_for_the_whole_run_to_its_end_or_between_and_the_primary_first(store):
+    reader = _run(
+        declare=[("val/acc", "max", "val"), ("val/dice", "max", "val"), ("val/loss", "min", "val")],
+        primary="val/loss",
+        values={
+            # It moved, then fell to its worst value and stayed there.
+            "val/acc": [0.2, 0.3, 0.5, 0.6, 0.62, 0.64] + [0.1] * 14,
+            # At its worst value, in the middle of the run.
+            "val/dice": [0.3, 0.4] + [0.2] * 6 + [0.5, 0.6],
+            # Ten points, all one value: the shortest run that is reported.
+            "val/loss": [0.6931] * 10,
+        },
+    )
+    curves = diagnose(reader)["curves"]
+    assert [c["metric"] for c in curves["constant"]] == ["val/loss", "val/acc", "val/dice"]
+    assert [f["text"] for f in curves["facts"] if f["id"] == "constant"] == [
+        "val/loss was exactly 0.6931 at all 10 points, steps 0 to 9.",
+        "val/acc was exactly 0.1 for the last 14 of 20 points, steps 6 to 19.",
+        "val/dice was exactly 0.2 for 6 consecutive points of 10, steps 2 to 7.",
+    ]
+
+
+def test_constant_counts_from_the_first_finite_point(store):
+    nan = float("nan")
+    reader = _run(
+        declare=[(name, "max", "val") for name in ("val/dice", "val/iou", "val/f1")],
+        primary="val/dice",
+        values={
+            # Every finite value is the one value: a NaN before them does not make it a best
+            # that the metric reached.
+            "val/dice": [nan] + [0.0] * 39,
+            "val/iou": [nan] * 10 + [0.0] * 10,
+            # Not its worst value, but where its finite values begin.
+            "val/f1": [nan] + [0.02] * 11 + [0.0] + [0.01 * i for i in range(1, 28)],
+        },
+    )
+    curves = diagnose(reader)["curves"]
+    assert [f["text"] for f in curves["facts"] if f["id"] == "constant"] == [
+        "val/dice was exactly 0 for the last 39 of 40 points, steps 1 to 39.",
+        "val/iou was exactly 0 for the last 10 of 20 points, steps 10 to 19.",
+        "val/f1 was exactly 0.02 for 11 consecutive points of 40, steps 1 to 11.",
+    ]
+
+
+def test_constant_at_negative_zero_and_over_a_quarter_not_rounded_down(store):
+    reader = _run(
+        declare=[("val/score", "max", "val"), ("val/recall", "max", "val")],
+        values={
+            # -0.0 equals 0.0, so a stretch may begin with either sign, which is an accident.
+            "val/score": [-0.0] * 16 + [0.01 * i for i in range(1, 25)],
+            # Eleven of 43 is a quarter of them; ten would not be.
+            "val/recall": [0.0] * 11 + [0.01 * i for i in range(1, 33)],
+        },
+    )
+    curves = diagnose(reader)["curves"]
+    assert [f["text"] for f in curves["facts"] if f["id"] == "constant"] == [
+        "val/score was exactly 0 for the first 16 of 40 points, steps 0 to 15.",
+        "val/recall was exactly 0 for the first 11 of 43 points, steps 0 to 10.",
+    ]
+    assert [math.copysign(1.0, c["value"]) for c in curves["constant"]] == [1.0, 1.0]
+
+
+def test_constant_stretches_that_are_not_reported(store):
+    names = ("short", "brief", "early", "rounded", "saturated", "settled", "best_so_far")
+    reader = _run(
+        declare=[(name, "max", None) for name in (*names, "drifting", "infinite")],
+        values={
+            # Nine points: too short a run to say anything, even when all are one value.
+            "short": [0.0] * 9,
+            # Equal for three evaluations, as a thresholded or rounded metric often is.
+            "brief": [0.0] * 3 + [0.1 * i for i in range(1, 38)],
+            # Nine of forty: under a quarter of the run.
+            "early": [0.0] * 9 + [0.01 * i for i in range(1, 32)],
+            # Ten of 43: still under a quarter.
+            "rounded": [0.0] * 10 + [0.01 * i for i in range(1, 34)],
+            # It reached its best and stayed there, as an accuracy of 1 does: it moved.
+            "saturated": [0.5, 0.6, 0.7, 0.8, 0.9] + [1.0] * 15,
+            # It rose, then held a value under its best, as an accuracy over a few validation
+            # examples does once the learning rate has decayed; last minus best shows the gap.
+            "settled": [0.5 + 0.0125 * i for i in range(27)] + [0.9] + [0.85] * 12,
+            # A best-so-far metric holds each value until the next improvement.
+            "best_so_far": [0.1] * 3 + [0.3] * 12 + [0.5] * 25,
+            # It changes in the ninth digit: it moved, however little.
+            "drifting": [0.5 + i * 1e-9 for i in range(20)],
+            # Non-finite values are reported under numbers, not here.
+            "infinite": [float("inf")] * 12,
+            # No declared direction: a learning rate says nothing by staying put.
+            "lr": [0.001] * 40,
+        },
+    )
+    curves = diagnose(reader)["curves"]
+    assert curves["constant"] == []
+    assert not any(f["id"] == "constant" for f in curves["facts"])
+    bare = diagnose(_run("bare", values={"lr": [0.001] * 40}))["curves"]
+    assert bare["constant"] == [] and not bare["facts"]
 
 
 def test_last_quarter_needs_four_finite_points_and_skips_the_rest():

@@ -877,6 +877,79 @@ def last_quarter(points: list[tuple[int, float, float]]) -> dict[str, Any] | Non
     }
 
 
+# A declared metric that logged one exact value over a long stretch. A model that marks
+# nothing scores a Dice of exactly 0 at every evaluation, and its first, best and last values
+# hide how long it took to start. The limits keep it silent where it would be noise:
+# - ten points at least: shorter runs are smoke tests or the first epochs of one, where a metric
+#   that has not moved yet is expected;
+# - a stretch of five points and at least a quarter of them: a rounded, counted or thresholded
+#   metric is often equal for two or three evaluations, and over a hundred it may be for twenty;
+# - exact equality of finite values: a value that changed in its ninth digit moved, and
+#   non-finite ones are reported under numbers;
+# - a stretch where the finite values begin, or at the metric's worst value: a model that marks
+#   nothing after one lucky first evaluation is at a Dice's worst. Other values held later in a
+#   run are how an accuracy over a few validation examples looks once the learning rate has
+#   decayed, or a best-so-far metric between improvements, and last minus best shows one held
+#   under the best to the end; an accuracy of 1 or a count of 0 held to the end got there.
+# Only metrics with a declared direction are looked at, so a learning rate or an epoch count
+# that stays put is never reported.
+CONSTANT_MIN_POINTS = 10
+CONSTANT_MIN_STRETCH = 5
+
+
+def _constant(
+    name: str, points: list[tuple[int, float, float]], direction: str
+) -> tuple[dict[str, Any], str] | None:
+    """The longest stretch at one exact finite value worth reporting (see above), and its text."""
+    n = len(points)
+    finite = [p[2] for p in points if math.isfinite(p[2])]
+    if n < CONSTANT_MIN_POINTS or not finite:
+        return None
+    worst = min(finite) if direction == "max" else max(finite)
+    first = next(i for i, p in enumerate(points) if math.isfinite(p[2]))
+    found: tuple[int, int] | None = None
+    start = 0
+    for end in range(1, n + 1):
+        value = points[start][2]
+        if end < n and points[end][2] == value:
+            continue
+        if (
+            math.isfinite(value)
+            and end - start >= CONSTANT_MIN_STRETCH
+            and 4 * (end - start) >= n
+            and (start == first or value == worst)
+            and (found is None or end - start > found[1] - found[0])
+        ):
+            found = (start, end)
+        start = end
+    if found is None:
+        return None
+    start, end = found
+    # -0.0 equals 0.0, so either may begin the stretch, and the sign of the first is an accident.
+    count, value = end - start, points[start][2] + 0.0
+    record = {
+        "metric": name,
+        "value": value,
+        "count": count,
+        "of": n,
+        "from_step": points[start][0],
+        "to_step": points[end - 1][0],
+    }
+    if count == n:
+        where = f"at all {n} points"
+    elif start == 0:
+        where = f"for the first {count} of {n} points"
+    elif end == n:
+        where = f"for the last {count} of {n} points"
+    else:
+        where = f"for {count} consecutive points of {n}"
+    text = (
+        f"{data(name)} was exactly {num(value)} {where}, "
+        f"steps {record['from_step']} to {record['to_step']}."
+    )
+    return record, text
+
+
 def _base(name: str, split: str) -> str:
     """A metric's name without its own declared split as a prefix (`val/loss` is `loss`)."""
     for prefix in (f"{split}/", f"{split}_"):
@@ -897,7 +970,13 @@ def _curves(
     if not metrics:
         skipped.append(_skip("curves.last_quarter", NOTHING_DECLARED))
         skipped.append(_skip("curves.split_gap", NOTHING_DECLARED))
-        return _section(facts, skipped, last_quarter={}, split_gaps=[])
+        return _section(facts, skipped, constant=[], last_quarter={}, split_gaps=[])
+    constant = []
+    for name in sorted(metrics, key=lambda name: name != declared["primary"]):
+        stretch = _constant(name, series.get(name, []), metrics[name]["direction"])
+        if stretch is not None:
+            constant.append(stretch[0])
+            facts.append(_fact("constant", stretch[1], SCALARS, **stretch[0]))
     partial = []
     for name in metrics:
         points = series.get(name, [])
@@ -1020,7 +1099,7 @@ def _curves(
                 "(for example train/loss with split train and val/loss with split val)",
             )
         )
-    return _section(facts, skipped, last_quarter=quarter, split_gaps=gaps)
+    return _section(facts, skipped, constant=constant, last_quarter=quarter, split_gaps=gaps)
 
 
 # --- step time --------------------------------------------------------------

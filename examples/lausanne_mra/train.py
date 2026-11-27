@@ -376,11 +376,13 @@ def roc_auc(scores: np.ndarray, labels: np.ndarray) -> float:
     return float((ranks[positive].sum() - n_pos * (n_pos + 1) / 2.0) / (n_pos * n_neg))
 
 
-def detection_metrics(subjects: list[dict[str, Any]]) -> dict[str, float]:
+def detection_metrics(subjects: list[dict[str, Any]], threshold: float) -> dict[str, float]:
     """Sensitivity per lesion and per subject, false positives per subject, subject AUC.
 
     A subject's score is the highest probability anywhere in any of its scans, and a subject
-    is positive when one of its scans has a lesion.
+    is positive when one of its scans has a lesion. The patients and controls with no voxel
+    above `threshold` are counted too: the AUC still ranks them, on differences the detection
+    never acts on, and on the first full run they were half the subjects and most of the AUC.
     """
     lesions = sum(scan["lesions"] for s in subjects for scan in s["scans"])
     detected = sum(scan["detected"] for s in subjects for scan in s["scans"])
@@ -389,6 +391,10 @@ def detection_metrics(subjects: list[dict[str, Any]]) -> dict[str, float]:
     found = [s for s in with_lesion if any(scan["detected"] for scan in s["scans"])]
     scores = [max(scan["max_prob"] for scan in s["scans"]) for s in subjects]
     labels = [any(scan["lesions"] for scan in s["scans"]) for s in subjects]
+    # detect_scan compares the float32 probabilities with the threshold in float32, so a voxel
+    # at the threshold rounded to float32 is not above it there and must not be here either.
+    limit = float(np.float32(threshold))
+    below = [p for score, p in zip(scores, labels, strict=True) if score <= limit]
     return {
         "test/lesion_sensitivity": detected / lesions if lesions else float("nan"),
         "test/subject_sensitivity": len(found) / len(with_lesion) if with_lesion else float("nan"),
@@ -396,6 +402,9 @@ def detection_metrics(subjects: list[dict[str, Any]]) -> dict[str, float]:
         "test/subject_auc": roc_auc(np.array(scores), np.array(labels)),
         "test/subjects": float(len(subjects)),
         "test/lesions": float(lesions),
+        "test/patients": float(len(with_lesion)),
+        "test/patients_below_threshold": float(sum(below)),
+        "test/controls_below_threshold": float(len(below) - sum(below)),
     }
 
 
@@ -814,7 +823,7 @@ def main() -> None:
         chosen_epoch = int(state["epoch"])
         print(f"test: the weights of epoch {chosen_epoch}, chosen on val/score alone")
         subjects = test_detection(model, directory, meta, device, autocast_ctx, cfg)
-        results = detection_metrics(subjects)
+        results = detection_metrics(subjects, float(cfg.threshold))
         run.log(results, step=max(0, step - 1))
         results_file = run.dir / "test_subjects.json"
         results_file.write_text(

@@ -892,12 +892,49 @@ def test_detection_metrics_per_lesion_and_per_subject():
         {"subject": "c", "scans": [scan(0, 0, 2, 0.6)]},
         {"subject": "d", "scans": [scan(0, 0, 0, 0.1)]},
     ]
-    metrics = train.detection_metrics(subjects)
+    metrics = train.detection_metrics(subjects, 0.5)
     assert metrics["test/lesion_sensitivity"] == pytest.approx(1 / 4)
     assert metrics["test/subject_sensitivity"] == pytest.approx(1 / 2)
     assert metrics["test/fp_per_subject"] == pytest.approx(3 / 4)
     # Positives score 0.9 and 0.4, negatives 0.6 and 0.1: three of four pairs in order.
     assert metrics["test/subject_auc"] == pytest.approx(0.75)
+
+
+def test_detection_metrics_count_the_subjects_ranked_below_the_threshold():
+    # On the first full run 19 of 39 subjects had no voxel above the threshold, their highest
+    # probabilities within 0.01 of each other, and most of an AUC of 0.58 was their order.
+    def scan(lesions, top):
+        return {"lesions": lesions, "detected": 0, "false_positives": 0, "max_prob": top}
+
+    subjects = [
+        {"subject": "p1", "scans": [scan(1, 0.381), scan(0, 0.2)]},
+        {"subject": "p2", "scans": [scan(1, 0.383)]},
+        {"subject": "p3", "scans": [scan(2, 0.9)]},
+        # At the threshold: detection marks only what lies above it.
+        {"subject": "p4", "scans": [scan(1, 0.5)]},
+        {"subject": "c1", "scans": [scan(0, 0.376)]},
+        {"subject": "c2", "scans": [scan(0, 0.7)]},
+    ]
+    metrics = train.detection_metrics(subjects, 0.5)
+    assert metrics["test/patients"] == 4
+    assert metrics["test/patients_below_threshold"] == 3
+    assert metrics["test/controls_below_threshold"] == 1
+    lower = train.detection_metrics(subjects, 0.38)
+    assert lower["test/patients_below_threshold"] == 0
+    assert lower["test/controls_below_threshold"] == 1
+    # The counts follow the threshold; the ranking, and so the AUC, does not.
+    assert lower["test/subject_auc"] == metrics["test/subject_auc"]
+
+
+def test_the_count_below_the_threshold_agrees_with_detection_in_float32():
+    # 0.3 is not exact in float32, and detection compares float32 probabilities in float32: a
+    # highest voxel of float32(0.3) is not above a threshold of 0.3, though it is above 0.3.
+    probs = np.full((4, 4, 4), np.float32(0.3), dtype=np.float32)
+    control = train.detect_scan(probs, np.zeros(probs.shape, np.uint8), (1, 1, 1), 0.3, 1, 26)
+    assert control["candidates"] == [] and control["max_prob"] > 0.3
+    patient = {"lesions": 1, "detected": 1, "false_positives": 0, "max_prob": 0.9}
+    subjects = [{"subject": "c", "scans": [control]}, {"subject": "p", "scans": [patient]}]
+    assert train.detection_metrics(subjects, 0.3)["test/controls_below_threshold"] == 1
 
 
 def test_roc_auc_against_hand_computed_values():
@@ -986,7 +1023,7 @@ def test_the_subject_auc_ranks_on_maxima_that_are_not_rounded():
     ]
     assert scans[0]["max_prob"] > scans[1]["max_prob"]
     subjects = [{"subject": "p", "scans": [scans[0]]}, {"subject": "c", "scans": [scans[1]]}]
-    assert train.detection_metrics(subjects)["test/subject_auc"] == 1.0
+    assert train.detection_metrics(subjects, 0.5)["test/subject_auc"] == 1.0
 
 
 class _Recorder:
@@ -1109,7 +1146,13 @@ def test_prepare_and_train_through_the_launchers_commands(
     assert run.config()["epochs"] == 2 and run.config()["seed"] == 0
     series = run.series()
     assert len(series["val/score"]) == 2 and len(series["val/false_alarm_rate"]) == 2
-    for name in ("test/lesion_sensitivity", "test/fp_per_subject", "test/subject_auc"):
+    for name in (
+        "test/lesion_sensitivity",
+        "test/fp_per_subject",
+        "test/subject_auc",
+        "test/patients_below_threshold",
+        "test/controls_below_threshold",
+    ):
         assert len(series[name]) == 1
     events = run.events()
     result = next(e for e in events if e["type"] == "result")
