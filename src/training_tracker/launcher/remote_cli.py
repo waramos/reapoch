@@ -119,7 +119,31 @@ def cmd_pull(args: argparse.Namespace) -> int:
         f"connect to remote {remote.label()} and pull runs into the local store",
     ):
         return AGENT_REFUSAL_CODE
-    options: dict[str, Any] = {"runs": args.run or None, "checkpoints": args.checkpoints}
+    left: dict[str, int] = {}
+    options: dict[str, Any] = {
+        "runs": args.run or None,
+        "checkpoints": args.checkpoints,
+        "left_behind": left,
+    }
+    said: list[tuple[int, int]] = []  # the counts last announced, so following repeats nothing
+
+    def say_left(final: bool = False) -> None:
+        now = (left.get("files", 0), left.get("too_big", 0))
+        if now == (0, 0) or (not final and said and said[-1] == now):
+            return
+        said[:] = [now]
+        if now[0]:
+            print(
+                f"[tt] {now[0]} checkpoint file(s) ({_bytes(left['bytes'])}) stayed on the "
+                "remote and were not copied; `tt pull --checkpoints` copies them.",
+                flush=True,
+            )
+        if now[1]:
+            print(
+                f"[tt] {now[1]} checkpoint file(s) are over the size limit and stay on the "
+                "remote; `tt pull` cannot copy them.",
+                flush=True,
+            )
 
     def report(changed: dict[str, dict[str, int]] | None, error: str | None) -> None:
         stamp = time.strftime("%H:%M:%S")
@@ -131,12 +155,15 @@ def cmd_pull(args: argparse.Namespace) -> int:
                   flush=True)  # fmt: skip
         if not changed and not args.follow:
             print("[tt] nothing new")
+        if args.follow:
+            say_left()
 
     if not args.follow:
         try:
             report(pull_once(remote, **options), None)
         except PullError as exc:
             raise SystemExit(f"tt pull: {exc}") from None
+        say_left(final=True)
         return 0
 
     stopping = []
@@ -147,11 +174,13 @@ def cmd_pull(args: argparse.Namespace) -> int:
     signal.signal(signal.SIGTERM, stop)
     print(f"[tt] following {remote.label()} every {args.interval:g} s; Ctrl+C to stop", flush=True)
     try:
-        return follow(
+        code = follow(
             remote, report, interval=args.interval, stop=lambda: bool(stopping), **options
         )
     except KeyboardInterrupt:
-        return 0
+        code = 0
+    say_left(final=True)
+    return code
 
 
 def register(sub: Any) -> None:

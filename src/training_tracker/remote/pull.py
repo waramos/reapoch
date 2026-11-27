@@ -36,7 +36,7 @@ from ..paths import ensure_store, runs_dir
 from ..store.bundle import _unsafe_part
 from ..store.layout import valid_run_id
 from ..store.shareable import LOCAL_STATUS_KEYS
-from .agent import NEVER_SENT
+from .agent import LEFT_MEMBER, NEVER_SENT
 from .transport import Remote
 
 AGENT_SOURCE = (Path(__file__).with_name("agent.py")).read_text(encoding="utf-8")
@@ -120,8 +120,26 @@ def _header(member: tarfile.TarInfo, key: str) -> int:
     return value
 
 
+def _left_count(source: Any) -> dict[str, int]:
+    """The agent's count of checkpoint files left behind; nothing usable means none."""
+    try:
+        data = json.loads(source.read(1024)) if source is not None else {}
+        files, size, big = int(data["files"]), int(data["bytes"]), int(data.get("too_big", 0))
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
+        return {}
+    out = {"files": files, "bytes": size} if files > 0 and size >= 0 else {}
+    if big > 0:
+        out["too_big"] = big
+    return out
+
+
 def _apply(
-    archive: tarfile.TarFile, home: Path, remote: Remote, state: dict, excluded: set[str]
+    archive: tarfile.TarFile,
+    home: Path,
+    remote: Remote,
+    state: dict,
+    excluded: set[str],
+    left_behind: dict[str, int],
 ) -> dict[str, dict[str, int]]:
     root = runs_dir(home)
     changed: dict[str, dict[str, int]] = {}
@@ -132,6 +150,9 @@ def _apply(
             raise PullError(f"refused: more than {MAX_MEMBERS} files in one pull")
         if not member.isreg():
             raise PullError(f"refused: {member.name!r} is not a regular file")
+        if member.name == LEFT_MEMBER:
+            left_behind.update(_left_count(archive.extractfile(member)))
+            continue
         if "\\" in member.name or "\x00" in member.name:
             raise PullError(f"refused: unsafe name {member.name!r}")
         run, *parts = member.name.split("/")
@@ -186,9 +207,17 @@ def pull_once(
     runs: list[str] | None = None,
     checkpoints: bool = False,
     timeout: float = PULL_TIMEOUT_S,
+    left_behind: dict[str, int] | None = None,
     run_command: Callable[..., subprocess.CompletedProcess] = subprocess.run,
 ) -> dict[str, dict[str, int]]:
-    """Copy what is new on the remote. Returns `{run_id: {"files", "bytes"}}` for changed runs."""
+    """Copy what is new on the remote. Returns `{run_id: {"files", "bytes"}}` for changed runs.
+
+    `left_behind`, if given, is replaced after a good pull (a failed one leaves it alone) by
+    `{"files", "bytes"}` for checkpoint files the remote holds that this pull did not copy, and
+    `too_big` for those no pull can copy. It stays empty when there are none, or when the
+    remote's agent does not report them.
+    """
+    found: dict[str, int] = {}
     home = ensure_store(home)
     state_path = _state_path(home, remote)
     state = _load_state(state_path, remote)
@@ -212,6 +241,7 @@ def pull_once(
         "runs": runs or [],
         "exclude": sorted(excluded),
         "checkpoints": checkpoints,
+        "report_skipped": True,
         "max_file_bytes": MAX_FILE_BYTES,
         "max_bytes": MAX_PULL_BYTES,
         "agent_bytes": len(agent),
@@ -228,7 +258,11 @@ def pull_once(
         raise PullError(f"{remote.label()}: exit code {result.returncode}: " + " | ".join(tail))
     try:
         with tarfile.open(fileobj=io.BytesIO(result.stdout), mode="r|") as archive:
-            return _apply(archive, home, remote, state, excluded)
+            changed = _apply(archive, home, remote, state, excluded, found)
+            if left_behind is not None:  # only after a good pull: a failed one keeps the last
+                left_behind.clear()
+                left_behind.update(found)
+            return changed
     except tarfile.TarError as exc:
         raise PullError(f"{remote.label()} sent an unreadable archive: {exc}") from None
     finally:

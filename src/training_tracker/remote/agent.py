@@ -13,7 +13,9 @@ store's run directories since the last pull:
   kind, so a live run costs only the bytes it added.
 - Any other file is sent whole when its size or modification time changed.
 - `control/` (stop requests) and symbolic links are never sent, and neither
-  are checkpoints unless asked for.
+  are checkpoints unless asked for. A request that sets `report_skipped` gets
+  a last member, `tt-checkpoints-left`, counting the checkpoint files that
+  stayed behind or are too big to send; an older puller never asks, so it never sees one.
 
 Each tar member is named `RUN_ID/PATH` and carries its offset, the file's
 size and its modification time in PAX headers. The request's limits bound
@@ -28,9 +30,10 @@ import tarfile
 
 APPEND_ONLY = (".jsonl", ".log")
 NEVER_SENT = ("control",)
+LEFT_MEMBER = "tt-checkpoints-left"
 
 
-def _changes(run_dir, known, checkpoints, max_file_bytes):
+def _changes(run_dir, known, checkpoints, max_file_bytes, left=None):
     """`(relative path, path, offset, size, mtime_ns)` for each file to send."""
     out = []
     for dirpath, dirnames, filenames in os.walk(run_dir, followlinks=False):
@@ -46,13 +49,22 @@ def _changes(run_dir, known, checkpoints, max_file_bytes):
             rel = name if rel_dir == "." else rel_dir.replace(os.sep, "/") + "/" + name
             if os.path.islink(path):
                 continue
-            if rel.startswith("checkpoints/") and not rel.endswith(".jsonl") and not checkpoints:
+            is_checkpoint = rel.startswith("checkpoints/") and not rel.endswith(".jsonl")
+            if is_checkpoint and not checkpoints and left is None:
                 continue
             try:
                 stat = os.stat(path)
             except OSError:
                 continue
             size, mtime = stat.st_size, stat.st_mtime_ns
+            if is_checkpoint and left is not None:
+                if size > max_file_bytes:  # even `--checkpoints` cannot bring this one home
+                    left["too_big"] += 1
+                elif not checkpoints and rel not in known:  # a copy made earlier is not left
+                    left["bytes"] += size
+                    left["files"] += 1
+            if is_checkpoint and not checkpoints:
+                continue
             if size > max_file_bytes:
                 continue
             previous = known.get(rel)
@@ -74,6 +86,7 @@ def main(request):
     checkpoints = bool(request.get("checkpoints"))
     max_file_bytes = int(request.get("max_file_bytes", 256 * 1024**2))
     budget = int(request.get("max_bytes", 1024**3))
+    left = {"files": 0, "bytes": 0, "too_big": 0} if request.get("report_skipped") else None
     out = tarfile.open(fileobj=sys.stdout.buffer, mode="w|", format=tarfile.PAX_FORMAT)
     try:
         names = sorted(os.listdir(runs_root)) if os.path.isdir(runs_root) else []
@@ -84,7 +97,7 @@ def main(request):
             if os.path.islink(run_dir) or not os.path.isfile(os.path.join(run_dir, "run.json")):
                 continue
             for rel, path, offset, size, mtime in _changes(
-                run_dir, known_runs.get(run) or {}, checkpoints, max_file_bytes
+                run_dir, known_runs.get(run) or {}, checkpoints, max_file_bytes, left
             ):
                 length = size - offset
                 if length > budget:
@@ -108,6 +121,11 @@ def main(request):
                 out.addfile(info, io.BytesIO(data))
                 budget -= length
     finally:
+        if left is not None:
+            data = json.dumps(left).encode("utf-8")
+            info = tarfile.TarInfo(LEFT_MEMBER)
+            info.size = len(data)
+            out.addfile(info, io.BytesIO(data))
         out.close()
         sys.stdout.buffer.flush()
 
