@@ -202,30 +202,8 @@ def _offsets(connectivity: int) -> list[tuple[int, int, int]]:
     ]
 
 
-def label_components(mask: np.ndarray, connectivity: int = 26) -> tuple[np.ndarray, int]:
-    """Number the connected regions of a 3D mask from 1, in the order of their first voxel.
-
-    It works on the foreground voxels only, as a union-find in numpy: each voxel is joined
-    to its neighbours in a few vectorised rounds, so a whole scan takes seconds without scipy.
-    """
-    mask = np.asarray(mask, dtype=bool)
-    labels = np.zeros(mask.shape, dtype=np.int32)
-    flat = np.flatnonzero(mask)
-    if len(flat) == 0:
-        return labels, 0
-    shape = np.array(mask.shape)
-    coords = np.stack(np.unravel_index(flat, mask.shape), axis=1)
-    first, second = [], []
-    for offset in _offsets(connectivity):
-        neighbour = coords + np.array(offset)
-        inside = np.all((neighbour >= 0) & (neighbour < shape), axis=1)
-        target = np.ravel_multi_index(tuple(neighbour[inside].T), mask.shape)
-        found = np.minimum(np.searchsorted(flat, target), len(flat) - 1)
-        hit = flat[found] == target
-        first.append(np.flatnonzero(inside)[hit])
-        second.append(found[hit])
-    u, v = np.concatenate(first), np.concatenate(second)
-    parent = np.arange(len(flat))
+def _join(parent: np.ndarray, u: np.ndarray, v: np.ndarray) -> np.ndarray:
+    """Join the pairs `u`, `v` in `parent`, and return it with every entry at its root."""
     while True:
         while True:
             grand = parent[parent]
@@ -235,14 +213,48 @@ def label_components(mask: np.ndarray, connectivity: int = 26) -> tuple[np.ndarr
         root_u, root_v = parent[u], parent[v]
         differ = root_u != root_v
         if not differ.any():
-            break
-        u, v, root_u, root_v = u[differ], v[differ], root_u[differ], root_v[differ]
+            return parent
+        u, v = u[differ], v[differ]
+        low, high = np.minimum(root_u, root_v)[differ], np.maximum(root_u, root_v)[differ]
+        del root_u, root_v, differ
         # Always hang the larger root under the smaller, so no round can make a cycle and
         # each region ends with its first voxel as its root.
-        np.minimum.at(parent, np.maximum(root_u, root_v), np.minimum(root_u, root_v))
-    roots, numbered = np.unique(parent, return_inverse=True)
-    labels.reshape(-1)[flat] = numbered + 1
-    return labels, len(roots)
+        np.minimum.at(parent, high, low)
+
+
+def label_components(mask: np.ndarray, connectivity: int = 26) -> tuple[np.ndarray, int]:
+    """Number the connected regions of a 3D mask from 1, in the order of their first voxel.
+
+    A union-find in numpy over the foreground voxels, joined to their neighbours one
+    direction at a time, so a whole scan takes seconds without scipy.
+    """
+    mask = np.asarray(mask, dtype=bool)
+    labels = np.zeros(mask.shape, dtype=np.int32)
+    offsets = _offsets(connectivity)
+    voxels = int(np.count_nonzero(mask))
+    if voxels == 0:
+        return labels, 0
+    # Each foreground voxel's rank is kept in `labels` itself, so a neighbour is a shifted
+    # view away. A table of every neighbouring pair, built first, took about 1 kB a voxel:
+    # a model that marks most of a scan (an early epoch does) ran the machine out of memory.
+    labels[mask] = np.arange(1, voxels + 1, dtype=np.int32)
+    parent = np.arange(voxels, dtype=np.int32)
+    for offset in offsets:
+        sizes = zip(offset, mask.shape, strict=True)
+        here = tuple(slice(max(0, -d), n - max(0, d)) for d, n in sizes)
+        sizes = zip(offset, mask.shape, strict=True)
+        there = tuple(slice(max(0, d), n - max(0, -d)) for d, n in sizes)
+        both = mask[here] & mask[there]
+        u, v = labels[here][both], labels[there][both]
+        del both
+        u -= 1
+        v -= 1
+        parent = _join(parent, u, v)
+    # Every entry is at its root, and a root is its region's first voxel.
+    is_root = parent == np.arange(voxels, dtype=np.int32)
+    number = np.cumsum(is_root, dtype=np.int32)
+    labels[mask] = number[parent]
+    return labels, int(number[-1])
 
 
 def regions(
@@ -258,11 +270,14 @@ def regions(
         return []
     numbers = labels.reshape(-1)[index]
     sizes = np.bincount(numbers, minlength=count + 1)
-    coords = np.unravel_index(index, labels.shape)
-    centres = [
-        np.bincount(numbers, weights=c, minlength=count + 1) / np.maximum(sizes, 1) * s
-        for c, s in zip(coords, spacing, strict=True)
-    ]
+    # One axis at a time: the coordinates of every marked voxel on all three at once are
+    # three more arrays as long as the scan is marked.
+    centres = []
+    for axis, mm in enumerate(spacing):
+        along = index // math.prod(labels.shape[axis + 1 :]) % labels.shape[axis]
+        total = np.bincount(numbers, weights=along, minlength=count + 1)
+        centres.append(total / np.maximum(sizes, 1) * mm)
+        del along, total
     highest = np.zeros(count + 1)
     np.maximum.at(highest, numbers, probs.reshape(-1)[index])
     return [

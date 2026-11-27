@@ -17,6 +17,7 @@ import struct
 import subprocess
 import sys
 import time
+import tracemalloc
 import urllib.error
 import urllib.parse
 import warnings
@@ -838,6 +839,23 @@ def test_connected_regions_agree_with_a_plain_search(connectivity):
         assert (labels > 0).sum() == mask.sum()
 
 
+def test_a_scan_marked_almost_everywhere_is_scored_within_a_memory_budget():
+    # The first run on real scans was killed here for memory: after two epochs the model
+    # marked most of a scan of 38 million voxels, and the labelling took about 1.1 kB for
+    # every marked voxel. 64 bytes a voxel keeps a scan of 64 million within 4 GB.
+    probs = np.full((64, 64, 64), 0.9, np.float32)
+    label = np.zeros(probs.shape, np.uint8)
+    tracemalloc.start()
+    try:
+        record = train.detect_scan(probs, label, (0.4, 0.4, 0.6), 0.5, 8, 26)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert [c["voxels"] for c in record["candidates"]] == [probs.size]
+    assert record["candidates"][0]["centre_mm"] == [12.6, 12.6, 18.9]
+    assert peak / probs.size < 64
+
+
 def test_detection_counts_hits_false_positives_and_small_noise():
     shape = (20, 20, 10)
     label = np.zeros(shape, np.uint8)
@@ -1192,12 +1210,27 @@ case "$1" in
     new) [[ -z "${FAKE_NEW_FAIL:-}" ]] || exit 4 ;;
     exec)
         if [[ "$*" == *" -f "* ]]; then
+            # A real job outlasts the start of the follower; one that ended first would have
+            # the follower stopped before it had logged its call.
+            for _ in $(seq 100); do
+                if grep -q -- "--follow" "$FAKE_LOG"; then break; fi
+                sleep 0.05
+            done
             [[ -z "${FAKE_EXEC_SLEEP:-}" ]] || sleep "$FAKE_EXEC_SLEEP"
             [[ -z "${FAKE_EXEC_FAIL:-}" ]] || exit 3
         else
             cat >/dev/null
         fi ;;
-    download) : > "${@: -1}" ;;
+    download)
+        if [[ -n "${FAKE_NO_SUMMARY:-}" ]]; then
+            : > "${@: -1}"
+        else
+            "$PYTHON" -c 'import json, sys, zipfile
+steps = [{"name": "prepare", "passed": True}, {"name": "train seed 0", "passed": sys.argv[2] == ""}]
+with zipfile.ZipFile(sys.argv[1], "w") as archive:
+    archive.writestr("summary.json", json.dumps({"passed": sys.argv[2] == "", "steps": steps}))
+' "${@: -1}" "${FAKE_JOB_FAILED:-}"
+        fi ;;
 esac
 exit 0
 """
@@ -1304,6 +1337,22 @@ def test_the_launcher_releases_the_runtime_when_the_job_fails(launcher):
     failed = start(FAKE_NEW_FAIL="1")
     failed.communicate(timeout=120)
     assert failed.returncode == 4
+    assert calls()[-1] == "colab stop -s reapoch-lausanne"
+
+
+def test_the_launcher_takes_the_jobs_own_summary_over_the_exit_code_of_exec(launcher):
+    # On the first real run `colab exec` ended with 0 although the job had failed and said so
+    # (it ends by raising SystemExit in the kernel), and the launcher reported success.
+    start, calls, _ = launcher
+    proc = start(FAKE_JOB_FAILED="1")
+    output, _ = proc.communicate(timeout=120)
+    assert proc.returncode == 1, output
+    assert "the job failed on Colab: train seed 0" in output
+    assert calls()[-1] == "colab stop -s reapoch-lausanne"
+    unreadable = start(FAKE_NO_SUMMARY="1")
+    output, _ = unreadable.communicate(timeout=120)
+    assert unreadable.returncode == 1, output
+    assert "no readable summary" in output
     assert calls()[-1] == "colab stop -s reapoch-lausanne"
 
 

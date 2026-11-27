@@ -261,6 +261,28 @@ else
     echo "Warning: could not download $REMOTE/results.zip (exit $DL_RC)." >&2
 fi
 
+# `colab exec` can end with 0 for a job that failed: job.py ends by raising SystemExit in the
+# kernel, which the tool does not pass on. The job's own summary therefore has the last word,
+# and an archive without one is not taken for a success.
+if [[ "$JOB_RC" -eq 0 && "$DL_RC" -eq 0 ]]; then
+    "$PYTHON_BIN" - "$OUT_ZIP" <<'PY' || JOB_RC=1
+import json
+import sys
+import zipfile
+
+try:
+    with zipfile.ZipFile(sys.argv[1]) as archive:
+        summary = json.loads(archive.read("summary.json"))
+    steps = [s for s in summary.get("steps") or [] if not s.get("passed")]
+    passed = bool(summary.get("passed"))
+except (OSError, KeyError, ValueError, AttributeError, zipfile.BadZipFile) as error:
+    sys.exit(f"Error: no readable summary in the results archive ({error}); not a success.")
+if not passed:
+    names = ", ".join(str(s.get("name")) for s in steps)
+    sys.exit("Error: the job failed on Colab" + (f": {names}" if names else "") + ".")
+PY
+fi
+
 if [[ "$JOB_RC" -ne 0 ]]; then
     exit "$JOB_RC"
 fi
