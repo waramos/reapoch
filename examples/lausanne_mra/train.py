@@ -1,9 +1,11 @@
 """Find unruptured intracranial aneurysms in TOF-MRA (Lausanne cohort, OpenNeuro ds003949).
 
-Instrumented with training-tracker. A small 3D U-Net learns from the patches that prepare.py
-cut. Each epoch it is scored on held-out patches; at the end the epoch with the best
-validation score is run over the whole scans of the held-out test subjects, and the lesions
-it finds are counted per lesion and per subject:
+Instrumented with training-tracker. A small 3D U-Net learns from what prepare.py cut: each
+epoch it cuts new patches at random places around every training lesion and draws lesion-free
+patches from a pool. Each epoch it is scored on held-out patches, always the same ones; at the
+end the epoch with the best validation score is run over the whole scans of the validation
+subjects, where prepare.py kept them, and of the held-out test subjects, and the lesions it
+finds are counted per lesion and per subject:
 
     tt run --backend cuda -- python train.py data=DATA/prepared seed=0 amp=true
     tt run --backend cpu -- python train.py data=DATA/prepared epochs=2 base=4
@@ -26,6 +28,7 @@ from typing import Any
 import numpy as np
 import torch
 import torch.nn.functional as F  # noqa: N812
+from prepare import anchor_span
 from torch import nn
 
 import training_tracker as tt
@@ -50,7 +53,23 @@ DEFAULTS = {
     "seed": 0,
     # Processor threads. 0 leaves PyTorch's own choice.
     "threads": 0,
-    # Above 0: train on this many patches, drawn at random once.
+    # Lesion patches are cut afresh each epoch, this many from each training lesion's block,
+    # with the lesion anywhere in the patch but its border (prepare.py's `--edge`). The first
+    # run's four fixed patches a lesion all had it near the middle, and the model learnt to
+    # answer only there.
+    "positives": 4,
+    # Each epoch also draws this many lesion-free patches for every lesion patch, from the
+    # pool prepare.py cut and without taking one twice: the epoch stays the size it was
+    # while the lesion-free patches seen over a run are three times as many.
+    "negatives_per_positive": 3,
+    # The output bias starts at the log-odds of this probability; 0.5 is a bias of zero. The
+    # first run's "yes" was one value, 0.7536, which is sigmoid(bias) for its learnt bias of
+    # 1.118: it said "lesion" wherever all its last features were off, so whatever it had not
+    # learnt to call normal read as a lesion. Starting low makes "every feature off" mean "no
+    # lesion" at the start. A hypothesis: no run has shown that training keeps it so.
+    "prior": 0.01,
+    # Above 0: an epoch of at most about this many patches, by keeping only some of the
+    # lesion blocks, drawn at random once (never fewer than one block).
     "limit": 0,
     # A voxel is called lesion above this probability; connected regions smaller than
     # `min_voxels` are dropped as noise, in validation and in the final detection alike.
@@ -65,11 +84,19 @@ DEFAULTS = {
     # takes the nearest one's. "centre", because "mean" hid what the model does: on the first
     # run's validation scans 27 of 35 lesions to 2, and 15.09 false positives a subject to 0.64.
     "aggregate": "centre",
-    # The final detection over whole test scans. A search turns it off.
+    # The final detection over whole scans: the validation scans, where prepare.py kept
+    # them, and the test scans. A search turns it off.
     "test": True,
 }
-FORMAT = 1
+FORMAT = 2
 AGGREGATES = ("mean", "centre")
+# What the detection over whole scans is declared with for each split, and which way is better.
+DETECTION_METRICS = (
+    ("lesion_sensitivity", "max"),
+    ("subject_sensitivity", "max"),
+    ("fp_per_subject", "min"),
+    ("subject_auc", "max"),
+)
 
 
 # --- the model ----------------------------------------------------------------------------
@@ -101,11 +128,23 @@ class DoubleConv(nn.Module):
         return self.block(x)
 
 
-class UNet3d(nn.Module):
-    """A U-Net with `levels` poolings and channels base, 2*base, ... ending in one logit."""
+def check_prior(prior: float) -> float:
+    """`prior` if it is a probability a bias can start from, else an error."""
+    if not 0.0 < prior < 1.0:
+        raise ValueError(f"prior must lie between 0 and 1, neither included, not {prior}")
+    return prior
 
-    def __init__(self, base: int = 16, levels: int = 3) -> None:
+
+class UNet3d(nn.Module):
+    """A U-Net with `levels` poolings and channels base, 2*base, ... ending in one logit.
+
+    The logit's bias starts at the log-odds of `prior`, so that a model whose last features
+    are all off answers `prior` (see DEFAULTS). Weights loaded afterwards replace it.
+    """
+
+    def __init__(self, base: int = 16, levels: int = 3, prior: float = 0.01) -> None:
         super().__init__()
+        prior = check_prior(prior)
         widths = [base * 2**level for level in range(levels + 1)]
         self.down = nn.ModuleList(
             DoubleConv(1 if level == 0 else widths[level - 1], widths[level])
@@ -120,6 +159,7 @@ class UNet3d(nn.Module):
             DoubleConv(2 * widths[level], widths[level]) for level in reversed(range(levels))
         )
         self.head = nn.Conv3d(base, 1, 1)
+        nn.init.constant_(self.head.bias, math.log(prior / (1.0 - prior)))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         skips = []
@@ -466,7 +506,8 @@ def sliding_window(
 
     With `aggregate` "mean" it is the average over every window that covers the voxel. With
     "centre" it is the answer of one window alone, the one whose centre is nearest, so that
-    each window counts only in its middle, where the training patches had their lesions.
+    each window counts only in its middle: the first full run, trained on patches with their
+    lesions near the middle, answered only there.
 
     A window darker everywhere than `skip_below` (0..1) is air outside the head; it counts as
     probability 0 and is not given to the model, which saves about a third of the windows.
@@ -547,12 +588,15 @@ def read_meta(directory: Path) -> dict[str, Any]:
         raise FileNotFoundError(f"{meta_path} is missing: run prepare.py first")
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
     if meta.get("format") != FORMAT:
-        raise ValueError(f"{meta_path} is format {meta.get('format')}, this script reads {FORMAT}")
+        raise ValueError(
+            f"{meta_path} is format {meta.get('format')}, this script reads {FORMAT}: "
+            "prepare the data again with this checkout's prepare.py"
+        )
     return meta
 
 
 def load_prepared(directory: Path) -> dict[str, Any]:
-    """The patches and the record prepare.py wrote, checked before any training starts."""
+    """The blocks, patches and record prepare.py wrote, checked before any training starts."""
     meta = read_meta(directory)
     if meta.get("scans_only"):
         raise ValueError(
@@ -562,24 +606,106 @@ def load_prepared(directory: Path) -> dict[str, Any]:
     with np.load(directory / "patches.npz", allow_pickle=False) as archive:
         data = {name: archive[name] for name in archive.files}
     sides = {split: set(data["subject"][data["split"] == split]) for split in ("train", "val")}
+    sides["train"] |= set(data["block_subject"])
+    # The whole validation scans, where they were kept, are scored at the end as well.
+    sides["val"] |= {entry["subject"] for entry in meta.get("val_files") or []}
     sides["test"] = {entry["subject"] for entry in meta["test_files"]}
     for a, b in (("train", "val"), ("train", "test"), ("val", "test")):
         shared = sides[a] & sides[b]
         if shared:
             raise ValueError(f"subjects on both the {a} and {b} sides: {sorted(shared)[:5]}")
-    for split in ("train", "val"):
-        chosen = data["split"] == split
-        if not (chosen & data["positive"]).any() or not (chosen & ~data["positive"]).any():
-            raise ValueError(f"the {split} patches need lesion and lesion-free ones alike")
+    lesion_free = ~data["positive"]
+    if not len(data["blocks"]) or not ((data["split"] == "train") & lesion_free).any():
+        raise ValueError("training needs a lesion block and a lesion-free patch at the least")
+    # `batches` gives every lesion-free training patch an empty mask and never reads the
+    # stored one, so a patch that holds a lesion after all would teach the model to miss it.
+    marked = int((data["masks"].any(axis=1) & (data["split"] == "train") & lesion_free).sum())
+    if marked:
+        raise ValueError(
+            f"{marked} lesion-free training patch(es) with lesion voxels marked: "
+            "prepare the data again"
+        )
+    validation = data["split"] == "val"
+    if not (validation & data["positive"]).any() or not (validation & lesion_free).any():
+        raise ValueError("the val patches need lesion and lesion-free ones alike")
     return {"meta": meta, **data}
 
 
+def keep_blocks(blocks: int, limit: int, positives: int, ratio: int, seed: int) -> np.ndarray:
+    """Which lesion blocks a run trains on: all of them, or with `limit` a few drawn once.
+
+    As many as give an epoch of at most `limit` patches, each block counting for its crops
+    and their share of lesion-free patches, and never fewer than one.
+    """
+    kept = blocks
+    if limit > 0:
+        kept = min(blocks, max(1, limit // (positives * (1 + ratio))))
+    if kept == blocks:
+        return np.arange(blocks)
+    return np.sort(np.random.default_rng(seed).permutation(blocks)[:kept])
+
+
+def draw_crops(
+    blocks: np.ndarray,
+    block_masks: np.ndarray,
+    count: int,
+    size: int,
+    edge: int,
+    generator: torch.Generator,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """`count` new patches from every lesion block, each with its mask and its first voxel.
+
+    A block's lesion anchor is its voxel `size` on every axis; where it falls in a patch is
+    drawn from `anchor_span`, the rule prepare.py cuts the validation patches by. The mask is
+    cut from the block's, so another lesion that reaches into the patch is marked too.
+    """
+    low, high = anchor_span(size, edge)
+    places = torch.randint(low, high, (len(blocks), count, 3), generator=generator).numpy()
+    starts = (size - places).reshape(-1, 3)
+    images = np.empty((len(starts), size, size, size), dtype=np.uint8)
+    masks = np.empty(images.shape, dtype=np.uint8)
+    for number, start in enumerate(starts):
+        block = number // count
+        if number % count == 0:
+            mask = np.unpackbits(block_masks[block]).reshape(blocks[block].shape)
+        window = tuple(slice(int(first), int(first) + size) for first in start)
+        images[number] = blocks[block][window]
+        masks[number] = mask[window]
+    return images, masks, starts
+
+
+def draw_negatives(pool: int, wanted: int, generator: torch.Generator) -> np.ndarray:
+    """Which of a pool of `pool` lesion-free patches an epoch uses, none of them twice.
+
+    `wanted` of them at random, or the whole pool when it is no larger than that.
+    """
+    if wanted >= pool:
+        return np.arange(pool)
+    return np.sort(torch.randperm(pool, generator=generator)[:wanted].numpy())
+
+
 def batches(
-    images: np.ndarray, masks: np.ndarray, order: np.ndarray, batch: int, size: int
+    crops: np.ndarray,
+    crop_masks: np.ndarray,
+    patches: np.ndarray,
+    negatives: np.ndarray,
+    order: np.ndarray,
+    batch: int,
 ) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
+    """An epoch's batches: its lesion crops and, from `patches`, its lesion-free `negatives`.
+
+    `order` numbers the crops first and the negatives after them. A lesion-free patch has an
+    empty mask (load_prepared has checked that), so its stored one is not read.
+    """
     for start in range(0, len(order), batch):
         index = order[start : start + batch]
-        yield torch.from_numpy(images[index]), torch.from_numpy(unpack(masks[index], size))
+        is_crop = index < len(crops)
+        images = np.empty((len(index), *crops.shape[1:]), dtype=np.uint8)
+        masks = np.zeros(images.shape, dtype=np.uint8)
+        images[is_crop] = crops[index[is_crop]]
+        masks[is_crop] = crop_masks[index[is_crop]]
+        images[~is_crop] = patches[negatives[index[~is_crop] - len(crops)]]
+        yield torch.from_numpy(images), torch.from_numpy(masks)
 
 
 def has_region(mask: np.ndarray, min_voxels: int, connectivity: int) -> bool:
@@ -616,6 +742,18 @@ def patch_scores(
     return dice, alarms
 
 
+def lesion_peaks(probs: np.ndarray, masks: np.ndarray, positive: np.ndarray) -> list[float]:
+    """The highest probability inside the lesion mask of each lesion patch.
+
+    While no voxel passes the threshold the Dice is 0 whatever the model is learning; this
+    says whether the lesions are answering at all. The first full run sat at a Dice of
+    exactly 0 for 16 epochs with nothing to tell a slow start from a dead one.
+    """
+    flat = probs.reshape(len(probs), -1)
+    lesion = masks.reshape(len(masks), -1).astype(bool)
+    return [float(flat[i][lesion[i]].max()) for i in np.flatnonzero(positive) if lesion[i].any()]
+
+
 def summarise(dice: list[float], alarms: list[bool]) -> dict[str, float]:
     """The validation figures, and the score that chooses the epoch.
 
@@ -643,7 +781,7 @@ def evaluate(
 ) -> dict[str, float]:
     model.eval()
     size = int(data["patch"])
-    loss_sum, dice, alarms = 0.0, [], []
+    loss_sum, dice, alarms, peaks = 0.0, [], [], []
     try:
         for start in range(0, len(index), int(cfg.eval_batch_size)):
             chosen = index[start : start + int(cfg.eval_batch_size)]
@@ -664,9 +802,14 @@ def evaluate(
             )
             dice += d
             alarms += a
+            peaks += lesion_peaks(probs, masks, data["positive"][chosen])
     finally:
         model.train()
-    return {"val/loss": loss_sum / len(index), **summarise(dice, alarms)}
+    return {
+        "val/loss": loss_sum / len(index),
+        **summarise(dice, alarms),
+        "val/lesion_peak": float(np.mean(peaks)) if peaks else float("nan"),
+    }
 
 
 @torch.no_grad()
@@ -714,7 +857,8 @@ def detect_scans(
         subject = subjects.setdefault(
             entry["subject"], {"subject": entry["subject"], "group": entry["group"], "scans": []}
         )
-        subject["scans"].append({"scan": entry["scan"], **record})
+        # The shape in voxels, so that a region's place and size can be read against the scan's.
+        subject["scans"].append({"scan": entry["scan"], "shape": list(image.shape), **record})
         print(
             f"{split} {number}/{len(files)} {entry['scan']}: {record['detected']}/"
             f"{record['lesions']} lesions found, {record['false_positives']} false positives, "
@@ -729,11 +873,63 @@ def _finite(metrics: dict[str, Any]) -> dict[str, float]:
     return {k: float(v) for k, v in metrics.items() if isinstance(v, float) and math.isfinite(v)}
 
 
+def declare_detection(run: Any, split: str, primary: str | None = None) -> None:
+    """Declare what the detection over one split's whole scans logs; `primary` names one."""
+    for name, direction in DETECTION_METRICS:
+        run.declare_metric(f"{split}/{name}", direction, split=split, primary=name == primary)
+
+
+def score_scans(
+    run: Any,
+    model: nn.Module,
+    directory: Path,
+    meta: dict[str, Any],
+    device: Any,
+    autocast_ctx: Callable[[], AbstractContextManager[Any]],
+    cfg: Any,
+    split: str,
+    epoch: int,
+    step: int,
+) -> dict[str, float]:
+    """The detection over one split's whole scans: logged, kept per subject, and returned.
+
+    The one piece of code behind the end of a training run and score.py, so that the two
+    cannot differ in what they count or keep. The figures come back by their bare names.
+    """
+    subjects = detect_scans(model, directory, meta, device, autocast_ctx, cfg, split)
+    results = detection_metrics(subjects, float(cfg.threshold), prefix=split)
+    run.log(results, step=step)
+    record = {
+        "chosen_epoch": epoch,
+        "aggregate": str(cfg.aggregate),
+        # What turned the probabilities into the regions listed below.
+        "threshold": float(cfg.threshold),
+        "min_voxels": int(cfg.min_voxels),
+        "connectivity": int(cfg.connectivity),
+        "overlap": float(cfg.overlap),
+        "subjects": subjects,
+    }
+    results_file = run.dir / f"{split}_subjects.json"
+    results_file.write_text(json.dumps(record, indent=1) + "\n", encoding="utf-8")
+    run.log_artifact(results_file, kind="predictions")
+    results_file.unlink(missing_ok=True)
+    print(
+        f"{split}: {results[f'{split}/lesion_sensitivity']:.3f} of lesions found, "
+        f"{results[f'{split}/fp_per_subject']:.2f} false positives per subject, "
+        f"subject AUC {results[f'{split}/subject_auc']:.3f}"
+    )
+    return {key.removeprefix(f"{split}/"): value for key, value in _finite(results).items()}
+
+
 def main() -> None:
     run = tt.init(project="lausanne-mra", config=DEFAULTS)
     cfg = run.config
     # Before anything else: a mistyped value must not cost the training it would fail after.
     aggregate = check_aggregate(str(cfg.aggregate))
+    prior = check_prior(float(cfg.prior))
+    positives, ratio = int(cfg.positives), int(cfg.negatives_per_positive)
+    if positives < 1 or ratio < 0:
+        raise ValueError("positives must be 1 or more and negatives_per_positive 0 or more")
     seed = int(cfg.seed)
     tt.seed_everything(seed)
     if int(cfg.threads) > 0:
@@ -745,27 +941,52 @@ def main() -> None:
     directory = Path(str(cfg.data)).expanduser()
     data = load_prepared(directory)
     meta = data["meta"]
-    size = int(data["patch"])
+    size, edge = int(data["patch"]), int(meta["settings"]["edge"])
     levels = int(cfg.levels)
     if size % 2**levels:
         raise ValueError(f"a patch of {size} voxels cannot be halved {levels} times")
-    train_index = np.flatnonzero(data["split"] == "train")
+    # The lesion-free training patches, of which each epoch draws some.
+    pool = np.flatnonzero((data["split"] == "train") & ~data["positive"])
     val_index = np.flatnonzero(data["split"] == "val")
-    if int(cfg.limit) > 0 and int(cfg.limit) < len(train_index):
-        chosen = np.random.default_rng(seed).permutation(len(train_index))[: int(cfg.limit)]
-        run.data_selection("train", "subset", int(cfg.limit), len(train_index))
-        train_index = np.sort(train_index[chosen])
+    blocks, block_masks = data["blocks"], data["block_masks"]
+
+    def epoch_patches(lesions: int) -> tuple[int, int]:
+        crops = lesions * positives
+        return crops, min(ratio * crops, len(pool))
+
+    kept = keep_blocks(len(blocks), int(cfg.limit), positives, ratio, seed)
+    if len(kept) < len(blocks):
+        # In patches an epoch, which is what the limit is given in.
+        run.data_selection(
+            "train",
+            "subset",
+            sum(epoch_patches(len(kept))),
+            sum(epoch_patches(len(blocks))),
+            blocks=len(kept),
+            of_blocks=len(blocks),
+        )
+        blocks, block_masks = blocks[kept], block_masks[kept]
+    crops_per_epoch, negatives_per_epoch = epoch_patches(len(blocks))
+    # Whole validation scans are there only when prepare.py was asked to keep them.
+    scan_splits = [split for split in ("val", "test") if split == "test" or meta.get("val_files")]
     run.event(
         "data",
         dataset=meta.get("dataset"),
         doi=meta.get("doi"),
         licence=meta.get("licence"),
         patch=size,
+        edge=edge,
         spacing_mm=meta.get("target_spacing"),
-        train_patches=len(train_index),
-        train_positive=int(data["positive"][train_index].sum()),
+        # Training patches are not stored: an epoch cuts its lesion patches from the blocks
+        # and draws its lesion-free ones from the pool.
+        train_blocks=len(blocks),
+        train_crops_per_epoch=crops_per_epoch,
+        train_pool=len(pool),
+        train_negatives_per_epoch=negatives_per_epoch,
+        train_patches_per_epoch=crops_per_epoch + negatives_per_epoch,
         val_patches=len(val_index),
         val_positive=int(data["positive"][val_index].sum()),
+        val_scans=len(meta.get("val_files") or []),
         test_scans=len(meta["test_files"]),
         counts=meta.get("counts"),
         sphere_like_masks=meta.get("sphere_like_masks"),
@@ -773,15 +994,18 @@ def main() -> None:
         patches_sha256=_sha256(directory / "patches.npz"),
     )
     run.log_artifact(Path(__file__), kind="source")
+    # The rule the crops are cut by is prepare.py's.
+    run.log_artifact(Path(__file__).with_name("prepare.py"), kind="source")
     run.log_artifact(directory / "meta.json", kind="data", name="prepared-meta.json")
 
-    model = UNet3d(base=int(cfg.base), levels=levels)
+    model = UNet3d(base=int(cfg.base), levels=levels, prior=prior)
     run.checkpoints.configure(best_metric="val/score", mode="max", keep_last=1)
     autocast_ctx, scaler, amp_dtype = configure_amp(run, backend, bool(cfg.amp))
-    sample = train_index[: min(2, len(train_index))]
+    # Two patches of the pool: the memory a step takes does not depend on what a patch shows.
+    sample = pool[:2]
     sample_batch = (
         to_input(torch.from_numpy(data["images"][sample])),
-        torch.from_numpy(unpack(data["masks"][sample], size)).unsqueeze(1).float(),
+        torch.zeros(len(sample), 1, size, size, size),
     )
     # Measured on the CPU while the model is still there and still float32.
     report = check(
@@ -802,23 +1026,26 @@ def main() -> None:
     run.declare_metric("val/dice", "max", split="val")
     run.declare_metric("val/false_alarm_rate", "min", split="val")
     run.declare_metric("val/loss", "min", split="val")
-    run.declare_metric("test/lesion_sensitivity", "max", split="test")
-    run.declare_metric("test/subject_sensitivity", "max", split="test")
-    run.declare_metric("test/fp_per_subject", "min", split="test")
-    run.declare_metric("test/subject_auc", "max", split="test")
+    run.declare_metric("val/lesion_peak", "max", split="val")
+    # None of them primary: the epoch is chosen on val/score, the patches, and nothing else.
+    for split in scan_splits:
+        declare_detection(run, split)
 
     order_rng = torch.Generator().manual_seed(seed)
     flip_rng = torch.Generator().manual_seed(seed + 1)
+    # What an epoch holds: where its lesion crops are cut and which lesion-free patches it draws.
+    crop_rng = torch.Generator().manual_seed(seed + 2)
     step, start_epoch = 0, 0
     if run.resumed and run.checkpoints.latest() is not None:
         state = load_checkpoint(run.checkpoints.latest(), scaler=scaler, restore_rng=True)
         model.load_state_dict(state["model"])
         optimizer.load_state_dict(state["optimizer"])
         step, start_epoch = int(state["step"]), int(state["epoch"])
-        # The order and the flips draw from generators of their own, which the global
-        # state in a checkpoint does not hold.
+        # The order, the flips and the crops draw from generators of their own, which the
+        # global state in a checkpoint does not hold.
         order_rng.set_state(state["order_rng"])
         flip_rng.set_state(state["flip_rng"])
+        crop_rng.set_state(state["crop_rng"])
         print(f"resumed from step {step} (epoch {start_epoch})")
 
     sync = getattr(backend, "synchronize", None)
@@ -829,11 +1056,14 @@ def main() -> None:
         if run.should_stop():
             print("stop requested; exiting before the epoch starts")
             break
-        order = train_index[torch.randperm(len(train_index), generator=order_rng).numpy()]
+        crops, crop_masks, _ = draw_crops(blocks, block_masks, positives, size, edge, crop_rng)
+        negatives = pool[draw_negatives(len(pool), negatives_per_epoch, crop_rng)]
+        order = torch.randperm(len(crops) + len(negatives), generator=order_rng).numpy()
         if callable(sync):
             sync()
         epoch_start, seen = time.perf_counter(), 0
-        for images, masks in run.timed(batches(data["images"], data["masks"], order, batch, size)):
+        epoch_batches = batches(crops, crop_masks, data["images"], negatives, order, batch)
+        for images, masks in run.timed(epoch_batches):
             with run.phase("transfer"):
                 images = images.to(device)
                 masks = masks.to(device)
@@ -865,6 +1095,10 @@ def main() -> None:
         elapsed = max(time.perf_counter() - epoch_start, 1e-9)
         metrics = evaluate(model, data, val_index, device, autocast_ctx, cfg)
         metrics["train/patches_per_s"] = seen / elapsed
+        # The logit where every last feature is off. The first full run's ended at 1.118, a
+        # probability of 0.7536, which it gave every region it marked; `prior` starts it
+        # low, and this shows whether training carries it back up.
+        metrics["model/head_bias"] = float(model.head.bias.detach().float().item())
         run.log({**metrics, "epoch": epoch + 1}, step=max(0, step - 1))
         save_checkpoint(
             run,
@@ -876,6 +1110,7 @@ def main() -> None:
             epoch=epoch + 1,
             order_rng=order_rng.get_state(),
             flip_rng=flip_rng.get_state(),
+            crop_rng=crop_rng.get_state(),
             val=_finite(metrics),
         )
         epochs_done = epoch + 1
@@ -903,35 +1138,52 @@ def main() -> None:
         print(f"test skipped: trained {epochs_done} of {epochs} epochs")
     else:
         state = load_checkpoint(chosen_path)
+        chosen_on = "val/score"
+        if state.get("val", {}).get("val/score") == 0.0 and run.checkpoints.latest() is not None:
+            # The best of equal scores is the first of them: a model that has hardly trained.
+            # None is better than another, so the last, which has at least trained, is scored,
+            # and the run says that it was not chosen.
+            state = load_checkpoint(run.checkpoints.latest())
+            chosen_on = "the last epoch: val/score was 0 at every epoch"
         model.load_state_dict(state["model"])
         chosen_epoch = int(state["epoch"])
-        print(f"test: the weights of epoch {chosen_epoch}, chosen on val/score alone")
-        subjects = detect_scans(model, directory, meta, device, autocast_ctx, cfg)
-        results = detection_metrics(subjects, float(cfg.threshold))
-        run.log(results, step=max(0, step - 1))
-        results_file = run.dir / "test_subjects.json"
-        results_file.write_text(
-            json.dumps(
-                {"chosen_epoch": chosen_epoch, "aggregate": aggregate, "subjects": subjects},
-                indent=1,
+        if chosen_on == "val/score":
+            print(
+                f"{' and '.join(scan_splits)} scans: the weights of epoch {chosen_epoch}, "
+                "chosen on val/score alone"
             )
-            + "\n",
-            encoding="utf-8",
-        )
-        run.log_artifact(results_file, kind="predictions")
-        results_file.unlink(missing_ok=True)
+        else:
+            print(
+                f"{' and '.join(scan_splits)} scans: val/score was 0 at every epoch, so none "
+                f"was better than another and the weights of the last epoch, {chosen_epoch}, "
+                "are scored"
+            )
+        # The validation scans first, as score.py takes them: a choice about the detection
+        # belongs to them, and the test scans only report what it gave.
+        figures = {
+            split: score_scans(
+                run,
+                model,
+                directory,
+                meta,
+                device,
+                autocast_ctx,
+                cfg,
+                split,
+                chosen_epoch,
+                max(0, step - 1),
+            )
+            for split in scan_splits
+        }
         run.event(
             "result",
-            chosen_on="val/score",
+            chosen_on=chosen_on,
             epoch=chosen_epoch,
             aggregate=aggregate,
             val=state.get("val", {}),
-            **{key.removeprefix("test/"): value for key, value in _finite(results).items()},
-        )
-        print(
-            f"test: {results['test/lesion_sensitivity']:.3f} of lesions found, "
-            f"{results['test/fp_per_subject']:.2f} false positives per subject, "
-            f"subject AUC {results['test/subject_auc']:.3f}"
+            # The test figures by their bare names, as they always were.
+            **figures["test"],
+            **({"val_scans": figures["val"]} if "val" in figures else {}),
         )
     run.finish()
 

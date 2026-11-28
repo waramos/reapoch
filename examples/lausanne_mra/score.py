@@ -20,7 +20,6 @@ fetches any data, so that a wrong file is found before the download and not afte
 
 from __future__ import annotations
 
-import json
 import sys
 from pathlib import Path
 from typing import Any
@@ -29,13 +28,12 @@ import torch
 from train import DEFAULTS as TRAIN_DEFAULTS
 from train import (
     UNet3d,
-    _finite,
     _sha256,
     check_aggregate,
     configure_amp,
-    detect_scans,
-    detection_metrics,
+    declare_detection,
     read_meta,
+    score_scans,
 )
 
 import training_tracker as tt
@@ -64,13 +62,6 @@ DEFAULTS = {
         )
     },
 }
-# What is declared for each split that is scored, with the direction that is better.
-DECLARED = (
-    ("lesion_sensitivity", "max"),
-    ("subject_sensitivity", "max"),
-    ("fp_per_subject", "min"),
-    ("subject_auc", "max"),
-)
 
 
 def model_shape(weights: dict[str, Any]) -> tuple[int, int]:
@@ -95,6 +86,8 @@ def load_model(path: Path) -> tuple[dict[str, Any], UNet3d, int, int]:
     if not isinstance(weights, dict):
         raise ValueError(f"{path.name} holds no model: it is not a checkpoint train.py saved")
     base, levels = model_shape(weights)
+    # No `prior`: it sets where a new model's output bias starts, and these weights bring
+    # the bias they were saved with.
     model = UNet3d(base=base, levels=levels)
     model.load_state_dict(weights)
     return state, model, base, levels
@@ -171,45 +164,27 @@ def main() -> None:
     )
     run.log_artifact(Path(__file__), kind="source")
     run.log_artifact(Path(__file__).with_name("train.py"), kind="source")
+    # train.py imports prepare.py, so it is part of what ran here as well.
+    run.log_artifact(Path(__file__).with_name("prepare.py"), kind="source")
     run.log_artifact(directory / "meta.json", kind="data", name="prepared-meta.json")
     autocast_ctx, _, _ = configure_amp(run, backend, bool(cfg.amp))
 
     run.declare_task("detection")
     for split in splits:
-        for name, direction in DECLARED:
-            # The validation scans lead where there are any: they are what a choice is made on.
-            primary = (split, name) == ("val", "lesion_sensitivity")
-            run.declare_metric(f"{split}/{name}", direction, split=split, primary=primary)
+        # The validation scans lead where there are any: they are what a choice is made on.
+        declare_detection(run, split, primary="lesion_sensitivity" if split == "val" else None)
 
     print(
         f"scoring the weights of epoch {chosen_epoch} ({base} channels, {levels} poolings), "
         f"aggregate={aggregate}, on {' and '.join(splits)} scans"
     )
-    figures: dict[str, dict[str, float]] = {}
-    for split in splits:
-        subjects = detect_scans(model, directory, meta, device, autocast_ctx, cfg, split)
-        results = detection_metrics(subjects, float(cfg.threshold), prefix=split)
-        # This run has no steps of its own; the step the weights were saved at is in the event.
-        run.log(results, step=0)
-        results_file = run.dir / f"{split}_subjects.json"
-        results_file.write_text(
-            json.dumps(
-                {"chosen_epoch": chosen_epoch, "aggregate": aggregate, "subjects": subjects},
-                indent=1,
-            )
-            + "\n",
-            encoding="utf-8",
+    # This run has no steps of its own; the step the weights were saved at is in the event.
+    figures = {
+        split: score_scans(
+            run, model, directory, meta, device, autocast_ctx, cfg, split, chosen_epoch, 0
         )
-        run.log_artifact(results_file, kind="predictions")
-        results_file.unlink(missing_ok=True)
-        figures[split] = {
-            key.removeprefix(f"{split}/"): value for key, value in _finite(results).items()
-        }
-        print(
-            f"{split}: {results[f'{split}/lesion_sensitivity']:.3f} of lesions found, "
-            f"{results[f'{split}/fp_per_subject']:.2f} false positives per subject, "
-            f"subject AUC {results[f'{split}/subject_auc']:.3f}"
-        )
+        for split in splits
+    }
     run.event(
         "result",
         aggregate=aggregate,

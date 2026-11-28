@@ -10,6 +10,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import math
 import os
 import shutil
 import signal
@@ -23,7 +24,7 @@ import urllib.parse
 import warnings
 import zipfile
 from collections import deque
-from itertools import product
+from itertools import combinations, product
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -40,7 +41,8 @@ EXAMPLE_DIR = Path(__file__).resolve().parents[1] / "examples" / "lausanne_mra"
 SALT = "lausanne-v1"
 FRACTIONS = (0.7, 0.15, 0.15)
 SHAPE = (32, 32, 16)
-TINY_PREPARE = ["--patch", "16", "--positives", "2", "--negatives", "2", "--margin", "2"]
+TINY_PREPARE = ["--patch", "16", "--positives", "2", "--negatives", "3", "--val-negatives", "2"]
+TINY_PREPARE += ["--margin", "2"]
 TINY_TRAIN = {
     "base": 4,
     "levels": 2,
@@ -49,6 +51,10 @@ TINY_TRAIN = {
     "amp": False,
     "threads": 2,
     "min_voxels": 2,
+    # Two crops from each of the four lesion blocks and as many lesion-free patches, of a
+    # pool of eleven: an epoch of sixteen patches that does not use up its pool.
+    "positives": 2,
+    "negatives_per_positive": 1,
 }
 
 
@@ -61,21 +67,29 @@ def _load(name: str, file: str):
     return module
 
 
+def _load_beside(name: str, file: str, **beside):
+    """Load a script that imports the scripts beside it by the names they have there.
+
+    The names are lent only while it loads, because other examples' tests load a train.py
+    and a prepare.py of their own.
+    """
+    others = {key: sys.modules.get(key) for key in beside}
+    sys.modules.update(beside)
+    try:
+        return _load(name, file)
+    finally:
+        for key, other in others.items():
+            if other is None:
+                del sys.modules[key]
+            else:
+                sys.modules[key] = other
+
+
 nifti1 = _load("nifti1", "nifti1.py")
 prepare = _load("lausanne_prepare", "prepare.py")
 job = _load("lausanne_job", "job.py")
-train = _load("lausanne_train", "train.py")
-# score.py imports train.py by the name it has beside it; the name is lent only while it loads,
-# because other examples' tests load a train.py of their own.
-_other_train = sys.modules.get("train")
-sys.modules["train"] = train
-try:
-    score = _load("lausanne_score", "score.py")
-finally:
-    if _other_train is None:
-        del sys.modules["train"]
-    else:
-        sys.modules["train"] = _other_train
+train = _load_beside("lausanne_train", "train.py", prepare=prepare)
+score = _load_beside("lausanne_score", "score.py", train=train)
 
 
 # --- a synthetic cohort and a stand-in for the bucket ---------------------------------------
@@ -731,6 +745,7 @@ def test_patches_are_cut_by_subject_and_say_what_they_hold(prepared, bucket_file
         data = {name: archive[name] for name in archive.files}
     size = int(data["patch"])
     masks = train.unpack(data["masks"], size)
+    assert meta["format"] == prepare.FORMAT == train.FORMAT == 2
     assert size == 16 and data["images"].shape[1:] == (16, 16, 16)
     assert data["images"].dtype == np.uint8 and data["masks"].dtype == np.uint8
     assert masks[data["positive"]].reshape(int(data["positive"].sum()), -1).any(axis=1).all()
@@ -749,14 +764,23 @@ def test_patches_are_cut_by_subject_and_say_what_they_hold(prepared, bucket_file
         {"scan": f"{max(cohort)}_ses-20100101", "reason": "patient scan without a lesion mask"}
     ]
     counts = meta["counts"]
-    assert counts["train"]["positive_patches"] == int(
-        (data["positive"] & (data["split"] == "train")).sum()
-    )
-    assert counts["val"]["negative_patches"] == int(
-        (~data["positive"] & (data["split"] == "val")).sum()
-    )
+    for split in ("train", "val"):
+        chosen = data["split"] == split
+        assert counts[split]["positive_patches"] == int((data["positive"] & chosen).sum())
+        assert counts[split]["negative_patches"] == int((~data["positive"] & chosen).sum())
+    # No fixed patch holds a training lesion: train.py cuts them from the blocks. Three
+    # lesion-free patches from each of the four training scans, but for the scan with two
+    # lesions, which has room for two only; two from each validation scan, and two
+    # validation patches for the one validation lesion.
+    assert (counts["train"]["positive_patches"], counts["train"]["negative_patches"]) == (0, 11)
+    per_scan = sorted(r["negative"] for r in meta["scans"] if r["split"] == "train")
+    assert per_scan == [2, 3, 3, 3]
+    assert (counts["val"]["positive_patches"], counts["val"]["negative_patches"]) == (2, 4)
     assert counts["test"]["patients"] == 1 and counts["test"]["controls"] == 1
-    assert counts["train"]["lesions"] == 4
+    assert counts["train"]["lesions"] == counts["train"]["blocks"] == 4
+    assert counts["val"]["blocks"] == counts["test"]["blocks"] == 0
+    recorded = {name: meta["settings"][name] for name in ("negatives", "val_negatives", "edge")}
+    assert recorded == {"negatives": 3, "val_negatives": 2, "edge": 4}
     assert meta["measured_masks"] == 6 and meta["sphere_like_masks"] == 5
     assert meta["licence"] == "CC0" and meta["unknown_spacing_unit"] == 0
     for entry in meta["test_files"]:
@@ -771,6 +795,136 @@ def test_patches_are_cut_by_subject_and_say_what_they_hold(prepared, bucket_file
 def _arrays(path: Path) -> dict[str, np.ndarray]:
     with np.load(path, allow_pickle=False) as archive:
         return {name: archive[name] for name in archive.files}
+
+
+def _places(centres, anchor, size: int) -> set[tuple[int, ...]]:
+    """Where in its patch the anchor voxel lies, for patches cut around the given centres."""
+    return {
+        tuple(int(a - (c - size // 2)) for a, c in zip(anchor, centre, strict=True))
+        for centre in centres
+    }
+
+
+def test_the_anchor_may_lie_anywhere_in_a_patch_but_its_border():
+    # The first run's patches kept every lesion within a quarter of a patch of the middle,
+    # and the model answered only there. Places 1 to 6 of 8 on each axis, all 216 of them.
+    size, edge, anchor = 8, 1, (20, 30, 40)
+    assert prepare.anchor_span(size, edge) == (1, 7)
+    allowed = set(product(range(1, 7), repeat=3))
+    centres = prepare.anchored_centres(
+        [{"anchor": list(anchor)}], 6000, size, edge, np.random.default_rng(0)
+    )
+    assert _places(centres, anchor, size) == allowed
+    # The patch `extract` cuts there does hold the anchor voxel, at that place.
+    volume = np.zeros((48, 48, 48), np.uint8)
+    volume[anchor] = 7
+    for centre in centres[:50]:
+        (place,) = np.argwhere(prepare.extract(volume, centre, size) == 7).tolist()
+        assert {tuple(place)} == _places([centre], anchor, size)
+    # train.py cuts its crops by the same rule, from the same function.
+    assert train.anchor_span is prepare.anchor_span
+    blocks = np.zeros((1, 2 * size, 2 * size, 2 * size), np.uint8)
+    packed = np.packbits(blocks.reshape(1, -1), axis=1)
+    generator = torch.Generator().manual_seed(0)
+    _, _, starts = train.draw_crops(blocks, packed, 6000, size, edge, generator)
+    assert {tuple(place) for place in (size - starts).tolist()} == allowed
+    # No border at all is allowed; one that leaves the anchor no place is not.
+    assert prepare.anchor_span(size, 0) == (0, size)
+    for bad in (-1, 4, 9):
+        with pytest.raises(ValueError, match="less than half the patch"):
+            prepare.anchor_span(size, bad)
+
+
+def test_a_bad_edge_is_refused_before_anything_is_fetched(tmp_path):
+    def opener(request, timeout):
+        raise AssertionError("the bucket was asked")
+
+    arguments = [str(tmp_path / "raw"), str(tmp_path / "out"), "--download", "--patch", "16"]
+    with pytest.raises(ValueError, match="an edge of 8 voxels"):
+        prepare.main([*arguments, "--edge", "8"], opener=opener)
+
+
+def test_a_lesion_block_is_centred_on_the_anchor_and_padded_with_zeros():
+    rng = np.random.default_rng(2)
+    # No voxel is 0, so that what the padding added can be told from the scan.
+    image = rng.integers(1, 256, (20, 18, 12)).astype(np.uint8)
+    label = np.zeros(image.shape, np.uint8)
+    label[1:4, 8:11, 5:8] = 1
+    label[6:8, 9, 6] = 2
+    anchor = prepare.lesion_box(label == 1)["anchor"]
+    assert anchor == [2, 9, 6]
+    block, mask = prepare.lesion_block(image, label, anchor, 8)
+    assert block.shape == mask.shape == (16, 16, 16) and block.dtype == np.uint8
+    assert block[8, 8, 8] == image[2, 9, 6] and mask[8, 8, 8]
+    # The block starts at voxel (-6, 1, -2) of the scan and runs past its end on the last axis.
+    np.testing.assert_array_equal(block[6:, :, 2:14], image[:10, 1:17, :])
+    np.testing.assert_array_equal(mask[6:, :, 2:14], label[:10, 1:17, :] > 0)
+    outside = np.ones(block.shape, bool)
+    outside[6:, :, 2:14] = False
+    assert not block[outside].any() and not mask[outside].any()
+    # The other lesion that reaches into the block is marked as well.
+    assert mask[12:14, 8, 8].all() and mask.sum() == 27 + 2
+    with pytest.raises(RuntimeError, match="not centred on a lesion voxel"):
+        prepare.lesion_block(image, label, (15, 2, 2), 8)
+
+
+def test_each_training_lesion_is_stored_as_one_block(prepared):
+    out, meta = prepared
+    data = _arrays(out / "patches.npz")
+    size = int(data["patch"])
+    blocks = data["blocks"]
+    assert blocks.shape == (4, 2 * size, 2 * size, 2 * size) and blocks.dtype == np.uint8
+    masks = np.unpackbits(data["block_masks"], axis=1).reshape(blocks.shape).astype(bool)
+    # Each is centred on a lesion voxel, and the middle of a lesion is bright in these scans.
+    assert masks[:, size, size, size].all() and (blocks[:, size, size, size] > 200).all()
+    assert set(data["block_subject"]) <= set(meta["subjects"]["train"])
+    per_scan = {r["scan"]: r for r in meta["scans"]}
+    for scan in set(data["block_scan"]):
+        record = per_scan[scan]
+        assert record["split"] == "train"
+        assert record["blocks"] == record["lesions"] == int((data["block_scan"] == scan).sum())
+    assert all(r["blocks"] == 0 for r in meta["scans"] if r["split"] != "train")
+    # The scan with two lesions: each block marks the other lesion where it reaches in, so
+    # the two blocks are the same scan seen from two centres.
+    (double,) = [scan for scan, r in per_scan.items() if r["lesions"] == 2]
+    first, second = np.flatnonzero(data["block_scan"] == double)
+    assert masks[first].sum() > 0 and not np.array_equal(blocks[first], blocks[second])
+
+
+def test_validation_patches_hold_their_anchor_off_the_border_and_are_cut_the_same_twice(
+    prepared, prepared_val
+):
+    # Two preparations, one of which kept the validation scans whole to compare with.
+    out, meta = prepared
+    val_out, val_meta = prepared_val
+    plain, kept = _arrays(out / "patches.npz"), _arrays(val_out / "patches.npz")
+    assert plain.keys() == kept.keys()
+    for name in plain:
+        np.testing.assert_array_equal(kept[name], plain[name])
+    size, edge = int(kept["patch"]), val_meta["settings"]["edge"]
+    lesion_patches = np.flatnonzero((kept["split"] == "val") & kept["positive"])
+    assert len(lesion_patches) == 2
+    masks = train.unpack(kept["masks"], size).astype(bool)
+    low, high = prepare.anchor_span(size, edge)
+    for number in lesion_patches:
+        (entry,) = [e for e in val_meta["val_files"] if e["scan"] == kept["scan"][number]]
+        scan = _arrays(val_out / "val" / entry["file"])
+        anchor = prepare.lesion_box(scan["lesions"] > 0)["anchor"]
+        # The patch is the scan cut with the anchor at one of the allowed places, and at
+        # no other: a patch cut any other way matches none of them.
+        matches = [
+            place
+            for place in product(range(low, high), repeat=3)
+            if np.array_equal(
+                prepare.extract(scan["image"], np.array(anchor) - place + size // 2, size),
+                kept["images"][number],
+            )
+        ]
+        assert len(matches) == 1 and masks[number][matches[0]]
+        np.testing.assert_array_equal(
+            prepare.extract(scan["lesions"], np.array(anchor) - matches[0] + size // 2, size) > 0,
+            masks[number],
+        )
 
 
 def test_validation_scans_are_kept_whole_only_when_asked_for(prepared, prepared_val):
@@ -1321,6 +1475,155 @@ def test_the_subject_auc_ranks_on_maxima_that_are_not_rounded():
     assert train.detection_metrics(subjects, 0.5)["test/subject_auc"] == 1.0
 
 
+def _blocks(count: int, size: int, seed: int = 4) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Lesion blocks of random voxels and random masks, with the masks also packed to bits."""
+    rng = np.random.default_rng(seed)
+    blocks = rng.integers(0, 256, (count, 2 * size, 2 * size, 2 * size)).astype(np.uint8)
+    masks = rng.random(blocks.shape) < 0.3
+    masks[:, size, size, size] = True
+    return blocks, masks, np.packbits(masks.reshape(count, -1), axis=1)
+
+
+def test_an_epochs_lesion_crops_hold_their_anchor_and_the_blocks_own_mask():
+    size, edge, count = 8, 1, 4
+    blocks, masks, packed = _blocks(3, size)
+    generator = torch.Generator().manual_seed(5)
+    images, crop_masks, starts = train.draw_crops(blocks, packed, count, size, edge, generator)
+    assert images.shape == crop_masks.shape == (12, size, size, size)
+    assert images.dtype == crop_masks.dtype == np.uint8 and starts.shape == (12, 3)
+    for number, start in enumerate(starts):
+        block = number // count
+        window = tuple(slice(first, first + size) for first in start)
+        # The anchor is the block's middle voxel: inside the crop, off its border, and
+        # marked, so that no crop can pass for a lesion-free patch.
+        place = tuple(size - start)
+        assert all(edge <= axis < size - edge for axis in place)
+        assert crop_masks[number][place] == 1
+        np.testing.assert_array_equal(images[number], blocks[block][window])
+        # Every lesion voxel of the block that falls in the crop, not the anchor's alone.
+        np.testing.assert_array_equal(crop_masks[number], masks[block][window])
+    assert len({tuple(start) for start in starts.tolist()}) > 1
+    # The next epoch cuts other crops; the same seed cuts the same ones again.
+    later = train.draw_crops(blocks, packed, count, size, edge, generator)
+    assert not np.array_equal(later[2], starts)
+    again = train.draw_crops(blocks, packed, count, size, edge, torch.Generator().manual_seed(5))
+    for ours, theirs in zip(again, (images, crop_masks, starts), strict=True):
+        np.testing.assert_array_equal(ours, theirs)
+
+
+def test_an_epochs_lesion_free_patches_are_drawn_without_taking_one_twice():
+    generator = torch.Generator().manual_seed(3)
+    first = train.draw_negatives(50, 12, generator)
+    second = train.draw_negatives(50, 12, generator)
+    for drawn in (first, second):
+        assert len(drawn) == len(set(drawn.tolist())) == 12
+        assert drawn.min() >= 0 and drawn.max() < 50
+    assert not np.array_equal(first, second)
+    again = train.draw_negatives(50, 12, torch.Generator().manual_seed(3))
+    np.testing.assert_array_equal(again, first)
+    # A pool no larger than what is wanted is used whole.
+    for pool in (5, 12):
+        assert train.draw_negatives(pool, 12, generator).tolist() == list(range(pool))
+    # Over a run the draws reach most of a pool three times an epoch's share, which a fixed
+    # set of patches never would.
+    seen = set()
+    for _ in range(10):
+        seen.update(train.draw_negatives(36, 12, generator).tolist())
+    assert len(seen) > 30
+
+
+def test_an_epochs_batches_take_crops_with_their_masks_and_pool_patches_with_none():
+    size = 4
+    crops = np.arange(3 * size**3, dtype=np.uint8).reshape(3, size, size, size)
+    crop_masks = (crops % 2).astype(np.uint8)
+    patches = (
+        np.full((10, size, size, size), 200, np.uint8)
+        + np.arange(10, dtype=np.uint8)[:, None, None, None]
+    )
+    negatives = np.array([7, 2])
+    order = np.array([4, 0, 3, 2, 1])
+    got = list(train.batches(crops, crop_masks, patches, negatives, order, 2))
+    assert [len(images) for images, _ in got] == [2, 2, 1]
+    images = torch.cat([images for images, _ in got]).numpy()
+    masks = torch.cat([masks for _, masks in got]).numpy()
+    # In `order`, crops numbered first and the epoch's lesion-free patches after them.
+    np.testing.assert_array_equal(images[1], crops[0])
+    np.testing.assert_array_equal(masks[1], crop_masks[0])
+    np.testing.assert_array_equal(images[3], crops[2])
+    assert (images[0] == 202).all() and (images[2] == 207).all()
+    assert not masks[0].any() and not masks[2].any() and masks[4].any()
+
+
+def test_a_flip_mirrors_a_patch_and_its_mask_alike():
+    # Mirrored apart, a mask would mark the place its lesion has left.
+    patches = torch.arange(8 * 4**3, dtype=torch.float32).reshape(8, 1, 4, 4, 4)
+    generator = torch.Generator().manual_seed(0)
+    images, masks = train.random_flips(patches, patches.clone(), generator)
+    assert torch.equal(images, masks) and not torch.equal(images, patches)
+    mirrors = [axes for count in range(4) for axes in combinations((1, 2, 3), count)]
+    for flipped, original in zip(images, patches, strict=True):
+        assert any(torch.equal(flipped, original.flip(axes)) for axes in mirrors)
+
+
+def test_a_limit_keeps_some_lesion_blocks_drawn_once():
+    # Each block counts for its crops and their lesion-free patches: 4 * (1 + 3) an epoch.
+    assert train.keep_blocks(135, 0, 4, 3, seed=0).tolist() == list(range(135))
+    kept = train.keep_blocks(135, 160, 4, 3, seed=0)
+    assert len(kept) == 10 == len(set(kept.tolist())) and kept.tolist() == sorted(kept.tolist())
+    assert kept.tolist() == train.keep_blocks(135, 160, 4, 3, seed=0).tolist()
+    assert kept.tolist() != train.keep_blocks(135, 160, 4, 3, seed=1).tolist()
+    # Never none, and never more than there are.
+    assert len(train.keep_blocks(135, 3, 4, 3, seed=0)) == 1
+    assert train.keep_blocks(5, 10_000, 4, 3, seed=0).tolist() == list(range(5))
+
+
+def _logit(probability: float) -> float:
+    return float(np.log(probability / (1.0 - probability)))
+
+
+def test_the_output_bias_starts_at_the_log_odds_of_the_prior():
+    # The first run ended with a bias of 1.118: where all its last features were off it
+    # answered sigmoid(1.118) = 0.7536, a lesion. A new model answers the prior there.
+    assert float(torch.sigmoid(torch.tensor(1.118))) == pytest.approx(0.7536, abs=5e-5)
+    model = train.UNet3d(base=4, levels=2, prior=0.2)
+    assert model.head.bias.shape == (1,)
+    assert torch.sigmoid(model.head.bias).item() == pytest.approx(0.2)
+    with torch.no_grad():
+        features = torch.zeros(1, 4, 2, 2, 2)
+        assert torch.sigmoid(model.head(features)).flatten().tolist() == pytest.approx([0.2] * 8)
+    assert train.UNet3d(base=4, levels=2, prior=0.5).head.bias.item() == 0.0
+    # Left out, it is the setting's own default, which is low.
+    assert train.DEFAULTS["prior"] == 0.01
+    default = train.UNet3d(base=4, levels=2)
+    assert default.head.bias.item() == pytest.approx(_logit(train.DEFAULTS["prior"]))
+    # Only the bias: the weights are drawn as they were.
+    torch.manual_seed(0)
+    one = train.UNet3d(base=4, levels=2, prior=0.01).state_dict()
+    torch.manual_seed(0)
+    other = train.UNet3d(base=4, levels=2, prior=0.5).state_dict()
+    assert all(torch.equal(one[name], other[name]) for name in one if name != "head.bias")
+    for bad in (0.0, 1.0, -0.1, 1.5, float("nan")):
+        with pytest.raises(ValueError, match="prior must lie between 0 and 1"):
+            train.UNet3d(base=4, levels=2, prior=bad)
+
+
+def test_scoring_takes_the_bias_from_the_weights_whatever_the_prior_was(tmp_path):
+    # score.py has no such setting and needs none: what it builds is overwritten.
+    assert "prior" not in score.DEFAULTS
+    for prior in (0.01, 0.5, 0.9):
+        model = train.UNet3d(base=4, levels=2, prior=prior)
+        with torch.no_grad():
+            # As training leaves it: somewhere else than where it started.
+            model.head.bias.add_(0.37)
+        path = tmp_path / f"prior-{prior}.pt"
+        torch.save({"model": model.state_dict(), "epoch": 1, "step": 1}, path)
+        _, loaded, base, levels = score.load_model(path)
+        assert (base, levels) == (4, 2)
+        assert loaded.head.bias.item() == pytest.approx(_logit(prior) + 0.37)
+        saved = model.state_dict()
+        assert all(torch.equal(value, saved[name]) for name, value in loaded.state_dict().items())
+
+
 class _Recorder:
     def __init__(self) -> None:
         self.events = []
@@ -1424,7 +1727,10 @@ def test_prepare_and_train_through_the_launchers_commands(
     bucket = FakeBucket(files)
     prepare_args = job.prepare_arguments(settings)
     assert prepare_args[0] == "prepare.py" and "--download" in prepare_args
+    # A training run scores the whole validation scans at its end, so the job keeps them.
+    assert "--val-scans" in prepare_args and "--scans-only" not in prepare_args
     meta = prepare.main(prepare_args[1:], opener=bucket)
+    assert len(meta["val_files"]) == 2
     fetched = bucket.objects()
     assert all(key.startswith(prepare.PREFIX) for key in fetched)
     assert not any("T1w" in key or "brain_mask" in key or "angio.json" in key for key in fetched)
@@ -1441,22 +1747,48 @@ def test_prepare_and_train_through_the_launchers_commands(
     assert run.config()["epochs"] == 2 and run.config()["seed"] == 0
     series = run.series()
     assert len(series["val/score"]) == 2 and len(series["val/false_alarm_rate"]) == 2
-    for name in (
-        "test/lesion_sensitivity",
-        "test/fp_per_subject",
-        "test/subject_auc",
-        "test/patients_below_threshold",
-        "test/controls_below_threshold",
-    ):
-        assert len(series[name]) == 1
+    for split in ("val", "test"):
+        for name in (
+            "lesion_sensitivity",
+            "fp_per_subject",
+            "subject_auc",
+            "patients_below_threshold",
+            "controls_below_threshold",
+        ):
+            assert len(series[f"{split}/{name}"]) == 1
     events = run.events()
     result = next(e for e in events if e["type"] == "result")
-    assert result["chosen_on"] == "val/score" and result["epoch"] in (1, 2)
+    # Two tiny epochs from a low starting bias mark nothing, so no epoch is better than
+    # another and the last is the one scored: the case a real run must not hide.
+    best = max(value for _, _, value in run.series()["val/score"])
+    if best > 0:
+        assert result["chosen_on"] == "val/score" and result["epoch"] in (1, 2)
+    else:
+        assert result["chosen_on"].startswith("the last epoch") and result["epoch"] == 2
+    assert result["val_scans"]["subjects"] == 2.0 and result["subjects"] == 2.0
     data_event = next(e for e in events if e["type"] == "data")
     assert data_event["licence"] == "CC0" and data_event["test_scans"] == 2
+    assert data_event["val_scans"] == 2 and data_event["edge"] == 4
+    # What an epoch trains on, as it is and not as patches that no longer exist: crops cut
+    # from the lesion blocks, and a draw from the pool of lesion-free patches.
+    counts = meta["counts"]["train"]
+    blocks, pool = counts["blocks"], counts["negative_patches"]
+    assert blocks >= 1 and 2 * counts["scans"] <= pool <= 3 * counts["scans"]
+    crops = TINY_TRAIN["positives"] * blocks
+    assert {name: value for name, value in data_event.items() if name.startswith("train_")} == {
+        "train_blocks": blocks,
+        "train_crops_per_epoch": crops,
+        "train_pool": pool,
+        "train_negatives_per_epoch": min(crops, pool),
+        "train_patches_per_epoch": crops + min(crops, pool),
+    }
+    assert data_event["val_patches"] == 6 and data_event["val_positive"] == 2
     artefacts = {a["file"]: a for a in run.artifacts()}
     assert artefacts["test_subjects.json"]["kind"] == "predictions"
+    assert artefacts["val_subjects.json"]["kind"] == "predictions"
     assert "train.py" in artefacts and "prepared-meta.json" in artefacts
+    # train.py cuts its crops by a rule that lies in prepare.py, so that is source as well.
+    assert artefacts["prepare.py"]["kind"] == artefacts["train.py"]["kind"] == "source"
     saved = json.loads((run.paths.artifacts_dir / "test_subjects.json").read_text("utf-8"))
     assert sorted(s["subject"] for s in saved["subjects"]) == sorted(meta["subjects"]["test"])
     assert saved["chosen_epoch"] == result["epoch"]
@@ -1473,26 +1805,133 @@ def test_prepare_and_train_through_the_launchers_commands(
         kept = [n for n in archive.namelist() if n.startswith("run/checkpoints/step-")]
     assert kept
     declarations = run.declarations()
+    # The whole validation scans are scored and declared, and still do not lead: the epoch
+    # is chosen on the validation patches.
     assert declarations["primary"] == "val/score" and declarations["task"] == "detection"
+    assert declarations["metrics"]["val/fp_per_subject"] == {
+        **declarations["metrics"]["test/fp_per_subject"],
+        "split": "val",
+    }
+    assert declarations["metrics"]["val/lesion_sensitivity"]["direction"] == "max"
+
+
+def _record_epochs(monkeypatch) -> list[tuple]:
+    """Note what each epoch of the runs to come trains on: its crops, its draw, its order."""
+    seen: list[tuple] = []
+    draw_crops, draw_negatives, batches = train.draw_crops, train.draw_negatives, train.batches
+
+    def crops(*args):
+        drawn = draw_crops(*args)
+        seen.append(("crops", drawn[2].tolist()))
+        return drawn
+
+    def negatives(*args):
+        drawn = draw_negatives(*args)
+        seen.append(("negatives", drawn.tolist()))
+        return drawn
+
+    def ordered(*args):
+        seen.append(("patches", args[3].tolist()))
+        seen.append(("order", args[4].tolist()))
+        return batches(*args)
+
+    monkeypatch.setattr(train, "draw_crops", crops)
+    monkeypatch.setattr(train, "draw_negatives", negatives)
+    monkeypatch.setattr(train, "batches", ordered)
+    return seen
+
+
+def _last_weights(reader: RunReader) -> dict:
+    files = reader.paths.checkpoints_dir.glob("*.pt")
+    states = [torch.load(path, weights_only=True) for path in files]
+    return max(states, key=lambda state: state["epoch"])["model"]
 
 
 def test_a_resumed_run_trains_on_as_an_uninterrupted_one_would(store, monkeypatch, prepared):
-    """The order and the flips have generators of their own; a checkpoint must hold them."""
+    """The order, the flips and the crops have generators of their own; a checkpoint holds them."""
     monkeypatch.setenv("TT_BACKEND", "cpu")
     monkeypatch.setenv("TT_PREFLIGHT", "off")
     data, _ = prepared
+    seen = _record_epochs(monkeypatch)
     whole = train_on(monkeypatch, data, epochs=3, test=False)
+    uninterrupted = list(seen)
+    seen.clear()
     part = train_on(monkeypatch, data, epochs=1, test=False)
     monkeypatch.setenv("TT_RESUME_FROM", part.id)
     resumed = train_on(monkeypatch, data, epochs=3, test=False)
     assert resumed.id == part.id and resumed.id != whole.id
+
+    # Three epochs each, and the resumed run cut the same crops, drew the same lesion-free
+    # patches and took them in the same order as the run that was never stopped.
+    assert [kind for kind, _ in uninterrupted] == ["crops", "negatives", "patches", "order"] * 3
+    assert seen == uninterrupted
+    crops, negatives, patches, orders = (
+        [what for kind, what in uninterrupted if kind == name]
+        for name in ("crops", "negatives", "patches", "order")
+    )
+    # What is drawn is drawn from the lesion-free patches of the training scans, and from
+    # no patch that measures the epochs.
+    stored = _arrays(data / "patches.npz")
+    pool = np.flatnonzero((stored["split"] == "train") & ~stored["positive"]).tolist()
+    assert len(pool) == 11
+    assert all(set(epoch) <= set(pool) and len(epoch) == 8 for epoch in patches)
+    # An epoch is two crops from each of the four blocks and as many lesion-free patches,
+    # eight of the pool's eleven, none of them twice; and no two epochs are the same.
+    assert all(len(epoch) == 8 for epoch in crops)
+    assert all(len(epoch) == len(set(epoch)) == 8 and max(epoch) < 11 for epoch in negatives)
+    assert all(sorted(epoch) == list(range(16)) for epoch in orders)
+    for epochs in (crops, negatives, orders):
+        assert epochs[0] != epochs[1] != epochs[2] != epochs[0]
 
     def losses(reader: RunReader) -> list[float]:
         return [value for _, _, value in reader.series()["val/loss"]]
 
     assert len(losses(whole)) == 3
     assert losses(resumed) == pytest.approx(losses(whole), rel=1e-6)
+    ours, theirs = _last_weights(resumed), _last_weights(whole)
+    assert all(torch.allclose(ours[name], theirs[name], rtol=1e-5, atol=1e-7) for name in theirs)
     assert any(e["type"] == "test_skipped" for e in whole.events())
+
+
+def test_a_limit_trains_on_fewer_lesion_blocks_and_says_so(store, monkeypatch, prepared, tmp_path):
+    monkeypatch.setenv("TT_BACKEND", "cpu")
+    monkeypatch.setenv("TT_PREFLIGHT", "off")
+    source, _ = prepared
+    # The same patches stored in the reverse order, the validation patches first: the pool
+    # is then not the first patches of the file, as it happens to be in the fixture.
+    data = tmp_path / "reordered"
+    shutil.copytree(source, data)
+    stored = _arrays(source / "patches.npz")
+    for name in ("images", "masks", "subject", "scan", "split", "positive"):
+        stored[name] = stored[name][::-1]
+    np.savez(data / "patches.npz", **stored)
+    pool = np.flatnonzero((stored["split"] == "train") & ~stored["positive"]).tolist()
+    assert pool == list(range(6, 17))
+    seen = _record_epochs(monkeypatch)
+    # One crop a block and two lesion-free patches a crop: a limit of six is two blocks.
+    run = train_on(
+        monkeypatch, data, epochs=1, test=False, limit=6, positives=1, negatives_per_positive=2
+    )
+    # In patches an epoch: two crops and four lesion-free patches, of four and eight.
+    assert run.provenance()["data_selection"]["train"] == {
+        "kind": "subset",
+        "examples": 6,
+        "of": 12,
+        "blocks": 2,
+        "of_blocks": 4,
+    }
+    drawn = dict(seen)
+    # Twice as many lesion-free patches as crops, as the setting says.
+    assert len(drawn["crops"]) == 2 and len(drawn["negatives"]) == len(drawn["patches"]) == 4
+    # Drawn from the lesion-free training patches, wherever in the file they lie.
+    assert set(drawn["patches"]) <= set(pool) and len(set(drawn["patches"])) == 4
+    assert sorted(drawn["order"]) == list(range(6))
+    data_event = next(e for e in run.events() if e["type"] == "data")
+    assert data_event["train_blocks"] == 2 and data_event["train_patches_per_epoch"] == 6
+    assert data_event["train_pool"] == 11
+    # Without a limit nothing is recorded as a part of the data.
+    whole = train_on(monkeypatch, data, epochs=1, test=False)
+    assert "data_selection" not in whole.provenance()
 
 
 def test_a_run_stopped_at_an_epoch_keeps_its_checkpoint_and_skips_the_test(
@@ -1509,6 +1948,89 @@ def test_a_run_stopped_at_an_epoch_keeps_its_checkpoint_and_skips_the_test(
     assert run.checkpoints() and any(e["type"] == "preflight" for e in run.events())
 
 
+@pytest.mark.parametrize(("scores", "chosen"), [((0.1, 0.4, 0.3, 0.2), 2), ((0.0, 0.0, 0.0), 3)])
+def test_the_final_detection_scores_the_weights_of_the_best_validation_score(
+    store, monkeypatch, capsys, prepared, scores, chosen
+):
+    """Not the last epoch's, unless every epoch scored 0: then the last, and the run says so."""
+    monkeypatch.setenv("TT_BACKEND", "cpu")
+    monkeypatch.setenv("TT_PREFLIGHT", "off")
+    data, _ = prepared
+    given = iter(scores)
+
+    def scripted(*args):
+        # Which epoch scores best is all that matters here, so the scores are handed out.
+        value = next(given)
+        return {"val/loss": 1.0, "val/dice": value, "val/false_alarm_rate": 0.0, "val/score": value}
+
+    scored = []
+    score_scans = train.score_scans
+
+    def recording(run, model, *args):
+        scored.append({name: value.clone() for name, value in model.state_dict().items()})
+        return score_scans(run, model, *args)
+
+    monkeypatch.setattr(train, "evaluate", scripted)
+    monkeypatch.setattr(train, "score_scans", recording)
+    run = train_on(monkeypatch, data, epochs=len(scores))
+    result = next(e for e in run.events() if e["type"] == "result")
+    assert result["epoch"] == chosen and result["val"]["val/score"] == scores[chosen - 1]
+    states = [torch.load(p, weights_only=True) for p in run.paths.checkpoints_dir.glob("*.pt")]
+    kept = {state["epoch"]: state["model"] for state in states}
+    (weights,) = scored
+    assert all(torch.equal(weights[name], kept[chosen][name]) for name in weights)
+    printed = capsys.readouterr().out
+    warned = "val/score was 0 at every epoch"
+    assert (warned in printed) is (max(scores) == 0)
+    if max(scores) > 0:
+        # The last epoch's checkpoint is kept beside the chosen one, and is not the one scored.
+        assert sorted(kept) == [chosen, len(scores)]
+        assert not all(torch.equal(weights[name], kept[len(scores)][name]) for name in weights)
+        assert f"test scans: the weights of epoch {chosen}, chosen on val/score alone" in printed
+        assert result["chosen_on"] == "val/score"
+    else:
+        # With every epoch at 0 none is better than another, and the first is what the tracker
+        # calls the best: a model that has hardly trained. The last has at least trained, so
+        # that one is scored, and the run says it was not chosen.
+        assert chosen == len(scores) and 1 in kept
+        (line,) = [line for line in printed.splitlines() if warned in line]
+        assert f"the weights of the last epoch, {chosen}, are scored" in line
+        assert "chosen on val/score alone" not in printed
+        assert result["chosen_on"] == "the last epoch: val/score was 0 at every epoch"
+        assert printed.index(warned) < printed.index("test 1/2 ")
+
+
+def test_the_peak_inside_each_validation_lesion_is_measured():
+    # While nothing passes the threshold the Dice is 0 whatever the model is learning; the
+    # peak inside the lesions says whether it is on its way.
+    probs = np.zeros((3, 4, 4, 4), dtype=np.float32)
+    masks = np.zeros((3, 64), dtype=bool)
+    probs[0, 1, 1, 1], probs[0, 3, 3, 3] = 0.3, 0.9  # the 0.9 lies outside the lesion
+    masks[0, 21] = True  # voxel (1, 1, 1)
+    probs[1, 0, 0, 0] = 0.7  # a lesion-free patch: no lesion, so no peak
+    probs[2, 2, 2, 2], probs[2, 2, 2, 3] = 0.2, 0.6
+    masks[2, 42], masks[2, 43] = True, True  # voxels (2, 2, 2) and (2, 2, 3)
+    peaks = train.lesion_peaks(probs, masks, np.array([True, False, True]))
+    assert peaks == pytest.approx([0.3, 0.6])
+
+
+def test_each_epoch_logs_the_lesions_peak_and_the_output_bias(store, monkeypatch, prepared):
+    monkeypatch.setenv("TT_BACKEND", "cpu")
+    monkeypatch.setenv("TT_PREFLIGHT", "off")
+    data, _ = prepared
+    run = train_on(monkeypatch, data, epochs=2, prior=0.2)
+    series = run.series()
+    peaks = [value for _, _, value in series["val/lesion_peak"]]
+    assert len(peaks) == 2 and all(0.0 <= peak <= 1.0 for peak in peaks)
+    biases = [value for _, _, value in series["model/head_bias"]]
+    # After training, so near the start it was given and no longer exactly on it.
+    assert len(biases) == 2 and biases[0] != pytest.approx(math.log(0.2 / 0.8), abs=1e-9)
+    assert biases[0] == pytest.approx(math.log(0.2 / 0.8), abs=0.5)
+    declarations = run.declarations()
+    assert declarations["metrics"]["val/lesion_peak"]["direction"] == "max"
+    assert declarations["primary"] == "val/score"
+
+
 def test_training_refuses_prepared_data_that_mixes_subjects(store, monkeypatch, prepared, tmp_path):
     monkeypatch.setenv("TT_BACKEND", "cpu")
     monkeypatch.setenv("TT_PREFLIGHT", "off")
@@ -1522,13 +2044,86 @@ def test_training_refuses_prepared_data_that_mixes_subjects(store, monkeypatch, 
         train_on(monkeypatch, broken, epochs=1)
 
 
-def test_training_refuses_an_unknown_aggregate_before_it_reads_any_data(
-    store, monkeypatch, tmp_path
+def test_the_blocks_and_the_whole_validation_scans_are_checked_like_the_patches(
+    prepared_val, tmp_path
 ):
-    # The value is first used after the last epoch; a mistyped one must not cost the epochs.
+    source, meta = prepared_val
+    assert set(train.load_prepared(source)["block_subject"]) <= set(meta["subjects"]["train"])
+    broken = tmp_path / "broken"
+    shutil.copytree(source, broken)
+    arrays = _arrays(source / "patches.npz")
+    # A lesion block of someone whose patches measure the epochs.
+    moved = arrays["block_subject"].copy()
+    moved[0] = meta["subjects"]["val"][0]
+    np.savez(broken / "patches.npz", **{**arrays, "block_subject": moved})
+    with pytest.raises(ValueError, match="both the train and val"):
+        train.load_prepared(broken)
+    # No lesion to cut a crop from: every epoch would be lesion-free.
+    empty = {name: arrays[name][:0] for name in arrays if name.startswith("block")}
+    np.savez(broken / "patches.npz", **{**arrays, **empty})
+    with pytest.raises(ValueError, match="needs a lesion block and a lesion-free patch"):
+        train.load_prepared(broken)
+    # A lesion-free training patch with a lesion voxel marked: training gives every such
+    # patch an empty mask without reading the stored one, and would teach that lesion away.
+    pool = np.flatnonzero((arrays["split"] == "train") & ~arrays["positive"])
+    marked = arrays["masks"].copy()
+    assert not marked[pool].any()
+    marked[pool[-1], 3] = 0x10
+    np.savez(broken / "patches.npz", **{**arrays, "masks": marked})
+    with pytest.raises(ValueError, match="1 lesion-free training patch.* lesion voxels marked"):
+        train.load_prepared(broken)
+    # A whole validation scan, scored at the end, of someone who is trained on.
+    np.savez(broken / "patches.npz", **arrays)
+    changed = json.loads((broken / "meta.json").read_text("utf-8"))
+    changed["val_files"][0]["subject"] = meta["subjects"]["train"][0]
+    (broken / "meta.json").write_text(json.dumps(changed), "utf-8")
+    with pytest.raises(ValueError, match="both the train and val"):
+        train.load_prepared(broken)
+
+
+@pytest.mark.parametrize(
+    ("setting", "message"),
+    [
+        ({"aggregate": "median"}, "aggregate must be one of mean, centre"),
+        ({"prior": 0}, "prior must lie between 0 and 1, neither included, not 0.0"),
+        ({"prior": 1.0}, "prior must lie between 0 and 1"),
+        ({"positives": 0}, "positives must be 1 or more"),
+    ],
+)
+def test_training_refuses_a_bad_setting_before_it_reads_any_data(
+    store, monkeypatch, tmp_path, setting, message
+):
+    # The aggregate is first used after the last epoch, and a mistyped one must not cost the
+    # epochs; no folder is prepared here, so reading one would be another error.
     monkeypatch.setenv("TT_BACKEND", "cpu")
-    with pytest.raises(ValueError, match="aggregate must be one of mean, centre"):
-        train_on(monkeypatch, tmp_path / "nothing-prepared", aggregate="median")
+    with pytest.raises(ValueError, match=message):
+        train_on(monkeypatch, tmp_path / "nothing-prepared", **setting)
+
+
+@pytest.mark.parametrize(
+    ("script", "folder"),
+    [("train", "prepared"), ("score", "prepared"), ("score", "prepared_scans")],
+)
+def test_a_folder_prepared_in_the_old_format_is_refused_with_what_to_do(
+    store, monkeypatch, tmp_path, request, script, folder
+):
+    # A folder of fixed lesion patches, from before the blocks: nothing in it to cut crops
+    # from. Its whole scans are as they were, and score.py refuses it all the same.
+    monkeypatch.setenv("TT_BACKEND", "cpu")
+    source, _ = request.getfixturevalue(folder)
+    old = tmp_path / "old"
+    shutil.copytree(source, old)
+    meta = json.loads((old / "meta.json").read_text("utf-8"))
+    assert meta["format"] == 2
+    (old / "meta.json").write_text(json.dumps({**meta, "format": 1}), "utf-8")
+    predicted = []
+    monkeypatch.setattr(train, "sliding_window", lambda *a, **k: predicted.append(a))
+    with pytest.raises(ValueError, match="format 1, this script reads 2: prepare the data again"):
+        if script == "train":
+            train_on(monkeypatch, old, epochs=1)
+        else:
+            score_on(monkeypatch, old, _checkpoint(tmp_path / "weights.pt"))
+    assert predicted == []
 
 
 # --- scoring saved weights again ----------------------------------------------------------
@@ -1571,13 +2166,37 @@ def _subjects(reader: RunReader, split: str = "test") -> list[dict]:
     return json.loads(saved.read_text("utf-8"))["subjects"]
 
 
-@pytest.mark.parametrize("aggregate", ["mean", "centre"])
+# The figures the detection over whole scans logs for a split, by their bare names.
+SCAN_FIGURES = (
+    "lesion_sensitivity",
+    "subject_sensitivity",
+    "fp_per_subject",
+    "subject_auc",
+    "subjects",
+    "lesions",
+    "patients",
+    "patients_below_threshold",
+    "controls_below_threshold",
+)
+
+
+def _scan_figures(reader: RunReader, split: str) -> dict[str, list[float]]:
+    """What a run logged of one split's whole scans; a training run logs its patches too."""
+    logged = _values(reader, f"{split}/")
+    return {name: logged[name] for name in logged if name.split("/", 1)[1] in SCAN_FIGURES}
+
+
+@pytest.mark.parametrize(("aggregate", "val_scans"), [("mean", False), ("centre", True)])
 def test_scoring_a_runs_chosen_weights_repeats_the_figures_the_run_logged(
-    store, tmp_path, monkeypatch, prepared, aggregate
+    store, tmp_path, monkeypatch, request, aggregate, val_scans
 ):
     monkeypatch.setenv("TT_BACKEND", "cpu")
     monkeypatch.setenv("TT_PREFLIGHT", "off")
-    data, meta = prepared
+    # With the validation scans kept whole, a training run scores them at its end as score.py
+    # does, before the test scans; without them it scores the test scans alone.
+    data, meta = request.getfixturevalue("prepared_val" if val_scans else "prepared")
+    splits = ["val", "test"] if val_scans else ["test"]
+    scans = sum(len(meta[f"{split}_files"]) for split in splits)
     used = []
     sliding_window = train.sliding_window
 
@@ -1589,34 +2208,70 @@ def test_scoring_a_runs_chosen_weights_repeats_the_figures_the_run_logged(
     # Left out for "centre", so that the default is what a run without the setting scores
     # with; "mean" is asked for by name and must still repeat its run.
     asked = {} if aggregate == "centre" else {"aggregate": aggregate}
-    trained = train_on(monkeypatch, data, epochs=2, **asked)
-    assert used == [aggregate] * len(meta["test_files"])
+    # Not the default, and not told to score.py, which takes the bias from the weights.
+    trained = train_on(monkeypatch, data, epochs=2, prior=0.3, **asked)
+    assert used == [aggregate] * scans
     result = next(e for e in trained.events() if e["type"] == "result")
     assert result["aggregate"] == aggregate
     weights = _chosen_weights(trained)
 
     scored = score_on(monkeypatch, data, weights, source_run=trained.id, **asked)
     assert scored.id != trained.id and scored.status()["state"] == "finished"
-    assert used == [aggregate] * 2 * len(meta["test_files"])
-    # The property that makes a second scoring worth anything: with the run's own settings
-    # it gives the run's own figures, to the last digit, and the same record of every scan.
-    assert _values(scored, "test/") == _values(trained, "test/")
-    assert len(_values(scored, "test/")) == 9
+    assert used == [aggregate] * 2 * scans
     artefacts = {a["file"]: a for a in scored.artifacts()}
-    saved = [
-        json.loads((run.paths.artifacts_dir / "test_subjects.json").read_text("utf-8"))
-        for run in (scored, trained)
-    ]
-    assert saved[0] == saved[1]
-    assert saved[0]["aggregate"] == aggregate and saved[0]["chosen_epoch"] == result["epoch"]
-    assert artefacts["test_subjects.json"]["kind"] == "predictions"
+    shapes = {record["scan"]: record["shape"] for record in meta["scans"]}
+    for split in splits:
+        # The property that makes a second scoring worth anything: with the run's own
+        # settings it gives the run's own figures, to the last digit, and the same record
+        # of every scan.
+        assert _scan_figures(scored, split) == _scan_figures(trained, split)
+        assert len(_scan_figures(scored, split)) == 9
+        saved = [
+            json.loads((run.paths.artifacts_dir / f"{split}_subjects.json").read_text("utf-8"))
+            for run in (scored, trained)
+        ]
+        assert saved[0] == saved[1]
+        assert saved[0]["aggregate"] == aggregate and saved[0]["chosen_epoch"] == result["epoch"]
+        # What produced the regions, and the size of the scan they lie in, beside the keys
+        # that were there before.
+        produced_by = {name: saved[0][name] for name in saved[0] if name != "subjects"}
+        assert produced_by == {
+            "chosen_epoch": result["epoch"],
+            "aggregate": aggregate,
+            "threshold": 0.5,
+            "min_voxels": TINY_TRAIN["min_voxels"],
+            "connectivity": 26,
+            "overlap": 0.5,
+        }
+        recorded = [scan for subject in saved[0]["subjects"] for scan in subject["scans"]]
+        assert len(recorded) == len(meta[f"{split}_files"]) == 2
+        for scan in recorded:
+            assert scan["shape"] == shapes[scan["scan"]] and len(scan["shape"]) == 3
+            assert {"lesions", "detected", "false_positives", "max_prob", "candidates"} <= set(scan)
+        assert artefacts[f"{split}_subjects.json"]["kind"] == "predictions"
     assert artefacts["score.py"]["kind"] == artefacts["train.py"]["kind"] == "source"
+    # train.py imports prepare.py, so a scoring loads it too and keeps it with the others.
+    assert artefacts["prepare.py"]["kind"] == "source"
     assert "prepared-meta.json" in artefacts
-    # This folder has no whole validation scans: none is scored and no metric leads.
-    assert not _values(scored, "val/") and "val_subjects.json" not in artefacts
     declarations = scored.declarations()
-    assert declarations["task"] == "detection" and declarations["primary"] is None
+    assert declarations["task"] == "detection"
     assert declarations["metrics"]["test/fp_per_subject"]["direction"] == "min"
+    trained_artefacts = {a["file"] for a in trained.artifacts()}
+    if val_scans:
+        # The run's own primary metric stays the patches' score; score.py's is the scans'.
+        assert trained.declarations()["primary"] == "val/score"
+        assert declarations["primary"] == "val/lesion_sensitivity"
+        assert (
+            result["val_scans"]
+            == next(e for e in scored.events() if e["type"] == "result")["val_scans"]
+        )
+        assert result["val_scans"]["lesions"] == 1.0
+    else:
+        # This folder has no whole validation scans: none is scored and no metric leads.
+        assert not _values(scored, "val/") and "val_subjects.json" not in artefacts
+        assert not _scan_figures(trained, "val") and "val_subjects.json" not in trained_artefacts
+        assert "val/lesion_sensitivity" not in trained.declarations()["metrics"]
+        assert declarations["primary"] is None and "val_scans" not in result
     events = scored.events()
     recorded = next(e for e in events if e["type"] == "weights")
     assert recorded["sha256"] == hashlib.sha256(weights.read_bytes()).hexdigest()
@@ -1719,7 +2374,9 @@ def test_scoring_counts_with_the_threshold_it_was_given(store, monkeypatch, prep
     monkeypatch.setenv("TT_PREFLIGHT", "off")
     data, _ = prepared
     threshold = 0.9
-    trained = train_on(monkeypatch, data, epochs=2, threshold=threshold)
+    # A model that starts by answering 0.5 everywhere ends two short epochs between the two
+    # thresholds; from the low default it would end them under both.
+    trained = train_on(monkeypatch, data, epochs=2, threshold=threshold, prior=0.5)
     scored = score_on(monkeypatch, data, _chosen_weights(trained), threshold=threshold)
     figures = _values(scored, "test/")
     assert figures == _values(trained, "test/")
@@ -1866,9 +2523,13 @@ def test_the_remote_job_fills_in_quick_and_full_settings():
     full = job.load_settings({"root": "/r"})
     assert (full.epochs, full.limit, full.base, full.seeds) == (40, 0, 16, [0])
     assert "--limit" not in job.prepare_arguments(full)
+    # A training run scores the whole validation scans at its end, so they are kept whole;
+    # the patches are still cut, which --scans-only would leave out.
+    assert job.prepare_arguments(full)[-2:] == ["--download", "--val-scans"]
     quick = job.load_settings({"root": "/r", "quick": True, "seeds": [1, 2], "epochs": 5})
     assert (quick.epochs, quick.limit, quick.base) == (5, 6, 8)
-    assert job.prepare_arguments(quick)[-2:] == ["--limit", "6"]
+    assert job.prepare_arguments(quick)[-3:] == ["--limit", "6", "--val-scans"]
+    assert "--scans-only" not in job.prepare_arguments(quick)
     assert job.train_arguments(quick, 2) == [
         "train.py",
         f"data={Path('/r') / 'prepared'}",
@@ -1946,6 +2607,7 @@ def test_the_remote_job_takes_settings_for_scoring_and_refuses_bad_ones():
     # job.py cannot import train.py (it has no torch yet), so it names the aggregates itself.
     assert job.AGGREGATES == train.AGGREGATES
     assert job.prepare_arguments(settings)[-3:] == ["--limit", "6", "--scans-only"]
+    assert "--val-scans" not in job.prepare_arguments(settings)
     assert job.score_arguments(settings, "centre") == [
         "score.py",
         "weights=/r/weights.pt",
@@ -2072,7 +2734,9 @@ def _score_job(tmp_path: Path, monkeypatch, weights: Path, **settings) -> tuple[
     root.mkdir()
     archive = root / "example.zip"
     with zipfile.ZipFile(archive, "w") as handle:
-        for name in ("train.py", "score.py"):
+        # As the driver packs them: score.py imports train.py, which imports prepare.py for
+        # the rule the two share, which imports the reader of the images.
+        for name in ("train.py", "score.py", "prepare.py", "nifti1.py"):
             handle.write(EXAMPLE_DIR / name, f"{job.EXAMPLE}/{name}")
     config = root / "config.json"
     raw = {"root": str(root), "example_zip": str(archive), "backend": "cpu", **settings}
@@ -2796,6 +3460,53 @@ def test_the_text_says_what_was_measured_and_names_the_runs_as_the_job_does():
     assert f"`{job.score_name('<aggregate>', quick=True)}` with `--quick`" in readme
     # One yes among eight windows is a mean under 0.5, not under every threshold there is.
     assert "any threshold" not in (EXAMPLE_DIR / "train.py").read_text(encoding="utf-8")
+
+
+def test_the_text_describes_the_new_sampling_and_promises_nothing_of_it():
+    readme = (EXAMPLE_DIR / "README.md").read_text(encoding="utf-8")
+    # The settings by the values they have, in the scripts and in the text alike.
+    cut = prepare.parse_args(["raw", "out"])
+    assert (cut.patch, cut.positives, cut.negatives, cut.val_negatives, cut.edge) == (
+        64,
+        4,
+        24,
+        8,
+        4,
+    )
+    for said in (
+        "128 voxels for the default `--patch 64`",
+        "up to 24 lesion-free 64-voxel patches (`--negatives`)",
+        "4 around each lesion (`--positives`)",
+        "a border of 4 voxels (`--edge`)",
+        "up to 8 lesion-free ones (`--val-negatives`)",
+    ):
+        assert said in readme
+    for name in ("positives", "negatives_per_positive", "prior"):
+        assert f"`{name}={train.DEFAULTS[name]}`" in readme
+    # The full cohort's epoch, from the counts of the one full run: 135 training lesions.
+    crops = 135 * train.DEFAULTS["positives"]
+    negatives = crops * train.DEFAULTS["negatives_per_positive"]
+    assert (crops, negatives, 206 * cut.negatives) == (540, 1620, 4944)
+    assert "540 crops and 1,620 of up to 4,944 lesion-free patches" in readme
+    assert "an epoch of 2,160 patches" in readme
+    # The reason, with the measured value it rests on, and no more than is known: the low
+    # bias is a guess at a cure, and no run has trained with any of this.
+    assert "0.7536" in readme and "1.118" in readme
+    assert "is a hypothesis, not a tested fix" in readme
+    assert "**no run has used them yet**" in readme
+    assert "**No run has used the new sampling or the starting bias yet**" in readme
+    source = (EXAMPLE_DIR / "train.py").read_text(encoding="utf-8")
+    comment = source[source.index("# The output bias starts") : source.index('"prior": 0.01')]
+    assert "0.7536" in comment and "1.118" in comment and "A hypothesis" in comment
+    # What the change does to an estimate is itself given as an estimate.
+    (row,) = [line for line in readme.splitlines() if line.startswith("| Time |")]
+    assert "Estimates for what has changed" in row
+    assert "now over 89 scans (50 validation and 39 test), takes about 9 minutes" in row
+    assert "`prepare.py` with `--download` and `--val-scans`" in readme
+    assert "`val_subjects.json`" in readme and "shape in voxels" in readme
+    assert "format 1" in readme and "prepare the data again" in readme
+    # A run that never left zero scores its first epoch, and the text does not hide it.
+    assert "When no epoch scores above 0" in readme and "the first epoch's" in readme
 
 
 def test_the_launcher_hands_a_named_key_to_the_pull(launcher):

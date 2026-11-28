@@ -4,8 +4,8 @@ Standard library only. colab.sh sends it with `colab exec -f`, and it reads its 
 /content/lausanne/config.json (or `--config FILE`). Steps that fail are recorded and the rest
 still run, so the results archive always says what happened:
 
-    install the wheel -> unpack this example -> prepare.py -> tt run train.py per seed
-    -> tt export each run -> results.zip
+    install the wheel -> unpack this example -> prepare.py --val-scans
+    -> tt run train.py per seed -> tt export each run -> results.zip
 
 With a `score` object in the settings nothing is trained. Saved weights, uploaded beside the
 wheel, are scored again on whole scans, once for each way of combining the windows:
@@ -149,6 +149,9 @@ def prepare_arguments(settings: Settings) -> list[str]:
     if settings.score:
         # Scoring reads whole scans alone; the patches are two thirds of the preparation.
         args.append("--scans-only")
+    else:
+        # A training run ends by scoring the whole validation scans too, so they are kept.
+        args.append("--val-scans")
     return args + settings.prepare_options
 
 

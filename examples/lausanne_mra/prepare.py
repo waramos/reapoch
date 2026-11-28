@@ -11,9 +11,15 @@ text files are fetched, from the public S3 listing, never the derivatives as a w
 200 GB). A file already on disk at its listed size is not fetched again, so an interrupted run
 can be started again with the same command.
 
-OUT_DIR receives `patches.npz` (training and validation patches with the subject of each),
-`meta.json` (counts, splits and what was checked) and `test/`, one file per held-out scan. The
-split is by subject, from a hash of the subject id, so no person is on two sides.
+OUT_DIR receives `patches.npz`, `meta.json` (counts, splits and what was checked) and `test/`,
+one file per held-out scan. The split is by subject, from a hash of the subject id, so no person
+is on two sides. `patches.npz` holds, with the subject and scan of each:
+
+- for every training lesion one block, a cube of twice the patch size around the lesion, from
+  which train.py cuts its lesion patches afresh each epoch;
+- lesion-free training patches, the pool train.py draws from each epoch;
+- the validation patches, with and without a lesion. They are fixed: they choose the epoch, so
+  every epoch must be measured on the same ones.
 
 `--val-scans` also keeps the validation scans whole, under `val/`, so that a choice about the
 detection can be made on them and not on the test scans. `--scans-only` writes the whole scans
@@ -52,7 +58,9 @@ BUCKET_URL = "https://s3.amazonaws.com/openneuro.org"
 DATASET = "ds003949"
 PREFIX = DATASET + "/"
 EXPECTED_DOI = "10.18112/openneuro.ds003949.v1.0.0"
-FORMAT = 1
+# 2: training lesions are stored as blocks, not as patches. train.py and score.py refuse a
+# folder of another format.
+FORMAT = 2
 SPLITS = ("train", "val", "test")
 GROUPS = ("patient", "control")
 TEXT_FILES = ("participants.tsv", "dataset_description.json")
@@ -567,18 +575,50 @@ def _overlaps(centre: np.ndarray, size: int, box: dict[str, Any], margin: int) -
     return True
 
 
-def positive_centres(boxes, count: int, size: int, rng: np.random.Generator) -> list:
-    """Centres near each lesion, never further from it than a quarter of a patch.
+def anchor_span(size: int, edge: int) -> tuple[int, int]:
+    """Where in a patch its lesion's anchor voxel may lie, along each axis: [low, high).
 
-    The offset keeps the lesion off the patch centre (so the model cannot learn that a lesion
-    is always in the middle) while the anchor voxel stays inside the patch.
+    Everywhere but a border of `edge` voxels. The one rule for the validation patches cut
+    here and the crops train.py cuts each epoch: the first run's patches kept every lesion
+    within a quarter of a patch of the middle, and the model learnt to answer only there.
+    The border keeps a little of the lesion's surroundings in view on every side; the anchor
+    itself is always in the patch, so no lesion patch can pass for a lesion-free one.
     """
+    if edge < 0 or 2 * edge >= size:
+        raise ValueError(
+            f"an edge of {edge} voxels leaves the anchor no place in a patch of {size}: "
+            "it must be 0 or more and less than half the patch"
+        )
+    return edge, size - edge
+
+
+def anchored_centres(boxes, count: int, size: int, edge: int, rng: np.random.Generator) -> list:
+    """Centres of `count` patches per lesion, with its anchor wherever `anchor_span` allows."""
+    low, high = anchor_span(size, edge)
     centres = []
     for box in boxes:
         anchor = np.array(box["anchor"])
         for _ in range(count):
-            centres.append(anchor + rng.integers(-(size // 4), size // 4 + 1, size=3))
+            # The anchor's place in the patch, and from it the patch's first voxel; `extract`
+            # is given centres.
+            centres.append(anchor - rng.integers(low, high, size=3) + size // 2)
     return centres
+
+
+def lesion_block(
+    image: np.ndarray, label: np.ndarray, anchor: Iterable[int], size: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """The cube of twice the patch size around a lesion's anchor voxel, and its lesion mask.
+
+    Twice the patch, so that a patch which holds the anchor anywhere lies inside the block:
+    the anchor is the block's voxel `size` on every axis. The mask marks every lesion in the
+    block, not this one alone.
+    """
+    anchor = [int(a) for a in anchor]
+    block, mask = extract(image, anchor, 2 * size), extract(label, anchor, 2 * size) > 0
+    if not mask[size, size, size]:
+        raise RuntimeError("a lesion block is not centred on a lesion voxel")
+    return block, mask
 
 
 def negative_centres(
@@ -675,13 +715,14 @@ def cut(
     val_scans: bool = False,
     scans_only: bool = False,
 ) -> dict[str, Any]:
-    """Read each scan, resample and normalise it, and cut patches or keep it whole for test.
+    """Read each scan, resample and normalise it, and cut it or keep it whole for test.
 
-    With `val_scans` the validation scans are kept whole too, beside their patches. With
-    `scans_only` only whole scans are written: no patch is cut, and a training scan, which
-    would give nothing else, is not opened at all.
+    A training scan gives a block per lesion and lesion-free patches; a validation scan
+    gives fixed patches of both kinds. With `val_scans` the validation scans are kept whole
+    too, beside their patches. With `scans_only` only whole scans are written: nothing is
+    cut, and a training scan, which would give nothing else, is not opened at all.
     """
-    size = int(settings["patch"])
+    size, edge = int(settings["patch"]), int(settings["edge"])
     whole_splits = ("val", "test") if val_scans or scans_only else ("test",)
     salt, fractions = settings["salt"], settings["split"]
     headers = check_headers(raw, sessions)
@@ -694,6 +735,7 @@ def cut(
     check_grids(headers, target)
 
     images, masks, subjects, scans, splits, positive = [], [], [], [], [], []
+    blocks, block_masks, block_subjects, block_scans = [], [], [], []
     lesions_seen, scan_records = [], []
     whole_files: dict[str, list[dict[str, Any]]] = {split: [] for split in whole_splits}
     for split in whole_splits:
@@ -715,6 +757,7 @@ def cut(
                     "source_shape": list(header["shape"]),
                     "source_spacing": [round(v, 4) for v in header["spacing"]],
                     "shape": list(output_shape(header["shape"], header["spacing"], target)),
+                    "blocks": 0,
                     "positive": 0,
                     "negative": 0,
                     "read": False,
@@ -747,7 +790,7 @@ def cut(
             label[resampled & (label == 0)] = index
             boxes.append(lesion_box(resampled))
         rng = _rng(int(settings["seed"]), session.name)
-        made = {"positive": 0, "negative": 0}
+        made = {"blocks": 0, "positive": 0, "negative": 0}
         if split in whole_splits:
             name = f"{session.name}.npz"
             np.savez_compressed(
@@ -768,13 +811,24 @@ def cut(
                 }
             )
         if split != "test" and not scans_only:
-            chosen = [(c, True) for c in positive_centres(boxes, settings["positives"], size, rng)]
-            chosen += [
-                (c, False)
-                for c in negative_centres(
-                    image, boxes, settings["negatives"], size, settings["margin"], rng
-                )
-            ]
+            chosen = []
+            if split == "train":
+                # No patch is cut around a training lesion here: train.py cuts new ones
+                # from the block each epoch.
+                for box in boxes:
+                    block, block_mask = lesion_block(image, label, box["anchor"], size)
+                    blocks.append(block)
+                    block_masks.append(np.packbits(block_mask.ravel()))
+                    block_subjects.append(session.subject)
+                    block_scans.append(session.name)
+                made["blocks"] = len(boxes)
+                wanted = settings["negatives"]
+            else:
+                centres = anchored_centres(boxes, settings["positives"], size, edge, rng)
+                chosen += [(c, True) for c in centres]
+                wanted = settings["val_negatives"]
+            centres = negative_centres(image, boxes, wanted, size, settings["margin"], rng)
+            chosen += [(c, False) for c in centres]
             for centre, is_positive in chosen:
                 patch_mask = extract(label, centre, size) > 0
                 if is_positive != bool(patch_mask.any()):
@@ -801,7 +855,8 @@ def cut(
         )
         print(
             f"{number}/{len(sessions)} {session.name} ({split}, {groups[session.subject]}): "
-            f"{len(boxes)} lesions, {made['positive']}+{made['negative']} patches, "
+            f"{len(boxes)} lesions, {made['blocks']} blocks, "
+            f"{made['positive']}+{made['negative']} patches, "
             f"{time.perf_counter() - started:.1f} s",
             flush=True,
         )
@@ -814,17 +869,32 @@ def cut(
     if not scans_only:
         if not images:
             raise RuntimeError("no training or validation patches were cut")
+        # A line before the one long step that prints nothing: the launcher watches for silence.
+        print(f"writing {len(blocks)} blocks and {len(images)} patches", flush=True)
+        arrays = {}
+        # Each list is let go as soon as it is one array: together, twice over, the full
+        # cohort's patches would be the largest thing this script holds.
+        for name, pieces, shape in (
+            ("images", images, (0, size, size, size)),
+            ("masks", masks, (0, size**3 // 8)),
+            ("blocks", blocks, (0, 2 * size, 2 * size, 2 * size)),
+            ("block_masks", block_masks, (0, size**3)),
+        ):
+            arrays[name] = np.stack(pieces) if pieces else np.zeros(shape, dtype=np.uint8)
+            pieces.clear()
         partial = out / "patches.partial.npz"
         np.savez(
             partial,
-            images=np.stack(images),
-            masks=np.stack(masks),
+            **arrays,
             subject=np.array(subjects),
             scan=np.array(scans),
             split=np.array(splits),
             positive=np.array(positive, dtype=bool),
+            block_subject=np.array(block_subjects, dtype=str),
+            block_scan=np.array(block_scans, dtype=str),
             patch=np.array(size),
         )
+        del arrays
         os.replace(partial, out / "patches.npz")
 
     counts = {}
@@ -836,6 +906,7 @@ def cut(
             "controls": sum(1 for s in by_split[split] if groups[s] == "control"),
             "scans": len(records),
             "lesions": sum(r["lesions"] for r in records),
+            "blocks": sum(r["blocks"] for r in records),
             "positive_patches": sum(r["positive"] for r in records),
             "negative_patches": sum(r["negative"] for r in records),
         }
@@ -897,8 +968,21 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--download", action="store_true", help="fetch what is missing first")
     parser.add_argument("--limit", type=int, default=0, help="keep this many subjects (0: all)")
     parser.add_argument("--patch", type=int, default=64, help="patch side in voxels")
-    parser.add_argument("--positives", type=int, default=4, help="patches per lesion")
-    parser.add_argument("--negatives", type=int, default=8, help="lesion-free patches per scan")
+    parser.add_argument(
+        "--positives", type=int, default=4, help="validation patches per validation lesion"
+    )
+    parser.add_argument(
+        "--negatives", type=int, default=24, help="lesion-free patches per training scan"
+    )
+    parser.add_argument(
+        "--val-negatives", type=int, default=8, help="lesion-free patches per validation scan"
+    )
+    parser.add_argument(
+        "--edge",
+        type=int,
+        default=4,
+        help="border of a lesion patch, in voxels, where the lesion's anchor voxel never lies",
+    )
     parser.add_argument(
         "--margin", type=int, default=8, help="voxels between negatives and lesions"
     )
@@ -927,6 +1011,8 @@ def main(argv: list[str] | None = None, opener: Opener | None = None) -> dict[st
         raise ValueError(f"--split shares must add up to 1: {args.split}")
     if args.patch < 8 or args.patch % 8:
         raise ValueError("--patch must be a multiple of 8")
+    # Here and not at the first lesion: a bad value must not cost the download.
+    anchor_span(args.patch, args.edge)
     raw.mkdir(parents=True, exist_ok=True)
     out.mkdir(parents=True, exist_ok=True)
 
@@ -966,6 +1052,8 @@ def main(argv: list[str] | None = None, opener: Opener | None = None) -> dict[st
         "patch": args.patch,
         "positives": args.positives,
         "negatives": args.negatives,
+        "val_negatives": args.val_negatives,
+        "edge": args.edge,
         "margin": args.margin,
         "spacing": args.spacing,
         "split": fractions,
@@ -990,12 +1078,13 @@ def main(argv: list[str] | None = None, opener: Opener | None = None) -> dict[st
 
 
 def print_counts(meta: dict[str, Any]) -> None:
-    print("split  subjects  patients  controls  scans  lesions  positives  negatives")
+    # Blocks are the training lesions; positives and negatives are fixed patches.
+    print("split  subjects  patients  controls  scans  lesions  blocks  positives  negatives")
     for split, row in meta["counts"].items():
         print(
             f"{split:<6} {row['subjects']:>8}  {row['patients']:>8}  {row['controls']:>8}  "
-            f"{row['scans']:>5}  {row['lesions']:>7}  {row['positive_patches']:>9}  "
-            f"{row['negative_patches']:>9}"
+            f"{row['scans']:>5}  {row['lesions']:>7}  {row['blocks']:>6}  "
+            f"{row['positive_patches']:>9}  {row['negative_patches']:>9}"
         )
     print(
         f"lesion masks that look like spheres (IoU >= {SPHERE_IOU}): "
