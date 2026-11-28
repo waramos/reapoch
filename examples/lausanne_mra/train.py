@@ -66,7 +66,8 @@ DEFAULTS = {
     # first run's "yes" was one value, 0.7536, which is sigmoid(bias) for its learnt bias of
     # 1.118: it said "lesion" wherever all its last features were off, so whatever it had not
     # learnt to call normal read as a lesion. Starting low makes "every feature off" mean "no
-    # lesion" at the start. A hypothesis: no run has shown that training keeps it so.
+    # lesion" at the start. A hypothesis when written; in the one run since, the bias ended
+    # near -4.95 and never came back up (see the README, "The retrained run").
     "prior": 0.01,
     # Above 0: an epoch of at most about this many patches, by keeping only some of the
     # lesion blocks, drawn at random once (never fewer than one block).

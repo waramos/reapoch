@@ -3435,7 +3435,7 @@ def test_the_text_says_what_was_measured_and_names_the_runs_as_the_job_does():
     # A full run exists, so the text may no longer say that none does; and a scoring session
     # has been timed, so its length is no longer given as an estimate.
     assert "Nothing here has been run on Colab yet" not in readme
-    assert "One full run exists" in readme and "costs minutes" not in readme
+    assert "Two full runs exist" in readme and "costs minutes" not in readme
     (row,) = [line for line in readme.splitlines() if line.startswith("| Scoring (`--score`)")]
     assert "measured once, on a T4" in row and "estimate" not in row
     assert "about 28 minutes" in row and "0.57 compute units" in row
@@ -3444,15 +3444,22 @@ def test_the_text_says_what_was_measured_and_names_the_runs_as_the_job_does():
     assert "has not been measured" not in readme and "Nothing has been measured" not in readme
     rows = [line.split("|")[1:6] for line in readme.splitlines() if " of 35 |" in line]
     rows += [line.split("|")[1:6] for line in readme.splitlines() if " of 28 |" in line]
+    # The two aggregates on the first model, then the first model against the retrained one.
     assert [[cell.strip() for cell in row[1:]] for row in rows] == [
         ["`mean`", "2 of 35", "0.64", "0.452"],
         ["`centre`", "27 of 35", "15.09", "0.503"],
+        ["first", "27 of 35", "15.09", "0.503"],
+        ["retrained", "28 of 35", "7.64", "0.713"],
         ["`mean`", "1 of 28", "0.38", "0.582"],
         ["`centre`", "20 of 28", "13.79", "0.522"],
+        ["first", "20 of 28", "13.79", "0.522"],
+        ["retrained", "19 of 28", "6.46", "0.588"],
     ]
-    assert rows[0][0].strip().startswith("Validation") and rows[2][0].strip().startswith("Test")
+    assert rows[0][0].strip().startswith("Validation") and rows[4][0].strip().startswith("Test")
     assert f"- `{train.DEFAULTS['aggregate']}` (the default)" in readme
-    assert "has **not** been tried" in readme
+    # The retrained run is reported with the bar it was held to, and as one seed.
+    assert "has **not** been tried" not in readme
+    assert "Neither was met" in readme and "This is one seed and one run" in readme
     changelog = (EXAMPLE_DIR.parents[1] / "CHANGELOG.md").read_text(encoding="utf-8")
     assert "not yet run on Colab" not in changelog
     assert "the last epoch's and the best one's" in readme
@@ -3489,12 +3496,12 @@ def test_the_text_describes_the_new_sampling_and_promises_nothing_of_it():
     assert (crops, negatives, 206 * cut.negatives) == (540, 1620, 4944)
     assert "540 crops and 1,620 of up to 4,944 lesion-free patches" in readme
     assert "an epoch of 2,160 patches" in readme
-    # The reason, with the measured value it rests on, and no more than is known: the low
-    # bias is a guess at a cure, and no run has trained with any of this.
+    # The reason, with the measured value it rests on, and no more than is known: one run
+    # has trained this way, which shows what its bias did and not which change helped.
     assert "0.7536" in readme and "1.118" in readme
-    assert "is a hypothesis, not a tested fix" in readme
-    assert "**no run has used them yet**" in readme
-    assert "**No run has used the new sampling or the starting bias yet**" in readme
+    # One run has trained this way since: the text says what its bias did and no more.
+    assert "no run has used them yet" not in readme
+    assert "was a hypothesis" in readme and "does not show which of them did it" in readme
     source = (EXAMPLE_DIR / "train.py").read_text(encoding="utf-8")
     comment = source[source.index("# The output bias starts") : source.index('"prior": 0.01')]
     assert "0.7536" in comment and "1.118" in comment and "A hypothesis" in comment
