@@ -555,6 +555,23 @@ def kill_process_tree(proc: subprocess.Popen, grace: float = 10.0) -> None:
         proc.wait()
 
 
+def program_on_path(name: str) -> str | None:
+    """How to start a tool the tracker itself calls, such as git or ssh.
+
+    Elsewhere the bare name is enough: only `PATH` is searched for it. Windows looks in the
+    directory `tt` was started in first, which may be a project that arrived from someone
+    else, so there the answer is the full path of `NAME.exe` in a directory of `PATH`, or
+    None when there is none.
+    """
+    if sys.platform != "win32":
+        return name
+    for directory in os.environ.get("PATH", "").split(os.pathsep):
+        candidate = os.path.join(directory, name + ".exe")
+        if os.path.isabs(directory) and os.path.isfile(candidate):
+            return os.path.abspath(candidate)
+    return None
+
+
 def run_git(
     args: list[str], cwd: Path, timeout: float = 20.0
 ) -> subprocess.CompletedProcess[str] | None:
@@ -574,7 +591,10 @@ def run_git(
         GIT_TERMINAL_PROMPT="0",
         GIT_OPTIONAL_LOCKS="0",
     )
-    command = ["git", "-c", "core.fsmonitor=false", "-c", "protocol.allow=never", *args]
+    git = program_on_path("git")
+    if git is None:
+        return None
+    command = [git, "-c", "core.fsmonitor=false", "-c", "protocol.allow=never", *args]
     try:
         return subprocess.run(
             command,

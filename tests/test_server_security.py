@@ -15,6 +15,7 @@ import shutil
 import socket
 import stat
 import sys
+import time
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -644,6 +645,8 @@ def test_a_stop_request_creates_the_control_directory_for_its_owner_only(client,
 # --- machine details stay out of responses -----------------------------------
 
 HOST = "tt-host-name.example"
+# The lock names this test's own process, so it must say when that process could have begun.
+WORKER_STARTED = time.time()
 USER = "tt-user-name-example"
 TRAINING_PID = 987654320
 SUPERVISOR_PID = 987654321
@@ -783,7 +786,7 @@ def private(store, tmp_path, monkeypatch):
         cwd=tmp_path,
         sweep={"id": "sweep-example", "params": {"lr": "0.1", "api_key": HIDDEN}},
     )
-    lock = {"pid": os.getpid(), "host": HOST, "started": 1.0}
+    lock = {"pid": os.getpid(), "host": HOST, "started": WORKER_STARTED}
     (store / "queue" / "worker.lock").write_text(json.dumps(lock), encoding="utf-8")
 
     with _client() as test_client:
@@ -856,7 +859,9 @@ def test_what_the_other_endpoints_show_instead(private):
     assert f"saved to <store>{os.sep}runs{os.sep}{run_id}" in logs
 
     body = private.get("/api/queue").json()
-    assert body["worker"] == {"started": 1.0}, "the worker's process id and host stay local"
+    assert body["worker"] == {"started": WORKER_STARTED}, (
+        "the worker's process id and host stay local"
+    )
     (listed,) = body["jobs"]
     assert listed["request"]["command"] == ["python", *SHOWN_COMMAND]
     assert listed["request"]["environment"] == {"kind": "venv"}

@@ -113,6 +113,35 @@ def test_reading_settings_in_a_hostile_repository_runs_nothing(project, tmp_path
         pytest.skip("this git does not fetch missing objects here, so the control did not fire")
 
 
+def test_on_windows_a_tool_is_started_from_path_and_never_from_the_working_directory(
+    monkeypatch, tmp_path
+):
+    from training_tracker.remote import pull
+
+    here, tools = tmp_path / "project", tmp_path / "tools"
+    for directory in (here, tools):
+        directory.mkdir()
+    for name in ("git.exe", "ssh.exe"):
+        (here / name).write_bytes(b"")
+    (tools / "ssh.exe").write_bytes(b"")
+    monkeypatch.chdir(here)
+    monkeypatch.setattr(_util.sys, "platform", "win32")
+    monkeypatch.setenv("PATH", os.pathsep.join(["", ".", str(tools)]))
+    started = []
+
+    def run(command, **kwargs):
+        started.append(command[0])
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(_util.subprocess, "run", run)
+    # git lies only in the working directory: it is not started at all.
+    assert _util.run_git(["ls-files"], here) is None and started == []
+    with pytest.raises(FileNotFoundError):
+        pull._run(["scp", "x"])
+    pull._run(["ssh", "host"])
+    assert started == [str(tools / "ssh.exe")]
+
+
 def test_git_is_given_no_way_to_start_a_program(monkeypatch, tmp_path):
     seen = {}
 
@@ -122,8 +151,8 @@ def test_git_is_given_no_way_to_start_a_program(monkeypatch, tmp_path):
 
     monkeypatch.setattr(_util.subprocess, "run", run)
     _util.run_git(["ls-files"], tmp_path)
-    assert seen["command"][:5] == [
-        "git",
+    assert Path(seen["command"][0]).stem == "git"
+    assert seen["command"][1:5] == [
         "-c",
         "core.fsmonitor=false",
         "-c",

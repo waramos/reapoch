@@ -71,6 +71,13 @@ def cmd_preflight(args):
     if args.backend != "rocm":
         env["CUDA_VISIBLE_DEVICES"] = ""
     argv, env = envspec.build(spec, command, env)
+    # Imported here: `envs` reads the launcher.
+    from ..envs.tools import resolve_command
+
+    try:
+        argv[0] = resolve_command(argv[0], env.get("PATH") or env.get("Path"))
+    except FileNotFoundError:
+        raise SystemExit(f"tt preflight: could not start {argv[0]}: not found on PATH") from None
     env[HARDWARE_ENV] = json.dumps(hardware)
     env["TT_PREFLIGHT_CONFIG"] = json.dumps(config)
     env["PYTHONPATH"] = os.pathsep.join(p for p in (_sdk_path(), env.get("PYTHONPATH", "")) if p)

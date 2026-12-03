@@ -457,9 +457,8 @@ def _launch_locked(
     # working directory, which may be a project that arrived from elsewhere.
     from ..envs.tools import resolve_command
 
-    argv[0] = resolve_command(argv[0], env.get("PATH") or env.get("Path"))
-
     try:
+        argv[0] = resolve_command(argv[0], env.get("PATH") or env.get("Path"))
         proc = subprocess.Popen(
             argv,
             env=env,

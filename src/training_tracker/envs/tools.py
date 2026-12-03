@@ -7,6 +7,7 @@ here is run.
 
 from __future__ import annotations
 
+import errno
 import importlib.util
 import os
 import platform
@@ -73,7 +74,9 @@ def resolve_command(program: str, path: str | None = None) -> str:
     A name with a directory in it is left alone: the person wrote where it is. A bare name
     is looked for as `on_path` does, so `python` or `pixi` lying in the working directory
     is not taken in place of the one on `PATH`. A name `PATH` does not have is returned
-    unchanged, and starting it fails or succeeds as it would have.
+    unchanged, and starting it fails as it would have. Not on Windows: there the system
+    looks for a bare name in the directory `tt` was started in before it gives up, so the
+    name is refused here with FileNotFoundError instead.
     """
     if os.path.dirname(program):
         return program
@@ -82,6 +85,8 @@ def resolve_command(program: str, path: str | None = None) -> str:
         text = os.environ.get("PATH", "") if path is None else path
         directories = [entry for entry in text.split(os.pathsep) if os.path.isabs(entry)]
         found = _in_directories(program, directories, ("",))
+    if found is None and sys.platform == "win32":
+        raise FileNotFoundError(errno.ENOENT, "not found on PATH", program)
     return found or program
 
 

@@ -32,7 +32,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from .._util import atomic_write_json, read_json
+from .._util import atomic_write_json, program_on_path, read_json
 from ..paths import ensure_store, runs_dir
 from ..store.bundle import _unsafe_part
 from ..store.layout import valid_run_id
@@ -260,13 +260,21 @@ def _apply(
     return changed
 
 
+def _run(command: list[str], **options: Any) -> subprocess.CompletedProcess:
+    """Start the transport's program, found on `PATH` and never in the working directory."""
+    program = program_on_path(command[0]) if not os.path.dirname(command[0]) else command[0]
+    if program is None:
+        raise FileNotFoundError(2, "not found on PATH", command[0])
+    return subprocess.run([program, *command[1:]], **options)
+
+
 def pull_once(
     remote: Remote,
     home: Path | None = None,
     runs: list[str] | None = None,
     checkpoints: bool = False,
     timeout: float = PULL_TIMEOUT_S,
-    run_command: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+    run_command: Callable[..., subprocess.CompletedProcess] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Copy what is new on the remote. Returns `{run_id: {"files", "bytes"}}` for changed runs.
 
@@ -302,7 +310,9 @@ def pull_once(
     }
     stdin = (json.dumps(request) + "\n").encode("utf-8") + agent
     try:
-        result = run_command(remote.command(), input=stdin, capture_output=True, timeout=timeout)
+        result = (run_command or _run)(
+            remote.command(), input=stdin, capture_output=True, timeout=timeout
+        )
     except FileNotFoundError as exc:
         raise PullError(f"cannot start {exc.filename!r}; is it installed?") from None
     except subprocess.TimeoutExpired:

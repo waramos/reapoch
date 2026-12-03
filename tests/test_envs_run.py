@@ -1000,7 +1000,12 @@ def test_a_command_is_found_on_path_and_never_in_the_working_directory(tmp_path,
     path = os.pathsep.join(["", ".", str(tools)])
     assert resolve_command("trainer", path) == str(tools / f"trainer{suffix}")
     assert resolve_command(f"trainer{suffix}", path) == str(tools / f"trainer{suffix}")
-    # Not on PATH: left as written, never turned into the file in the working directory.
-    assert resolve_command("planted", path) == "planted"
+    # Not on PATH: never turned into the file in the working directory. Windows would
+    # find that file itself when given the bare name, so there the name is refused.
+    if sys.platform == "win32":
+        with pytest.raises(FileNotFoundError):
+            resolve_command("planted", path)
+    else:
+        assert resolve_command("planted", path) == "planted"
     written = os.path.join(".", "planted")
     assert resolve_command(written, path) == written

@@ -7,7 +7,6 @@ import json
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -305,9 +304,14 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     except (FileNotFoundError, ValueError) as exc:
         raise SystemExit(f"tt analyze: {exc}") from None
     env["PYTHONPATH"] = os.pathsep.join(p for p in (_sdk_path(), env.get("PYTHONPATH", "")) if p)
-    executable = shutil.which(argv[0], path=env.get("PATH") or env.get("Path"))
-    if executable:
-        argv[0] = executable
+    # Imported here: `envs` reads the launcher.
+    from ..envs.tools import resolve_command
+
+    # `PATH` only: `shutil.which` looks in the working directory first on Windows.
+    try:
+        argv[0] = resolve_command(argv[0], env.get("PATH") or env.get("Path"))
+    except FileNotFoundError:
+        raise SystemExit(f"tt analyze: could not start {argv[0]}: not found on PATH") from None
     before = {entry["name"] for entry in list_results(reader.paths.root)}
     print(f"[tt] {'checking the spec for' if args.check else 'analysing'} {reader.id} in "
           f"{_tilde(spec.label())}" + (f" backend={backend}" if backend else ""),
