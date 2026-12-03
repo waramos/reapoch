@@ -558,9 +558,13 @@ def _show_noise(record: dict[str, Any], difference: float | None, as_json: bool)
         for row in record["evaluations"]
     ]
     print(cli._table(["EPOCH", "STEP", "MEAN", "SPREAD", "A DIFFERENCE HAS TO EXCEED"], rows))
+    chance = search.chance_by_seeds_alone(len(record["runs"]))
+    often = "" if chance is None else f" in about one case of {round(1 / chance)}"
     print(
         "The spread is the standard deviation over the runs. Two single runs differ by more "
-        f"than {search.CLEAR:.1f} times it in about one case of twenty by their seeds alone."
+        f"than {search.CLEAR:.1f} times it{often} by their seeds alone, with the spread "
+        f"measured from {len(record['runs'])} runs. More seeds make that rarer, down to one "
+        "case of 22."
     )
     if difference is not None:
         first = search.earliest_clear(record, difference)

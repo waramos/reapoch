@@ -37,7 +37,7 @@ tt sweep noise --of RUN RUN RUN --metric val/dice         # from runs that exist
 tt sweep noise --same-group GROUP --metric val/dice
 ```
 
-`--seeds N` trains the command N times with `seed=0` to `seed=N-1` added to it (`--seed-key` names another config key), one after another. The table gives, for each epoch, the mean of the metric, its **spread** (the standard deviation over the runs), and the difference between two single runs that stands clear of it: 2.8 times the spread, which two runs exceed by their seeds alone in about one case of twenty.
+`--seeds N` trains the command N times with `seed=0` to `seed=N-1` added to it (`--seed-key` names another config key), one after another. The table gives, for each epoch, the mean of the metric, its **spread** (the standard deviation over the runs), and the difference between two single runs that stands clear of it: 2.8 times the spread, which two runs exceed by their seeds alone in about one case of five when the spread comes from three seeds, one of nine from five seeds and one of thirteen from ten (the spread is itself an estimate, so the fewer the seeds the more often). The command prints the figure for the seeds it was given.
 
 `--difference D` adds the first epoch from which a difference of D stays clear of the spread to the end. A cut before that epoch compares candidates by their seeds. An epoch in the middle where the spread happens to be small does not count if a later one is noisy again.
 
