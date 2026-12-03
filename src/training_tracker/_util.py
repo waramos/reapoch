@@ -558,16 +558,15 @@ def kill_process_tree(proc: subprocess.Popen, grace: float = 10.0) -> None:
 def program_on_path(name: str) -> str | None:
     """How to start a tool the tracker itself calls, such as git or ssh.
 
-    Elsewhere the bare name is enough: only `PATH` is searched for it. Windows looks in the
-    directory `tt` was started in first, which may be a project that arrived from someone
-    else, so there the answer is the full path of `NAME.exe` in a directory of `PATH`, or
-    None when there is none.
+    The full path of the program in an absolute directory of `PATH`, or None when there is
+    none. The bare name is never handed on: Windows would look for it in the directory `tt`
+    was started in, which may be a project that arrived from someone else, and elsewhere an
+    empty or relative entry of `PATH` means that same directory.
     """
-    if sys.platform != "win32":
-        return name
+    suffix = ".exe" if sys.platform == "win32" else ""
     for directory in os.environ.get("PATH", "").split(os.pathsep):
-        candidate = os.path.join(directory, name + ".exe")
-        if os.path.isabs(directory) and os.path.isfile(candidate):
+        candidate = os.path.join(directory, name + suffix)
+        if os.path.isabs(directory) and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
             return os.path.abspath(candidate)
     return None
 

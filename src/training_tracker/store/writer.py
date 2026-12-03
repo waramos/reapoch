@@ -31,6 +31,9 @@ class JsonlWriter:
         # Whether the latest flush reached the file. A caller that deletes on the strength
         # of a record reads this first.
         self.written = True
+        # Whether the latest flush is known to be on the disk. Always true for a writer that
+        # is not durable: it never asked.
+        self.synced = True
         self._first_append = True
 
     def append(self, obj: Any) -> None:
@@ -67,13 +70,19 @@ class JsonlWriter:
                     handle.flush()
                     try:
                         os.fsync(handle.fileno())
+                        self.synced = True
                     except OSError:
-                        # Some filesystems refuse it. The line is written all the same,
-                        # and calling it unwritten would stop checkpoints being counted.
-                        pass
+                        # Some filesystems refuse it. The line is written all the same, so
+                        # it counts as written; what may not be done is to delete on its
+                        # strength, and `synced` says so.
+                        self.synced = False
             self.written = True
         except OSError as exc:
             self.written = False
+            self.synced = False
+            # Part of the line may be in the file. The next flush looks at the file's end
+            # again and starts on a new line, or its record would be joined to the broken one.
+            self._first_append = True
             if not self._failed:
                 self._failed = True
                 warn(f"cannot write {self.path}: {exc}")

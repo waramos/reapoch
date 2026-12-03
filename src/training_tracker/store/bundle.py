@@ -510,10 +510,16 @@ def _being_written(reader: RunReader) -> bool:
     status = reader.status()
     # `created` too: the supervisor writes that state and both process ids before the script
     # reaches `tt.init()`, and a script that never calls the SDK stays in it while it runs.
+    # The supervisor writes the status once more when the script exits, whatever state the
+    # script itself has recorded: a script may call `finish()` and go on with its cleanup.
+    supervisor = status.get("supervisor_pid")
+    if supervisor and run_process_alive(supervisor, status):
+        return True
+    # The script's own process counts only until it has ended the run: a notebook that has
+    # finished a run stays alive and writes nothing more.
     if status.get("state", "created") not in ("running", "created"):
         return False
-    pids = [pid for pid in (status.get("pid"), status.get("supervisor_pid")) if pid]
-    return any(run_process_alive(pid, status) for pid in pids)
+    return bool(status.get("pid")) and run_process_alive(status.get("pid"), status)
 
 
 def import_run(bundle: Path, home: Path | None = None, force: bool = False) -> RunReader:

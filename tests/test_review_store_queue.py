@@ -193,6 +193,13 @@ def test_bad_crc_preserves_existing_run(home, tmp_path):
     assert sorted(p.name for p in runs_dir(home).iterdir()) == [reader.id]
 
 
+def test_forced_import_replaces_a_run_its_live_process_has_finished(home, tmp_path):
+    reader = make_run(home)
+    # A notebook that has finished a run stays alive and writes nothing more to it.
+    atomic_write_json(reader.paths.status_json, {"state": "finished", "pid": os.getpid()})
+    import_run(bundle(tmp_path / "good.zip", reader.id), home, force=True)
+
+
 @pytest.mark.parametrize(
     "status",
     [
@@ -201,6 +208,9 @@ def test_bad_crc_preserves_existing_run(home, tmp_path):
         {"state": "created", "supervisor_pid": os.getpid()},
         # The supervisor is gone and the training process is not.
         {"state": "running", "supervisor_pid": 2**30, "pid": os.getpid()},
+        # The script has called finish() and is still cleaning up: its supervisor will
+        # write the status once more when it exits.
+        {"state": "finished", "supervisor_pid": os.getpid()},
     ],
 )
 def test_forced_import_refuses_a_run_that_is_still_running(home, tmp_path, status):

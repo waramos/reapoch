@@ -67,6 +67,7 @@ class CheckpointManager:
     ) -> None:
         self.directory = Path(directory)
         self.manifest_path = self.directory / "manifest.jsonl"
+        self._warned_unsynced = False
         self._manifest = JsonlWriter(self.manifest_path, durable=True)
         self._on_event = on_event
         self.keep_last = keep_last
@@ -247,7 +248,13 @@ class CheckpointManager:
             self._entries = [e for e in self._entries if e["file"] != name] + [entry]
             self._entries.sort(key=lambda r: (r["step"], r["t"]))
             self._history.append(entry)
-            self._prune()
+            if self._manifest.synced:
+                self._prune()
+            elif not self._warned_unsynced:
+                # Written but not known to be on the disk: after a power cut the line could
+                # be gone while a deletion made on its strength is not.
+                self._warned_unsynced = True
+                warn("the checkpoint manifest did not reach the disk; older checkpoints are kept")
         else:
             # The new file is on disk but the manifest does not name it, so a later reader
             # cannot find it. Removing older checkpoints now could leave none it can use.

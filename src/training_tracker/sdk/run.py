@@ -957,6 +957,8 @@ def init(
         **({} if supervised else {"supervisor_pid": None}),
         ended_at=None,
         failure=None,
+        # The last session's too: without the launcher nothing else would replace it.
+        exit_code=None,
         supervised=supervised,
         resumes=run.session,
     )

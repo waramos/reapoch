@@ -366,11 +366,14 @@ def test_a_session_without_the_launcher_forgets_the_last_supervisor(store, monke
     run.finish(status="failed")
     status = json.loads(run.paths.status_json.read_text(encoding="utf-8"))
     status["supervisor_pid"] = os.getpid()  # as a session under `tt run` leaves it
+    status["exit_code"] = 3
     run.paths.status_json.write_text(json.dumps(status), encoding="utf-8")
     monkeypatch.setenv("TT_RESUME_FROM", run.id)
     resumed = tt.init(project="p", argv=[])
     assert RunReader(run.dir).status().get("supervisor_pid") is None
+    assert RunReader(run.dir).status().get("exit_code") is None
     resumed.finish()
+    assert RunReader(run.dir).status().get("exit_code") is None
 
 
 def test_a_stop_asked_of_a_resumed_session_under_the_launcher_is_kept(store, monkeypatch):
@@ -396,6 +399,57 @@ def test_checkpoint_metrics_given_as_scalar_objects_are_kept(tmp_path):
     manager = CheckpointManager(tmp_path)
     manager.save({}, step=1, metrics={"val/loss": Scalar(), "note": "text"})
     assert manager.entries()[-1]["metrics"] == {"val/loss": 0.25}
+
+
+def test_nothing_is_pruned_on_a_manifest_line_that_did_not_reach_the_disk(tmp_path, monkeypatch):
+    manager = CheckpointManager(tmp_path, keep_last=1)
+    manager.save({}, step=1)
+    first = manager.latest()
+
+    def refused(fd):
+        raise OSError(5, "input/output error")
+
+    monkeypatch.setattr(os, "fsync", refused)
+    manager.save({}, step=2)
+    assert first.exists()
+    assert [entry["step"] for entry in manager.entries()] == [1, 2]
+
+
+def test_a_record_after_a_broken_manifest_line_starts_on_a_line_of_its_own(tmp_path, monkeypatch):
+    manager = CheckpointManager(tmp_path, keep_last=1)
+    manager.save({}, step=1)
+    real_open = open
+
+    class HalfWritten:
+        """A disk that fills while the line is being written."""
+
+        def __init__(self, handle):
+            self.handle = handle
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.handle.close()
+
+        def write(self, text):
+            self.handle.write(text[: len(text) // 2])
+            self.handle.flush()
+            raise OSError(28, "no space left on device")
+
+    def full(path, mode="r", *args, **kwargs):
+        handle = real_open(path, mode, *args, **kwargs)
+        if str(path).endswith("manifest.jsonl") and "a" in mode:
+            return HalfWritten(handle)
+        return handle
+
+    monkeypatch.setattr("builtins.open", full)
+    manager.save({}, step=2)
+    monkeypatch.undo()
+    manager.save({}, step=3)
+    # Whatever was removed, a fresh reader of the manifest finds a checkpoint that exists.
+    again = CheckpointManager(tmp_path, keep_last=1)
+    assert again.entries()[-1]["step"] == 3 and again.latest().exists()
 
 
 def test_nothing_is_pruned_when_the_manifest_cannot_be_written(tmp_path, monkeypatch):

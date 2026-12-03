@@ -27,6 +27,7 @@ import os
 import re
 import subprocess
 import tarfile
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -47,6 +48,10 @@ MAX_PULL_BYTES = 512 * 1024**2
 MAX_FILE_BYTES = 256 * 1024**2
 MAX_MEMBERS = 50_000
 PULL_TIMEOUT_S = 300.0
+# What the transport may hand back in all: the files a pull may bring, and room for the
+# archive's own headers and padding.
+MAX_RESPONSE_BYTES = MAX_PULL_BYTES + MAX_PULL_BYTES // 8 + 16 * 1024**2
+MAX_STDERR_BYTES = 4 * 1024**2
 
 
 class PullError(RuntimeError):
@@ -265,7 +270,62 @@ def _run(command: list[str], **options: Any) -> subprocess.CompletedProcess:
     program = program_on_path(command[0]) if not os.path.dirname(command[0]) else command[0]
     if program is None:
         raise FileNotFoundError(2, "not found on PATH", command[0])
-    return subprocess.run([program, *command[1:]], **options)
+    proc = subprocess.Popen(
+        [program, *command[1:]],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    out, err = bytearray(), bytearray()
+    too_much = threading.Event()
+
+    def feed() -> None:
+        try:
+            proc.stdin.write(options.get("input") or b"")
+            proc.stdin.close()
+        except OSError:
+            pass  # it ended without reading its request; its exit code says so
+
+    def take(stream: Any, into: bytearray, limit: int, fatal: bool) -> None:
+        while chunk := stream.read(65536):
+            if len(into) + len(chunk) <= limit:
+                into.extend(chunk)
+            elif fatal:
+                # The remote is not trusted. What it sends is counted as it arrives, not
+                # after all of it is in memory.
+                too_much.set()
+                proc.kill()
+                return
+            # Messages past their allowance are read and dropped, so the pipe never fills.
+
+    threads = [
+        threading.Thread(target=feed, daemon=True),
+        threading.Thread(
+            target=take, args=(proc.stdout, out, MAX_RESPONSE_BYTES, True), daemon=True
+        ),
+        threading.Thread(
+            target=take, args=(proc.stderr, err, MAX_STDERR_BYTES, False), daemon=True
+        ),
+    ]
+    for thread in threads:
+        thread.start()
+    try:
+        proc.wait(timeout=options.get("timeout"))
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        raise
+    finally:
+        for thread in threads:
+            thread.join(timeout=5)
+        for stream in (proc.stdout, proc.stderr):
+            stream.close()
+    if too_much.is_set():
+        raise PullError(
+            f"the remote sent more than one pull may bring ({MAX_RESPONSE_BYTES} bytes); "
+            "nothing was copied"
+        )
+    return subprocess.CompletedProcess(command, proc.returncode, bytes(out), bytes(err))
 
 
 def pull_once(

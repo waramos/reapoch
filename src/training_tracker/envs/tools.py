@@ -73,10 +73,10 @@ def resolve_command(program: str, path: str | None = None) -> str:
 
     A name with a directory in it is left alone: the person wrote where it is. A bare name
     is looked for as `on_path` does, so `python` or `pixi` lying in the working directory
-    is not taken in place of the one on `PATH`. A name `PATH` does not have is returned
-    unchanged, and starting it fails as it would have. Not on Windows: there the system
-    looks for a bare name in the directory `tt` was started in before it gives up, so the
-    name is refused here with FileNotFoundError instead.
+    is not taken in place of the one on `PATH`. A name the absolute directories of `PATH`
+    do not have is refused with FileNotFoundError. Handed on as written it could still be
+    found in the working directory: Windows looks there before it gives up, and elsewhere
+    an empty or relative entry of `PATH` means the same place.
     """
     if os.path.dirname(program):
         return program
@@ -85,9 +85,9 @@ def resolve_command(program: str, path: str | None = None) -> str:
         text = os.environ.get("PATH", "") if path is None else path
         directories = [entry for entry in text.split(os.pathsep) if os.path.isabs(entry)]
         found = _in_directories(program, directories, ("",))
-    if found is None and sys.platform == "win32":
+    if found is None:
         raise FileNotFoundError(errno.ENOENT, "not found on PATH", program)
-    return found or program
+    return found
 
 
 def read_version(program: str, timeout: float = VERSION_TIMEOUT_S) -> str | None:
