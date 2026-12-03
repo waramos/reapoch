@@ -136,7 +136,7 @@ First public release of Reapoch (package `reapoch`, import `training_tracker`, C
 
 See [docs/limits.md](docs/limits.md) for the full list of what has been tested and what has not. The main limits in this release are:
 
-- **Narrow real-hardware coverage:** tested mainly on Windows 11 and Ubuntu Linux with one Radeon RX 5700 XT (ROCm nightly on Linux) and one Google Colab Tesla T4 (CUDA); CUDA on Windows and other NVIDIA or AMD cards are untested, and Apple Silicon (`mps`) and macOS probes have run against fakes only.
+- **Narrow real-hardware coverage:** tested mainly on Windows 11 and Ubuntu Linux with one Radeon RX 5700 XT (ROCm nightly on Linux) and Google Colab Tesla T4, L4 and A100 cards (CUDA); CUDA on Windows and other NVIDIA or AMD cards are untested, and Apple Silicon (`mps`) and macOS probes have run against fakes only.
 - **Partial real-world coverage for environments, search, and analyses:** `tt env create` has run four real PyTorch installs (and one `--set analysis`) with `uv` only (`conda` and `mamba` are untested); `tt sweep --cuts` has run one real model search on CPU only; and analyses have been exercised on small models (MNIST VAE and nuclei U-Net).
 - **Limited real-host testing for `tt pull` and the trash:** `tt pull --follow` has run against a local store and Colab SSH, not a real `ssh://` host; `tt rm` and `tt restore` have run by hand on Linux only, while Windows file-locking behaviour is covered only by automated tests ([docs/windows-check.md](docs/windows-check.md)).
 - **One GPU on one local machine:** no multi-GPU orchestration, no dashboard authentication, and starting runs remotely (`tt run --on`) is not yet built.
