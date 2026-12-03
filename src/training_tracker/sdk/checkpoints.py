@@ -234,7 +234,12 @@ class CheckpointManager:
         self._history.append(entry)
         self._record_policy()
         self._manifest.write(entry)
-        self._prune()
+        if self._manifest.written:
+            self._prune()
+        else:
+            # The new file is on disk but the manifest does not name it, so a later reader
+            # cannot find it. Removing older checkpoints now could leave none it can use.
+            warn("the checkpoint manifest could not be written; older checkpoints are kept")
         if self._on_event is not None:
             self._on_event("checkpoint", step=int(step), file=name, size=entry["size"])
         return final

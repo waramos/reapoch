@@ -730,8 +730,10 @@ def _declared_comparison(
                 if entry is not None and state in _ELIGIBLE_BEST_STATES
             ]
             if candidates:
-                pick = min if direction == "min" else max
-                best_run = pick(candidates, key=lambda pair: pair[0])[1]
+                # Equal values are ordered by run id, the same rule the printed headline
+                # uses, so the two can never name different runs.
+                sign = 1 if direction == "min" else -1
+                best_run = min(candidates, key=lambda pair: (sign * pair[0], pair[1]))[1]
 
         if len(non_null_dirs) > 1:
             labels = ", ".join(

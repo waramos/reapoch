@@ -24,6 +24,9 @@ class JsonlWriter:
         self._buffer: list[str] = []
         self._lock = threading.Lock()
         self._failed = False
+        # Whether the latest flush reached the file. A caller that deletes on the strength
+        # of a record reads this first.
+        self.written = True
         self._first_append = True
 
     def append(self, obj: Any) -> None:
@@ -56,7 +59,9 @@ class JsonlWriter:
                 self._first_append = False
             with open(self.path, "a", encoding="utf-8", newline="\n") as handle:
                 handle.write(payload)
+            self.written = True
         except OSError as exc:
+            self.written = False
             if not self._failed:
                 self._failed = True
                 warn(f"cannot write {self.path}: {exc}")

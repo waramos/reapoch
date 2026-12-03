@@ -303,6 +303,25 @@ def test_checkpoint_retention_keeps_last_k_and_best(tmp_path):
     assert sorted(e["step"] for e in CheckpointManager(tmp_path).entries()) == [2, 4, 5]
 
 
+def test_nothing_is_pruned_when_the_manifest_cannot_be_written(tmp_path, monkeypatch):
+    manager = CheckpointManager(tmp_path, keep_last=1)
+    manager.save({}, step=1)
+    first = manager.latest()
+    real_open = open
+
+    def refuse_manifest(path, mode="r", *args, **kwargs):
+        if str(path).endswith("manifest.jsonl") and "a" in mode:
+            raise PermissionError(13, "read-only")
+        return real_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", refuse_manifest)
+    manager.save({}, step=2)
+    monkeypatch.undo()
+    # The manifest still names only the first checkpoint, and that file is still there.
+    assert first.exists()
+    assert [entry["step"] for entry in CheckpointManager(tmp_path).entries()] == [1]
+
+
 def test_failed_save_leaves_no_partial_file(tmp_path):
     manager = CheckpointManager(tmp_path)
 

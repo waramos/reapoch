@@ -395,8 +395,16 @@ def _bundle_run_id(archive: zipfile.ZipFile, label: str) -> str:
     if info.file_size > _MAX_RUN_JSON_BYTES:
         raise ValueError(f"{label} is not a run bundle (run.json is too large)")
     try:
-        meta = json.loads(archive.read(info))
-    except ValueError:
+        # The size above is what the archive says of itself. The read is bounded too, so a
+        # member that unpacks to far more than it declares cannot fill memory.
+        with archive.open(info) as source:
+            raw = source.read(_MAX_RUN_JSON_BYTES + 1)
+        if len(raw) > _MAX_RUN_JSON_BYTES:
+            raise ValueError(f"{label} is not a run bundle (run.json is too large)")
+        meta = json.loads(raw)
+    except ValueError as exc:
+        if "too large" in str(exc):
+            raise
         meta = None
     run_id = meta.get("id") if isinstance(meta, dict) else None
     # The id becomes a directory name, so only the shape `new_run_id()` makes is accepted.
@@ -555,11 +563,20 @@ def import_run(bundle: Path, home: Path | None = None, force: bool = False) -> R
             staging = Path(tempfile.mkdtemp(prefix="import-", dir=staging_root))
             try:
                 paths = RunPaths(staging)
+                unpacked = 0
                 for info, parts in members:
                     out = staging.joinpath(*parts)
                     private_mkdir(out.parent)
                     with archive.open(info) as source, open(out, "wb") as sink:
-                        shutil.copyfileobj(source, sink)
+                        # Counted as it is written: the declared sizes were checked above,
+                        # and a forged header must not be what bounds the disk.
+                        while chunk := source.read(1024 * 1024):
+                            unpacked += len(chunk)
+                            if unpacked > MAX_BUNDLE_BYTES:
+                                raise ValueError(
+                                    f"{label} would unpack to more than {MAX_BUNDLE_BYTES} bytes"
+                                )
+                            sink.write(chunk)
                 _mark_imported(paths)
                 # Unpacking can take minutes and needs no lock. The lock is for
                 # the moves alone, and what is in the store is looked at again

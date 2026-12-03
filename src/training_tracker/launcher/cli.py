@@ -1140,6 +1140,12 @@ def _primary_comparison_line(result: dict) -> str | None:
     best_val, best_id = ranked[0]
     next_val, next_id = ranked[1]
     margin = abs(best_val - next_val)
+    if margin == 0:
+        tied = [run_id for value, run_id in ranked if value == best_val]
+        return (
+            f"best {primary} ({direction}): a tie at {_fmt_number(best_val)} between "
+            + ", ".join(tied)
+        )
     return (
         f"best {primary} ({direction}): {best_id} at {_fmt_number(best_val)} "
         f"(margin {_fmt_number(margin)} ahead of {next_id})"
