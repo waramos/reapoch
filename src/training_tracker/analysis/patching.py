@@ -66,6 +66,17 @@ def _score(output: Any, metric: Metric, notes: list[str], batch: Any = None) -> 
     return score
 
 
+def _detached(output: Any) -> Any:
+    """The same output with every tensor cut from the graph."""
+    if isinstance(output, torch.Tensor):
+        return output.detach()
+    if isinstance(output, Mapping):
+        return type(output)((key, _detached(value)) for key, value in output.items())
+    if isinstance(output, (list, tuple)):
+        return type(output)(_detached(value) for value in output)
+    return output
+
+
 def _selection(values: Any, layer: str) -> Any:
     return values.get(layer) if isinstance(values, Mapping) else values
 
@@ -334,8 +345,22 @@ def attribution_patching(
         for parameter in model.parameters():
             if parameter.is_floating_point():
                 parameter.requires_grad_(True)
-        with torch.no_grad(), capture(model, names, to_cpu=True) as clean_seen:
-            clean_score = float(_score(call(clean), metric, notes, (clean, targets)))
+        # The clean end is scored with gradients on, as the corrupted end must be. A metric
+        # may take a differentiable form when its output has a gradient (Dice on the
+        # probabilities, not on the thresholded mask): scored without one, the two ends
+        # would be two measures, and identical inputs would show a gap.
+        with capture(model, names, to_cpu=True) as clean_seen:
+            clean_output = call(clean)
+            clean_score = float(_score(clean_output, metric, notes, (clean, targets)).detach())
+            with torch.no_grad():
+                plain = float(_score(_detached(clean_output), metric, [], (clean, targets)))
+            del clean_output
+        if abs(plain - clean_score) > 1e-6:
+            notes.append(
+                "The metric takes a differentiable form where a gradient is needed. Both ends "
+                "of this estimate use that form, so its scores are not those of activation "
+                "patching, which uses the metric as it is."
+            )
         with capture(model, names, detach=False) as seen:
             score = _score(call(corrupted), metric, notes, (corrupted, targets))
         if set(seen) != set(names) or set(clean_seen) != set(names):
@@ -606,10 +631,11 @@ def _context_call(ctx: Context) -> tuple[Callable, Metric]:
     if ctx.loss_fn is not None:
 
         def call(inputs):
+            targets = ctx.targets if ctx.targets is not None else ctx.intervention_targets
             batch = (
                 inputs
-                if ctx.targets is None
-                else (inputs, to_device(ctx.targets[: len(inputs)], ctx.device))
+                if targets is None
+                else (inputs, to_device(targets[: len(inputs)], ctx.device))
             )
             return ctx.loss_fn(ctx.model, batch)
 

@@ -364,3 +364,54 @@ def test_each_result_stores_what_the_spec_chose(trained):
     # A spec written by hand says nothing about itself, and nothing is added for it.
     sink = Sink(reader.paths.root, step=5)
     assert "spec" not in sink.record("report", "plain", {}, params={"a": 1})["params"]
+
+
+def test_identical_inputs_show_no_gap_under_dice_in_attribution_patching(tmp_path):
+    from training_tracker.analysis import patching
+
+    images, masks = mask_data()
+    ctx = spec.segmentation(
+        request(), segmenter(), images, masks, loss=dice_loss, corrupt=lambda x: x.clone()
+    )
+    names = ctx.layers[:1]
+    result = patching.attribution_patching(
+        None,
+        ctx.model,
+        ctx.clean_inputs,
+        ctx.corrupted_inputs,
+        names,
+        ctx.metric,
+        targets=ctx.targets,
+    )
+    tiles = {
+        tile["label"]: tile["value"]
+        for block in result["blocks"]
+        if block.get("type") == "tiles"
+        for tile in block["items"]
+    }
+    # A hard Dice at one end and a soft Dice at the other would differ on the same images.
+    assert abs(tiles["clean metric"] - tiles["corrupted metric"]) < 1e-6, tiles
+    rows = [
+        row for block in result["blocks"] if block.get("type") == "table" for row in block["rows"]
+    ]
+    assert rows and all(row[-1] is None for row in rows), "no gap, so recovery is undefined"
+    texts = [block["text"] for block in result["blocks"] if block.get("type") == "text"]
+    assert any("differentiable form" in text for text in texts)
+
+
+def test_a_supervised_spec_judged_by_its_loss_gives_the_loss_its_targets(tmp_path):
+    from training_tracker.analysis import patching
+
+    images, labels = class_data()
+    ctx = spec.supervised(
+        request(),
+        classifier(),
+        images,
+        labels,
+        loss=torch.nn.functional.cross_entropy,
+        corrupt=lambda x: 1 - x,
+    )
+    # Attribution is not handed class targets it was not asked to explain.
+    assert ctx.targets is None and len(ctx.intervention_targets) == len(ctx.clean_inputs)
+    patching.ANALYSES["activation_patching"](ctx, Sink(tmp_path / "run", step=3), {})
+    assert load_result(tmp_path / "run", "activation-patching-step3")["data"]["blocks"]

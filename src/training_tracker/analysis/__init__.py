@@ -376,6 +376,9 @@ class Context:
     # behaves as wanted on the first and differently on the second.
     clean_inputs: torch.Tensor | None = None
     corrupted_inputs: torch.Tensor | None = None
+    # What `loss_fn` needs beside the clean inputs when an intervention is judged by the
+    # loss. Kept apart from `targets`, which attribution reads as the class to explain.
+    intervention_targets: torch.Tensor | None = None
     # Steering: two batches that differ in one concept. The difference of their
     # mean activations is the direction that is added to a layer.
     positive_inputs: torch.Tensor | None = None

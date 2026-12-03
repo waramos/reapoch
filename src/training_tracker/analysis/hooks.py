@@ -156,6 +156,7 @@ def capture(
     layers: Iterable[Layer],
     detach: bool = True,
     to_cpu: bool = False,
+    reduce: Callable[[torch.Tensor], torch.Tensor] | None = None,
 ) -> Iterator[dict[str, torch.Tensor]]:
     """Record the output of each named layer during forward passes inside the block.
 
@@ -172,7 +173,13 @@ def capture(
     `out += identity`), so a detached record is a copy, and with
     `detach=False` the rest of the model is handed a copy to work on, which
     leaves the recorded tensor untouched and still part of the graph.
+
+    `reduce` (with `detach`) is applied to each output as it is produced, and only its
+    result is kept: a caller that wants one value per unit does not hold every layer's
+    full output on the device until the forward pass ends.
     """
+    if reduce is not None and not detach:
+        raise ValueError("reduce needs detach: a reduced record is not the layer's output")
     seen: dict[str, torch.Tensor] = {}
     handles = []
     try:
@@ -182,9 +189,12 @@ def capture(
             def hook(_module, _inputs, output, name=name):  # noqa: ANN001, ANN202
                 tensor = first_tensor(select_output(output, name))
                 if detach:
+                    tensor = tensor.detach()
+                    if reduce is not None:
+                        tensor = reduce(tensor)
                     # `.cpu()` on a CPU tensor and `.detach()` both share
                     # storage with the original, so copy explicitly.
-                    seen[name] = tensor.detach().to("cpu" if to_cpu else tensor.device).clone()
+                    seen[name] = tensor.to("cpu" if to_cpu else tensor.device).clone()
                     return None
                 seen[name] = tensor
                 return _replace_output(output, name, tensor.clone())
