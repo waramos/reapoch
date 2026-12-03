@@ -749,3 +749,46 @@ def test_names_seen_from_the_real_service_map_to_the_right_source():
     }
     for name, source in seen.items():
         assert grid._charts_source(name) == source, name
+
+
+def test_a_stamp_energy_charts_leaves_out_is_a_gap_in_the_mix(monkeypatch):
+    kept = [i for i in range(96) if i not in (5, 94)]
+    network(
+        monkeypatch,
+        encoded(
+            {
+                "unix_seconds": [START + i * 900 for i in kept],
+                "production_types": [{"name": "Solar", "data": [100] * len(kept)}],
+                "license_info": "provider's licence",
+            }
+        ),
+    )
+    entry = grid.fetch_day("energy-charts:de", DAY)
+    spans = [tuple(row[:2]) for row in entry["intervals"]]
+    assert len(spans) == 94
+    assert (START + 4 * 900, START + 5 * 900) in spans
+    assert spans[-1] == (START + 95 * 900, START + 96 * 900)
+    assert all(b - a == 900 for a, b in spans)
+
+
+def test_nyiso_rows_off_the_five_minutes_neither_overlap_nor_cross_midnight(monkeypatch):
+    def body(*stamps):
+        return (
+            "Time Stamp,Time Zone,Fuel Category,Gen MW\n"
+            + "".join(f"{stamp},EST,Wind,10\n" for stamp in stamps)
+        ).encode()
+
+    # 19:00 EST is midnight UTC: the row stamped 19:02 began the day before.
+    first = body("11/17/2026 19:02:00", "11/17/2026 19:05:00", "11/17/2026 19:07:30")
+    # And the last row of the day ends two minutes into the next one.
+    second = body("11/18/2026 18:55:00", "11/18/2026 19:02:00")
+    network(monkeypatch, first, second)
+    entry = grid.fetch_day("nyiso:", DAY)
+    spans = [tuple(row[:2]) for row in entry["intervals"]]
+    assert spans == [
+        (START, START + 120),
+        (START + 120, START + 300),
+        (START + 300, START + 450),
+        (START + 86400 - 600, START + 86400 - 300),
+        (START + 86400 - 180, START + 86400),
+    ]

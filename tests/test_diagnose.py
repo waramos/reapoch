@@ -483,3 +483,28 @@ def test_a_process_id_now_held_by_another_program_is_not_the_run(store):
     os.utime(reader.paths.status_json, (1, 1))
     fact = _fact(diagnose(reader)["completion"], "process_gone")
     assert fact["process_alive"] is False
+
+
+def test_step_time_shows_every_phase_and_what_is_left_over(store):
+    reader = _run(values={"loss": [1.0]})
+    record = {
+        "step": 1,
+        "t": 1.0,
+        "n": 10,
+        "mean_total": 1.0,
+        "total": 1.0,
+        "data": 0.1,
+        "phases": {"forward": 0.3, "backward": 0.4, "other": 0.05},
+        "other": 0.15,
+        "synced": True,
+    }
+    reader.paths.timing.parent.mkdir(exist_ok=True)
+    reader.paths.timing.write_text(json.dumps(record) + "\n", encoding="utf-8")
+    fact = _fact(diagnose(reader)["step_time"], "step_time")
+    shares = fact["shares"]
+    assert shares["forward"] == pytest.approx(0.3) and shares["backward"] == pytest.approx(0.4)
+    assert shares["other (phase)"] == pytest.approx(0.05) and shares["other"] == pytest.approx(0.15)
+    assert shares["transfer"] is None and shares["compute"] is None
+    assert sum(v for v in shares.values() if v is not None) == pytest.approx(1.0)
+    for piece in ("data 10.0%", "forward 30.0%", "backward 40.0%", "other 15.0%"):
+        assert piece in fact["text"]

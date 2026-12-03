@@ -1047,10 +1047,17 @@ def _step_time(reader: RunReader) -> dict[str, Any]:
         "data": timing["data"],
         "transfer": phases.get("transfer"),
         "compute": phases.get("compute"),
-        "other": timing["other"],
     }
+    for name, seconds in phases.items():
+        # A phase the script named `data` or `other` is not taken for the tracker's own.
+        parts[f"{name} (phase)" if name in ("data", "other") else name] = seconds
+    parts["other"] = timing["other"]
     shares = {k: (v / total if v is not None else None) for k, v in parts.items()}
-    pieces = [f"{k} {100 * s:.1f}%" for k, s in shares.items() if s is not None and k != "other"]
+    pieces = [
+        f"{k} {100 * s:.1f}%"
+        for k, s in shares.items()
+        if s is not None and (k != "other" or s > 0)
+    ]
     text = (
         f"Mean step time is {total * 1000:.2f} ms over {steps} profiled steps: "
         + ", ".join(pieces)

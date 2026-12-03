@@ -908,6 +908,17 @@ def _energy_per_improvement(
             "gpu_kwh_per_unit": empty,
         }
 
+    for what, declared_values in (("splits", entry["splits"]), ("reductions", entry["reductions"])):
+        if len({value for value in declared_values if value is not None}) > 1:
+            # The same refusal as naming a best run: the two numbers are not one measure.
+            return {
+                "metric": primary,
+                "direction": None,
+                "reason": f"not shown (runs declare different {what} for {primary})",
+                "improvement": empty,
+                "gpu_kwh_per_unit": empty,
+            }
+
     direction = directions[0]
     improvements: list[float | None] = []
     per_unit: list[float | None] = []

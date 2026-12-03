@@ -59,9 +59,16 @@ def _charts(body: bytes) -> tuple[list[list[Any]], str, str | None]:
     if len(stamps) != len(values) or len(stamps) < 2:
         raise ValueError("Energy-Charts returned incomplete timestamp arrays")
     rows = []
+    stamps = [_number(stamp) for stamp in stamps]
+    # The series has one step, the shortest there is between two stamps. A stamp the
+    # source left out leaves that time without a price, and the day incomplete.
+    steps = [b - a for a, b in zip(stamps, stamps[1:], strict=False) if b > a]
+    if not steps:
+        raise ValueError("Energy-Charts returned incomplete timestamp arrays")
+    step = min(steps)
     for i, value in enumerate(values):
-        start = _number(stamps[i])
-        end = _number(stamps[i + 1]) if i + 1 < len(stamps) else start + start - stamps[i - 1]
+        start = stamps[i]
+        end = min(stamps[i + 1], start + step) if i + 1 < len(stamps) else start + step
         if value is not None:
             rows.append([start, end, _number(value) / 1000, "EUR"])
     return rows, str(data.get("license_info", "")), None

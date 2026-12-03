@@ -1160,3 +1160,80 @@ def test_three_samples_from_a_slow_sampler_are_one_record(isolated: Path) -> Non
     )
     result = gpu_energy(RunReader(reader.paths.root))
     assert result["seconds_covered"] == pytest.approx(120.0)
+
+
+def test_coverage_is_of_the_time_trained_not_of_a_pause_between_sessions(isolated: Path) -> None:
+    from training_tracker.store.energy import coverage
+
+    stamps = [*range(0, 61, 2), *range(36060, 36121, 2)]
+    samples = [{"t": float(t), "m": {"gpu/power_w": 100.0}} for t in stamps]
+    reader = _write_run(isolated, "paused", samples, started_at=0.0, ended_at=36120.0)
+    reader.paths.events.write_text(
+        "".join(
+            json.dumps({"type": kind, "t": t}) + "\n"
+            for kind, t in [
+                ("run_start", 0),
+                ("run_end", 60),
+                ("resume", 36060),
+                ("run_end", 36120),
+            ]
+        ),
+        encoding="utf-8",
+    )
+    gpu = gpu_energy(reader)
+    assert gpu["seconds_covered"] == pytest.approx(120)
+    duration, ratio = coverage(reader, gpu)
+    assert duration == pytest.approx(36120) and ratio == pytest.approx(1.0)
+
+    # Time inside a stretch that no sample reached still counts as missed.
+    half = _write_run(
+        isolated,
+        "half",
+        [{"t": float(t), "m": {"gpu/power_w": 100.0}} for t in range(0, 51, 2)],
+        started_at=0.0,
+        ended_at=100.0,
+    )
+    half.paths.events.write_text(
+        "".join(
+            json.dumps({"type": kind, "t": t}) + "\n"
+            for kind, t in [("run_start", 0), ("run_end", 100)]
+        ),
+        encoding="utf-8",
+    )
+    assert coverage(half, gpu_energy(half))[1] == pytest.approx(0.5)
+
+
+def test_no_energy_per_improvement_between_different_splits_or_reductions(
+    isolated: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    samples = [{"t": float(t), "m": {"gpu/power_w": 50.0}} for t in range(0, 1801, 2)]
+
+    def run(run_id: str, **declared: str) -> RunReader:
+        reader = _write_rich_run(
+            isolated,
+            run_id,
+            samples,
+            backend=_gpu_backend(),
+            primary="val/loss",
+            direction="min",
+            scalars={"val/loss": [1.0, 0.4]},
+        )
+        record = json.loads(reader.paths.declarations_json.read_text(encoding="utf-8"))
+        record["metrics"]["val/loss"] = {"direction": "min", **declared}
+        reader.paths.declarations_json.write_text(json.dumps(record), encoding="utf-8")
+        return reader
+
+    val = run("20261117-100050-sval", split="val")
+    test = run("20261117-100051-stst", split="test")
+    mean = run("20261117-100052-rmea", split="val", reduction="mean")
+    total = run("20261117-100053-rsum", split="val", reduction="sum")
+    same = run("20261117-100054-same", split="val")
+    for left, right, why in (
+        (val, test, "different splits for val/loss"),
+        (mean, total, "different reductions for val/loss"),
+    ):
+        assert main(["compare", left.id, right.id]) == 0
+        out = capsys.readouterr().out
+        assert why in out and "Wh per " not in out
+    assert main(["compare", val.id, same.id]) == 0
+    assert "Wh per " in capsys.readouterr().out

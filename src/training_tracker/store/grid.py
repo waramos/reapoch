@@ -382,8 +382,11 @@ def _charts(bodies: list[tuple[date, str, bytes]]) -> tuple[list, dict]:
         if len(record["data"]) != len(stamps):
             raise ValueError("incomplete generation arrays")
         series.append((source, record["data"]))
+    # The series has one step, the shortest there is between two stamps. A stamp the
+    # source left out leaves that time without a mix, and the day incomplete.
+    step = min(b - a for a, b in zip(stamps, stamps[1:], strict=False))
     for i, start in enumerate(stamps):
-        end = stamps[i + 1] if i + 1 < len(stamps) else start + start - stamps[i - 1]
+        end = min(stamps[i + 1], start + step) if i + 1 < len(stamps) else start + step
         values = {}
         for source, values_by_time in series:
             value = values_by_time[i]
@@ -495,11 +498,24 @@ def _nyiso(bodies: list[tuple[date, str, bytes]]) -> tuple[list, dict]:
             source = fuels.get(record["Fuel Category"], "Other")
             values = grouped.setdefault(end, {})
             values[source] = values.get(source, 0) + max(0, _number(record["Gen MW"]))
-    return [
-        [end - 300, end, _normalise(values), None, None]
-        for end, values in grouped.items()
-        if sum(values.values())
-    ], {
+    rows = []
+    earlier = None
+    for end in sorted(grouped):
+        # A row stands for the five minutes before its stamp, or for less when the one
+        # before it came later than that.
+        start = end - 300 if earlier is None else max(earlier, end - 300)
+        earlier = end
+        values = grouped[end]
+        if not sum(values.values()):
+            continue
+        shares = _normalise(values)
+        # Divided at UTC midnight, so each day is given its own part.
+        midnight = end - end % 86400
+        if start < midnight < end:
+            rows.append([start, midnight, dict(shares), None, None])
+            start = midnight
+        rows.append([start, end, shares, None, None])
+    return rows, {
         "note": (
             "Dual Fuel is counted as Gas; NYISO does not say whether "
             "these plants burned gas or oil."

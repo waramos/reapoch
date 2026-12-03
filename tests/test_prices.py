@@ -1031,3 +1031,33 @@ def test_energy_is_priced_by_the_time_it_was_used(monkeypatch):
     over = cost((START + 24 * hour - 1, START + 24 * hour + 1, kwh, kwh))
     assert len(asked) == 2 and over["cost"] is None
     assert over["missing_days"] == ["2026-11-19"]
+
+
+def _charts_without(*missing):
+    kept = [i for i in range(96) if i not in missing]
+    return json.dumps(
+        {
+            "license_info": "CC BY 4.0 from Bundesnetzagentur | SMARD.de",
+            "unix_seconds": [START + i * 900 for i in kept],
+            "price": [100.0 + i for i in kept],
+            "unit": "EUR / MWh",
+            "deprecated": False,
+        }
+    ).encode()
+
+
+def test_a_stamp_energy_charts_leaves_out_is_a_gap_not_a_longer_price(monkeypatch):
+    network(monkeypatch, _charts_without(5))
+    result = prices.fetch_day(SOURCE, DAY)
+    by_start = {row[0]: row for row in result["intervals"]}
+    assert tuple(by_start[START + 4 * 900][:3]) == (START + 4 * 900, START + 5 * 900, 0.104)
+    assert START + 5 * 900 not in by_start
+    assert result["complete"] is False and len(result["intervals"]) == 95
+
+
+def test_a_stamp_left_out_before_the_last_one_does_not_lose_the_day(monkeypatch):
+    network(monkeypatch, _charts_without(94))
+    result = prices.fetch_day(SOURCE, DAY)
+    last = result["intervals"][-1]
+    assert tuple(last[:2]) == (START + 95 * 900, START + 96 * 900)
+    assert result["complete"] is False and len(result["intervals"]) == 95

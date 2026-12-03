@@ -585,7 +585,14 @@ def coverage(reader: RunReader, gpu: dict[str, Any]) -> tuple[float | None, floa
 
     covered = float(gpu["seconds_covered"])
     span = covered + float(gpu["seconds_not_covered"])
-    denom = max(duration_s, span) if (duration_s is not None and duration_s > 0.0) else span
+    stages = gpu.get("stages") or []
+    if stages:
+        # Energy is counted inside the training stretches only, so the time they lasted is
+        # what it covers: a night between two sessions is not time the samples missed.
+        trained = sum(max(0.0, float(s["ended_at"]) - float(s["started_at"])) for s in stages)
+        denom = max(trained, span)
+    else:
+        denom = max(duration_s, span) if (duration_s is not None and duration_s > 0.0) else span
     ratio = (covered / denom) if denom > 0.0 else 0.0
     return duration_s, ratio
 
