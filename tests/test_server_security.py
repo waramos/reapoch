@@ -992,6 +992,13 @@ def test_free_text_loses_a_home_directory_however_a_tool_spells_it(store, tmp_pa
         ("127.0.0.1", 200),
         ("[::2]", 403),
         ("[::1].example", 403),
+        ("[::1]:example.invalid", 403),
+        ("[::1]:", 403),
+        ("::1:2", 403),
+        ("localhost:example.invalid", 403),
+        ("127.0.0.1:example.invalid", 403),
+        ("localhost:8000", 200),
+        ("localhost", 200),
     ],
 )
 def test_the_ipv6_loopback_address_is_a_loopback_host_with_or_without_a_port(client, host, status):

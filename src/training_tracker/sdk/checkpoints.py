@@ -214,6 +214,10 @@ class CheckpointManager:
         suffix = suffix or default_suffix
         private_mkdir(self.directory)
         name = f"step-{int(step):09d}{suffix}"
+        if "/" in name or "\\" in name or safe_join(self.directory, name) is None:
+            # Readers refuse such a name (a path, or an ending Windows drops), so the
+            # checkpoint would be written and never found.
+            raise ValueError(f"checkpoint suffix {suffix!r} does not make a plain file name")
         final = self.directory / name
         tmp = self.directory / f".{name}.{os.getpid()}.tmp"
         try:

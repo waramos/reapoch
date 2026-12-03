@@ -470,9 +470,24 @@ def test_a_steering_group_larger_than_the_targets_is_run_for_its_activations(tmp
         loss=torch.nn.functional.cross_entropy,
         corrupt=lambda x: 1 - x,
     )
-    call, _ = patching._context_call(ctx)
+    call, metric = patching._context_call(ctx)
     more = torch.cat([ctx.clean_inputs, ctx.clean_inputs, ctx.clean_inputs[:1]])
     assert len(more) > len(ctx.intervention_targets)
-    # Not a loss: there are no targets for these examples.
-    assert call(more).shape[0] == len(more)
+    # The loss is never quietly replaced by the model's output: too few targets is an error
+    # wherever the result is scored.
+    with pytest.raises(ValueError):
+        call(more)
     assert call(ctx.clean_inputs).dim() == 0
+    # Steering runs its two groups through the model alone.
+    result = patching.steering(
+        None,
+        ctx.model,
+        ctx.clean_inputs,
+        more,
+        1 - more,
+        ctx.layers[0],
+        metric,
+        forward=call,
+        group_forward=patching._plain_call(ctx),
+    )
+    assert result["blocks"]

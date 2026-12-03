@@ -26,6 +26,7 @@ from __future__ import annotations
 import math
 import os
 import stat
+import unicodedata
 from collections.abc import Iterator
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -90,6 +91,35 @@ def _is_link(info: os.stat_result) -> bool:
 def _plain_file(path: Path) -> os.stat_result | None:
     info = _lstat(path)
     return info if info is not None and not _is_link(info) and stat.S_ISREG(info.st_mode) else None
+
+
+def _identity(path: Path, info: os.stat_result) -> Any:
+    """Which file this is, whatever it is called: `STEP-1.PT` and `step-1.pt` are one file
+    under two names where the file system ignores case, and so are two hard links."""
+    if info.st_ino:
+        return (info.st_dev, info.st_ino)
+    # No file number to go by. Two names that differ only in case or in how their letters
+    # are composed are taken for one file: that can only keep more than it need.
+    return unicodedata.normalize("NFC", os.path.realpath(path)).casefold()
+
+
+def _recorded(reader: RunReader) -> set[Any]:
+    """The files a run's manifests name, as they are on disk.
+
+    A file that is recorded is not debris, whatever its name ends in: a checkpoint saved
+    with the suffix `.tmp` is a checkpoint.
+    """
+    found = set()
+    for directory, entries in (
+        (reader.paths.checkpoints_dir, reader.checkpoints()),
+        (reader.paths.artifacts_dir, reader.artifacts()),
+    ):
+        for entry in entries:
+            path = safe_join(directory, entry.get("file"))
+            info = _lstat(path) if path is not None else None
+            if info is not None:
+                found.add(_identity(path, info))
+    return found
 
 
 def _plain_dir(path: Path) -> os.stat_result | None:
@@ -252,10 +282,7 @@ def _plan_run(
             continue
         # Which file this is, whatever the record calls it: on a file system that ignores
         # case, `STEP-1.PT` and `step-1.pt` are one file under two names.
-        identity = (
-            (info.st_dev, info.st_ino) if info.st_ino else os.path.normcase(os.path.abspath(path))
-        )
-        present.append({**entry, "size": info.st_size, "_identity": identity})
+        present.append({**entry, "size": info.st_size, "_identity": _identity(path, info)})
 
     remove: list[dict[str, Any]] = []
     kept: list[dict[str, str]] = []
@@ -278,7 +305,6 @@ def _plan_run(
             elif digest.lower() in protected:
                 keep.setdefault(entry["file"], "another run started from it")
         held = {entry["_identity"]: entry["file"] for entry in present if entry["file"] in keep}
-        going: set[Any] = set()
         for entry in present:
             if entry["file"] in keep:
                 kept.append({"file": entry["file"], "why": keep[entry["file"]]})
@@ -287,14 +313,16 @@ def _plan_run(
                 # remove the kept file.
                 same = held[entry["_identity"]]
                 kept.append({"file": entry["file"], "why": f"the same file as {same}"})
-            elif entry["_identity"] not in going:
-                going.add(entry["_identity"])
+            else:
                 remove.append(
                     {"file": entry["file"], "size": entry["size"], "step": entry.get("step")}
                 )
 
     temporary = []
+    recorded = _recorded(reader)
     for path, info in _walk(reader.paths.root):
+        if _identity(path, info) in recorded:
+            continue
         if path.name.endswith(".tmp") and info.st_mtime <= at - _TEMP_AGE_S:
             relative = path.relative_to(reader.paths.root).as_posix()
             temporary.append({"file": relative, "size": info.st_size})
@@ -449,11 +477,23 @@ def apply(result: dict[str, Any], home: Path | None = None) -> dict[str, Any]:
             continue
         removed = []
         freed = 0
+        # A plan is a file that anything may have written, an older version of this module
+        # included. What it says is kept is found on disk again, and nothing that is the
+        # same file as one of those is removed, whatever name the plan gives it.
+        held = set()
+        for item in run.get("kept", []):
+            path = safe_join(reader.paths.checkpoints_dir, item.get("file"))
+            info = _plain_file(path) if path is not None else None
+            if info is not None:
+                held.add(_identity(path, info))
         for item in run.get("checkpoints", []):
             path = safe_join(reader.paths.checkpoints_dir, item.get("file"))
             info = _plain_file(path) if path is not None else None
             if info is None:
                 skip({"run_id": reader.id, "file": item.get("file")}, "not a regular file")
+                continue
+            if _identity(path, info) in held:
+                skip({"run_id": reader.id, "file": item.get("file")}, "the same file as a kept one")
                 continue
             try:
                 os.unlink(path)
@@ -478,10 +518,14 @@ def apply(result: dict[str, Any], home: Path | None = None) -> dict[str, Any]:
             project["bytes"] += freed
             done["checkpoints"] += len(removed)
             done["bytes"] += freed
+        recorded = _recorded(reader)
         for item in run.get("temporary", []):
             path = safe_join(root, item.get("file"))
             info = _plain_file(path) if path is not None else None
             if info is None or not path.name.endswith(".tmp"):
+                continue
+            if _identity(path, info) in recorded:
+                skip({"run_id": reader.id, "file": item.get("file")}, "a recorded file")
                 continue
             try:
                 os.unlink(path)

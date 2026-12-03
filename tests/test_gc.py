@@ -504,6 +504,49 @@ def test_a_second_name_for_a_kept_checkpoint_does_not_remove_it(isolated):
     assert alias not in [item["file"] for item in run["checkpoints"]]
     if one_file:
         assert {"file": alias, "why": f"the same file as {best}"} in run["kept"]
-    gc.apply(found, isolated)
-    assert (reader.paths.checkpoints_dir / best).is_file()
     assert "_identity" not in json.dumps(found)
+    # A plan written by an earlier version, or by hand, that lists the second name for
+    # removal beside the first as kept: applying it leaves the file where it is.
+    older = json.loads(json.dumps(found))
+    if one_file:
+        older["runs"][0]["checkpoints"].append({"file": alias, "size": 1, "step": 0})
+    done = gc.apply(older, isolated)
+    assert (reader.paths.checkpoints_dir / best).is_file()
+    if one_file:
+        assert {"run_id": reader.id, "file": alias, "why": "the same file as a kept one"} in [
+            {key: item.get(key) for key in ("run_id", "file", "why")} for item in done["skipped"]
+        ]
+
+
+@pytest.mark.parametrize("suffix", [".pt.", ".pt ", "/x.pt", ".."])
+def test_a_checkpoint_is_not_written_under_a_name_readers_refuse(isolated, suffix):
+    run = tt.init(project="p", name="named", config={}, argv=[])
+    with pytest.raises(ValueError, match="plain file name"):
+        run.checkpoints.save({"step": 1}, step=1, suffix=suffix)
+    run.checkpoints.save({"step": 1}, step=1)
+    run.finish()
+    assert len(RunReader(run.dir).checkpoints()) == 1
+
+
+def test_a_recorded_file_whose_name_ends_in_tmp_is_not_debris(isolated):
+    run = tt.init(project="p", name="tmp", config={}, argv=[])
+    run.checkpoints.configure(keep_last=0)
+    run.checkpoints.save({"step": 1}, step=1, suffix=".tmp", metrics={"val/loss": 0.1})
+    run.finish()
+    reader = RunReader(run.dir)
+    kept = reader.paths.checkpoints_dir / "step-000000001.tmp"
+    debris = reader.paths.checkpoints_dir / ".step-000000002.pkl.1.tmp"
+    debris.write_bytes(b"x")
+    two_days_ago = later(-2)
+    for path in (kept, debris):
+        os.utime(path, (two_days_ago, two_days_ago))
+    found = gc.plan(isolated)
+    (planned,) = found["runs"]
+    assert [item["file"] for item in planned["temporary"]] == [
+        "checkpoints/.step-000000002.pkl.1.tmp"
+    ]
+    # A plan from elsewhere that lists the checkpoint as debris does not remove it either.
+    planned["temporary"].append({"file": "checkpoints/step-000000001.tmp", "size": 1})
+    done = gc.apply(found, isolated)
+    assert kept.is_file() and not debris.exists() and done["temporary_files"] == 1
+    assert [item["why"] for item in done["skipped"]] == ["a recorded file"]

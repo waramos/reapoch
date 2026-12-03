@@ -136,10 +136,16 @@ def _clean(value: Any, redact: Callable[[str], str] | None = None) -> Any:
     if isinstance(value, str):
         return value if redact is None else redact(value)
     if isinstance(value, dict):
-        return {
-            (redact(k) if redact is not None and isinstance(k, str) else k): _clean(v, redact)
-            for k, v in value.items()
-        }
+        shown: dict[Any, Any] = {}
+        for k, v in value.items():
+            key = redact(k) if redact is not None and isinstance(k, str) else k
+            # Two names can redact to one. Neither is dropped: the later one is numbered.
+            count = 1
+            while key in shown:
+                count += 1
+                key = f"{redact(k)} ({count})"
+            shown[key] = _clean(v, redact)
+        return shown
     if isinstance(value, (list, tuple)):
         return [_clean(v, redact) for v in value]
     return value
@@ -284,13 +290,46 @@ def _public_version(version: dict[str, Any]) -> dict[str, Any]:
     return shown
 
 
+def _public_event(event: Any) -> Any:
+    if not isinstance(event, dict):
+        return event
+    shown = dict(event)
+    if "command" in shown:
+        shown["command"] = shareable_argv(shown["command"])
+    failure = shown.get("failure")
+    if isinstance(failure, dict) and "message" in failure:
+        shown["failure"] = {**failure, "message": shareable_text(failure["message"])}
+    if shown.get("type") == "environment_changed":
+        # Recorded as the environment's directory when that is how it was given.
+        for key in ("previous", "current"):
+            if key in shown:
+                shown[key] = shareable_name(shown[key])
+    return shown
+
+
 def _public_events(events: list[Any]) -> list[Any]:
-    return [
-        {**event, "command": shareable_argv(event["command"])}
-        if isinstance(event, dict) and "command" in event
-        else event
-        for event in events
-    ]
+    return [_public_event(event) for event in events]
+
+
+def _host_name(host: str) -> str | None:
+    """The name in a `Host` header without its port, or None when it is not well formed.
+
+    A port is ASCII digits and nothing else. An IPv6 address is in brackets and holds
+    colons of its own, so `[::1]` has no port and `::1:2` is no name at all. What is not
+    well formed is no loopback name: `[::1]:example.invalid` is refused, not read as `[::1]`.
+    """
+
+    def port(text: str) -> bool:
+        return text.isascii() and text.isdigit()
+
+    if host.startswith("["):
+        address, bracket, rest = host.partition("]")
+        good = bracket and (not rest or (rest[0] == ":" and port(rest[1:])))
+        return address + bracket if good else None
+    name, colon, number = host.rpartition(":")
+    if not colon:
+        return host
+    return name if port(number) and ":" not in name else None
 
 
 def _public_job(job: dict[str, Any]) -> dict[str, Any]:
@@ -332,14 +371,7 @@ def _refusal(request: Request, loopback_only: bool) -> JSONResponse | None:
     host = (headers.get("host") or "").lower()
     # Refuse requests addressed to another host name. This stops a web page
     # on another origin from reaching the API through DNS rebinding.
-    # An IPv6 address is in brackets and holds colons of its own: `[::1]` has no port.
-    # Only digits after `]:` are a port; anything else is part of another name.
-    address, bracket, rest = host.partition("]")
-    if host.startswith("[") and (not rest or (rest[0] == ":" and rest[1:].isdigit())):
-        name = address + bracket
-    else:
-        name = host.rsplit(":", 1)[0]
-    if loopback_only and name not in _LOOPBACK_HOSTS:
+    if loopback_only and _host_name(host) not in _LOOPBACK_HOSTS:
         return _refuse(403, "host not allowed")
 
     changes_state = request.method not in _SAFE_METHODS

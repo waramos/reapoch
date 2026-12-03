@@ -517,6 +517,7 @@ def steering(
     max_images: int = 4,
     render: Callable | None = None,
     forward: Callable | None = None,
+    group_forward: Callable | None = None,
     targets: torch.Tensor | None = None,
     positive_label: str = "positive_inputs",
     negative_label: str = "negative_inputs",
@@ -540,9 +541,12 @@ def steering(
     call = forward or model
     with timer() as clock, preserved(model), torch.no_grad():
         means = []
+        # The two groups are run for what the layer does with them. `forward` may be a
+        # loss that pairs its inputs with the targets of `inputs`, which are other examples.
+        gather = group_forward or call
         for group in (positive, negative):
             with capture(model, [layer], to_cpu=True) as seen:
-                call(group)
+                gather(group)
             if layer not in seen:
                 raise ValueError("the selected layer did not run")
             means.append(seen[layer].float().mean(dim=0, keepdim=True))
@@ -656,10 +660,6 @@ def _context_call(ctx: Context) -> tuple[Callable, Metric]:
 
         def call(inputs):
             targets = ctx.targets if ctx.targets is not None else ctx.intervention_targets
-            if targets is not None and len(inputs) > len(targets):
-                # More examples than there are targets: one of steering's two groups, run
-                # for what its layers do. The targets belong to other examples.
-                return ctx.forward(inputs) if ctx.forward is not None else ctx.model(inputs)
             batch = (
                 inputs
                 if targets is None
@@ -669,6 +669,13 @@ def _context_call(ctx: Context) -> tuple[Callable, Metric]:
 
         return call, lambda output: output
     raise Skip("needs metric, forward with targets, or loss_fn in the analysis context")
+
+
+def _plain_call(ctx: Context) -> Callable:
+    """The model called on inputs alone, with the context's adapter where it has one."""
+    if ctx.call is None:
+        return ctx.model
+    return lambda inputs: call_model(ctx.model, inputs, ctx.call)
 
 
 def _required_inputs(ctx: Context, *names: str) -> None:
@@ -748,6 +755,7 @@ def _run_steering(ctx: Context, sink: Sink, opts: dict) -> None:
         device=ctx.device,
         render=ctx.render,
         forward=call,
+        group_forward=_plain_call(ctx),
         targets=ctx.targets,
         **options,
     )

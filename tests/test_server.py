@@ -415,11 +415,28 @@ def test_keys_failure_messages_and_model_environments_carry_no_directory(client,
 
     cleaned = server_app._clean({"a/b": [{"k": "v"}], 3: "x"}, str.upper)
     assert cleaned == {"A/B": [{"K": "V"}], 3: "X"}
+    # Two names that redact to one are both still there.
+    alike = server_app._clean({"a/loss": 1, "A/LOSS": 2, "a/Loss": 3}, str.upper)
+    assert alike == {"A/LOSS": 1, "A/LOSS (2)": 2, "A/LOSS (3)": 3}
 
     row = {"environment": "D:/venvs/example", "failure": {"message": "no D:/data/set/train.csv"}}
     shown = server_app._public_row(row)
     assert shown == {"environment": "example", "failure": {"message": "no train.csv"}}
     assert server_app._public_row({"failure": None}) == {"failure": None}
+    events = server_app._public_events(
+        [
+            {"type": "run_end", "failure": {"type": "E", "message": "no D:/data/set/train.csv"}},
+            {"type": "environment_changed", "previous": "D:/venvs/old", "current": "D:/venvs/new"},
+            {"type": "note", "previous": "D:/kept/as/it/is"},
+            "text",
+        ]
+    )
+    assert events == [
+        {"type": "run_end", "failure": {"type": "E", "message": "no train.csv"}},
+        {"type": "environment_changed", "previous": "old", "current": "new"},
+        {"type": "note", "previous": "D:/kept/as/it/is"},
+        "text",
+    ]
 
     run = tt.init(project="proj", name="src", argv=[])
     run.checkpoints.save({"w": 1}, step=5, metrics={"val/loss": 0.5})
