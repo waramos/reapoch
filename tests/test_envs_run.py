@@ -1007,3 +1007,16 @@ def test_a_command_is_found_on_path_and_never_in_the_working_directory(tmp_path,
         resolve_command("planted", path)
     written = os.path.join(".", "planted")
     assert resolve_command(written, path) == written
+
+
+def test_an_empty_path_for_the_child_is_not_replaced_by_the_launchers_own(tmp_path, monkeypatch):
+    from training_tracker.envs.tools import child_path
+
+    suffix = ".exe" if sys.platform == "win32" else ""
+    (tmp_path / f"trainer{suffix}").write_bytes(b"")
+    (tmp_path / f"trainer{suffix}").chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    assert child_path({"PATH": ""}) == ""
+    assert child_path({"Path": "x"}) == "x" and child_path({}) is None
+    with pytest.raises(FileNotFoundError):
+        resolve_command("trainer", child_path({"PATH": ""}))

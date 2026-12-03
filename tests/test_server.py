@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import time
 
 import pytest
@@ -12,6 +13,7 @@ import training_tracker as tt
 from training_tracker._util import atomic_write_json
 from training_tracker.server.indexer import Indexer, downsample
 from training_tracker.store import RunReader
+from training_tracker.store.reader import process_started
 
 fastapi_testclient = pytest.importorskip("fastapi.testclient")
 from training_tracker.server.app import create_app  # noqa: E402
@@ -311,9 +313,11 @@ def test_artifact_is_served(client, tmp_path):
     assert response.status_code == 200 and response.text == "hello"
 
 
+@pytest.mark.skipif(
+    process_started(os.getpid()) is None,
+    reason="a process's start time is not read here",
+)
 def test_a_worker_lock_whose_process_id_passed_to_another_program_shows_no_worker(client):
-    import os
-
     from training_tracker.launcher import queue
 
     lock = queue._lock_path()

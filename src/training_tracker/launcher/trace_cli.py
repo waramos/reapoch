@@ -305,11 +305,11 @@ def cmd_analyze(args: argparse.Namespace) -> int:
         raise SystemExit(f"tt analyze: {exc}") from None
     env["PYTHONPATH"] = os.pathsep.join(p for p in (_sdk_path(), env.get("PYTHONPATH", "")) if p)
     # Imported here: `envs` reads the launcher.
-    from ..envs.tools import resolve_command
+    from ..envs.tools import child_path, resolve_command
 
     # `PATH` only: `shutil.which` looks in the working directory first on Windows.
     try:
-        argv[0] = resolve_command(argv[0], env.get("PATH") or env.get("Path"))
+        argv[0] = resolve_command(argv[0], child_path(env))
     except FileNotFoundError:
         raise SystemExit(f"tt analyze: could not start {argv[0]}: not found on PATH") from None
     before = {entry["name"] for entry in list_results(reader.paths.root)}

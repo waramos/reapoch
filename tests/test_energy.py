@@ -1139,3 +1139,14 @@ def test_two_samples_an_hour_apart_are_a_gap_when_the_run_asked_for_two_seconds(
     result = gpu_energy(RunReader(reader.paths.root))
     assert result["seconds_not_covered"] == pytest.approx(3600.0)
     assert not result["joules"]
+
+
+def test_a_sampler_slower_than_it_was_asked_to_be_is_still_one_record(isolated: Path) -> None:
+    samples = [{"t": float(t), "m": {"gpu/power_w": 100.0}} for t in range(0, 601, 60)]
+    reader = _write_run(isolated, "20261117-100011-ffff", samples)
+    reader.paths.provenance_json.write_text(
+        json.dumps({"settings": {"capture": {"telemetry_interval": 2.0}}}), encoding="utf-8"
+    )
+    result = gpu_energy(RunReader(reader.paths.root))
+    assert result["seconds_covered"] == pytest.approx(600.0)
+    assert result["joules"] == pytest.approx(60_000.0)

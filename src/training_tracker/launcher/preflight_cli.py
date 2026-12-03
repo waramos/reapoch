@@ -72,10 +72,10 @@ def cmd_preflight(args):
         env["CUDA_VISIBLE_DEVICES"] = ""
     argv, env = envspec.build(spec, command, env)
     # Imported here: `envs` reads the launcher.
-    from ..envs.tools import resolve_command
+    from ..envs.tools import child_path, resolve_command
 
     try:
-        argv[0] = resolve_command(argv[0], env.get("PATH") or env.get("Path"))
+        argv[0] = resolve_command(argv[0], child_path(env))
     except FileNotFoundError:
         raise SystemExit(f"tt preflight: could not start {argv[0]}: not found on PATH") from None
     env[HARDWARE_ENV] = json.dumps(hardware)

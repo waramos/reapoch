@@ -455,10 +455,10 @@ def _launch_locked(
     env["PYTHONPATH"] = os.pathsep.join(p for p in (_sdk_path(), env.get("PYTHONPATH", "")) if p)
     # Imported here: `envs` reads the launcher. Only `PATH` is searched, never the
     # working directory, which may be a project that arrived from elsewhere.
-    from ..envs.tools import resolve_command
+    from ..envs.tools import child_path, resolve_command
 
     try:
-        argv[0] = resolve_command(argv[0], env.get("PATH") or env.get("Path"))
+        argv[0] = resolve_command(argv[0], child_path(env))
         proc = subprocess.Popen(
             argv,
             env=env,

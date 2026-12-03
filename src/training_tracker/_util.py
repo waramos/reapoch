@@ -563,7 +563,8 @@ def program_on_path(name: str) -> str | None:
     was started in, which may be a project that arrived from someone else, and elsewhere an
     empty or relative entry of `PATH` means that same directory.
     """
-    suffix = ".exe" if sys.platform == "win32" else ""
+    # A name that says its own kind (`tool.exe`) is looked for as written.
+    suffix = ".exe" if sys.platform == "win32" and not os.path.splitext(name)[1] else ""
     for directory in os.environ.get("PATH", "").split(os.pathsep):
         candidate = os.path.join(directory, name + suffix)
         if os.path.isabs(directory) and os.path.isfile(candidate) and os.access(candidate, os.X_OK):

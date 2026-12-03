@@ -90,7 +90,7 @@ def test_a_launch_that_loses_the_race_for_the_shared_directory_cleans_up(tmp_pat
 def test_powershell_is_named_by_its_full_path(monkeypatch):
     from training_tracker import _util
 
-    monkeypatch.setenv("SystemRoot", "X:\Invented")
+    monkeypatch.setenv("SystemRoot", r"X:\Invented")
     path = _util.windows_powershell()
-    assert path.startswith("X:\Invented") and path.endswith("powershell.exe")
+    assert path.startswith(r"X:\Invented") and path.endswith("powershell.exe")
     assert os.path.dirname(path), "a bare name would be looked for in the working directory"

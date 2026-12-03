@@ -68,6 +68,15 @@ def on_path(name: str, path: str | None = None) -> str | None:
     )
 
 
+def child_path(env: dict[str, str]) -> str | None:
+    """The `PATH` a child started with this environment will have, or None if it names none.
+
+    An empty `PATH` is an answer, not an absence: the launcher's own directories may all
+    have been taken out of it, and falling back to this process's `PATH` would put them back.
+    """
+    return env["PATH"] if "PATH" in env else env.get("Path")
+
+
 def resolve_command(program: str, path: str | None = None) -> str:
     """The program a command names, by its full path when `PATH` has it.
 

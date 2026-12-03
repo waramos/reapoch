@@ -15,6 +15,7 @@ from training_tracker._util import atomic_write_json
 from training_tracker.launcher import cli
 from training_tracker.store import RunReader
 from training_tracker.store.diagnose import data, diagnose, last_quarter
+from training_tracker.store.reader import process_started
 
 BANNED = re.compile(r"overfit|underfit|converge|plateau|healthy|problem", re.IGNORECASE)
 SECTION_KEYS = {
@@ -464,6 +465,9 @@ def test_missing_output_explanation_for_bundle(store, imported):
     assert failure["message"] == "out of memory"
 
 
+@pytest.mark.skipif(
+    process_started(os.getpid()) is None, reason="a process's start time is not read here"
+)
 def test_a_process_id_now_held_by_another_program_is_not_the_run(store):
     reader = _run(values={"loss": [1.0]})
     # This test's own process: alive, but begun long after the run says its session did.
