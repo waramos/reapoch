@@ -1246,6 +1246,8 @@ def test_a_lineage_rewritten_between_two_runs_is_read_again(isolated, monkeypatc
         calls.append(path)
 
     monkeypatch.setattr(gc, "_drop_torn_tail", then_the_child_declares)
+    # The file counts as just written however slowly this test runs.
+    monkeypatch.setattr(gc.time, "time_ns", lambda: was.st_mtime_ns + 10**9)
     gc.apply(found, isolated, at=later(400))
     assert len(calls) >= 2 and wanted["file"] in files(last)
 
@@ -1302,3 +1304,76 @@ def test_a_resumed_run_lists_its_checkpoints_again_once_it_has_the_lock(isolated
         assert name_of(3) not in listed and name_of(5) in listed
     finally:
         run.finish()
+
+
+def test_a_manifest_that_only_looks_writable_stops_the_removal(isolated, monkeypatch):
+    import builtins
+
+    reader = make_run("a")
+    found = gc.plan(isolated, at=later(20))
+    assert found["runs"][0]["checkpoints"]
+    manifest = os.path.normcase(os.path.abspath(reader.paths.checkpoint_manifest))
+    real = builtins.open
+
+    def opened(file, mode="r", *args, **kwargs):
+        # As where a permission bit says yes and the system says no.
+        if "+" in mode and isinstance(file, (str, os.PathLike)):
+            if os.path.normcase(os.path.abspath(file)) == manifest:
+                raise PermissionError(13, "Permission denied")
+        return real(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", opened)
+    assert os.access(reader.paths.checkpoint_manifest, os.W_OK)
+    done = gc.apply(found, isolated, at=later(400))
+    assert done["checkpoints"] == 0 and len(files(reader)) == len(LOSSES)
+    assert {"run_id": reader.id, "why": "its manifest cannot be written"} in done["skipped"]
+
+
+def test_a_checkpoint_that_vanishes_while_they_are_listed_is_left_out(isolated, monkeypatch):
+    reader = make_run("a")
+    monkeypatch.setenv("TT_RESUME_FROM", reader.id)
+    run = tt.init(project="p", name="a", config={}, argv=[])
+    try:
+        gone = reader.paths.checkpoints_dir / name_of(3)
+        gone.unlink()
+        real = Path.is_file
+        # Seen as there, and gone by the time its size is asked for.
+        monkeypatch.setattr(Path, "is_file", lambda self: self == gone or real(self))
+        run.checkpoints.reload()
+        listed = [entry["file"] for entry in run.checkpoints._entries]
+        assert name_of(3) not in listed and name_of(5) in listed
+    finally:
+        monkeypatch.undo()
+        run.finish()
+
+
+def test_a_checkpoint_is_hashed_before_the_lock_is_taken(isolated, monkeypatch):
+    import contextlib
+
+    from training_tracker.store import lineage as lineage_store
+    from training_tracker.store import trash as trash_store
+
+    source = make_run("a")
+    run = tt.init(project="p", name="child", config={}, argv=[])
+    held = []
+    hashed = []
+
+    @contextlib.contextmanager
+    def lock(home=None, timeout=None):
+        held.append(True)
+        try:
+            yield
+        finally:
+            held.clear()
+
+    real = lineage_store.sha256_file
+
+    def hashing(path, *args, **kwargs):
+        hashed.append(bool(held))
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(trash_store, "store_lock", lock)
+    monkeypatch.setattr(lineage_store, "sha256_file", hashing)
+    run.use_checkpoint(source.paths.checkpoints_dir / name_of(3))
+    run.finish()
+    assert hashed and hashed[0] is False
