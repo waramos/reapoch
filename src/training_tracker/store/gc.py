@@ -117,6 +117,14 @@ def _identities(path: Path) -> set[Any]:
     return found
 
 
+def _readable(path: Path) -> bool:
+    try:
+        with open(path, "rb"):
+            return True
+    except OSError:
+        return False
+
+
 def _recorded(reader: RunReader) -> set[Any] | None:
     """The files a run's manifests name, as they are on disk, or None when that cannot be told.
 
@@ -131,6 +139,9 @@ def _recorded(reader: RunReader) -> set[Any] | None:
         (reader.paths.checkpoints_dir, reader.paths.checkpoint_manifest),
         (reader.paths.artifacts_dir, reader.paths.artifact_manifest),
     ):
+        # A manifest that is there and cannot be read is not an empty one.
+        if _lstat(manifest) is not None and not _readable(manifest):
+            return None
         for record in read_jsonl(manifest):
             if not isinstance(record, dict) or "file" not in record:
                 continue
@@ -291,6 +302,14 @@ def _plan_run(
     directory = reader.paths.checkpoints_dir
     present = []
     odd = []
+    recorded = _recorded(reader)
+    if recorded is None:
+        # Which files this run records cannot be told, so none of them is chosen for
+        # removal, as a checkpoint or as debris.
+        why = "a manifest is not followed"
+        return {"checkpoints": [], "kept": [], "temporary": [], "skipped": [{"why": why}]}
+    manifests = _identities(reader.paths.checkpoint_manifest)
+    linked: set[Any] = set()
     for entry in reader.checkpoints():
         path = safe_join(directory, entry["file"])
         info = _lstat(path) if path is not None else None
@@ -298,6 +317,10 @@ def _plan_run(
             continue  # recorded but already gone
         if _is_link(info) or not stat.S_ISREG(info.st_mode):
             odd.append({"file": entry["file"], "why": "not a regular file"})
+            linked |= _identities(path)
+            continue
+        if _identity(path, info) in manifests:
+            odd.append({"file": entry["file"], "why": "the manifest itself"})
             continue
         # Which file this is, whatever the record calls it: on a file system that ignores
         # case, `STEP-1.PT` and `step-1.pt` are one file under two names.
@@ -323,6 +346,9 @@ def _plan_run(
                 keep.setdefault(entry["file"], "no recorded hash")
             elif digest.lower() in protected:
                 keep.setdefault(entry["file"], "another run started from it")
+        for entry in present:
+            if entry["_identity"] in linked:
+                keep.setdefault(entry["file"], "a recorded link leads to it")
         held = {entry["_identity"]: entry["file"] for entry in present if entry["file"] in keep}
         for entry in present:
             if entry["file"] in keep:
@@ -338,8 +364,7 @@ def _plan_run(
                 )
 
     temporary = []
-    recorded = _recorded(reader)
-    for path, info in _walk(reader.paths.root) if recorded is not None else ():
+    for path, info in _walk(reader.paths.root):
         if _identity(path, info) in recorded:
             continue
         if path.name.endswith(".tmp") and info.st_mtime <= at - _TEMP_AGE_S:
@@ -462,8 +487,9 @@ def _remove_tree(root: Path) -> None:
 def apply(result: dict[str, Any], home: Path | None = None) -> dict[str, Any]:
     """Carry out a plan made by `plan`. Returns what was actually removed.
 
-    Every file is checked again first. A run that is active again is skipped,
-    a name that leads outside its directory is skipped, and a link is never
+    The planner is asked again first, with the plan's own policy and time, and only
+    what both the plan and the planner name is removed. A run that is active again is
+    skipped, a name that leads outside its directory is skipped, and a link is never
     followed. Each run records what was removed from it, in its checkpoint
     manifest and as one `gc` event.
     """
@@ -482,6 +508,12 @@ def apply(result: dict[str, Any], home: Path | None = None) -> dict[str, Any]:
     def skip(what: dict[str, Any], why: str) -> None:
         done["skipped"].append({**what, "why": why})
 
+    # A plan is a file that anything may have written. It is trusted for nothing but the
+    # wish to remove: the planner is asked again, with the plan's own policy and time, and
+    # only what both name is removed. A run or a file under a name the planner does not
+    # use (another spelling of a directory, a file the planner keeps) is in no fresh plan.
+    fresh = _planned_again(result, home)
+    agreed = {run["run_id"]: run for run in fresh["runs"]} if fresh else {}
     # What one entry keeps protects only that entry's removals, so a run that a plan
     # names twice (in any letters) is left alone: the planner never writes such a plan.
     names = [str(run.get("run_id")).casefold() for run in result.get("runs", [])]
@@ -502,9 +534,16 @@ def apply(result: dict[str, Any], home: Path | None = None) -> dict[str, Any]:
             continue
         removed = []
         freed = 0
-        # A plan is a file that anything may have written, an older version of this module
-        # included. What it says is kept is found on disk again, and nothing that is the
-        # same file as one of those is removed, whatever name the plan gives it.
+        # Read before anything is removed: removing rewrites the manifest.
+        recorded = _recorded(reader)
+        if recorded is None:
+            skip({"run_id": reader.id}, "the manifest is not followed")
+            continue
+        again = agreed.get(run.get("run_id"))
+        may_go = {item["file"] for item in again["checkpoints"]} if again else set()
+        may_sweep = {item["file"] for item in again["temporary"]} if again else set()
+        # What the plan says is kept is found on disk again, and nothing that is the same
+        # file as one of those is removed, whatever name the plan gives it.
         held: set[Any] = set()
         unread = False
         for item in run.get("kept", []):
@@ -525,6 +564,9 @@ def apply(result: dict[str, Any], home: Path | None = None) -> dict[str, Any]:
                 continue
             if _identity(path, info) in held:
                 skip({"run_id": reader.id, "file": item.get("file")}, "the same file as a kept one")
+                continue
+            if item.get("file") not in may_go:
+                skip({"run_id": reader.id, "file": item.get("file")}, _NOT_NOW)
                 continue
             try:
                 os.unlink(path)
@@ -549,19 +591,16 @@ def apply(result: dict[str, Any], home: Path | None = None) -> dict[str, Any]:
             project["bytes"] += freed
             done["checkpoints"] += len(removed)
             done["bytes"] += freed
-        recorded = _recorded(reader)
         for item in run.get("temporary", []):
             path = safe_join(root, item.get("file"))
             info = _plain_file(path) if path is not None else None
             if info is None or not path.name.endswith(".tmp"):
                 continue
-            if recorded is None:
-                skip(
-                    {"run_id": reader.id, "file": item.get("file")}, "the manifest is not followed"
-                )
-                continue
             if _identity(path, info) in recorded | held:
                 skip({"run_id": reader.id, "file": item.get("file")}, "a recorded file")
+                continue
+            if item.get("file") not in may_sweep:
+                skip({"run_id": reader.id, "file": item.get("file")}, _NOT_NOW)
                 continue
             try:
                 os.unlink(path)
@@ -573,10 +612,18 @@ def apply(result: dict[str, Any], home: Path | None = None) -> dict[str, Any]:
 
     trash = trash_dir(home)
     resolved_trash = _resolved(trash)
+    may_empty = {item["name"] for item in fresh["trash"]} if fresh else set()
     for item in result.get("trash", []):
         name = item.get("name")
         path = safe_join(trash, name)
-        if path is None or path.parent != trash or _plain_dir(path) is None:
+        # The trash itself has to be a plain directory, as the planner asks: through a
+        # link, its entries would be directories somewhere else.
+        if (
+            path is None
+            or path.parent != trash
+            or _plain_dir(trash) is None
+            or _plain_dir(path) is None
+        ):
             skip({"trash": name}, "not a plain directory in the trash")
             continue
         resolved = _resolved(path)
@@ -591,6 +638,9 @@ def apply(result: dict[str, Any], home: Path | None = None) -> dict[str, Any]:
                 if _trashed_after_plan(path, item, result):
                     skip({"trash": name}, "it came to the trash after the plan was made")
                     continue
+                if name not in may_empty:
+                    skip({"trash": name}, _NOT_NOW)
+                    continue
                 _remove_tree(path)
         except OSError as exc:
             skip({"trash": name}, type(exc).__name__)
@@ -599,6 +649,22 @@ def apply(result: dict[str, Any], home: Path | None = None) -> dict[str, Any]:
         done["trash"] += 1
         done["bytes"] += size
     return done
+
+
+_NOT_NOW = "the planner would not remove it now"
+
+
+def _planned_again(result: dict[str, Any], home: Path) -> dict[str, Any] | None:
+    """The plan the planner makes now from the given plan's own policy and time, or None
+    when the plan does not say how it was made. Then nothing is agreed and nothing goes."""
+    at = result.get("at")
+    if isinstance(at, bool) or not isinstance(at, (int, float)) or not math.isfinite(at):
+        return None
+    try:
+        policy = Policy(**result["policy"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return plan(home, policy, at)
 
 
 def _trashed_after_plan(path: Path, item: dict[str, Any], result: dict[str, Any]) -> bool:

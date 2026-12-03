@@ -626,3 +626,75 @@ def test_the_file_a_recorded_link_leads_to_is_not_debris(isolated):
     found["runs"][0]["temporary"].append({"file": "checkpoints/data.tmp", "size": 1})
     gc.apply(found, isolated)
     assert data.is_file()
+
+
+def test_only_what_the_planner_would_remove_now_is_removed(isolated, monkeypatch):
+    reader = make_run("a")
+    found = gc.plan(isolated, at=later(20))
+    (run,) = found["runs"]
+    kept = [item["file"] for item in run["kept"]]
+    going = [item["file"] for item in run["checkpoints"]]
+    assert kept and going
+
+    # A plan that does not say how it was made removes nothing.
+    bare = {"runs": [{"run_id": reader.id, "checkpoints": [{"file": going[0]}]}]}
+    done = gc.apply(bare, isolated)
+    assert done["checkpoints"] == 0 and len(files(reader)) == len(LOSSES)
+
+    # A plan that lists what the planner keeps, and forgets to say it is kept.
+    forged = json.loads(json.dumps(found))
+    forged["runs"][0]["kept"] = []
+    forged["runs"][0]["checkpoints"] = [{"file": name, "size": 1} for name in kept]
+    done = gc.apply(forged, isolated)
+    assert done["checkpoints"] == 0 and len(files(reader)) == len(LOSSES)
+    assert {s["why"] for s in done["skipped"]} == {"the planner would not remove it now"}
+
+    # A manifest that is there and cannot be read is not an empty one: nothing is chosen.
+    monkeypatch.setattr(gc, "_readable", lambda path: False)
+    blind = gc.plan(isolated, at=later(20))
+    assert blind["runs"][0]["checkpoints"] == [] and blind["runs"][0]["temporary"] == []
+    assert "a manifest is not followed" in [s["why"] for s in blind["skipped"]]
+    done = gc.apply(json.loads(json.dumps(found)), isolated)
+    assert done["checkpoints"] == 0 and len(files(reader)) == len(LOSSES)
+    monkeypatch.undo()
+
+    # The plan as the planner made it is carried out.
+    done = gc.apply(found, isolated)
+    assert done["checkpoints"] == len(going) and sorted(files(reader)) == sorted(kept)
+
+
+def test_the_manifest_is_never_a_checkpoint_to_remove(isolated):
+    reader = make_run("a")
+    records = read_jsonl(reader.paths.checkpoint_manifest)
+    records.insert(0, {"file": "manifest.jsonl", "step": 0, "sha256": "0" * 64})
+    reader.paths.checkpoint_manifest.write_text(
+        "".join(json.dumps(record) + "\n" for record in records), encoding="utf-8"
+    )
+    found = gc.plan(isolated, at=later(20))
+    assert "manifest.jsonl" not in [item["file"] for item in found["runs"][0]["checkpoints"]]
+    assert {"run_id": reader.id, "file": "manifest.jsonl", "why": "the manifest itself"} in found[
+        "skipped"
+    ]
+    gc.apply(found, isolated)
+    assert reader.paths.checkpoint_manifest.is_file()
+
+
+def test_links_protect_what_they_lead_to_and_a_linked_trash_is_left_alone(isolated, tmp_path):
+    reader = make_run("a")
+    directory = reader.paths.checkpoints_dir
+    target = directory / name_of(1)  # neither newest nor best: removable on its own
+    outside = tmp_path / "outside"
+    (outside / "precious").mkdir(parents=True)
+    try:
+        os.symlink(target, directory / "best.pt")
+        os.symlink(outside, trash_dir(isolated), target_is_directory=True)
+    except OSError:
+        pytest.skip("this system does not let the test make a symbolic link")
+    with open(reader.paths.checkpoint_manifest, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"file": "best.pt", "step": 9, "sha256": "0" * 64}) + "\n")
+    found = gc.plan(isolated, at=later(20))
+    (run,) = found["runs"]
+    assert {"file": name_of(1), "why": "a recorded link leads to it"} in run["kept"]
+    found["trash"] = [{"name": "precious", "size": 1, "age_days": 99}]
+    done = gc.apply(found, isolated)
+    assert target.is_file() and (outside / "precious").is_dir() and done["trash"] == 0

@@ -1001,6 +1001,9 @@ def test_free_text_loses_a_home_directory_however_a_tool_spells_it(store, tmp_pa
         ("localhost", 200),
         ("localhost.:8765", 200),
         ("localhost..", 403),
+        ("user@localhost", 403),
+        (":8765", 403),
+        ("[]", 403),
         ("127.0.0.1.", 403),
     ],
 )
@@ -1019,6 +1022,9 @@ def test_the_ipv6_loopback_address_is_a_loopback_host_with_or_without_a_port(cli
         ("file://localhost/x", 403),
         ("http://example.invalid", 403),
         ("http://localhost.:8765", 200),
+        ("http://localhost:8765/page#part", 403),
+        ("http://localhost:8765/", 403),
+        ("http://user@localhost:8765", 403),
     ],
 )
 def test_an_origin_is_read_as_strictly_as_a_host(client, run, origin, status):
@@ -1026,6 +1032,14 @@ def test_an_origin_is_read_as_strictly_as_a_host(client, run, origin, status):
         f"/api/runs/{run.id}/annotations", json={"add_tags": ["keeper"]}, headers={"Origin": origin}
     )
     assert (response.status_code == 403) == (status == 403), response.text
+    if status == 200:
+        # The same place as a page's address, which may have a path.
+        response = client.post(
+            f"/api/runs/{run.id}/annotations",
+            json={"add_tags": ["keeper"]},
+            headers={"Referer": origin + "/runs/x?tab=1"},
+        )
+        assert response.status_code != 403, response.text
 
 
 @pytest.mark.parametrize("host", ["LOCALHOST", "Localhost.", "127.0.0.1", "::1"])

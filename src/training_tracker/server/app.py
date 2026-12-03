@@ -340,14 +340,16 @@ def _host_name(host: str) -> str | None:
     def port(text: str) -> bool:
         return text.isascii() and text.isdigit()
 
+    if "@" in host:
+        return None  # a name does not come with a user
     if host.startswith("["):
         address, bracket, rest = host.partition("]")
-        good = bracket and (not rest or (rest[0] == ":" and port(rest[1:])))
+        good = bracket and len(address) > 1 and (not rest or (rest[0] == ":" and port(rest[1:])))
         return address + bracket if good else None
     name, colon, number = host.rpartition(":")
     if not colon:
-        return host
-    return name if port(number) and ":" not in name else None
+        return host or None
+    return name if name and port(number) and ":" not in name else None
 
 
 def _public_job(job: dict[str, Any]) -> dict[str, Any]:
@@ -404,6 +406,7 @@ def _refusal(request: Request, loopback_only: bool) -> JSONResponse | None:
         return None
 
     source = headers.get("origin")
+    whole_page = source is None
     if source is None:
         source = headers.get("referer")
     if source is not None:
@@ -411,6 +414,9 @@ def _refusal(request: Request, loopback_only: bool) -> JSONResponse | None:
             origin = urlsplit(source.strip())
             origin_netloc = origin.netloc.lower()
             scheme = origin.scheme.lower()
+            # An origin is a scheme, a name and a port. A referer is a page's address.
+            if not whole_page and (origin.path or origin.query or origin.fragment):
+                scheme = ""
         except ValueError:
             origin_netloc = scheme = ""
         # The same strict reading as the Host header: a web origin, a well-formed name
