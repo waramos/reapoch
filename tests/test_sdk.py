@@ -685,6 +685,16 @@ def test_a_phase_inside_another_is_counted_once(monkeypatch):
     }
     assert record["other"] == pytest.approx(0.1)
     assert record["data"] + sum(record["phases"].values()) + record["other"] == pytest.approx(1.0)
+    # The whole of a phase that had others inside it; `backward` held a `forward`.
+    assert record["inclusive"] == {
+        "compute": pytest.approx(0.9),
+        "backward": pytest.approx(0.4),
+    }
+    # A step without nesting has no such field.
+    for _ in timer.timed(range(1)):
+        with timer.phase("compute"):
+            clock[0] += 0.1
+    assert "inclusive" not in records[-1]
 
 
 def test_work_left_by_unprofiled_steps_is_counted_with_them(monkeypatch):
@@ -757,3 +767,18 @@ def test_a_torn_last_line_of_a_manifest_is_cut_off_before_a_resumed_run_writes(t
     lines = whole.read_bytes().splitlines()
     assert lines[:2] == [b'{"a": 1}', b'{"a": 2}'] and json.loads(lines[2]) == {"a": 3}
     assert len(lines) == 3
+
+
+def test_the_machine_a_test_run_records_is_the_invented_one(store, monkeypatch):
+    from conftest import INVENTED_CPU
+
+    from training_tracker.probes import hardware
+
+    def asked():
+        raise AssertionError("a test asked the real machine what it is")
+
+    monkeypatch.setattr(hardware, "_collect", asked)
+    assert hardware.system_info()["cpu"] == INVENTED_CPU
+    run = tt.init(project="p", argv=[])
+    run.finish()
+    assert RunReader(run.dir).provenance()["hardware"]["cpu"] == INVENTED_CPU

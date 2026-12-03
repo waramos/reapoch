@@ -508,3 +508,28 @@ def test_step_time_shows_every_phase_and_what_is_left_over(store):
     assert sum(v for v in shares.values() if v is not None) == pytest.approx(1.0)
     for piece in ("data 10.0%", "forward 30.0%", "backward 40.0%", "other 15.0%"):
         assert piece in fact["text"]
+
+
+@pytest.mark.parametrize("first", ["data", "data (phase)"])
+def test_a_renamed_phase_does_not_take_the_name_of_another(store, first):
+    reader = _run(values={"loss": [1.0]})
+    seconds = {"data": 0.2, "data (phase)": 0.3}
+    second = next(name for name in seconds if name != first)
+    record = {
+        "step": 1,
+        "t": 1.0,
+        "n": 10,
+        "mean_total": 1.0,
+        "total": 1.0,
+        "data": 0.1,
+        "phases": {first: seconds[first], second: seconds[second]},
+        "other": 0.4,
+        "synced": True,
+    }
+    reader.paths.timing.parent.mkdir(exist_ok=True)
+    reader.paths.timing.write_text(json.dumps(record) + "\n", encoding="utf-8")
+    shares = _fact(diagnose(reader)["step_time"], "step_time")["shares"]
+    assert shares["data"] == pytest.approx(0.1)
+    assert shares["data (phase)"] == pytest.approx(0.3)
+    assert shares["data (phase) (phase)"] == pytest.approx(0.2)
+    assert sum(v for v in shares.values() if v is not None) == pytest.approx(1.0)

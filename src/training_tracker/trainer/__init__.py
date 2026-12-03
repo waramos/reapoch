@@ -33,7 +33,13 @@ from ..backends.xpu import xpu_has_fp64
 from ..paths import cache_dir
 from ..sdk.callbacks import Callback
 from ..store.control import StopKind
-from ..torch import BackendInfo, load_checkpoint, save_checkpoint, select_device
+from ..torch import (
+    BackendInfo,
+    load_checkpoint,
+    register_backend,
+    save_checkpoint,
+    select_device,
+)
 
 __all__ = ["Trainer"]
 
@@ -124,6 +130,14 @@ class Trainer:
             raise ValueError("mode must be 'min' or 'max'")
         self.run = run
         self.backend = backend or select_device(run)
+        if (
+            backend is not None
+            and hasattr(run, "register_backend")
+            and getattr(run, "_backend_descriptor", None) != backend.to_dict()
+        ):
+            # Selected before the run existed, or after another was: this is the one that
+            # executes, so it is the one recorded, timed and asked for its memory.
+            register_backend(run, backend)
         self.device = self.backend.device
         self.model = model.to(self.device)
         if not isinstance(optimizer, torch.optim.Optimizer):

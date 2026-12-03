@@ -182,6 +182,9 @@ class Run:
         self._interrupted = False
         # The code of a `sys.exit` the main thread asked for, if it was not zero.
         self._exit_code: int | None = None
+        # Set when the interpreter starts running its exit handlers after a failed
+        # `sys.exit`: from then on nothing the script does is carrying on.
+        self._leaving = False
         self._step = 0
         self._warned: set[str] = set()
         self._stop_checked_at = 0.0
@@ -210,6 +213,8 @@ class Run:
         )
         self._timer = StepTimer(self._record_timing, every=timing_every)
         self._backend_name: str | None = None
+        # What `register_backend` was last given, so the same one is not recorded twice.
+        self._backend_descriptor: dict[str, Any] | None = None
         self._memory_stats: Callable[[], dict[str, float]] | None = None
         self._sampler: Sampler | None = None
         self._flush_stop = threading.Event()
@@ -290,7 +295,11 @@ class Run:
         While the exit is still on its way out, in a `finally` block or a closing
         context manager, the exception is in flight and the code is kept.
         """
-        if sys.exc_info()[1] is None and threading.current_thread() is threading.main_thread():
+        if (
+            not self._leaving
+            and sys.exc_info()[1] is None
+            and threading.current_thread() is threading.main_thread()
+        ):
             self._exit_code = None
 
     def log_artifact(
@@ -639,6 +648,7 @@ class Run:
                 session["backend"] = descriptor
         atomic_write_json(self.paths.provenance_json, provenance)
         self._backend_name = descriptor.get("backend")
+        self._backend_descriptor = descriptor
         self._timer.sync = sync
         self._memory_stats = memory_stats
         if memory_stats is not None and self._sampler is None and self.supervised:
@@ -820,6 +830,11 @@ def _install_exit_watch() -> None:
         if run is not None and threading.current_thread() is threading.main_thread():
             numbered = isinstance(code, int) and not isinstance(code, bool)
             run._exit_code = (code if numbered else 1) if failed else None
+            if failed:
+                # Exit handlers run last registered first, so this one runs before any the
+                # script registered: a handler of its own that logs is then not taken for
+                # the script having caught the exit.
+                atexit.register(setattr, run, "_leaving", True)
         leave(code)
 
     exit._tt_exit = True  # type: ignore[attr-defined]

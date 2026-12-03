@@ -270,6 +270,18 @@ def _timing_figures(records: list[dict[str, Any]]) -> dict[str, Any]:
     other = sum(r.get("other", 0.0) for r in records) / count if count else None
     means = {name: value / count for name, value in phases.items()}
     compute = means.get("compute")
+    if compute is not None:
+        # All of the compute phase, with the phases timed inside it: `phases` holds each
+        # one's own time, and a record without nesting has no `inclusive`.
+        compute = (
+            sum(
+                (r.get("inclusive") or {}).get(
+                    "compute", (r.get("phases") or {}).get("compute", 0.0)
+                )
+                for r in records
+            )
+            / count
+        )
     return {
         "profiled_steps": count,
         "total": total,

@@ -1135,6 +1135,18 @@ def test_a_project_file_above_a_directory_with_only_a_local_file_applies(env):
     assert settings.find_project_file(sub) == repo / "tt.toml"
     assert loaded.get("project") == "above" and loaded.get("capture.timing_every") == 7
     assert [layer.path for layer in loaded.layers[1:]] == [repo / "tt.toml", sub / "tt.local.toml"]
+    # What the inherited file names lies beside it, not beside the local file.
+    write(repo / "configs" / "default.toml", "lr = 0.1\n")
+    write(repo / "tt.toml", 'project = "above"\n[run]\nconfig = "configs/default.toml"\n')
+    loaded = load(cwd=sub, refresh=True)
+    assert not any("run.config" in w for w in loaded.warnings)
+    assert Path(loaded.get("run.config")) == repo / "configs" / "default.toml"
+    # One that leads out of the repository is still refused.
+    write(env.tmp / "outside.toml", "lr = 0.1\n")
+    write(repo / "tt.toml", 'project = "above"\n[run]\nconfig = "../outside.toml"\n')
+    loaded = load(cwd=sub, refresh=True)
+    assert loaded.get("run.config") == "" and any("run.config" in w for w in loaded.warnings)
+
     # A nearer one still wins.
     write(sub / "tt.toml", 'project = "nearer"\n')
     assert load(cwd=sub, refresh=True).get("project") == "nearer"

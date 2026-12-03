@@ -1049,8 +1049,12 @@ def _step_time(reader: RunReader) -> dict[str, Any]:
         "compute": phases.get("compute"),
     }
     for name, seconds in phases.items():
-        # A phase the script named `data` or `other` is not taken for the tracker's own.
-        parts[f"{name} (phase)" if name in ("data", "other") else name] = seconds
+        # A phase the script named `data` or `other` is not taken for the tracker's own,
+        # nor given a name another phase has.
+        label = f"{name} (phase)" if name in ("data", "other") else name
+        while label != name and label in phases:
+            label += " (phase)"
+        parts[label] = seconds
     parts["other"] = timing["other"]
     shares = {k: (v / total if v is not None else None) for k, v in parts.items()}
     pieces = [

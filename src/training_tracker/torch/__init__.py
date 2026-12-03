@@ -250,10 +250,7 @@ def select_device(
     for _, message in hazards:
         warn(message)
     if run is not None and hasattr(run, "register_backend"):
-        memory = info.memory_stats if capabilities.get("memory_api", True) else None
-        if memory is not None and info.memory_stats() is None:
-            memory = None
-        run.register_backend(info.to_dict(), sync=info.synchronize, memory_stats=memory)
+        register_backend(run, info)
         if chosen.name != "cpu":
             _watch_cpu_fallback(run)
         if fallback_from:
@@ -418,3 +415,11 @@ def load_checkpoint(
                 (algorithm, numpy.array(keys, dtype="uint32"), position, has_gauss, cached_gaussian)
             )
     return state
+
+
+def register_backend(run: Any, info: BackendInfo) -> None:
+    """Record `info` as the backend the run executes on, with its synchronise and memory calls."""
+    memory = info.memory_stats if (info.capabilities or {}).get("memory_api", True) else None
+    if memory is not None and info.memory_stats() is None:
+        memory = None
+    run.register_backend(info.to_dict(), sync=info.synchronize, memory_stats=memory)

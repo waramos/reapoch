@@ -266,7 +266,7 @@ Artifact `kind` is one of `image`, `audio`, `model`, `report`, `data`, `patch`, 
 
 ### Timing
 
-`TimingRecord`: `{step, t, session?, total, data, phases: {name: seconds}, other, synced, warmup?, mean_total?, n?}`. One record per profiled step. New records always have integer `session` (zero at first init, incremented per resume); it is absent in old runs. `mean_total` is the mean wall time of the `n` unprofiled steps since the previous record. Trailing unprofiled steps without a later sampled record are not included.
+`TimingRecord`: `{step, t, session?, total, data, phases: {name: seconds}, inclusive?: {name: seconds}, other, synced, warmup?, mean_total?, n?}`. A phase timed inside another is counted once: `phases` holds each phase's own time, and `inclusive` (present only when phases were nested) holds, for a phase that had others inside it, its time with theirs. One record per profiled step. New records always have integer `session` (zero at first init, incremented per resume); it is absent in old runs. `mean_total` is the mean wall time of the `n` unprofiled steps since the previous record. Trailing unprofiled steps without a later sampled record are not included.
 
 `Breakdown` (mean over profiled steps, warm-up excluded; `{}` if there is no timing):
 ```

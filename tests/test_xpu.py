@@ -1135,6 +1135,7 @@ def test_cli_and_smoke_help_include_xpu(capsys):
 
 
 def test_a_failed_synchronise_is_answered_so_the_timer_can_mark_it():
+    pytest.importorskip("torch")
     from types import SimpleNamespace
 
     from training_tracker.torch import BackendInfo

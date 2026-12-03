@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
-import os
+import platform
 import shutil
 
 import pytest
 
 import training_tracker.sdk.run as run_module
 from training_tracker import settings
-from training_tracker.probes.hardware import system_info
+from training_tracker._util import atomic_write_json, now
+from training_tracker.probes.hardware import hardware_fingerprint
+
+INVENTED_CPU = "Invented CPU (tests)"
 
 _TT_VARS = (
     "TT_RUN_DIR",
@@ -35,23 +38,27 @@ def isolated_settings(monkeypatch, tmp_path_factory):
 
 @pytest.fixture(scope="session")
 def hardware_cache(tmp_path_factory):
-    """Describe the machine once per session.
+    """An invented machine, described once per session.
 
-    The description costs a second or two on Windows and is cached per store.
-    Every test has its own store, so without this each test, and each training
-    script a test launches, would pay that cost again.
+    The description is cached per store, and every test has its own store. With this
+    copied into each, no test and no training script a test launches asks the real
+    machine what it is: the tests read no hardware, and they save the second or two
+    that asking costs on Windows.
     """
-    home = tmp_path_factory.mktemp("hardware")
-    previous = os.environ.get("TT_HOME")
-    os.environ["TT_HOME"] = str(home)
-    try:
-        system_info()
-    finally:
-        if previous is None:
-            os.environ.pop("TT_HOME", None)
-        else:
-            os.environ["TT_HOME"] = previous
-    return home / "cache" / "hardware.json"
+    info = {
+        "os": f"{platform.system()} (invented)",
+        "os_family": platform.system(),
+        "machine": "x86_64",
+        "cpu": INVENTED_CPU,
+        "cpu_cores": 4,
+        "cpu_threads": 8,
+        "ram_gb": 16,
+    }
+    info["fingerprint"] = hardware_fingerprint(info)
+    path = tmp_path_factory.mktemp("hardware") / "cache" / "hardware.json"
+    path.parent.mkdir(parents=True)
+    atomic_write_json(path, {**info, "_cached_at": now()})
+    return path
 
 
 @pytest.fixture

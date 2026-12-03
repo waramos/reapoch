@@ -939,8 +939,14 @@ def _build(root: Path | None, files: list[tuple[str, Path]]) -> Settings:
         _merge(values, sources, clean, name, _SCHEMA, "")
 
     default_config = values["run"]["config"]
+    bounds = [root] if root is not None else []
+    project_file = dict(files).get("project")
+    if root is not None and project_file is not None and sources.get("run.config") == "project":
+        # A `tt.toml` above a directory that holds only a local file: what it names lies in
+        # its own directory, which is in the same repository.
+        bounds.append(Path(project_file).parent)
     if default_config and not (
-        root is not None and _inside(default_config, root) and _is_file(Path(default_config))
+        any(_inside(default_config, bound) for bound in bounds) and _is_file(Path(default_config))
     ):
         settings.warnings.append(
             "'run.config' must name a file inside the project directory; ignored"

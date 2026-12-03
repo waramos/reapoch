@@ -445,6 +445,12 @@ def _launch_locked(
         _finalize_uninstrumented(
             paths, request, effective, capture_settings, strict_device, code_at_start
         )
+        # Nothing more is written for this run. A queue worker launches in its own process
+        # and lives on: left recorded, it would hold the failed run for as long as it does.
+        atomic_write_json(
+            paths.status_json,
+            {**(read_json(paths.status_json, {}) or {}), "supervisor_pid": None},
+        )
         return LaunchResult(paths.run_id, paths.root, "failed", None)
 
     try:

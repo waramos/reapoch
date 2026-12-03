@@ -349,3 +349,22 @@ def test_a_readable_gpu_name_is_not_a_hardware_change(tmp_path):
                        make_reader(tmp_path, "d", {"hardware": other})])  # fmt: skip
     assert "hardware" in changed["what_changed"]
     assert {row["key"]: row for row in changed["provenance"]["hardware"]}["gpu"]["differs"]
+
+
+def test_time_outside_compute_counts_the_phases_timed_inside_it(tmp_path):
+    from training_tracker.store.compare import _timing_figures
+
+    nested = {
+        "step": 1,
+        "total": 1.0,
+        "data": 0.0,
+        "phases": {"compute": 0.1, "forward": 0.5, "backward": 0.3},
+        "inclusive": {"compute": 0.9},
+        "other": 0.1,
+        "synced": True,
+    }
+    plain = {**nested, "step": 2, "phases": {"compute": 0.5}, "other": 0.5}
+    del plain["inclusive"]
+    assert _timing_figures([nested])["outside_compute"] == pytest.approx(0.1)
+    assert _timing_figures([nested])["phases"]["compute"] == pytest.approx(0.1)
+    assert _timing_figures([nested, plain])["outside_compute"] == pytest.approx(0.3)

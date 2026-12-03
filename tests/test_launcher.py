@@ -126,6 +126,11 @@ def test_command_that_cannot_start_is_a_failed_run(store, tmp_path):
     reader, result = _launch([str(tmp_path / "does-not-exist.exe")])
     assert result.state == "failed" and result.exit_code is None
     assert reader.status()["failure"]["type"] == "LaunchError"
+    # This process launched it and lives on, as a queue worker does: the run is not held.
+    from training_tracker.store.reader import run_being_written
+
+    assert reader.status()["supervisor_pid"] is None
+    assert run_being_written(reader.status()) is False
 
 
 LOOP_UNTIL_STOPPED = """
