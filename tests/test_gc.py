@@ -998,3 +998,92 @@ def test_numbers_too_large_to_be_times_are_refused_not_raised(isolated):
         assert waiting.is_dir() and done["trash"] == 0
         if change:
             assert done["checkpoints"] == 0 and len(files(reader)) == len(LOSSES)
+
+
+def test_a_last_record_the_planner_counted_is_not_cut_off(isolated):
+    reader = make_run("a")
+    last = dict(reader.checkpoints()[0], note="counted")
+    with open(reader.paths.checkpoint_manifest, "ab") as handle:
+        handle.write(json.dumps(last).encode("utf-8") + b"\x0b")
+    found = gc.plan(isolated, at=later(20))
+    assert found["skipped"] == [] and found["runs"][0]["checkpoints"]
+    done = gc.apply(found, isolated, at=later(400))
+    assert done["checkpoints"] >= 1
+    assert b'"note": "counted"' in reader.paths.checkpoint_manifest.read_bytes()
+    assert gc.plan(isolated, at=later(20))["skipped"] == []
+
+
+def test_what_a_run_in_the_trash_started_from_is_kept(isolated):
+    first = make_run("a")
+    second = make_run("b")
+    entry = first.checkpoints()[2]  # neither newest nor best
+    second.paths.lineage.write_text(
+        json.dumps({"sha256": entry["sha256"], "path": "start.pkl"}) + "\n", encoding="utf-8"
+    )
+    trash_dir(isolated).mkdir(parents=True, exist_ok=True)
+    os.rename(second.paths.root, trash_dir(isolated) / second.id)
+    (run,) = gc.plan(isolated, at=later(20))["runs"]
+    assert {"file": entry["file"], "why": "another run started from it"} in run["kept"]
+    # And one in the trash whose declarations cannot be read stops every removal.
+    (trash_dir(isolated) / second.id / "lineage.jsonl").write_text("{", encoding="utf-8")
+    found = gc.plan(isolated, at=later(20))
+    assert found["runs"][0]["checkpoints"] == []
+    assert f"trash/{second.id}" in [item.get("run_id") for item in found["skipped"]]
+
+
+def test_the_store_is_locked_from_the_asking_again_to_the_last_removal(isolated, monkeypatch):
+    import contextlib
+
+    from training_tracker.store import trash as trash_store
+
+    reader = make_run("a")
+    waiting = trash_dir(isolated) / "waiting"
+    waiting.mkdir(parents=True)
+    os.utime(waiting, (later(-100), later(-100)))
+    found = gc.plan(isolated, at=later(20))
+    held = []
+    seen = []
+
+    @contextlib.contextmanager
+    def lock(home=None, timeout=None):
+        assert not held, "the lock is not taken twice"
+        held.append(True)
+        try:
+            yield
+        finally:
+            held.clear()
+
+    def watched(name):
+        real = getattr(gc, name)
+
+        def call(*args, **kwargs):
+            seen.append((name, bool(held)))
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(gc, name, call)
+
+    monkeypatch.setattr(gc, "store_lock", lock)
+    for name in ("_planned_again", "_frozen", "_remove_tree", "record_purged", "_drop_torn_tail"):
+        watched(name)
+    done = gc.apply(found, isolated, at=later(400))
+    assert done["trash"] == 1 and done["checkpoints"] >= 1
+    assert {name for name, _ in seen} == {
+        "_planned_again",
+        "_frozen",
+        "_remove_tree",
+        "record_purged",
+        "_drop_torn_tail",
+    }
+    assert all(locked for _, locked in seen), seen
+
+    # A lock that cannot be had: nothing is removed, and it says so.
+    other = make_run("c")
+
+    def busy(home=None, timeout=None):
+        raise trash_store.StoreBusy("busy")
+
+    monkeypatch.setattr(gc, "store_lock", busy)
+    done = gc.apply(gc.plan(isolated, at=later(20)), isolated, at=later(400))
+    assert done["checkpoints"] == 0 and len(files(other)) == len(LOSSES)
+    assert done["skipped"] == [{"why": "another tt command is moving runs; nothing was removed"}]
+    assert reader.paths.root.is_dir()

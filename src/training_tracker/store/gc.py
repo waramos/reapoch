@@ -37,7 +37,7 @@ from .._util import now, read_jsonl, safe_join
 from ..paths import runs_dir, trash_dir, tt_home
 from . import retention
 from .reader import RunReader, list_runs, listed_checkpoints
-from .trash import record_purged, store_lock
+from .trash import StoreBusy, record_purged, store_lock
 from .writer import JsonlWriter
 
 # A run in one of these states is over. `stale` is a run whose process died.
@@ -322,28 +322,31 @@ def _declared_hashes(home: Path) -> tuple[set[str], list[str]]:
     declarations cannot be read. With any of those, which checkpoints another run
     started from is unknown.
 
-    Every directory under `runs/` is looked in, whether or not the rest of it still
-    reads as a run: a run whose `run.json` is damaged still started from what it
+    Every directory under `runs/` and in the trash is looked in, whether or not the
+    rest of it still reads as a run: a run whose `run.json` is damaged still started from what it
     started from. A line that does not read, the last included, is unknown too.
     """
     hashes: set[str] = set()
     unread: list[str] = []
-    root = runs_dir(home)
-    try:
-        names = sorted(os.listdir(root))
-    except (FileNotFoundError, NotADirectoryError):
-        return hashes, unread
-    except OSError:
-        return hashes, ["."]
-    for name in names:
-        records = _lines(RunReader(root / name).paths.lineage, whole=True)
-        if records is None:
-            unread.append(name)
+    # A run in the trash can be restored, so what it started from is kept until it is
+    # purged.
+    for root, prefix in ((runs_dir(home), ""), (trash_dir(home), "trash/")):
+        try:
+            names = sorted(os.listdir(root))
+        except (FileNotFoundError, NotADirectoryError):
             continue
-        for record in records:
-            value = record.get("sha256") if isinstance(record, dict) else None
-            if isinstance(value, str) and value:
-                hashes.add(value.lower())
+        except OSError:
+            unread.append(prefix or ".")
+            continue
+        for name in names:
+            records = _lines(RunReader(root / name).paths.lineage, whole=True)
+            if records is None:
+                unread.append(prefix + name)
+                continue
+            for record in records:
+                value = record.get("sha256") if isinstance(record, dict) else None
+                if isinstance(value, str) and value:
+                    hashes.add(value.lower())
     return hashes, unread
 
 
@@ -667,8 +670,29 @@ def apply(
     skipped, a name that leads outside its directory is skipped, and a link is never
     followed. Each run records what was removed from it, in its checkpoint
     manifest and as one `gc` event.
+
+    The store's lock is held from the asking again to the last removal, so no run is
+    replaced, restored, removed or started in between by a command that takes it. If
+    another command holds it for too long, nothing is removed.
     """
     home = Path(home) if home is not None else tt_home()
+    try:
+        with store_lock(home):
+            return _apply(result, home, at)
+    except StoreBusy:
+        why = "another tt command is moving runs; nothing was removed"
+        return {
+            "checkpoints": 0,
+            "temporary_files": 0,
+            "trash": 0,
+            "bytes": 0,
+            "projects": {},
+            "skipped": [{"why": why}],
+        }
+
+
+def _apply(result: dict[str, Any], home: Path, at: float | None) -> dict[str, Any]:
+    """`apply`, with the store's lock held."""
     runs_root = runs_dir(home)
     resolved_runs = _resolved(runs_root)
     done: dict[str, Any] = {
@@ -815,21 +839,18 @@ def apply(
             skip({"trash": name}, "not inside the trash")
             continue
         size = tree_size(path)
+        # The lock `tt rm` and `tt restore` take is held: a run is never deleted while
+        # one of them is moving it, and the name is not used again before the purge is
+        # written down.
+        changed = _trash_changed(path, item, judged)
+        if changed:
+            skip({"trash": name}, changed)
+            continue
+        if name not in may_empty:
+            skip({"trash": name}, _NOT_NOW)
+            continue
         try:
-            # The lock `tt rm` and `tt restore` take: a run is never deleted
-            # while one of them is moving it.
-            with store_lock(home):
-                # Looked at again under the lock: a link can be put there while waiting.
-                changed = _trash_changed(path, item, judged)
-                if _plain_dir(trash) is None:
-                    changed = "not a plain directory in the trash"
-                if changed:
-                    skip({"trash": name}, changed)
-                    continue
-                if name not in may_empty:
-                    skip({"trash": name}, _NOT_NOW)
-                    continue
-                _remove_tree(path)
+            _remove_tree(path)
         except OSError as exc:
             skip({"trash": name}, type(exc).__name__)
             continue
@@ -849,16 +870,20 @@ def _drop_torn_tail(path: Path) -> None:
     break and make it a whole line that is not JSON, which a later cleanup refuses to
     read past. A last piece that does read as a record is left: the writer closes it.
     """
-    data = _plain_bytes(path)
-    if not isinstance(data, bytes):
+    info = _lstat(path)
+    if info is None or _is_link(info) or not stat.S_ISREG(info.st_mode):
         return
-    tail = data[data.rfind(b"\n") + 1 :]
-    if not tail.strip():
-        return
-    try:
-        json.loads(tail)
-    except (ValueError, RecursionError):
-        os.truncate(path, len(data) - len(tail))
+    # Read and cut through the one open file, so what is cut is what was read.
+    with open(path, "r+b") as handle:
+        data = handle.read()
+        tail = data[data.rfind(b"\n") + 1 :]
+        # The same reading as `_lines`: what that takes for a record stays.
+        if not tail.strip():
+            return
+        try:
+            json.loads(tail.strip())
+        except (ValueError, RecursionError):
+            handle.truncate(len(data) - len(tail))
 
 
 def _planned_again(result: dict[str, Any], home: Path, applied: float) -> dict[str, Any] | None:
