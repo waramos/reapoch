@@ -109,6 +109,19 @@ def test_ramp_is_integrated_with_trapezoid_rule(isolated: Path) -> None:
     assert result["peak_watts"] == pytest.approx(150.0)
 
 
+def test_one_long_gap_among_three_samples_is_still_a_gap(isolated: Path) -> None:
+    samples = [
+        {"t": 0.0, "m": {"gpu/power_w": 200.0}},
+        {"t": 2.0, "m": {"gpu/power_w": 200.0}},
+        {"t": 3602.0, "m": {"gpu/power_w": 200.0}},
+    ]
+    reader = _write_run(isolated, "20261117-100009-dddd", samples)
+    result = gpu_energy(reader)
+    assert result["seconds_covered"] == pytest.approx(2.0)
+    assert result["seconds_not_covered"] == pytest.approx(3600.0)
+    assert result["joules"] == pytest.approx(400.0)
+
+
 def test_gap_is_not_integrated_across_and_is_reported(isolated: Path) -> None:
     # Median interval is 2 s, so gap limit is 10 s. The 100 s jump is a gap.
     samples = [
