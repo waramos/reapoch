@@ -62,7 +62,7 @@ Use `tt stop <run>` first, to give the script a chance to finish its step and sa
 
 `--kill` ends the process tree and waits for the final state, which it prints. With a live supervisor, the supervisor performs the termination and writes the final record. Without one, including a script started directly with the SDK, the command ends the recorded process and its descendants itself, then records `state: stopped`, `forced_stop: true`, an end time and no failure. These are the existing forced-stop fields; a requested kill is not recorded as an unexplained failure or left as a stale run. A run that already ended is reported without changes and exits successfully. `--kill` cannot be combined with `--at` or `--cancel`.
 
-The command refuses a record from another host and refuses a live PID which the reader's start-time comparison identifies as belonging to a later process. That comparison is available on Linux; on Windows, when start time cannot be read, and for resumed runs, it has the reader's existing limitation of checking process existence only. It cannot recover a process identity missing from an older record.
+The command refuses a record from another host and refuses a live PID which the reader's start-time comparison identifies as belonging to a later process. That comparison is available on Linux and Windows; on macOS, when start time cannot be read, and for a run resumed before `session_started_at` was recorded, it has the reader's existing limitation of checking process existence only. It cannot recover a process identity missing from an older record.
 
 The dashboard has a Settings page for its appearance: the theme, the colours of plots, and which tabs and pages are shown. It can change nothing else.
 
