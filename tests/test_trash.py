@@ -232,7 +232,7 @@ def test_a_run_resumed_after_the_callers_check_is_not_moved(store):
     # As `tt rm` would find it had it checked before the run was resumed: the move asks again.
     status = {"state": "created", "supervisor_pid": os.getpid()}
     atomic_write_json(reader.paths.status_json, status)
-    with pytest.raises(trash.RunInUse, match="still running"):
+    with pytest.raises(trash.RunInUse, match=f"tt stop {reader.id}"):
         trash.move_to_trash(reader.paths.root)
     assert reader.paths.root.is_dir() and not list(trash_dir().glob("*"))
 

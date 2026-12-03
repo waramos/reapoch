@@ -455,7 +455,9 @@ def move_to_trash(root: Path, why: str = "rm", home: Path | None = None) -> Path
         # Asked again here, with the lock held: the caller's own check may be seconds old,
         # and a run can be resumed while this waited for the lock or sealed another run.
         if run_being_written(RunReader(root).status()):
-            raise RunInUse(f"run {root.name} is still running; stop it first")
+            raise RunInUse(
+                f"run {root.name} is still running; stop it first with `tt stop {root.name}`"
+            )
         slot = free_slot(home, root.name)
         _rename(root, slot)
         record_trashed(home, slot, root.name, why)
