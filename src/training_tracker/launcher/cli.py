@@ -1547,9 +1547,9 @@ def cmd_rm(args: argparse.Namespace) -> int:
 
     readers = [_resolve(ref) for ref in args.runs]
     for reader in readers:
-        # The same question an import and a restore ask: a supervisor that has not said it
-        # is done is still writing the run's last files, whatever the state says, while a
-        # notebook that finished its run stays alive and its run must still be removable.
+        # The same question an import and a restore ask: a supervisor whose process is
+        # alive may still be writing the run's last files, whatever the state says, while
+        # a notebook that finished its run stays alive and its run must still be removable.
         if reader.state() == "running" or run_being_written(reader.status()):
             print(
                 f"tt rm: {reader.id} is still running; stop it first with `tt stop {reader.id}`",
@@ -1570,6 +1570,9 @@ def cmd_rm(args: argparse.Namespace) -> int:
     for reader in readers:
         try:
             slot = trash.move_to_trash(reader.paths.root, "rm")
+        except trash.RunInUse as exc:
+            print(f"tt rm: {exc}", file=sys.stderr)
+            return 1
         except OSError as exc:
             print(f"tt rm: {reader.id} was not moved: {exc}{_in_use_hint(exc)}", file=sys.stderr)
             return 1

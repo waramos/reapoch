@@ -227,6 +227,26 @@ def test_a_run_whose_supervisor_may_still_write_is_never_displaced(store):
     assert (trash_dir() / reader.id).is_dir() and reader.paths.status_json.is_file()
 
 
+def test_a_run_resumed_after_the_callers_check_is_not_moved(store):
+    reader = make_run()
+    # As `tt rm` would find it had it checked before the run was resumed: the move asks again.
+    status = {"state": "created", "supervisor_pid": os.getpid()}
+    atomic_write_json(reader.paths.status_json, status)
+    with pytest.raises(trash.RunInUse, match="still running"):
+        trash.move_to_trash(reader.paths.root)
+    assert reader.paths.root.is_dir() and not list(trash_dir().glob("*"))
+
+
+def test_a_process_that_has_ended_and_was_never_collected_holds_nothing(monkeypatch):
+    from training_tracker.store import reader as reader_module
+
+    status = {"state": "finished", "supervisor_pid": os.getpid()}
+    assert reader_module.run_being_written(status)
+    assert not reader_module._ended_unreaped(os.getpid())
+    monkeypatch.setattr(reader_module, "_ended_unreaped", lambda pid: True)
+    assert not reader_module.run_being_written(status)
+
+
 def test_a_running_run_is_never_displaced(store):
     reader = make_run()
     assert main(["rm", reader.id]) == 0

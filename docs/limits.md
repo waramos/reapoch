@@ -206,3 +206,7 @@ Text memory-sample selection is checked with a fake tokeniser without downloads;
 this change has not been measured on a GPU. Dashboard wording has a render test.
 
 A job that `tt queue run` has finished cannot be removed with `tt rm`, or replaced with `tt import --force` or `tt restore --force`, until the worker itself ends: the worker supervises its jobs in its own process, and a run is held for as long as its supervisor's process is alive.
+
+On macOS a process's start time is not read, so a process id cannot be told from a later program that was given the same number. A finished run whose supervisor's id now belongs to another long-lived program is refused by `tt rm`, `tt import --force` and `tt restore --force` until that program ends. The same holds on any system for a run that was resumed before `session_started_at` was recorded.
+
+`tt rm`, `tt import --force` and `tt restore --force` look only at the processes a run's status records. They do not see a `tt analyze` or a `tt pull` that is writing into the same run, nor a script in the first moments of `tt.init()`, before its status exists: do not move a run while one of those is at work on it.

@@ -88,6 +88,21 @@ def _windows_process_started(pid: int) -> float | None:
         return None
 
 
+def _ended_unreaped(pid: int) -> bool:
+    """Whether a Linux process has exited and only waits for its parent to collect it.
+
+    Such a process still answers to its id, for as long as the parent neglects it: for
+    ever in a container whose first process collects nothing. It writes no more.
+    """
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except OSError:
+        return False
+    return stat.rpartition(")")[2].split()[:1] == ["Z"]
+
+
 def run_being_written(status: dict) -> bool:
     """Whether a process recorded for the run is alive on this machine and may write again."""
     if status.get("host") and status["host"] != socket.gethostname():
@@ -117,6 +132,8 @@ def run_process_alive(pid: Any, status: dict) -> bool:
     about a later session: such a run, once resumed, cannot be told this way.
     """
     if not isinstance(pid, int) or isinstance(pid, bool) or not pid_alive(pid):
+        return False
+    if _ended_unreaped(pid):
         return False
     session = _number(status.get("session_started_at"))
     started = _number(status.get("started_at")) if session is None else session
