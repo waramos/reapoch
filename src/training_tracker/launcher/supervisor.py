@@ -352,16 +352,40 @@ def _launch_locked(
     if request.epoch_budget is not None:
         env["TT_EPOCH_BUDGET"] = str(int(request.epoch_budget))
     env["TT_STRICT_DEVICE"] = "1" if strict_device else "0"
-    argv, env = build(request.env_spec, request.command, env)
-    env["PYTHONPATH"] = os.pathsep.join(p for p in (_sdk_path(), env.get("PYTHONPATH", "")) if p)
-    executable = shutil.which(argv[0], path=env.get("PATH") or env.get("Path"))
-    if executable:
-        argv[0] = executable
-
     # A script that never calls `tt.init()` has its record written after it
     # ends. By then the working tree may have moved on, so the commit and the
     # uncommitted changes are read now, while they are what the run will use.
     code_at_start = None if resuming else _code_now()
+
+    def could_not_start(reason: str) -> LaunchResult:
+        events.write({"t": now(), "type": "launch_failed", "error": reason})
+        atomic_write_json(
+            paths.status_json,
+            {
+                **(read_json(paths.status_json, {}) or {}),
+                "state": "failed",
+                "ended_at": now(),
+                "exit_code": None,
+                "failure": {"type": "LaunchError", "message": reason},
+            },
+        )
+        _finalize_uninstrumented(
+            paths, request, effective, capture_settings, strict_device, code_at_start
+        )
+        return LaunchResult(paths.run_id, paths.root, "failed", None)
+
+    try:
+        argv, env = build(request.env_spec, request.command, env)
+    except OSError:
+        # The run directory exists by now, so a mistyped environment must end as a failed
+        # run with its reason, not as a crash that leaves a run nobody started. The message
+        # names the kind of environment and not its path, which is a local directory.
+        kind = request.env_spec.kind
+        return could_not_start(f"could not start the command: the {kind} environment has no Python")
+    env["PYTHONPATH"] = os.pathsep.join(p for p in (_sdk_path(), env.get("PYTHONPATH", "")) if p)
+    executable = shutil.which(argv[0], path=env.get("PATH") or env.get("Path"))
+    if executable:
+        argv[0] = executable
 
     try:
         proc = subprocess.Popen(
@@ -381,21 +405,7 @@ def _launch_locked(
         # redacted like the rest of the command line.
         program = prov.bare_name(redact_argv(argv[:1])[0]) or "the command"
         reason = f"could not start {program}: {exc.strerror or type(exc).__name__}"
-        events.write({"t": now(), "type": "launch_failed", "error": reason})
-        atomic_write_json(
-            paths.status_json,
-            {
-                **(read_json(paths.status_json, {}) or {}),
-                "state": "failed",
-                "ended_at": now(),
-                "exit_code": None,
-                "failure": {"type": "LaunchError", "message": reason},
-            },
-        )
-        _finalize_uninstrumented(
-            paths, request, effective, capture_settings, strict_device, code_at_start
-        )
-        return LaunchResult(paths.run_id, paths.root, "failed", None)
+        return could_not_start(reason)
 
     try:
         # The child's process id goes into the record at once, so that a run whose script never
