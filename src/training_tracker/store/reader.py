@@ -35,9 +35,11 @@ def _number(value: Any) -> float | None:
 def process_started(pid: int) -> float | None:
     """When the process with this id started, in Unix seconds, or None if it cannot be told.
 
-    Only Linux is read, from `/proc`; elsewhere the answer is None and the
-    caller keeps to whether the process exists.
+    Linux is read from `/proc` and Windows from the process's own times; elsewhere
+    the answer is None and the caller keeps to whether the process exists.
     """
+    if sys.platform == "win32":
+        return _windows_process_started(pid)
     if not sys.platform.startswith("linux"):
         return None
     try:
@@ -47,6 +49,42 @@ def process_started(pid: int) -> float | None:
         uptime = float(Path("/proc/uptime").read_text(encoding="utf-8").split()[0])
         return time.time() - (uptime - ticks / os.sysconf("SC_CLK_TCK"))
     except (OSError, ValueError, IndexError, KeyError):
+        return None
+
+
+def _windows_process_started(pid: int) -> float | None:
+    """The creation time Windows keeps for a process, as Unix seconds."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [
+            ctypes.POINTER(wintypes.FILETIME)
+        ] * 4
+        kernel32.GetProcessTimes.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = kernel32.OpenProcess(0x1000, False, int(pid))  # query limited information
+        if not handle:
+            return None
+        try:
+            created, ended, kernel, user = (wintypes.FILETIME() for _ in range(4))
+            if not kernel32.GetProcessTimes(
+                handle,
+                ctypes.byref(created),
+                ctypes.byref(ended),
+                ctypes.byref(kernel),
+                ctypes.byref(user),
+            ):
+                return None
+        finally:
+            kernel32.CloseHandle(handle)
+        ticks = (created.dwHighDateTime << 32) | created.dwLowDateTime
+        # A FILETIME counts 100-nanosecond steps from 1601; Unix time starts 11,644,473,600 s later.
+        return ticks / 10_000_000 - 11_644_473_600
+    except (OSError, ValueError, AttributeError):
         return None
 
 
