@@ -66,8 +66,10 @@ def test_a_launch_that_loses_the_race_for_the_shared_directory_cleans_up(tmp_pat
     package = _wheel_layout(tmp_path)
     home = tmp_path / "home"
     real_rename = os.rename
+    lost = []
 
     def another_launch_won(source, target):
+        lost.append(target)
         # The other launch's directory is in place by the time this one tries to move its own.
         winner = Path(target)
         (winner / package.name).mkdir(parents=True)
@@ -77,7 +79,18 @@ def test_a_launch_that_loses_the_race_for_the_shared_directory_cleans_up(tmp_pat
 
     monkeypatch.setattr(supervisor.os, "rename", another_launch_won)
     shared = Path(supervisor._sdk_path(package, home))
+    # Without this the test would pass on code that never moves a directory into place.
+    assert len(lost) == 1
     assert (shared / package.name / "__init__.py").is_file()
     # Nothing of the losing attempt is left beside it, and the installed package is whole.
     assert [p.name for p in shared.parent.iterdir()] == [shared.name]
     assert (package / "__init__.py").read_text(encoding="utf-8") == "MARK = 'sdk'\n"
+
+
+def test_powershell_is_named_by_its_full_path(monkeypatch):
+    from training_tracker import _util
+
+    monkeypatch.setenv("SystemRoot", "X:\Invented")
+    path = _util.windows_powershell()
+    assert path.startswith("X:\Invented") and path.endswith("powershell.exe")
+    assert os.path.dirname(path), "a bare name would be looked for in the working directory"
