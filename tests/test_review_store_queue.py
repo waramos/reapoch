@@ -125,6 +125,26 @@ def test_index_rereads_shorter_file(home):
     index.close()
 
 
+def test_index_skips_records_that_are_not_points(home):
+    """An imported or pulled run can hold any JSON; one bad line must not stop the server."""
+    reader = make_run(home)
+    bad = ["null", "5", '{"step":1e999}', '{"step":1e30,"m":{"loss":1}}', '{"m":[1]}']
+    bad.append('{"step":"x","t":1,"m":{"loss":1}}')
+    good = '{"step":5,"t":6,"m":{"loss":0.5}}'
+    with open(reader.paths.scalars, "a", encoding="utf-8", newline="\n") as handle:
+        handle.write("\n".join([*bad, good]) + "\n")
+    reader.paths.system.parent.mkdir(parents=True, exist_ok=True)
+    lines = ["null", '{"t":"soon"}', '{"t":1,"m":{"gpu/util":50}}']
+    reader.paths.system.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    index = Indexer(home)
+    messages = index.poll(True)
+    assert not [m for m in messages if m["type"] == "error"]
+    assert index.series(reader.id)["loss"]["step"] == [0, 1, 2, 3, 4, 5]
+    index.rebuild()
+    assert index.series(reader.id)["loss"]["step"] == [0, 1, 2, 3, 4, 5]
+    index.close()
+
+
 def bundle(path, run_id):
     with zipfile.ZipFile(path, "w", zipfile.ZIP_STORED) as archive:
         archive.writestr("run/run.json", json.dumps({"id": run_id}))

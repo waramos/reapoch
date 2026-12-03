@@ -115,6 +115,28 @@ def downsample(xs: list[float], ys: list[float | None], max_points: int) -> tupl
     return out_x, out_y
 
 
+# SQLite stores a 64-bit integer; a step beyond that cannot be a training step.
+_MAX_STEP = 2**62
+
+
+def _step_time_metrics(record: Any) -> tuple[int, float, dict] | None:
+    """A scalar or system record as (step, time, metrics), or None if it is not one."""
+    if not isinstance(record, dict):
+        return None
+    metrics = record.get("m")
+    if metrics is None:
+        metrics = {}
+    if not isinstance(metrics, dict):
+        return None
+    try:
+        step, t = int(record.get("step", 0)), float(record.get("t", 0.0))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if abs(step) > _MAX_STEP or not math.isfinite(t):
+        return None
+    return step, t, metrics
+
+
 class Indexer:
     """Keeps the SQLite index in step with the run directories."""
 
@@ -243,9 +265,12 @@ class Indexer:
         if scalars:
             rows, clean = [], []
             for record in scalars:
-                step, t = int(record.get("step", 0)), float(record.get("t", 0.0))
+                shaped = _step_time_metrics(record)
+                if shaped is None:
+                    continue  # not a point: an imported or pulled file can hold anything
+                step, t, metrics = shaped
                 values = {}
-                for key, raw in (record.get("m") or {}).items():
+                for key, raw in metrics.items():
                     value = _number(raw)
                     if value is None:
                         continue
@@ -263,9 +288,12 @@ class Indexer:
         if system:
             rows, clean = [], []
             for record in system:
-                t = float(record.get("t", 0.0))
+                shaped = _step_time_metrics(record)
+                if shaped is None:
+                    continue
+                _, t, metrics = shaped
                 values = {}
-                for key, raw in (record.get("m") or {}).items():
+                for key, raw in metrics.items():
                     value = _number(raw)
                     if value is not None and math.isfinite(value):
                         rows.append((run_id, key, t, value))
@@ -342,7 +370,17 @@ class Indexer:
                         continue
                     try:
                         messages += self._ingest(RunReader(entry), previous)
-                    except (OSError, ValueError, sqlite3.Error) as exc:
+                    except (
+                        OSError,
+                        ValueError,
+                        TypeError,
+                        AttributeError,
+                        OverflowError,
+                        sqlite3.Error,
+                    ) as exc:
+                        # One run's files were not written by this program alone: a bundle or
+                        # a pull can bring any JSON. A run that cannot be read is reported and
+                        # the rest are still indexed, so the server always starts.
                         messages.append({"type": "error", "run": entry.name, "error": repr(exc)})
             if check_all:
                 for run_id in set(known) - present:
