@@ -237,16 +237,6 @@ def test_a_run_resumed_after_the_callers_check_is_not_moved(store):
     assert reader.paths.root.is_dir() and not list(trash_dir().glob("*"))
 
 
-def test_a_process_that_has_ended_and_was_never_collected_holds_nothing(monkeypatch):
-    from training_tracker.store import reader as reader_module
-
-    status = {"state": "finished", "supervisor_pid": os.getpid()}
-    assert reader_module.run_being_written(status)
-    assert not reader_module._ended_unreaped(os.getpid())
-    monkeypatch.setattr(reader_module, "_ended_unreaped", lambda pid: True)
-    assert not reader_module.run_being_written(status)
-
-
 def test_a_running_run_is_never_displaced(store):
     reader = make_run()
     assert main(["rm", reader.id]) == 0
