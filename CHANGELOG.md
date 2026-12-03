@@ -26,7 +26,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - No older checkpoint is removed unless the new one and its manifest line are known to be on the disk (a filesystem that offers no sync at all is taken as it is), and a record written after a broken manifest line starts on a line of its own.
 - `tt import --force`, `tt restore --force` and `tt rm` ask one question about a run in the store: they refuse it while its supervisor's process is alive, whatever state the script has recorded, and while its own process is alive and has not ended the run. A run recorded on another machine is not judged by this machine's processes.
 - `tt rm` asks again, with the store's lock held, whether a run is being written before it moves it.
-- `tt resume` refuses a run whose last launcher is still alive and has not yet recorded the exit code, and `tt stop --kill` waits up to ten seconds for that record before it returns.
 - `tt pull` over ssh starts no connection that outlives it (`ControlMaster=no`, `ControlPersist=no`), stops what its transport started when it gives up on it, and copies nothing when the transport has ended but something it started still holds its output.
 - A program named without a directory is refused when no absolute directory of `PATH` has it, on every system: an empty or relative entry of `PATH` is never searched.
 - `tt pull` counts the transport's answer as it arrives and stops it past the limit, instead of holding all of it in memory first.
