@@ -92,8 +92,13 @@ def main(argv=None):
             loss_fn=context.loss_fn if context.loader is not None else None,
             forward=context.forward if context.loader is None else None,
         )
+        # The launcher's reading was taken before this process loaded the data; without
+        # one, `estimate` read free memory here, after the spec had loaded it.
         include_data(
-            report, context.loader if context.loader is not None else context.inputs, batch
+            report,
+            context.loader if context.loader is not None else context.inputs,
+            batch,
+            held=hardware is None,
         )
         policy = config.get("checkpoints", {})
         include_checkpoints(

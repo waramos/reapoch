@@ -428,6 +428,8 @@ batch), `sources.system`, and `mode` (`error` or `warn` for script checks).
 GPU-target system memory uses a 2 GiB process allowance, weights, `cpu_pass_bytes`,
 two requested batch copies and known resident data, multiplied by 1.3 for high.
 CPU targets retain the full allocator account plus resident data.
+`data.resident_in_account` is false when free memory was read with the dataset already
+loaded, so its bytes were not added a second time.
 `preflight_refused` events contain `resources` (only those that do not fit) and
 `suggestions` copied from the report. A `preflight_skipped` event has `reason` (a sentence)
 and `dtype` (`float16` or `bfloat16`): the model's weights were in half precision and were not measured. Diagnose completion facts may have IDs

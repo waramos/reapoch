@@ -467,3 +467,37 @@ def test_fidelity_check_fails_for_a_model_that_computes_something_else(store):
     run.finish()
     assert fidelity["checked"] and fidelity["passed"] is False
     assert fidelity["outputs"][0]["cosine"] < 0.999
+
+
+@pytest.mark.parametrize("works", [True, False])
+def test_float16_autocast_is_used_only_with_a_working_gradient_scaler(
+    store, monkeypatch, capsys, works
+):
+    from training_tracker.backends.mps import MpsBackend
+
+    real = torch.amp.GradScaler
+    asked = []
+
+    def make(name):
+        asked.append(name)
+        if not works:
+            raise RuntimeError("no float64 on this device")
+        return real("cpu")
+
+    monkeypatch.setattr(torch.amp, "GradScaler", make)
+    run = tt.init(project="p", argv=[])
+    backend = _cpu(run)
+    backend.name, backend._backend, backend.capabilities = "mps", MpsBackend(), {"amp": True}
+    model = _model()
+    trainer = Trainer(run, model, torch.optim.SGD(model.parameters(), lr=0.05), _step,
+                      backend=backend, amp=True)  # fmt: skip
+    run.finish()
+    events = [e for e in RunReader(run.dir).events() if e["type"] == "amp_unavailable"]
+    assert asked and set(asked) == {"mps"}
+    if works:
+        assert trainer.autocast_type == "mps" and trainer.scaler is not None and not events
+    else:
+        # Float16 without a scaler lets small gradients round to zero: full precision instead.
+        assert trainer.autocast_type is None and trainer.scaler is None
+        assert events and "float64" in events[0]["grad_scaler_reason"]
+        assert "mixed precision is off" in capsys.readouterr().err

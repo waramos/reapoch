@@ -771,18 +771,26 @@ def format_report(report):
     return "\n".join(lines)
 
 
-def include_data(report, loader, batch):
-    """Include the cheaply known resident dataset in the system account."""
+def include_data(report, loader, batch, *, held=False):
+    """Include the cheaply known resident dataset in the system account.
+
+    `held` says the free-memory reading was taken in this process with the dataset already
+    in it. That reading is already smaller by the dataset's size, so the dataset is not
+    asked for a second time. A reading taken before the data was loaded (one supplied by
+    the caller or the launcher) still has to make room for it.
+    """
     data = scan_data(loader, batch)
+    data["resident_in_account"] = not held
     report["data"] = data
     resource = report["resources"]["system"]
-    needed = resource["needed_low_bytes"] + (data["resident_bytes"] or 0)
+    counted = 0 if held else (data["resident_bytes"] or 0)
+    needed = resource["needed_low_bytes"] + counted
     report["resources"]["system"] = _verdict(
         needed, math.ceil(needed * HIGH_FACTOR), resource["free_bytes"]
     )
     if report.get("target") == "cpu":
         free, each = resource["free_bytes"], report["bytes_per_example"]
-        resident = data["resident_bytes"] or 0
+        resident = counted
         largest = (
             None
             if free is None or each <= 0
@@ -944,7 +952,8 @@ def check(
         **options,
     )
     if loader is not None:
-        include_data(report, loader, batch)
+        # With no reading supplied, free memory was read just now, the loader's data in it.
+        include_data(report, loader, batch, held=options.get("hardware") is None)
     include_checkpoints(report, run.checkpoints)
     if dtype is not None:
         descriptor = {}

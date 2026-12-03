@@ -53,6 +53,27 @@ def _name(prefix: str, key: str) -> str:
     return key if "/" in key else f"{prefix}/{key}"
 
 
+def _working_scaler(device_type: str, device: Any) -> tuple[Any, str | None]:
+    """A gradient scaler for this device, or None and the reason it cannot be used.
+
+    A scaler that constructs is not yet one that works: on some builds its unscaling asks
+    the device for float64. One scaled step of a single weight shows it.
+    """
+    try:
+        scaler = torch.amp.GradScaler(device_type)
+        if not scaler.is_enabled():
+            return None, "GradScaler is disabled by this torch build"
+        weight = torch.nn.Parameter(torch.ones(1, device=device))
+        optimizer = torch.optim.SGD([weight], lr=0.0)
+        scaler.scale((weight * 1.0).sum()).backward()
+        scaler.unscale_(optimizer)
+        scaler.step(optimizer)
+        scaler.update()
+        return torch.amp.GradScaler(device_type), None
+    except Exception as exc:  # noqa: BLE001
+        return None, f"{type(exc).__name__}: {str(exc)[:200]}"
+
+
 class Trainer:
     """Owns the epoch loop for one run.
 
@@ -154,11 +175,30 @@ class Trainer:
                             grad_scaler=False,
                             grad_scaler_reason=reason,
                         )
+                elif device_type != "cpu":
+                    # Any other device autocasts to float16 (the CPU uses bfloat16, which
+                    # has float32's range). Without a scaler a small gradient rounds to
+                    # zero in float16 and the step is taken with it, so float16 is used
+                    # only where a scaled step was seen to work.
+                    self.scaler, reason = _working_scaler(device_type, self.device)
+                    if self.scaler is None:
+                        self.autocast_type = None
+                        run.event(
+                            "amp_unavailable",
+                            backend=self.backend.name,
+                            grad_scaler=False,
+                            grad_scaler_reason=reason,
+                        )
+                        warn(
+                            f"mixed precision is off on {self.backend.name}: float16 needs a "
+                            f"gradient scaler and none works here ({reason}); training in "
+                            "full precision"
+                        )
                 # Working is not the same as helping. If `tt doctor --smoke`
                 # measured mixed precision as slower here, say so on the run.
                 measured = read_json(cache_dir() / f"smoke-{self.backend.name}.json") or {}
                 speedup = (measured.get("amp") or {}).get("speedup")
-                if speedup is not None and speedup < 0.95:
+                if self.autocast_type is not None and speedup is not None and speedup < 0.95:
                     run.event("amp_slower", backend=self.backend.name, speedup=speedup)
                     warn(
                         f"mixed precision measured {speedup:.2f}x the speed of full precision "

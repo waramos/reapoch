@@ -234,7 +234,9 @@ def gpu_energy(reader: RunReader) -> dict[str, Any]:
             seconds_covered += span
             joules += amount
             grid_samples.append((s0, s1, p0, p1))
-            price_samples.extend(((s0, p0 * span / 2, span / 2), (s1, p1 * span / 2, span / 2)))
+            # The same stretches as the grid account: a price is applied to the time
+            # it covers, so the energy is divided where the price changes.
+            price_samples.append((s0, s1, p0, p1))
             if stage is not None:
                 stage_joules[stage] += amount
                 stage_seconds[stage] += span
@@ -373,8 +375,8 @@ def energy_account(
         from .prices import price_samples
 
         samples = [
-            (t, j + (other_w or 0) * seconds, seconds)
-            for t, j, seconds in gpu.get("_price_samples", [])
+            (a, b, p0 + (other_w or 0), p1 + (other_w or 0))
+            for a, b, p0, p1 in gpu.get("_price_samples", [])
         ]
         live_price = price_samples(samples, price_source, price, currency_text or None, adder)
         if from_region:

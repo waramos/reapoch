@@ -607,14 +607,50 @@ def describe_runs(accounts: list[tuple[str, dict[str, Any] | None]]) -> list[str
     return [f"{', '.join(runs)}: {text}" for text, runs in lines.items()]
 
 
+def _midnight(day: date) -> float:
+    return datetime(day.year, day.month, day.day, tzinfo=UTC).timestamp()
+
+
+def _priced_pieces(samples: list[tuple[float, ...]], day_entry: Any) -> Any:
+    """Each stretch of power as energy in pieces that lie within one price interval.
+
+    A stretch is `(start, end, watts at start, watts at end)`, the power between taken as a
+    straight line. It is cut at every interval boundary and every UTC midnight inside it, so
+    energy used either side of a price change is priced at its own rate. A stretch that ends
+    exactly at midnight does not ask for the next day. `(stamp, joules, seconds)` is energy
+    already placed at one moment and is passed through.
+    """
+    for sample in samples:
+        if len(sample) == 3:
+            yield sample[0], sample[1]
+            continue
+        a, b, p0, p1 = sample
+        if b <= a:
+            continue
+        cuts = {a, b}
+        day = datetime.fromtimestamp(a, UTC).date()
+        while _midnight(day) < b:
+            if a < _midnight(day):
+                cuts.add(_midnight(day))
+            entry = day_entry(day)
+            if entry:
+                cuts.update(t for r in entry["intervals"] for t in r[:2] if a < t < b)
+            day += timedelta(days=1)
+        ordered = sorted(cuts)
+        for start, end in zip(ordered, ordered[1:], strict=False):
+            w0 = p0 + (p1 - p0) * (start - a) / (b - a)
+            w1 = p0 + (p1 - p0) * (end - a) / (b - a)
+            yield start, (w0 + w1) * (end - start) / 2
+
+
 def price_samples(
-    samples: list[tuple[float, float, float]],
+    samples: list[tuple[float, ...]],
     source: str,
     fallback: float | None,
     currency: str | None,
     adder: float | None,
 ) -> dict[str, Any]:
-    """Price trapezoid endpoint energy at the interval holding each sample."""
+    """Price measured energy at the interval that holds the time it was used."""
     try:
         provider, _ = source_parts(source)
         check_use(source)
@@ -638,12 +674,15 @@ def price_samples(
     fallback_kwh = 0.0
     missing_kwh = 0.0
     fetched_currency = None
-    for stamp, joules, _seconds in samples:
-        day = datetime.fromtimestamp(stamp, UTC).date()
+
+    def day_entry(day: date) -> Any:
         key = day.isoformat()
         if key not in days:
             days[key] = get_day(source, day)
-        entry = days[key]
+        return days[key]
+
+    for stamp, joules in _priced_pieces(samples, day_entry):
+        entry = day_entry(datetime.fromtimestamp(stamp, UTC).date())
         kwh = joules / 3_600_000
         if entry:
             intervals = entry["intervals"]

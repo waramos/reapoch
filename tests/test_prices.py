@@ -380,7 +380,7 @@ def test_sample_arithmetic_adder_daily_mean_and_negative_cost(store, monkeypatch
         store, "priced", [{"t": START + t, "m": {"gpu/power_w": 100}} for t in (0, 2, 4)]
     )
     entry = {
-        "intervals": [[START, START + 2, -0.2, "EUR"], [START + 2, START + 4, 0.4, "EUR"]],
+        "intervals": [[START, START + 2, -0.2, "EUR"], [START + 2, START + 3, 0.4, "EUR"]],
         "fetched_at": START,
         "licence": "test licence",
     }
@@ -388,8 +388,9 @@ def test_sample_arithmetic_adder_daily_mean_and_negative_cost(store, monkeypatch
     result = energy_account(
         gpu_energy(reader), price_source=SOURCE, other_watts=100, price_adder_per_kwh=0.1
     )
-    # Endpoint energy: 200 J at -0.1, 400 J at 0.5, 200 J at the mean + adder (0.2).
-    assert result["cost"] == pytest.approx(220 / 3_600_000)
+    # By the time it was used: 400 J at -0.1, 200 J at 0.5, and the last second, which no
+    # interval covers, 200 J at the mean + adder (0.2).
+    assert result["cost"] == pytest.approx(100 / 3_600_000)
     live = result["live_price"]
     assert live["interval_kwh"] == pytest.approx(600 / 3_600_000)
     assert live["daily_mean_kwh"] == pytest.approx(200 / 3_600_000)
@@ -980,3 +981,47 @@ def test_default_mirror_obeys_cache_and_offline(store, monkeypatch, offline):
         prices.get_day("energinet:DK2", DAY, required=True)
         prices.get_day("energinet:DK2", DAY, required=True)
         assert len(calls) == 1
+
+
+def test_energy_is_priced_by_the_time_it_was_used(monkeypatch):
+    hour = 3600
+    asked = []
+    entry = {
+        "intervals": [
+            [START + n * hour, START + (n + 1) * hour, float(n), "EUR"] for n in (22, 23)
+        ],
+        "fetched_at": START,
+        "licence": "test",
+    }
+
+    def get_day(source, day):
+        asked.append(day)
+        return entry if day == DAY else None
+
+    monkeypatch.setattr(prices, "get_day", get_day)
+    kwh = 3_600_000
+
+    def cost(*stretches):
+        return prices.price_samples(list(stretches), SOURCE, None, None, None)
+
+    # Two seconds wholly inside one hour are priced at that hour, both ends of them.
+    inside = cost((START + 23 * hour - 2, START + 23 * hour, kwh, kwh))
+    assert inside["cost"] == pytest.approx(2 * 22.0)
+    # A stretch across a price change is divided by time, not half and half: one second
+    # before the change and three after.
+    across = cost((START + 23 * hour - 1, START + 23 * hour + 3, kwh, kwh))
+    assert across["cost"] == pytest.approx(1 * 22.0 + 3 * 23.0)
+    # Rising power is divided as a straight line: 0 to 4 over four seconds is 0.5 in the
+    # first second and 7.5 in the other three.
+    rising = cost((START + 23 * hour - 1, START + 23 * hour + 3, 0, 4 * kwh))
+    assert rising["cost"] == pytest.approx(0.5 * 22.0 + 7.5 * 23.0)
+    # A stretch that ends at midnight belongs to its own day and asks for no other.
+    del asked[:]
+    last = cost((START + 24 * hour - 2, START + 24 * hour, kwh, kwh))
+    assert last["cost"] == pytest.approx(2 * 23.0) and asked == [DAY]
+    assert last["missing_days"] == []
+    # One that crosses midnight is cut there: the part after it has no price.
+    del asked[:]
+    over = cost((START + 24 * hour - 1, START + 24 * hour + 1, kwh, kwh))
+    assert len(asked) == 2 and over["cost"] is None
+    assert over["missing_days"] == ["2026-11-19"]
