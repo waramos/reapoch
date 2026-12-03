@@ -136,14 +136,22 @@ def _clean(value: Any, redact: Callable[[str], str] | None = None) -> Any:
     if isinstance(value, str):
         return value if redact is None else redact(value)
     if isinstance(value, dict):
+        if redact is None:
+            return {k: _clean(v) for k, v in value.items()}
+        names = {k: redact(k) if isinstance(k, str) else k for k in value}
+        # Two names can redact to one. Neither is dropped: the later one is numbered, with
+        # a number that is no other entry's name before or after redaction.
+        taken = set(value) | set(names.values())
         shown: dict[Any, Any] = {}
         for k, v in value.items():
-            key = redact(k) if redact is not None and isinstance(k, str) else k
-            # Two names can redact to one. Neither is dropped: the later one is numbered.
+            key = names[k]
             count = 1
             while key in shown:
                 count += 1
-                key = f"{redact(k)} ({count})"
+                key = f"{names[k]} ({count})"
+                if key in taken:
+                    key = names[k]
+            taken.add(key)
             shown[key] = _clean(v, redact)
         return shown
     if isinstance(value, (list, tuple)):
@@ -297,8 +305,17 @@ def _public_event(event: Any) -> Any:
     if "command" in shown:
         shown["command"] = shareable_argv(shown["command"])
     failure = shown.get("failure")
-    if isinstance(failure, dict) and "message" in failure:
-        shown["failure"] = {**failure, "message": shareable_text(failure["message"])}
+    if isinstance(failure, dict):
+        shown["failure"] = {
+            key: shareable_text(text) if key in ("message", "traceback") else text
+            for key, text in failure.items()
+        }
+    # Free text an integration recorded, and where it said a file was.
+    for key in ("message", "traceback", "reason"):
+        if isinstance(shown.get(key), str):
+            shown[key] = shareable_text(shown[key])
+    if isinstance(shown.get("path"), str):
+        shown["path"] = shareable_name(shown["path"])
     if shown.get("type") == "environment_changed":
         # Recorded as the environment's directory when that is how it was given.
         for key in ("previous", "current"):
@@ -391,11 +408,14 @@ def _refusal(request: Request, loopback_only: bool) -> JSONResponse | None:
     if source is not None:
         try:
             origin = urlsplit(source.strip())
-            origin_host, origin_netloc = (origin.hostname or "").lower(), origin.netloc.lower()
+            origin_netloc = origin.netloc.lower()
+            scheme = origin.scheme.lower()
         except ValueError:
-            origin_host = origin_netloc = ""
+            origin_netloc = scheme = ""
         if loopback_only:
-            allowed = origin_host in _LOOPBACK_HOSTS
+            # The same strict reading as the Host header: a web origin, a loopback name
+            # and, if anything follows it, a port of digits.
+            allowed = scheme in ("http", "https") and _host_name(origin_netloc) in _LOOPBACK_HOSTS
         else:  # reachable under any name, so the best available test is "same origin"
             allowed = bool(origin_netloc) and origin_netloc == host
         if not allowed:
@@ -1106,7 +1126,9 @@ def serve(
 ) -> int:
     import uvicorn
 
-    loopback = host in _LOOPBACK_HOSTS
+    # However the name was typed: `LOCALHOST` binds the same address as `localhost`, and
+    # must not be taken for a public one, which would switch the Host check off.
+    loopback = host.lower().rstrip(".") in _LOOPBACK_HOSTS
     if allow_actions and not loopback:
         # Without authentication, anyone who can reach the address could use them.
         print(

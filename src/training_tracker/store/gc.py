@@ -103,22 +103,41 @@ def _identity(path: Path, info: os.stat_result) -> Any:
     return unicodedata.normalize("NFC", os.path.realpath(path)).casefold()
 
 
-def _recorded(reader: RunReader) -> set[Any]:
-    """The files a run's manifests name, as they are on disk.
+def _identities(path: Path) -> set[Any]:
+    """The file a name stands for, and the file it leads to when it is a link."""
+    found = set()
+    info = _lstat(path)
+    if info is not None:
+        found.add(_identity(path, info))
+        if _is_link(info):
+            try:
+                found.add(_identity(Path(os.path.realpath(path)), os.stat(path)))
+            except OSError:
+                pass
+    return found
+
+
+def _recorded(reader: RunReader) -> set[Any] | None:
+    """The files a run's manifests name, as they are on disk, or None when that cannot be told.
 
     A file that is recorded is not debris, whatever its name ends in: a checkpoint saved
-    with the suffix `.tmp` is a checkpoint.
+    with the suffix `.tmp` is a checkpoint, and so is the file a recorded link leads to.
+    A manifest that names something this module will not follow (a path that leaves the
+    directory, a name the system may read as another) leaves it unknown which files are
+    recorded, and then nothing of the run is removed as debris.
     """
-    found = set()
-    for directory, entries in (
-        (reader.paths.checkpoints_dir, reader.checkpoints()),
-        (reader.paths.artifacts_dir, reader.artifacts()),
+    found: set[Any] = set()
+    for directory, manifest in (
+        (reader.paths.checkpoints_dir, reader.paths.checkpoint_manifest),
+        (reader.paths.artifacts_dir, reader.paths.artifact_manifest),
     ):
-        for entry in entries:
-            path = safe_join(directory, entry.get("file"))
-            info = _lstat(path) if path is not None else None
-            if info is not None:
-                found.add(_identity(path, info))
+        for record in read_jsonl(manifest):
+            if not isinstance(record, dict) or "file" not in record:
+                continue
+            path = safe_join(directory, record["file"])
+            if path is None:
+                return None
+            found |= _identities(path)
     return found
 
 
@@ -320,7 +339,7 @@ def _plan_run(
 
     temporary = []
     recorded = _recorded(reader)
-    for path, info in _walk(reader.paths.root):
+    for path, info in _walk(reader.paths.root) if recorded is not None else ():
         if _identity(path, info) in recorded:
             continue
         if path.name.endswith(".tmp") and info.st_mtime <= at - _TEMP_AGE_S:
@@ -480,12 +499,18 @@ def apply(result: dict[str, Any], home: Path | None = None) -> dict[str, Any]:
         # A plan is a file that anything may have written, an older version of this module
         # included. What it says is kept is found on disk again, and nothing that is the
         # same file as one of those is removed, whatever name the plan gives it.
-        held = set()
+        held: set[Any] = set()
+        unread = False
         for item in run.get("kept", []):
             path = safe_join(reader.paths.checkpoints_dir, item.get("file"))
-            info = _plain_file(path) if path is not None else None
-            if info is not None:
-                held.add(_identity(path, info))
+            if path is None:
+                unread = True
+            else:
+                held |= _identities(path)
+        if unread:
+            # Which file that entry keeps cannot be told, so nothing of this run is removed.
+            skip({"run_id": reader.id}, "the plan keeps a name that is not followed")
+            continue
         for item in run.get("checkpoints", []):
             path = safe_join(reader.paths.checkpoints_dir, item.get("file"))
             info = _plain_file(path) if path is not None else None
@@ -524,7 +549,12 @@ def apply(result: dict[str, Any], home: Path | None = None) -> dict[str, Any]:
             info = _plain_file(path) if path is not None else None
             if info is None or not path.name.endswith(".tmp"):
                 continue
-            if _identity(path, info) in recorded:
+            if recorded is None:
+                skip(
+                    {"run_id": reader.id, "file": item.get("file")}, "the manifest is not followed"
+                )
+                continue
+            if _identity(path, info) in recorded | held:
                 skip({"run_id": reader.id, "file": item.get("file")}, "a recorded file")
                 continue
             try:

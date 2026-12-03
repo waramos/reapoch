@@ -488,6 +488,28 @@ def test_a_steering_group_larger_than_the_targets_is_run_for_its_activations(tmp
         ctx.layers[0],
         metric,
         forward=call,
-        group_forward=patching._plain_call(ctx),
+        group_forward=patching._group_call(ctx, call),
     )
     assert result["blocks"]
+    # A context judged through its own forward runs the groups through that forward too.
+    import dataclasses
+
+    seen = []
+
+    def narrowed(inputs):
+        seen.append(len(inputs))
+        return ctx.model(inputs)
+
+    own = dataclasses.replace(
+        ctx,
+        loss_fn=None,
+        forward=narrowed,
+        targets=ctx.intervention_targets,
+        inputs=ctx.clean_inputs,
+        positive_inputs=more,
+        negative_inputs=1 - more,
+    )
+    own_call, _ = patching._context_call(own)
+    assert patching._group_call(own, own_call) is own_call
+    patching.ANALYSES["steering"](own, Sink(tmp_path / "own", step=1), {})
+    assert seen[:2] == [len(more), len(more)]

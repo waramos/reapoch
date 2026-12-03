@@ -418,6 +418,9 @@ def test_keys_failure_messages_and_model_environments_carry_no_directory(client,
     # Two names that redact to one are both still there.
     alike = server_app._clean({"a/loss": 1, "A/LOSS": 2, "a/Loss": 3}, str.upper)
     assert alike == {"A/LOSS": 1, "A/LOSS (2)": 2, "A/LOSS (3)": 3}
+    # A number is not given that is the name of another entry: that entry keeps its name.
+    real = server_app._clean({"a": 1, "A": 2, "A (2)": 3}, str.upper)
+    assert real == {"A": 1, "A (3)": 2, "A (2)": 3}
 
     row = {"environment": "D:/venvs/example", "failure": {"message": "no D:/data/set/train.csv"}}
     shown = server_app._public_row(row)
@@ -429,8 +432,17 @@ def test_keys_failure_messages_and_model_environments_carry_no_directory(client,
             {"type": "environment_changed", "previous": "D:/venvs/old", "current": "D:/venvs/new"},
             {"type": "note", "previous": "D:/kept/as/it/is"},
             "text",
+            {"type": "best_checkpoint", "path": "D:/work/out/checkpoint-100"},
+            {"type": "exception", "message": "no D:/a/b.csv", "traceback": "at D:/a/c.py"},
+            {"type": "run_end", "failure": {"message": "x", "traceback": "at D:/a/c.py"}},
         ]
     )
+    assert events[4:] == [
+        {"type": "best_checkpoint", "path": "checkpoint-100"},
+        {"type": "exception", "message": "no b.csv", "traceback": "at c.py"},
+        {"type": "run_end", "failure": {"message": "x", "traceback": "at c.py"}},
+    ]
+    del events[4:]
     assert events == [
         {"type": "run_end", "failure": {"type": "E", "message": "no train.csv"}},
         {"type": "environment_changed", "previous": "old", "current": "new"},

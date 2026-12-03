@@ -671,11 +671,21 @@ def _context_call(ctx: Context) -> tuple[Callable, Metric]:
     raise Skip("needs metric, forward with targets, or loss_fn in the analysis context")
 
 
-def _plain_call(ctx: Context) -> Callable:
-    """The model called on inputs alone, with the context's adapter where it has one."""
-    if ctx.call is None:
-        return ctx.model
-    return lambda inputs: call_model(ctx.model, inputs, ctx.call)
+def _group_call(ctx: Context, call: Callable) -> Callable:
+    """What steering runs its two groups through.
+
+    The call the scores use, unless that call is the loss: a loss pairs its inputs with
+    the targets of `inputs`, which are other examples than a group's. Then the model is
+    called on the group alone, through the context's own forward or adapter where it has one.
+    """
+    judged_by_loss = ctx.metric is None and (ctx.forward is None or ctx.targets is None)
+    if not judged_by_loss:
+        return call
+    if ctx.forward is not None:
+        return ctx.forward
+    if ctx.call is not None:
+        return lambda inputs: call_model(ctx.model, inputs, ctx.call)
+    return ctx.model
 
 
 def _required_inputs(ctx: Context, *names: str) -> None:
@@ -755,7 +765,7 @@ def _run_steering(ctx: Context, sink: Sink, opts: dict) -> None:
         device=ctx.device,
         render=ctx.render,
         forward=call,
-        group_forward=_plain_call(ctx),
+        group_forward=_group_call(ctx, call),
         targets=ctx.targets,
         **options,
     )

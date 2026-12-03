@@ -1003,3 +1003,40 @@ def test_free_text_loses_a_home_directory_however_a_tool_spells_it(store, tmp_pa
 )
 def test_the_ipv6_loopback_address_is_a_loopback_host_with_or_without_a_port(client, host, status):
     assert client.get("/api/runs", headers={"Host": host}).status_code == status
+
+
+@pytest.mark.parametrize(
+    "origin,status",
+    [
+        ("http://127.0.0.1", 200),
+        ("http://localhost:8765", 200),
+        ("http://[::1]:8765", 200),
+        ("http://localhost:example.invalid", 403),
+        ("http://[::1]:example.invalid", 403),
+        ("file://localhost/x", 403),
+        ("http://example.invalid", 403),
+    ],
+)
+def test_an_origin_is_read_as_strictly_as_a_host(client, run, origin, status):
+    response = client.post(
+        f"/api/runs/{run.id}/annotations", json={"add_tags": ["keeper"]}, headers={"Origin": origin}
+    )
+    assert (response.status_code == 403) == (status == 403), response.text
+
+
+@pytest.mark.parametrize("host", ["LOCALHOST", "Localhost.", "127.0.0.1"])
+def test_a_loopback_name_in_any_case_keeps_the_host_check(monkeypatch, host):
+    import uvicorn
+
+    from training_tracker.server import app as server_app
+
+    made = {}
+
+    def create(**options):
+        made.update(options)
+        return object()
+
+    monkeypatch.setattr(server_app, "create_app", create)
+    monkeypatch.setattr(uvicorn, "run", lambda *a, **k: None)
+    server_app.serve(host=host, open_browser=False)
+    assert made.get("allow_any_host") is False

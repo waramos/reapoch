@@ -499,23 +499,24 @@ def test_a_second_name_for_a_kept_checkpoint_does_not_remove_it(isolated):
         "".join(json.dumps(record) + "\n" for record in records), encoding="utf-8"
     )
     one_file = (reader.paths.checkpoints_dir / alias).exists()
+    if not one_file:
+        # Where case tells names apart, a hard link is the second name for the file.
+        os.link(reader.paths.checkpoints_dir / best, reader.paths.checkpoints_dir / alias)
     found = gc.plan(isolated, at=later(20))
     (run,) = found["runs"]
     assert alias not in [item["file"] for item in run["checkpoints"]]
-    if one_file:
-        assert {"file": alias, "why": f"the same file as {best}"} in run["kept"]
+    assert {"file": alias, "why": f"the same file as {best}"} in run["kept"]
     assert "_identity" not in json.dumps(found)
     # A plan written by an earlier version, or by hand, that lists the second name for
     # removal beside the first as kept: applying it leaves the file where it is.
     older = json.loads(json.dumps(found))
-    if one_file:
-        older["runs"][0]["checkpoints"].append({"file": alias, "size": 1, "step": 0})
+    older["runs"][0]["checkpoints"].append({"file": alias, "size": 1, "step": 0})
     done = gc.apply(older, isolated)
     assert (reader.paths.checkpoints_dir / best).is_file()
-    if one_file:
-        assert {"run_id": reader.id, "file": alias, "why": "the same file as a kept one"} in [
-            {key: item.get(key) for key in ("run_id", "file", "why")} for item in done["skipped"]
-        ]
+    assert (reader.paths.checkpoints_dir / alias).exists()
+    assert {"run_id": reader.id, "file": alias, "why": "the same file as a kept one"} in [
+        {key: item.get(key) for key in ("run_id", "file", "why")} for item in done["skipped"]
+    ]
 
 
 @pytest.mark.parametrize("suffix", [".pt.", ".pt ", "/x.pt", ".."])
@@ -550,3 +551,51 @@ def test_a_recorded_file_whose_name_ends_in_tmp_is_not_debris(isolated):
     done = gc.apply(found, isolated)
     assert kept.is_file() and not debris.exists() and done["temporary_files"] == 1
     assert [item["why"] for item in done["skipped"]] == ["a recorded file"]
+
+
+def test_applying_a_plan_spares_what_it_keeps_and_what_a_manifest_leads_to(isolated):
+    reader = make_run("a", losses={1: 0.5})
+    directory = reader.paths.checkpoints_dir
+    two_days_ago = later(-2)
+    unrecorded = directory / "best.tmp"
+    unrecorded.write_bytes(b"x")
+    os.utime(unrecorded, (two_days_ago, two_days_ago))
+    found = gc.plan(isolated)
+    (run,) = found["runs"]
+    assert [item["file"] for item in run["temporary"]] == ["checkpoints/best.tmp"]
+    # A plan that keeps a file and lists it as debris too: kept wins.
+    run["kept"].append({"file": "best.tmp", "why": "best"})
+    done = gc.apply(json.loads(json.dumps(found)), isolated)
+    assert unrecorded.is_file() and done["temporary_files"] == 0
+    # A plan that keeps a name this module does not follow removes nothing of the run.
+    run["kept"] = [{"file": "best.tmp.", "why": "best"}]
+    run["checkpoints"] = [{"file": name_of(1), "size": 1, "step": 1}]
+    done = gc.apply(json.loads(json.dumps(found)), isolated)
+    assert unrecorded.is_file() and files(reader) == [name_of(1)]
+    assert "the plan keeps a name that is not followed" in [s["why"] for s in done["skipped"]]
+
+    # A manifest that names something not followed: which files are recorded is unknown,
+    # so nothing is debris.
+    with open(reader.paths.checkpoint_manifest, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"file": "sub./step-1.tmp", "step": 9}) + "\n")
+    assert gc.plan(isolated)["runs"][0]["temporary"] == []
+
+
+def test_the_file_a_recorded_link_leads_to_is_not_debris(isolated):
+    reader = make_run("a", losses={1: 0.5})
+    directory = reader.paths.checkpoints_dir
+    data = directory / "data.tmp"
+    data.write_bytes(b"x")
+    try:
+        os.symlink(data, directory / "best.pt")
+    except OSError:
+        pytest.skip("this system does not let the test make a symbolic link")
+    two_days_ago = later(-2)
+    os.utime(data, (two_days_ago, two_days_ago))
+    with open(reader.paths.checkpoint_manifest, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"file": "best.pt", "step": 2, "sha256": "0" * 64}) + "\n")
+    found = gc.plan(isolated)
+    assert found["runs"][0]["temporary"] == []
+    found["runs"][0]["temporary"].append({"file": "checkpoints/data.tmp", "size": 1})
+    gc.apply(found, isolated)
+    assert data.is_file()
