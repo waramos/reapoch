@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+import stat
 import threading
 from pathlib import Path
 from typing import Any
@@ -20,8 +22,11 @@ class JsonlWriter:
     lines to the same file without interleaving partial lines.
     """
 
-    def __init__(self, path: Path, *, durable: bool = False) -> None:
+    def __init__(self, path: Path, *, durable: bool = False, mend: bool = False) -> None:
         self.path = Path(path)
+        # Whether a piece a crash left after the last line break is cut off before the
+        # first append, instead of being closed into a line that is not a record.
+        self.mend = mend
         # Whether each flush waits for the disk. For a file whose lines license a deletion:
         # after a power cut the line must be there if the deletion is.
         self.durable = durable
@@ -57,6 +62,8 @@ class JsonlWriter:
         try:
             private_mkdir(self.path.parent)
             if self._first_append:
+                if self.mend:
+                    _cut_torn_tail(self.path)
                 try:
                     with open(self.path, "rb") as existing:
                         existing.seek(0, 2)
@@ -95,3 +102,26 @@ class JsonlWriter:
         """Append and flush immediately. For rare records such as events."""
         self.append(obj)
         self.flush()
+
+
+def _cut_torn_tail(path: Path) -> None:
+    """Cut off what a crash left after a file's last line break, if it is not a record.
+
+    Every reader passes such a piece over. Writing after it would close it with a line
+    break and make it a whole line that is not JSON, which a strict reader (the cleanup
+    of checkpoints) refuses to read past. A last piece that does read as a record stays.
+    """
+    try:
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            return
+        with open(path, "r+b") as handle:
+            data = handle.read()
+            tail = data[data.rfind(b"\n") + 1 :]
+            if not tail.strip():
+                return
+            try:
+                json.loads(tail.strip())
+            except (ValueError, RecursionError):
+                handle.truncate(len(data) - len(tail))
+    except OSError:
+        return

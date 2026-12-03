@@ -69,9 +69,14 @@ class BackendInfo:
             return torch.float16
         return None
 
-    def synchronize(self) -> None:
-        """Block until queued device work completes. Needed for honest timing."""
+    def synchronize(self) -> bool:
+        """Block until queued device work completes. Needed for honest timing.
+
+        False when the backend says the wait failed: timings taken after it are not
+        marked as synchronised.
+        """
         self._backend.synchronize(self.device)
+        return not getattr(self._backend, "_sync_failed", False)
 
     def memory_stats(self) -> dict[str, float] | None:
         return self._backend.memory_stats(self.device)

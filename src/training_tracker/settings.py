@@ -682,6 +682,18 @@ def _search_chain(cwd: Path | None = None) -> list[Path]:
     return [start]
 
 
+def find_project_file(cwd: Path | None = None) -> Path | None:
+    """The `tt.toml` that applies to `cwd`: the nearest one, inside the same repository.
+
+    Looked for on its own, as the local file is: a sub-directory that holds only a
+    `tt.local.toml` still gets the `tt.toml` above it.
+    """
+    for directory in _search_chain(cwd):
+        if _is_file(directory / PROJECT_FILE):
+            return directory / PROJECT_FILE
+    return None
+
+
 def find_local_file(cwd: Path | None = None) -> Path | None:
     """The `tt.local.toml` that applies to `cwd`: the nearest one, inside the same repository.
 
@@ -976,9 +988,9 @@ def load(cwd: Path | None = None, refresh: bool = False, quiet: bool = False) ->
     root = find_project_root(where)
     files = [("global", global_config_path())]
     if root is not None:
-        # The local file is looked for on its own: it may sit above the project.
+        # Each file is looked for on its own: either may sit above the other.
         files += [
-            ("project", root / PROJECT_FILE),
+            ("project", find_project_file(where) or root / PROJECT_FILE),
             ("local", find_local_file(where) or root / LOCAL_FILE),
         ]
     key = (

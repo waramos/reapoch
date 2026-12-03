@@ -1132,3 +1132,24 @@ def test_cli_and_smoke_help_include_xpu(capsys):
     with pytest.raises(SystemExit):
         smoke.main(["--help"])
     assert "xpu" in capsys.readouterr().out
+
+
+def test_a_failed_synchronise_is_answered_so_the_timer_can_mark_it():
+    from types import SimpleNamespace
+
+    from training_tracker.torch import BackendInfo
+
+    waited = []
+    backend = SimpleNamespace(synchronize=waited.append, _sync_failed=True)
+    info = SimpleNamespace(_backend=backend, device="xpu:0")
+    assert BackendInfo.synchronize(info) is False
+    backend._sync_failed = False
+    assert BackendInfo.synchronize(info) is True
+    # A backend that keeps no such record waited as far as anyone can tell.
+    assert (
+        BackendInfo.synchronize(
+            SimpleNamespace(_backend=SimpleNamespace(synchronize=waited.append), device="cpu")
+        )
+        is True
+    )
+    assert waited == ["xpu:0", "xpu:0", "cpu"]

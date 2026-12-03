@@ -657,3 +657,103 @@ def test_step_timer_closes_the_step_when_the_loop_breaks():
         if item == 2:
             break
     assert [r["step"] for r in records] == [0, 1, 2]
+
+
+def test_a_phase_inside_another_is_counted_once(monkeypatch):
+    from training_tracker.sdk import timing
+
+    clock = [0.0]
+    monkeypatch.setattr(timing.time, "perf_counter", lambda: clock[0])
+    records = []
+    timer = StepTimer(records.append, every=1)
+    for _ in timer.timed(range(1)):
+        with timer.phase("compute"):
+            clock[0] += 0.1
+            with timer.phase("forward"):
+                clock[0] += 0.4
+            with timer.phase("backward"):
+                clock[0] += 0.3
+                with timer.phase("forward"):
+                    clock[0] += 0.1
+        clock[0] += 0.1
+    (record,) = records
+    assert record["total"] == pytest.approx(1.0)
+    assert record["phases"] == {
+        "compute": pytest.approx(0.1),
+        "forward": pytest.approx(0.5),
+        "backward": pytest.approx(0.3),
+    }
+    assert record["other"] == pytest.approx(0.1)
+    assert record["data"] + sum(record["phases"].values()) + record["other"] == pytest.approx(1.0)
+
+
+def test_work_left_by_unprofiled_steps_is_counted_with_them(monkeypatch):
+    from training_tracker.sdk import timing
+
+    clock = [0.0]
+    queued = [0.0]
+    monkeypatch.setattr(timing.time, "perf_counter", lambda: clock[0])
+
+    def sync():
+        clock[0] += queued[0]
+        queued[0] = 0.0
+
+    records = []
+    timer = StepTimer(records.append, every=2, sync=sync)
+    for _ in timer.timed(range(3)):
+        with timer.phase("compute"):
+            clock[0] += 0.001
+            queued[0] += 0.25
+    profiled = [r for r in records if r["step"] == 2][0]
+    # Step 1 launched 0.25 s of work in 0.001 s: its time is both, not the launch alone.
+    assert profiled["n"] == 1 and profiled["mean_total"] == pytest.approx(0.251)
+    assert profiled["total"] == pytest.approx(0.251)
+
+
+def test_a_synchronise_that_reports_failure_marks_the_timings_unsynchronised():
+    records = []
+    # A profiled step waits four times: before it, around its phase, and at its end.
+    answers = iter([None, None, None, None, False])
+    timer = StepTimer(records.append, every=1, sync=lambda: next(answers, False))
+    for _ in timer.timed(range(3)):
+        with timer.phase("compute"):
+            pass
+    assert [r["synced"] for r in records] == [True, False, False]
+    assert timer.sync is None
+
+
+def test_a_phase_between_steps_is_not_synchronised():
+    calls = []
+    timer = StepTimer(lambda record: None, every=1, sync=lambda: calls.append(1))
+    for _ in timer.timed(range(2)):
+        pass
+    assert timer.profiling is False
+    before = len(calls)
+    with timer.phase("evaluation"):
+        pass
+    assert len(calls) == before
+
+
+def test_a_torn_last_line_of_a_manifest_is_cut_off_before_a_resumed_run_writes(tmp_path):
+    from training_tracker.store import gc
+
+    manager = CheckpointManager(tmp_path, keep_last=5)
+    manager.save({}, step=1)
+    with open(manager.manifest_path, "ab") as handle:
+        handle.write(b'{"file": "step-0000')
+    resumed = CheckpointManager(tmp_path, keep_last=5)
+    resumed.save({}, step=2)
+    assert [entry["step"] for entry in resumed.entries()] == [1, 2]
+    data = manager.manifest_path.read_bytes()
+    assert b'"step-0000\n' not in data and data.endswith(b"\n")
+    assert gc._lines(manager.manifest_path, whole=True) is not None
+
+    # A last piece that is a record stays, and the next one starts on its own line.
+    whole = tmp_path / "whole.jsonl"
+    whole.write_bytes(b'{"a": 1}\n{"a": 2}')
+    from training_tracker.store.writer import JsonlWriter
+
+    JsonlWriter(whole, mend=True).write({"a": 3})
+    lines = whole.read_bytes().splitlines()
+    assert lines[:2] == [b'{"a": 1}', b'{"a": 2}'] and json.loads(lines[2]) == {"a": 3}
+    assert len(lines) == 3

@@ -60,7 +60,26 @@ worker.start()
 worker.join()"""
 
 
-@pytest.mark.parametrize("ending", ["sys.exit(0)", "sys.exit()", "pass", CAUGHT, IN_A_THREAD])
+WENT_ON = """try:
+    sys.exit(2)
+except SystemExit:
+    pass
+run.log({'loss': 0.5})"""
+ON_ITS_WAY_OUT = """try:
+    sys.exit(2)
+finally:
+    run.log({'loss': 0.5})"""
+
+
+def test_an_exit_still_on_its_way_out_is_not_forgotten_by_a_log_in_finally(tmp_path):
+    code, status = _run(tmp_path, ON_ITS_WAY_OUT)
+    assert code == 2
+    assert status["state"] == "failed" and "code 2" in status["failure"]["message"]
+
+
+@pytest.mark.parametrize(
+    "ending", ["sys.exit(0)", "sys.exit()", "pass", CAUGHT, IN_A_THREAD, WENT_ON]
+)
 def test_a_script_that_exits_cleanly_is_recorded_as_finished(tmp_path, ending):
     code, status = _run(tmp_path, ending)
     assert code == 0

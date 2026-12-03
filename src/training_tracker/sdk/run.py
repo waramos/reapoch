@@ -252,6 +252,8 @@ class Run:
         """Append scalar metrics. Never raises into the training loop."""
         if self._finished or not self._is_owner():
             return
+        if self._exit_code is not None:
+            self._went_on()
         try:
             if step is None:
                 step = self._step
@@ -281,6 +283,15 @@ class Run:
             self._events.write({"t": now(), "type": type, **fields})
         except Exception as exc:  # noqa: BLE001
             self._warn_once("event", f"event() failed: {exc!r}")
+
+    def _went_on(self) -> None:
+        """Forget a `sys.exit` that the script caught and carried on from.
+
+        While the exit is still on its way out, in a `finally` block or a closing
+        context manager, the exception is in flight and the code is kept.
+        """
+        if sys.exc_info()[1] is None and threading.current_thread() is threading.main_thread():
+            self._exit_code = None
 
     def log_artifact(
         self,

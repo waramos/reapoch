@@ -462,14 +462,18 @@ def energy_account(
     }
 
     if live_price:
-        labels["price_per_kwh"] = (
+        price_label = (
             ("fetched + entered" if adder is not None else "fetched")
             if live_price["days"]
             else "entered fallback"
         )
         if live_price["days"] and live_price["fallback_kwh"]:
-            labels["price_per_kwh"] += " + entered fallback"
-        labels["cost"] = "measured + " + labels["price_per_kwh"]
+            price_label += " + entered fallback"
+        # Nothing is labelled that is not there, and energy that was entered stays named.
+        labels["price_per_kwh"] = price_label if price is not None else None
+        labels["cost"] = (
+            _combine_labels(*energy_parts, *price_label.split(" + ")) if cost is not None else None
+        )
 
     statements = {
         "measured": (

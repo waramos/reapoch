@@ -1120,3 +1120,21 @@ def test_energy_use_default_validation_and_machine_scope(env):
     assert load().get("energy.use") == "personal"
     write(env.config / "config.toml", '[energy]\nuse = "enterprise"\n')
     assert load().get("energy.use") == "enterprise"
+
+
+def test_a_project_file_above_a_directory_with_only_a_local_file_applies(env):
+    repo = env.tmp / "repo"
+    sub = repo / "exp1"
+    sub.mkdir(parents=True)
+    (repo / ".git").mkdir()
+    write(repo / "tt.toml", 'project = "above"\n[capture]\ntiming_every = 7\n')
+    write(sub / "tt.local.toml", 'store = "runs"\n')
+    write(env.tmp / "tt.toml", 'project = "planted-above-the-repository"\n')
+
+    loaded = load(cwd=sub)
+    assert settings.find_project_file(sub) == repo / "tt.toml"
+    assert loaded.get("project") == "above" and loaded.get("capture.timing_every") == 7
+    assert [layer.path for layer in loaded.layers[1:]] == [repo / "tt.toml", sub / "tt.local.toml"]
+    # A nearer one still wins.
+    write(sub / "tt.toml", 'project = "nearer"\n')
+    assert load(cwd=sub, refresh=True).get("project") == "nearer"

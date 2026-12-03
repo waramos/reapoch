@@ -1061,3 +1061,25 @@ def test_a_stamp_left_out_before_the_last_one_does_not_lose_the_day(monkeypatch)
     last = result["intervals"][-1]
     assert tuple(last[:2]) == (START + 95 * 900, START + 96 * 900)
     assert result["complete"] is False and len(result["intervals"]) == 95
+
+
+def test_no_price_or_cost_is_labelled_that_is_not_there(store, monkeypatch):
+    reader = _write_run(
+        store, "unlabelled", [{"t": START + t, "m": {"gpu/power_w": 100}} for t in (0, 2)]
+    )
+    monkeypatch.setattr(prices, "get_day", lambda *a: None)
+    result = energy_account(gpu_energy(reader), price_source=SOURCE)
+    assert result["cost"] is None
+    assert result["labels"]["price_per_kwh"] is None and result["labels"]["cost"] is None
+
+    entry = {
+        "intervals": [[START, START + 900, 0.2, "EUR"]],
+        "fetched_at": START,
+        "licence": "test licence",
+    }
+    monkeypatch.setattr(prices, "get_day", lambda *a: entry)
+    plain = energy_account(gpu_energy(reader), price_source=SOURCE)
+    assert plain["labels"]["cost"] == "measured + fetched"
+    both = energy_account(gpu_energy(reader), price_source=SOURCE, other_watts=100)
+    assert both["labels"]["price_per_kwh"] == "fetched"
+    assert both["labels"]["cost"] == "measured + entered + fetched"
