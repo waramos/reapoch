@@ -376,6 +376,17 @@ def test_a_session_without_the_launcher_forgets_the_last_supervisor(store, monke
     assert RunReader(run.dir).status().get("exit_code") is None
 
 
+def test_under_the_launcher_the_exit_code_is_left_for_the_supervisor(store, monkeypatch):
+    # A reader waits for the key to appear: the SDK must not write it, even as null.
+    first = tt.init(project="p", argv=[])
+    assert "exit_code" not in RunReader(first.dir).status()
+    first.finish()
+    monkeypatch.setenv("TT_SUPERVISED", "1")
+    second = tt.init(project="p", argv=[])
+    assert "exit_code" not in RunReader(second.dir).status()
+    second.finish()
+
+
 def test_a_stop_asked_of_a_resumed_session_under_the_launcher_is_kept(store, monkeypatch):
     run = tt.init(project="p", argv=[])
     root, stop_file = run.paths.root, run.paths.stop_file

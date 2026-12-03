@@ -953,12 +953,13 @@ def init(
         **({"host": socket.gethostname()} if capture_settings["host_details"] else {}),
         started_at=previous.get("started_at") or now(),
         session_started_at=now(),
-        # Without the launcher there is no supervisor now, whatever an earlier session had.
+        # Without the launcher there is no supervisor now, whatever an earlier session had,
+        # and nothing else would replace that session's exit code. Under the launcher the
+        # exit code is the supervisor's to write: a reader waits for it to appear.
         **({} if supervised else {"supervisor_pid": None}),
+        **({"exit_code": None} if not supervised and "exit_code" in previous else {}),
         ended_at=None,
         failure=None,
-        # The last session's too: without the launcher nothing else would replace it.
-        exit_code=None,
         supervised=supervised,
         resumes=run.session,
     )
