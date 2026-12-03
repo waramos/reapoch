@@ -8,6 +8,7 @@ calls `tt.init()`.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shutil
@@ -30,6 +31,7 @@ from .._util import (
     new_run_id,
     now,
     own_process_group,
+    private_mkdir,
     read_json,
     windows_kill_event,
 )
@@ -124,13 +126,49 @@ class LaunchResult:
     exit_code: int | None
 
 
-def _sdk_path() -> str:
+def _sdk_path(package: Path | None = None, home: Path | None = None) -> str:
     """Directory to put on PYTHONPATH so the child can import the SDK.
 
     The SDK has no dependencies, so the training environment needs no install:
-    the launcher simply makes its own copy importable.
+    the launcher simply makes its own copy importable. From a source tree that
+    is the directory above the package. From an installed wheel that directory
+    is the launcher's whole site-packages, whose torch or numpy would then be
+    imported in place of the training environment's own, so the child is given
+    a directory that holds the tracker and nothing else.
     """
-    return str(Path(__file__).resolve().parents[2])
+    package = package or Path(__file__).resolve().parents[1]
+    parent = package.parent
+    shared = parent.name in ("site-packages", "dist-packages") or any(parent.glob("*.dist-info"))
+    return str(_package_only_dir(package, home) if shared else parent)
+
+
+def _package_only_dir(package: Path, home: Path | None) -> Path:
+    """A directory under the store whose only entry is the tracker's package."""
+    from .. import __version__
+    from ..paths import cache_dir
+
+    # One directory per installed copy: two environments with different versions must not
+    # hand each other's code to their children.
+    tag = hashlib.sha256(str(package).encode("utf-8")).hexdigest()[:12]
+    root = cache_dir(home) / "sdk-path" / f"{__version__}-{tag}"
+    link = root / package.name
+    if (link / "__init__.py").is_file():
+        return root
+    private_mkdir(root)
+    try:
+        os.symlink(package, link, target_is_directory=True)
+    except FileExistsError:
+        pass  # another launch made it first
+    except OSError:
+        # Windows refuses a symbolic link without a privilege. A junction needs none.
+        try:
+            import _winapi
+
+            _winapi.CreateJunction(str(package), str(link))
+        except (ImportError, AttributeError, OSError):
+            if not link.exists():
+                shutil.copytree(package, link, ignore=shutil.ignore_patterns("__pycache__"))
+    return root
 
 
 def _hidden_in_output(command: list[str]) -> list[bytes]:
