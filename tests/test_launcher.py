@@ -484,6 +484,7 @@ def test_a_resumed_run_is_marked_as_starting_under_the_store_lock(store, tmp_pat
 
     @contextlib.contextmanager
     def lock(home=None, timeout=None):
+        assert Path(home) == reader.paths.root.parent.parent
         before = state()
         yield
         seen.append((before, state()))

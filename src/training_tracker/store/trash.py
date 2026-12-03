@@ -171,6 +171,27 @@ def store_lock_if_free(home: Path | None = None, timeout: float = LOCK_TIMEOUT_S
             lock.__exit__(None, None, None)
 
 
+def run_store(root: Path) -> Path | None:
+    """The store a run directory is in, or None for one that is kept somewhere else."""
+    place = Path(os.path.abspath(root))
+    return place.parent.parent if place.parent.name == "runs" else None
+
+
+@contextlib.contextmanager
+def run_lock_if_free(root: Path, timeout: float = LOCK_TIMEOUT_S) -> Iterator[bool]:
+    """`store_lock_if_free` for the store this run directory is in.
+
+    A run directory given by `TT_RUN_DIR` may be anywhere. One that is in no store has no
+    cleanup to keep clear of, and no lock file is made beside it.
+    """
+    home = run_store(root)
+    if home is None:
+        yield False
+        return
+    with store_lock_if_free(home, timeout) as held:
+        yield held
+
+
 # --- the journal ---------------------------------------------------------------------------
 
 

@@ -157,12 +157,20 @@ class CheckpointManager:
             path = safe_join(self.directory, entry["file"])
             if path is None:
                 continue
-            size = path.stat().st_size
+            try:
+                size = path.stat().st_size
+            except OSError:
+                continue  # removed since it was seen, by a cleanup for one
             if "size" in entry and size != entry["size"]:
                 self._damaged.append({**entry, "size_found": size})
             else:
                 intact.append(entry)
         return sorted(intact, key=lambda r: (r.get("step", 0), r.get("t", 0.0)))
+
+    def reload(self) -> None:
+        """Look at the directory again: a cleanup may have removed files since the first look."""
+        self._damaged = []
+        self._entries = self._load()
 
     def damaged(self) -> list[dict[str, Any]]:
         """Recorded checkpoints excluded because their sizes differ, with size_found."""

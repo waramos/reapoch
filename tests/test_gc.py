@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -1047,6 +1048,7 @@ def test_the_store_is_locked_from_the_asking_again_to_the_last_removal(isolated,
     @contextlib.contextmanager
     def lock(home=None, timeout=None):
         assert not held, "the lock is not taken twice"
+        assert Path(home) == Path(isolated)
         held.append(True)
         try:
             yield
@@ -1085,6 +1087,8 @@ def test_the_store_is_locked_from_the_asking_again_to_the_last_removal(isolated,
     # the last reading of the run (the first asking, before it, reads without).
     assert all(locked for name, locked in seen if name != "_recorded"), seen
     assert seen[-1][1] and frozen_under_lock[-1] is True
+    # The first asking reads without the lock: it is not held over the whole of it.
+    assert frozen_under_lock[0] is False
 
     # A lock that cannot be had: nothing is removed, and it says so.
     other = make_run("c")
@@ -1151,14 +1155,20 @@ def _watch_the_lock(monkeypatch, look):
 
     from training_tracker.store import trash as trash_store
 
-    seen = []
+    class Seen(list):
+        homes: set
+
+    seen = Seen()
 
     @contextlib.contextmanager
     def lock(home=None, timeout=None):
         before = look()
         yield
         seen.append((before, look()))
+        homes.add(Path(home))
 
+    homes = set()
+    seen.homes = homes
     monkeypatch.setattr(trash_store, "store_lock", lock)
     return seen
 
@@ -1172,6 +1182,7 @@ def test_a_run_declares_what_it_starts_from_under_the_store_lock(isolated, monke
     run.finish()
     # Not there when the lock was taken, written when it was let go.
     assert (False, True) in [(bool(before), bool(after)) for before, after in seen]
+    assert seen.homes == {Path(isolated)}
 
 
 def test_a_run_becomes_running_under_the_store_lock(isolated, monkeypatch):
@@ -1185,5 +1196,109 @@ def test_a_run_becomes_running_under_the_store_lock(isolated, monkeypatch):
 
     seen = _watch_the_lock(monkeypatch, states)
     run = tt.init(project="p", name="starting", config={}, argv=[])
-    assert ([], ["running"]) in seen
+    assert ([], ["running"]) in seen and seen.homes == {Path(isolated)}
     run.finish()
+
+
+def test_a_run_replaced_by_one_of_another_project_is_not_cleaned(isolated, monkeypatch):
+    reader = make_run("a", project="p")
+    found = gc.plan(isolated, gc.Policy(project="p"), at=later(20))
+    assert found["runs"][0]["checkpoints"]
+    real = gc._planned_again
+
+    def then_it_is_replaced(*args):
+        fresh = real(*args)
+        meta = json.loads(reader.paths.run_json.read_text(encoding="utf-8"))
+        reader.paths.run_json.write_text(json.dumps({**meta, "project": "q"}), encoding="utf-8")
+        return fresh
+
+    monkeypatch.setattr(gc, "_planned_again", then_it_is_replaced)
+    done = gc.apply(found, isolated, at=later(400))
+    assert done["checkpoints"] == 0 and len(files(reader)) == len(LOSSES)
+    assert {"run_id": reader.id, "why": "the run is in another project now"} in done["skipped"]
+
+
+def test_a_lineage_rewritten_between_two_runs_is_read_again(isolated, monkeypatch):
+    first = make_run("a")
+    second = make_run("c")
+    child = make_run("b")
+    found = gc.plan(isolated, at=later(20))
+    order = [run["run_id"] for run in found["runs"]]
+    last = {r.id: r for r in (first, second, child)}[order[-1]]
+    wanted = next(
+        c for c in last.checkpoints() if c["file"] == found["runs"][-1]["checkpoints"][0]["file"]
+    )
+
+    def line(digest):
+        return json.dumps({"sha256": digest, "path": "start.pkl"}) + "\n"
+
+    child.paths.lineage.write_text(line("0" * 64), encoding="utf-8")
+    was = child.paths.lineage.stat()
+    real = gc._drop_torn_tail
+    calls = []
+
+    def then_the_child_declares(path):
+        real(path)
+        if not calls:
+            # Same size, and (as on a system with coarse times) the same time.
+            child.paths.lineage.write_text(line(wanted["sha256"]), encoding="utf-8")
+            os.utime(child.paths.lineage, ns=(was.st_atime_ns, was.st_mtime_ns))
+        calls.append(path)
+
+    monkeypatch.setattr(gc, "_drop_torn_tail", then_the_child_declares)
+    gc.apply(found, isolated, at=later(400))
+    assert len(calls) >= 2 and wanted["file"] in files(last)
+
+
+def test_no_checkpoint_is_removed_from_a_run_whose_manifest_cannot_be_written(isolated):
+    import stat as stat_module
+
+    reader = make_run("a")
+    found = gc.plan(isolated, at=later(20))
+    assert found["runs"][0]["checkpoints"]
+    os.chmod(reader.paths.checkpoint_manifest, stat_module.S_IREAD)
+    try:
+        if gc._writable(reader.paths.checkpoint_manifest):
+            pytest.skip("this account writes to read-only files")
+        done = gc.apply(found, isolated, at=later(400))
+    finally:
+        os.chmod(reader.paths.checkpoint_manifest, stat_module.S_IREAD | stat_module.S_IWRITE)
+    assert done["checkpoints"] == 0 and len(files(reader)) == len(LOSSES)
+    assert {"run_id": reader.id, "why": "its manifest cannot be written"} in done["skipped"]
+
+
+def test_a_run_kept_outside_any_store_makes_no_lock_file(isolated, monkeypatch, tmp_path):
+    from training_tracker.store import trash as trash_store
+
+    elsewhere = tmp_path / "deep" / "elsewhere" / "run"
+    assert trash_store.run_store(elsewhere) is None
+    assert trash_store.run_store(Path(isolated) / "runs" / "x") == Path(isolated)
+    monkeypatch.setenv("TT_RUN_DIR", str(elsewhere))
+    run = tt.init(project="p", name="outside", config={}, argv=[])
+    run.finish()
+    assert elsewhere.is_dir() and not (tmp_path / "deep" / "journal.lock").exists()
+
+
+def test_a_resumed_run_lists_its_checkpoints_again_once_it_has_the_lock(isolated, monkeypatch):
+    import contextlib
+
+    from training_tracker.store import trash as trash_store
+
+    reader = make_run("a")
+    gone = reader.paths.checkpoints_dir / name_of(3)
+
+    @contextlib.contextmanager
+    def lock(home=None, timeout=None):
+        # What a cleanup that held the lock just before did.
+        if gone.exists():
+            gone.unlink()
+        yield
+
+    monkeypatch.setattr(trash_store, "store_lock", lock)
+    monkeypatch.setenv("TT_RESUME_FROM", reader.id)
+    run = tt.init(project="p", name="a", config={}, argv=[])
+    try:
+        listed = [entry["file"] for entry in run.checkpoints._entries]
+        assert name_of(3) not in listed and name_of(5) in listed
+    finally:
+        run.finish()

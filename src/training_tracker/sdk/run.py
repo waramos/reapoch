@@ -39,7 +39,7 @@ from ..probes import provenance as prov
 from ..store.control import StopKind, read_stop
 from ..store.layout import SCHEMA_VERSION, RunPaths
 from ..store.reader import find_run
-from ..store.trash import StoreBusy, store_lock, store_lock_if_free
+from ..store.trash import StoreBusy, run_lock_if_free, store_lock
 from ..store.writer import JsonlWriter
 from .callbacks import Callback, CallbackList
 from .checkpoints import CheckpointManager
@@ -541,8 +541,15 @@ class Run:
             # Hashed and written down under the lock a cleanup holds while it decides and
             # deletes: either the cleanup sees this declaration, or the file was gone
             # before this run could be said to have started from it.
-            with store_lock_if_free(self.paths.root.parent.parent):
-                self._record_input({"type": "checkpoint", **source_of_file(path)})
+            # The hashing can take long and is done first. The lock is for the moment
+            # the declaration is written: the file is looked at again under it.
+            seen = path.stat()
+            record = source_of_file(path)
+            with run_lock_if_free(self.paths.root):
+                found = path.stat()
+                if (found.st_size, found.st_mtime_ns) != (seen.st_size, seen.st_mtime_ns):
+                    record = source_of_file(path)
+                self._record_input({"type": "checkpoint", **record})
         except Exception as exc:  # noqa: BLE001
             warn(f"could not record checkpoint lineage for {path.name}: {exc!r}")
         return path
@@ -551,7 +558,7 @@ class Run:
         """Declare that this run starts from a registered model. Returns the checkpoint path."""
         from ..store import registry
 
-        with store_lock_if_free(self.paths.root.parent.parent):
+        with run_lock_if_free(self.paths.root):
             model = registry.get_model(name, version)
             self._record_input(
                 {
@@ -953,7 +960,7 @@ def init(
     )
     # Under the lock a cleanup holds while it reads a run's state and deletes from it: a
     # run that is resumed is either seen as running or not touched until it is.
-    with store_lock_if_free(root.parent.parent):
+    with run_lock_if_free(root):
         previous = read_json(paths.status_json, {}) or {}
         run._write_status(
             state="running",
@@ -971,6 +978,10 @@ def init(
             supervised=supervised,
             resumes=run.session,
         )
+        if existing:
+            # The checkpoints were listed before the lock was had, and a cleanup that held
+            # it may have removed some. From here on the run is seen as running.
+            run.checkpoints.reload()
     # Persist the counter before emitting any timing, including after a crash.
     stored = read_json(paths.provenance_json, {}) or {}
     sessions = list(stored.get("backend_sessions") or [])

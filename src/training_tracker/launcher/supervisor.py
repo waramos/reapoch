@@ -44,7 +44,7 @@ from ..store.control import read_stop, request_stop
 from ..store.layout import SCHEMA_VERSION, TERMINAL_STATES, RunPaths
 from ..store.reader import run_process_alive
 from ..store.shareable import shareable_argv, shareable_launch, shareable_text
-from ..store.trash import store_lock_if_free
+from ..store.trash import run_lock_if_free
 from ..store.writer import JsonlWriter
 from .envspec import EnvSpec, build
 from .guard import agent_mode, launch_lock, record_launch_child
@@ -381,7 +381,7 @@ def _launch_locked(
             launch_info = {**shareable_launch(launch_info), "relaunchable": False}
         atomic_write_json(paths.launch_json, launch_info)
     # Under the lock a cleanup holds while it reads a run's state and deletes from it.
-    with store_lock_if_free(paths.root.parent.parent):
+    with run_lock_if_free(paths.root):
         previous = read_json(paths.status_json, {}) or {}
         atomic_write_json(
             paths.status_json,

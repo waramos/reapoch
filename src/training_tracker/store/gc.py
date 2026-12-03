@@ -27,6 +27,7 @@ import json
 import math
 import os
 import stat
+import time
 import unicodedata
 from collections.abc import Iterator
 from dataclasses import asdict, dataclass
@@ -343,7 +344,18 @@ def _declared_hashes(home: Path, cache: dict[str, Any] | None = None) -> tuple[s
             # Applying asks again before each run. A file that has not changed since it
             # was last read is not read again.
             info = _lstat(path)
-            mark = (info.st_mtime_ns, info.st_size, info.st_ino) if info is not None else None
+            mark = None
+            # A file written in the last moments can change again and look the same, and
+            # so can one the system gives no number: those are read every time.
+            if info is not None and info.st_ino and time.time_ns() - info.st_mtime_ns > 2e9:
+                mark = (
+                    info.st_dev,
+                    info.st_ino,
+                    info.st_mode,
+                    info.st_size,
+                    info.st_mtime_ns,
+                    info.st_ctime_ns,
+                )
             known = cache.get(str(path)) if cache is not None else None
             if known is not None and mark is not None and known[0] == mark:
                 found = known[1]
@@ -762,6 +774,12 @@ def apply(
                 again = agreed.get(run.get("run_id"))
                 may_go = {item["file"] for item in again["checkpoints"]} if again else set()
                 may_sweep = {item["file"] for item in again["temporary"]} if again else set()
+                project = reader.meta().get("project")
+                project = project if isinstance(project, str) and project else "unsorted"
+                if policy is not None and policy.project is not None and project != policy.project:
+                    # Replaced, since the first asking, by a run of another project.
+                    skip({"run_id": reader.id}, "the run is in another project now")
+                    continue
                 if again and policy is not None and judged is not None:
                     # Asked once more, of this run alone, from the reading just made of it and
                     # with the lock held: what a run declared, or a pull brought, since the first
@@ -773,11 +791,7 @@ def apply(
                     may_go &= {item["file"] for item in latest["checkpoints"]}
                     may_sweep &= {item["file"] for item in latest["temporary"]}
                 manifest_file = reader.paths.checkpoint_manifest
-                if (
-                    may_go
-                    and _lstat(manifest_file) is not None
-                    and not os.access(manifest_file, os.W_OK)
-                ):
+                if may_go and not _writable(manifest_file):
                     # A removal that cannot be written down is not made.
                     skip({"run_id": reader.id}, "its manifest cannot be written")
                     continue
@@ -882,6 +896,9 @@ def apply(
                 # one of them is moving it, and the name is not used again before the purge is
                 # written down.
                 changed = _trash_changed(path, item, judged)
+                # Looked at again now that the lock is held: a link can be put there while waiting.
+                if _plain_dir(trash) is None or _resolved(path) != resolved:
+                    changed = "not a plain directory in the trash"
                 if changed:
                     skip({"trash": name}, changed)
                     continue
@@ -910,6 +927,18 @@ def apply(
 
 _NOT_NOW = "the planner would not remove it now"
 _BUSY = "another tt command holds the store; try again shortly"
+
+
+def _writable(path: Path) -> bool:
+    """Whether a file that is there can be opened for writing. Asked by opening it: a
+    permission bit does not tell on every system."""
+    if _lstat(path) is None:
+        return True
+    try:
+        with open(path, "r+b"):
+            return True
+    except OSError:
+        return False
 
 
 def _drop_torn_tail(path: Path) -> None:
