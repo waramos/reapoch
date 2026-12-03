@@ -101,7 +101,12 @@ def write_run(store, run=RUN, steps=3):
     (root / "control" / "stop").write_text("step")
     (root / "checkpoints" / "step-1.pt").write_bytes(b"weights")
     (root / "checkpoints" / "manifest.jsonl").write_text('{"step": 1}\n')
-    os.symlink("/etc/passwd", root / "link.txt")
+    try:
+        os.symlink("/etc/passwd", root / "link.txt")
+    except OSError:
+        # Windows refuses a link without a privilege. The far side then simply has no link
+        # to leave behind, and every other part of a pull is still exercised.
+        pass
     return root
 
 
