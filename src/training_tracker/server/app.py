@@ -81,7 +81,8 @@ from . import envs_api
 from .indexer import Indexer
 
 STATIC_DIR = Path(__file__).parent / "static"
-_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "[::1]", "::1"}
+# `localhost.` is the same name written in full; a browser sends it as it was typed.
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "localhost.", "[::1]", "::1"}
 _SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
 # Sent with every response.
@@ -412,12 +413,13 @@ def _refusal(request: Request, loopback_only: bool) -> JSONResponse | None:
             scheme = origin.scheme.lower()
         except ValueError:
             origin_netloc = scheme = ""
+        # The same strict reading as the Host header: a web origin, a well-formed name
+        # and, if anything follows it, a port of digits.
+        allowed = scheme in ("http", "https") and _host_name(origin_netloc) is not None
         if loopback_only:
-            # The same strict reading as the Host header: a web origin, a loopback name
-            # and, if anything follows it, a port of digits.
-            allowed = scheme in ("http", "https") and _host_name(origin_netloc) in _LOOPBACK_HOSTS
+            allowed = allowed and _host_name(origin_netloc) in _LOOPBACK_HOSTS
         else:  # reachable under any name, so the best available test is "same origin"
-            allowed = bool(origin_netloc) and origin_netloc == host
+            allowed = allowed and bool(origin_netloc) and origin_netloc == host
         if not allowed:
             return _refuse(403, "cross-origin request refused")
 
@@ -1128,7 +1130,7 @@ def serve(
 
     # However the name was typed: `LOCALHOST` binds the same address as `localhost`, and
     # must not be taken for a public one, which would switch the Host check off.
-    loopback = host.lower().rstrip(".") in _LOOPBACK_HOSTS
+    loopback = host.lower() in _LOOPBACK_HOSTS
     if allow_actions and not loopback:
         # Without authentication, anyone who can reach the address could use them.
         print(

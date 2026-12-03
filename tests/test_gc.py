@@ -524,6 +524,11 @@ def test_a_checkpoint_is_not_written_under_a_name_readers_refuse(isolated, suffi
     run = tt.init(project="p", name="named", config={}, argv=[])
     with pytest.raises(ValueError, match="plain file name"):
         run.checkpoints.save({"step": 1}, step=1, suffix=suffix)
+    # Refused before anything is made, a new directory included.
+    fresh = CheckpointManager(isolated / "elsewhere" / "checkpoints")
+    with pytest.raises(ValueError, match="plain file name"):
+        fresh.save({"step": 1}, step=1, suffix=suffix)
+    assert not fresh.directory.exists()
     run.checkpoints.save({"step": 1}, step=1)
     run.finish()
     assert len(RunReader(run.dir).checkpoints()) == 1
@@ -579,6 +584,28 @@ def test_applying_a_plan_spares_what_it_keeps_and_what_a_manifest_leads_to(isola
     with open(reader.paths.checkpoint_manifest, "a", encoding="utf-8") as handle:
         handle.write(json.dumps({"file": "sub./step-1.tmp", "step": 9}) + "\n")
     assert gc.plan(isolated)["runs"][0]["temporary"] == []
+    run["kept"], run["checkpoints"] = [], []
+    done = gc.apply(json.loads(json.dumps(found)), isolated)
+    assert unrecorded.is_file()
+    assert "the manifest is not followed" in [s["why"] for s in done["skipped"]]
+
+
+def test_a_run_named_twice_in_a_plan_is_left_alone(isolated):
+    reader = make_run("a", losses={1: 0.5})
+    unrecorded = reader.paths.checkpoints_dir / "best.tmp"
+    unrecorded.write_bytes(b"x")
+    two_days_ago = later(-2)
+    os.utime(unrecorded, (two_days_ago, two_days_ago))
+    # One entry keeps the file, a second entry for the same run lists it as debris.
+    plan = {
+        "runs": [
+            {"run_id": reader.id, "kept": [{"file": "best.tmp"}]},
+            {"run_id": reader.id, "temporary": [{"file": "checkpoints/best.tmp", "size": 1}]},
+        ]
+    }
+    done = gc.apply(plan, isolated)
+    assert unrecorded.is_file() and done["temporary_files"] == 0
+    assert [s["why"] for s in done["skipped"]] == ["named more than once in the plan"] * 2
 
 
 def test_the_file_a_recorded_link_leads_to_is_not_debris(isolated):

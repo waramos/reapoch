@@ -482,10 +482,16 @@ def apply(result: dict[str, Any], home: Path | None = None) -> dict[str, Any]:
     def skip(what: dict[str, Any], why: str) -> None:
         done["skipped"].append({**what, "why": why})
 
+    # What one entry keeps protects only that entry's removals, so a run that a plan
+    # names twice (in any letters) is left alone: the planner never writes such a plan.
+    names = [str(run.get("run_id")).casefold() for run in result.get("runs", [])]
     for run in result.get("runs", []):
         root = safe_join(runs_root, run.get("run_id"))
         if root is None:
             skip({"run_id": run.get("run_id")}, "not a run id")
+            continue
+        if names.count(str(run.get("run_id")).casefold()) > 1:
+            skip({"run_id": run.get("run_id")}, "named more than once in the plan")
             continue
         reader = RunReader(root)
         problem = _own_directory(reader, resolved_runs)

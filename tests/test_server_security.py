@@ -999,6 +999,9 @@ def test_free_text_loses_a_home_directory_however_a_tool_spells_it(store, tmp_pa
         ("127.0.0.1:example.invalid", 403),
         ("localhost:8000", 200),
         ("localhost", 200),
+        ("localhost.:8765", 200),
+        ("localhost..", 403),
+        ("127.0.0.1.", 403),
     ],
 )
 def test_the_ipv6_loopback_address_is_a_loopback_host_with_or_without_a_port(client, host, status):
@@ -1015,6 +1018,7 @@ def test_the_ipv6_loopback_address_is_a_loopback_host_with_or_without_a_port(cli
         ("http://[::1]:example.invalid", 403),
         ("file://localhost/x", 403),
         ("http://example.invalid", 403),
+        ("http://localhost.:8765", 200),
     ],
 )
 def test_an_origin_is_read_as_strictly_as_a_host(client, run, origin, status):
@@ -1024,7 +1028,7 @@ def test_an_origin_is_read_as_strictly_as_a_host(client, run, origin, status):
     assert (response.status_code == 403) == (status == 403), response.text
 
 
-@pytest.mark.parametrize("host", ["LOCALHOST", "Localhost.", "127.0.0.1"])
+@pytest.mark.parametrize("host", ["LOCALHOST", "Localhost.", "127.0.0.1", "::1"])
 def test_a_loopback_name_in_any_case_keeps_the_host_check(monkeypatch, host):
     import uvicorn
 
@@ -1040,3 +1044,23 @@ def test_a_loopback_name_in_any_case_keeps_the_host_check(monkeypatch, host):
     monkeypatch.setattr(uvicorn, "run", lambda *a, **k: None)
     server_app.serve(host=host, open_browser=False)
     assert made.get("allow_any_host") is False
+
+
+@pytest.mark.parametrize(
+    "origin,refused",
+    [
+        ("http://server.example:8765", False),
+        ("file://server.example:8765", True),
+        ("javascript://server.example:8765", True),
+        ("http://other.example:8765", True),
+    ],
+)
+def test_a_server_open_to_other_names_still_wants_a_web_origin(run, origin, refused):
+    app = create_app(poll_interval=0.2, allow_any_host=True)
+    with fastapi_testclient.TestClient(app, base_url="http://server.example:8765") as client:
+        response = client.post(
+            f"/api/runs/{run.id}/annotations",
+            json={"add_tags": ["keeper"]},
+            headers={"Origin": origin},
+        )
+    assert (response.status_code == 403) == refused, response.text
