@@ -212,3 +212,5 @@ On macOS a process's start time is not read, so a process id cannot be told from
 `tt rm`, `tt import --force` and `tt restore --force` look only at the processes a run's status records. They do not see a `tt analyze` or a `tt pull` that is writing into the same run, nor a script in the first moments of `tt.init()`, before its status exists: do not move a run while one of those is at work on it.
 
 A process that has ended but that its parent never collected still answers to its id. Where a supervisor is left like that, as under a container whose first process collects nothing, its run is held until the id is released. A recorded process id is also read in this machine's own process namespace: a store shared between a container and its host is not supported for `tt rm`, `tt stop` or a forced import or restore.
+
+`tt resume` refuses a run whose last launcher is alive and has not recorded an exit code. A job whose script could not be started at all under `tt queue run` has no exit code to record, so it cannot be resumed until the worker ends.

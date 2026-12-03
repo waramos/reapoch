@@ -305,10 +305,13 @@ def _launch(request: LaunchRequest, pending: list[int], kill_event=None) -> Laun
         # killed does not, and its candidate may still be training: a second process in the
         # same run directory would write over the first one's metrics and checkpoints.
         recorded = read_json(RunPaths(root).status_json, {})
+        local = isinstance(recorded, dict) and recorded.get("host") in (
+            None,
+            socket.gethostname(),
+        )
         if (
-            isinstance(recorded, dict)
+            local
             and recorded.get("state") not in TERMINAL_STATES
-            and recorded.get("host") in (None, socket.gethostname())
             and any(
                 recorded.get(key) != os.getpid() and run_process_alive(recorded.get(key), recorded)
                 for key in ("pid", "supervisor_pid")
@@ -316,6 +319,20 @@ def _launch(request: LaunchRequest, pending: list[int], kill_event=None) -> Laun
         ):
             raise RunStillRunning(
                 f"run {root.name} is still running; stop it with `tt stop {root.name}` first"
+            )
+        # A script can record its own ending and go on with its cleanup, and its launcher
+        # then writes the status once more, with the exit code. Started before that, this
+        # session's record would be written over with the last one's ending. A launcher
+        # that has written the exit code may live on (a queue worker does) and is no bar.
+        last = recorded.get("supervisor_pid") if local else None
+        if (
+            last != os.getpid()
+            and recorded.get("exit_code") is None
+            and run_process_alive(last, recorded)
+        ):
+            raise RunStillRunning(
+                f"run {root.name} has ended but its launcher has not finished recording it; "
+                "try again in a moment"
             )
     with launch_lock(root.name, effective_backend):
         return _launch_locked(

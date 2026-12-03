@@ -176,6 +176,35 @@ def test_kill_refuses_reused_pid(kill_store, monkeypatch, capsys, key):
     assert reader.status()["state"] == "running"
 
 
+def test_kill_waits_for_the_supervisor_to_record_the_exit_code(kill_store, monkeypatch, capsys):
+    import threading
+
+    reader = record(kill_store, state="running", supervisor_pid=os.getpid())
+
+    def ends_in_two_writes(pid):
+        # The script records its ending at once; its supervisor writes the code a little later.
+        atomic_write_json(reader.paths.status_json, {**reader.status(), "state": "stopped"})
+        late = {**reader.status(), "exit_code": 1}
+        threading.Timer(1.0, atomic_write_json, (reader.paths.status_json, late)).start()
+
+    monkeypatch.setattr(cli, "request_supervisor_kill", ends_in_two_writes)
+    assert cli.main(["stop", reader.id, "--kill"]) == 0
+    assert reader.status().get("exit_code") == 1, "returned before the last record"
+    assert "stopped" in capsys.readouterr().out
+
+    # A supervisor that never writes it does not hold the command for long.
+    again = record(kill_store, state="running", supervisor_pid=os.getpid())
+    monkeypatch.setattr(cli, "KILL_SETTLE_S", 0.3)
+    monkeypatch.setattr(
+        cli,
+        "request_supervisor_kill",
+        lambda pid: atomic_write_json(again.paths.status_json, {"state": "stopped"}),
+    )
+    began = time.monotonic()
+    assert cli.main(["stop", again.id, "--kill"]) == 0
+    assert time.monotonic() - began < 10
+
+
 @pytest.mark.parametrize("state", ["finished", "failed", "stopped"])
 def test_kill_already_ended(kill_store, capsys, state):
     reader = record(kill_store, state=state)

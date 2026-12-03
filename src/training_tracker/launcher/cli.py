@@ -592,6 +592,11 @@ def cmd_stop(args: argparse.Namespace) -> int:
     return 0
 
 
+# How long `tt stop --kill` waits, once a run's state says it is over, for its supervisor
+# to write the exit code.
+KILL_SETTLE_S = 10.0
+
+
 def _kill_run(reader: RunReader) -> int:
     status = reader.status()
     if status.get("state") in TERMINAL_STATES:
@@ -620,11 +625,24 @@ def _kill_run(reader: RunReader) -> int:
         # Separate deliveries avoid signal coalescing; recheck identity before each one.
         repeat_at = time.monotonic() + 0.5
         deadline = time.monotonic() + 45
+        settled_by = None
         while time.monotonic() < deadline:
             current = reader.status()
             if current.get("state") in TERMINAL_STATES:
-                print(f"{reader.id} {current['state']}")
-                return 0
+                # A script can record its ending before its supervisor has written the
+                # exit code. Returning then, the caller's next command would find the run
+                # still held, or its record changed under it. The wait is short and
+                # bounded: the state already says the run is over.
+                settled_by = settled_by or time.monotonic() + KILL_SETTLE_S
+                if (
+                    current.get("exit_code") is not None
+                    or not run_process_alive(supervisor_pid, status)
+                    or time.monotonic() >= settled_by
+                ):
+                    print(f"{reader.id} {current['state']}")
+                    return 0
+                time.sleep(0.05)
+                continue
             if not run_process_alive(supervisor_pid, status):
                 break
             if sys.platform != "win32" and time.monotonic() >= repeat_at:

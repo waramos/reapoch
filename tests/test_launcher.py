@@ -270,6 +270,33 @@ def test_a_run_whose_process_is_alive_is_not_resumed(store, tmp_path):
         other.wait()
 
 
+def test_a_run_its_last_launcher_is_still_recording_is_not_resumed(store, tmp_path):
+    command = _script(tmp_path, "print('first session')")
+    reader, _ = _launch(command)
+    other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        status = json.loads(reader.paths.status_json.read_text(encoding="utf-8"))
+        # The script has recorded its ending; its launcher lives and has yet to write the code.
+        status.update(
+            state="finished", supervisor_pid=other.pid, session_started_at=time.time(), pid=None
+        )
+        status.pop("host", None)
+        status.pop("exit_code", None)
+        reader.paths.status_json.write_text(json.dumps(status), encoding="utf-8")
+        before = reader.paths.status_json.read_bytes()
+        with pytest.raises(RunStillRunning, match="has not finished recording"):
+            _launch(command, resume_dir=reader.paths.root)
+        assert reader.paths.status_json.read_bytes() == before
+        # A launcher that has written the code and lives on, as a queue worker does, is no bar.
+        status["exit_code"] = 0
+        reader.paths.status_json.write_text(json.dumps(status), encoding="utf-8")
+        _, result = _launch(command, resume_dir=reader.paths.root)
+        assert result.state == "finished"
+    finally:
+        other.kill()
+        other.wait()
+
+
 def test_resuming_in_a_missing_environment_leaves_the_run_as_it_ended(store, tmp_path):
     command = _script(tmp_path, "print('first session')")
     reader, _ = _launch(command)
