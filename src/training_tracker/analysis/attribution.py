@@ -1089,6 +1089,10 @@ def attribute_tokens(
 def _run_attribution(ctx: Context, sink: Sink, options: dict[str, Any]) -> None:
     require(ctx, "forward", "inputs")
     inputs = to_device(ctx.inputs, ctx.device)
+    if inputs.dim() not in (3, 4):
+        # A table or a volume has no image to draw the map on. The analysis does not apply,
+        # which is not a failure of the whole `tt analyze` run.
+        raise Skip("attribution records images: inputs must be (N, C, H, W) or (N, H, W)")
     targets = to_device(ctx.targets, ctx.device)
     baseline = to_device(ctx.baseline, ctx.device)
     methods = options.get("methods")
