@@ -157,7 +157,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
     return 0 if result["ok"] else 1
 
 
-_PLAIN_ARGUMENT = re.compile(r"[\w@%+=:,./\\-]+")
+_PLAIN_ARGUMENT = re.compile(r"[\w@+=:,./\\-]+")
 
 
 def _for_pasting(command: list[str]) -> str:
@@ -169,9 +169,13 @@ def _for_pasting(command: list[str]) -> str:
     words = [str(word) for word in command]
     if sys.platform != "win32":
         return shlex.join(words)
-    return " ".join(
-        word if _PLAIN_ARGUMENT.fullmatch(word) else '"' + word.replace('"', '\\"') + '"'
-        for word in words
+    if all(_PLAIN_ARGUMENT.fullmatch(word) for word in words):
+        return " ".join(words)
+    # PowerShell and cmd read quotes, `$(...)`, `%NAME%` and backticks by different rules, and
+    # no one spelling is safe in both. The arguments are shown as data instead of as a line.
+    return (
+        "(not shown as one line: an argument holds characters a Windows shell would act on)\n"
+        "  arguments: " + json.dumps(words)
     )
 
 

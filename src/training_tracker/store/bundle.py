@@ -494,7 +494,9 @@ def _present(path: Path) -> bool:
 def _being_written(reader: RunReader) -> bool:
     """Whether a process recorded for the run is alive now, so that it may write again."""
     status = reader.status()
-    if reader.state() != "running":
+    # `created` too: the supervisor writes that state and both process ids before the script
+    # reaches `tt.init()`, and a script that never calls the SDK stays in it while it runs.
+    if status.get("state", "created") not in ("running", "created"):
         return False
     pids = [pid for pid in (status.get("pid"), status.get("supervisor_pid")) if pid]
     return any(run_process_alive(pid, status) for pid in pids)

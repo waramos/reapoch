@@ -43,7 +43,18 @@ def test_a_script_that_exits_with_an_error_is_recorded_as_failed(tmp_path, endin
     assert status["failure"]["type"] == "SystemExit"
 
 
-@pytest.mark.parametrize("ending", ["sys.exit(0)", "sys.exit()", "pass"])
+CAUGHT = """try:
+    sys.exit(1)
+except SystemExit:
+    pass
+run.finish()"""
+IN_A_THREAD = """import threading
+worker = threading.Thread(target=lambda: sys.exit(1))
+worker.start()
+worker.join()"""
+
+
+@pytest.mark.parametrize("ending", ["sys.exit(0)", "sys.exit()", "pass", CAUGHT, IN_A_THREAD])
 def test_a_script_that_exits_cleanly_is_recorded_as_finished(tmp_path, ending):
     code, status = _run(tmp_path, ending)
     assert code == 0

@@ -239,6 +239,7 @@ class Indexer:
                     self._db.execute(f"DELETE FROM {table} WHERE run_id=?", (run_id,))
 
         events, offset = read_jsonl_from(reader.paths.events, self._offset(run_id, "events"))
+        events = [event for event in events if isinstance(event, dict)]
         self._set_offset(run_id, "events", offset)
         if events:
             messages.append({"type": "events", "run": run_id, "records": events})
@@ -368,8 +369,12 @@ class Indexer:
                     previous = known.get(entry.name)
                     if previous and previous[1] in TERMINAL_STATES and not check_all:
                         continue
+                    # A run that fails part of the way in keeps nothing from this poll: its
+                    # file offsets would otherwise move past points that were never stored.
+                    self._db.execute("SAVEPOINT one_run")
                     try:
                         messages += self._ingest(RunReader(entry), previous)
+                        self._db.execute("RELEASE one_run")
                     except (
                         OSError,
                         ValueError,
@@ -381,6 +386,8 @@ class Indexer:
                         # One run's files were not written by this program alone: a bundle or
                         # a pull can bring any JSON. A run that cannot be read is reported and
                         # the rest are still indexed, so the server always starts.
+                        self._db.execute("ROLLBACK TO one_run")
+                        self._db.execute("RELEASE one_run")
                         messages.append({"type": "error", "run": entry.name, "error": repr(exc)})
             if check_all:
                 for run_id in set(known) - present:

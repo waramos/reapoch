@@ -179,6 +179,8 @@ class Run:
         self._finished = False
         self._failure: dict[str, str] | None = None
         self._interrupted = False
+        # The code of a `sys.exit` the main thread asked for, if it was not zero.
+        self._exit_code: int | None = None
         self._step = 0
         self._warned: set[str] = set()
         self._stop_checked_at = 0.0
@@ -646,6 +648,15 @@ class Run:
         status.update(changes)
         atomic_write_json(self.paths.status_json, status)
 
+    def _finish_at_exit(self) -> None:
+        """Close a run its script left open, as the interpreter exits."""
+        if not self._finished and self._failure is None and self._exit_code is not None:
+            self._failure = {
+                "type": "SystemExit",
+                "message": f"the script exited with code {self._exit_code}",
+            }
+        self.finish()
+
     def finish(self, status: str | None = None) -> None:
         """Close the run. Safe to call more than once; also runs at interpreter exit."""
         global _active
@@ -758,6 +769,11 @@ def _install_exit_watch() -> None:
     interpreter then runs the exit handlers as for a clean end. Under the launcher the exit
     code corrects the record; a script started with plain `python` has only this. A bare
     `raise SystemExit(1)` does not pass through `sys.exit` and is not seen.
+
+    Calling `sys.exit` is not yet leaving: the exception can be caught and the script go on.
+    So the code is only remembered here, and it counts when the interpreter's exit handler
+    is what closes the run. A run the script closes itself with `finish()` is unaffected,
+    and so is an exit asked for in a thread other than the main one.
     """
     if getattr(sys.exit, "_tt_exit", False):
         return
@@ -766,9 +782,8 @@ def _install_exit_watch() -> None:
     def exit(code=None):  # noqa: ANN001, A001
         run = _active
         failed = code not in (None, 0, False)
-        if failed and run is not None and not run._finished and run._failure is None:
-            shown = code if isinstance(code, int) else 1
-            run._failure = {"type": "SystemExit", "message": f"the script exited with code {shown}"}
+        if run is not None and threading.current_thread() is threading.main_thread():
+            run._exit_code = (code if isinstance(code, int) else 1) if failed else None
         leave(code)
 
     exit._tt_exit = True  # type: ignore[attr-defined]
@@ -980,7 +995,7 @@ def init(
 
     _active = run
     _install_excepthook()
-    atexit.register(run.finish)
+    atexit.register(run._finish_at_exit)
     run._start()
     run.callbacks.emit("on_run_start", {"run": run})
     return run

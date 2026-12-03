@@ -125,11 +125,21 @@ def test_the_printed_reproduction_command_is_quoted_for_a_shell(store, monkeypat
     trace_cli.cmd_repro(SimpleNamespace(run=reader.id, json=False))
     lines = capsys.readouterr().out.splitlines()
     printed = lines[lines.index("to run it again:") + 1].strip()
-    assert "; echo owned" in printed
-    for word in ("; echo owned", "$(whoami)", "two words"):
-        assert f"'{word}'" in printed or f'"{word}"' in printed
-    if sys.platform != "win32":
+    if sys.platform == "win32":
+        # No spelling is safe in both PowerShell and cmd, so no line is offered for pasting.
+        assert printed.startswith("(not shown as one line")
+        shown = lines[lines.index("to run it again:") + 2].strip()
+        assert json.loads(shown.removeprefix("arguments: "))[-3:] == command[-3:]
+    else:
         assert shlex.split(printed)[-3:] == command[-3:]
+
+
+def test_a_plain_command_is_still_printed_as_one_line(monkeypatch):
+    assert trace_cli._for_pasting(["python", "train.py", "lr=0.1"]) == "python train.py lr=0.1"
+    monkeypatch.setattr(trace_cli.sys, "platform", "win32")
+    assert trace_cli._for_pasting(["python", "train.py", "lr=0.1"]) == "python train.py lr=0.1"
+    for hostile in ("$(calc)", "%PATH%", "a b", "x&y", "`id`", 'say "hi"'):
+        assert trace_cli._for_pasting(["python", hostile]).startswith("(not shown as one line")
 
 
 def test_comparison_shortens_old_environment_paths(store):

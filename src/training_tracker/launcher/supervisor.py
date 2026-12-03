@@ -16,6 +16,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Callable
@@ -149,25 +150,44 @@ def _package_only_dir(package: Path, home: Path | None) -> Path:
 
     # One directory per installed copy: two environments with different versions must not
     # hand each other's code to their children.
-    tag = hashlib.sha256(str(package).encode("utf-8")).hexdigest()[:12]
-    root = cache_dir(home) / "sdk-path" / f"{__version__}-{tag}"
-    link = root / package.name
-    if (link / "__init__.py").is_file():
-        return root
-    private_mkdir(root)
+    # and a wheel put back at the same path with the same version (a release rehearsal) must
+    # not go on being read from an older copy.
     try:
-        os.symlink(package, link, target_is_directory=True)
-    except FileExistsError:
-        pass  # another launch made it first
+        stamp = (package / "__init__.py").stat().st_mtime_ns
     except OSError:
-        # Windows refuses a symbolic link without a privilege. A junction needs none.
+        stamp = 0
+    tag = hashlib.sha256(f"{package}|{stamp}".encode()).hexdigest()[:12]
+    root = cache_dir(home) / "sdk-path" / f"{__version__}-{tag}"
+    if (root / package.name / "__init__.py").is_file():
+        return root
+    private_mkdir(root.parent)
+    # Built under a name of its own and moved into place whole, so that a launch starting
+    # at the same moment never imports a directory that is still being filled.
+    building = Path(tempfile.mkdtemp(prefix=root.name + ".", dir=root.parent))
+    link = building / package.name
+    try:
         try:
-            import _winapi
+            os.symlink(package, link, target_is_directory=True)
+        except OSError:
+            # Windows refuses a symbolic link without a privilege. A junction needs none.
+            try:
+                import _winapi
 
-            _winapi.CreateJunction(str(package), str(link))
-        except (ImportError, AttributeError, OSError):
-            if not link.exists():
+                _winapi.CreateJunction(str(package), str(link))
+            except (ImportError, AttributeError, OSError):
                 shutil.copytree(package, link, ignore=shutil.ignore_patterns("__pycache__"))
+        try:
+            os.rename(building, root)
+        except OSError:
+            if not (root / package.name / "__init__.py").is_file():
+                raise
+    finally:
+        if building.exists():
+            leftover = building / package.name
+            # A link or junction is removed as a name; only a copy is a tree to delete.
+            if leftover.is_symlink() or getattr(leftover, "is_junction", lambda: False)():
+                leftover.unlink(missing_ok=True)
+            shutil.rmtree(building, ignore_errors=True)
     return root
 
 
