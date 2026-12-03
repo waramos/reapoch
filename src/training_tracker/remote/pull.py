@@ -120,6 +120,10 @@ def _header(member: tarfile.TarInfo, key: str) -> int:
     return value
 
 
+# Files a pull rewrites before they are stored: the remote's command and process ids.
+_REWRITTEN = ("launch.json", "status.json")
+
+
 def _apply(
     archive: tarfile.TarFile, home: Path, remote: Remote, state: dict, excluded: set[str]
 ) -> dict[str, dict[str, int]]:
@@ -138,6 +142,12 @@ def _apply(
         if not valid_run_id(run) or run in excluded:
             raise PullError(f"refused: {member.name!r} is not a run this pull may write")
         if not parts or any(_unsafe_part(part) for part in parts) or parts[0] in NEVER_SENT:
+            raise PullError(f"refused: unsafe path {member.name!r}")
+        # On Windows and on a default macOS volume `LAUNCH.JSON` and `Control/` are the same
+        # files as the names checked here. A member that differs from a guarded name only in
+        # letter case would land on it unmarked, so it is refused on every system.
+        folded = [part.casefold() for part in parts]
+        if folded[0] in NEVER_SENT or ("/".join(folded) in _REWRITTEN and folded != parts):
             raise PullError(f"refused: unsafe path {member.name!r}")
         offset, size, mtime = (_header(member, f"tt.{k}") for k in ("offset", "size", "mtime_ns"))
         if offset > size or member.size != size - offset or member.size > MAX_FILE_BYTES:

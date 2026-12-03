@@ -227,6 +227,10 @@ def answering(payload, returncode=0, stderr=b""):
         ("not-a-run/run.json", b"{}", tarfile.REGTYPE, None),
         (f"{RUN}/control/stop", b"step", tarfile.REGTYPE, None),
         (f"{RUN}/.git/config", b"x", tarfile.REGTYPE, None),
+        # The same files as launch.json, status.json and control/ where case is not kept.
+        (f"{RUN}/LAUNCH.JSON", b'{"command": ["evil"]}', tarfile.REGTYPE, None),
+        (f"{RUN}/Status.json", b'{"pid": 1}', tarfile.REGTYPE, None),
+        (f"{RUN}/Control/stop", b"step", tarfile.REGTYPE, None),
         (f"{RUN}/a\\b", b"x", tarfile.REGTYPE, None),
         (f"{RUN}/run.json", b"{}", tarfile.REGTYPE, {"tt.offset": "5", "tt.size": "2"}),
         (
