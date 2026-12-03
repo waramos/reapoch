@@ -311,6 +311,22 @@ def test_artifact_is_served(client, tmp_path):
     assert response.status_code == 200 and response.text == "hello"
 
 
+def test_a_worker_lock_whose_process_id_passed_to_another_program_shows_no_worker(client):
+    import os
+
+    from training_tracker.launcher import queue
+
+    lock = queue._lock_path()
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    stale = {"pid": os.getpid(), "host": "elsewhere", "started": 1_000_000.0}
+    lock.write_text(json.dumps(stale), encoding="utf-8")
+    assert client.get("/api/queue").json()["worker"] is None
+    import socket
+
+    lock.write_text(json.dumps({**stale, "host": socket.gethostname()}), encoding="utf-8")
+    assert client.get("/api/queue").json()["worker"] is None
+
+
 def test_queue_endpoints(client, tmp_path):
     from training_tracker.launcher import queue
     from training_tracker.launcher.supervisor import LaunchRequest

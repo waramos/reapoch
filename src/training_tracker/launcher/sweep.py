@@ -33,7 +33,6 @@ from ..store.control import request_stop
 from ..store.layout import RunPaths
 from ..store.reader import RunReader
 from . import queue as jobs
-from .guard import LaunchLockedError
 from .supervisor import LaunchRequest, LaunchResult, launch
 
 SCHEMA = 1
@@ -262,6 +261,17 @@ def _measure(reader: RunReader, metric: str, state: str) -> dict[str, Any]:
     }
 
 
+def _forget_unstarted(holder: dict[str, Any], prev_run: str | None) -> None:
+    """Take back a run id whose launch was refused before the run came to exist.
+
+    A lock held by another run or a missing environment stops a launch before anything is
+    written. Kept, the id would make the next attempt a resume of a run that is not there.
+    """
+    run_id = holder.get("run")
+    if run_id != prev_run and not (run_id and (runs_dir() / run_id).is_dir()):
+        holder["run"] = prev_run
+
+
 def _train(
     record: dict[str, Any],
     params: dict[str, str],
@@ -412,8 +422,8 @@ def _stage(
                 budget_state,
                 started,
             )
-        except LaunchLockedError:
-            candidate["run"] = prev_run
+        except BaseException:
+            _forget_unstarted(candidate, prev_run)
             save(record)
             raise
         outcome = _reached(found, budget)
@@ -645,8 +655,8 @@ def _search(
                 budget_state,
                 started,
             )
-        except LaunchLockedError:
-            entry["run"] = prev_run
+        except BaseException:
+            _forget_unstarted(entry, prev_run)
             save(record)
             raise
         if _reached(found, None) == "interrupted":

@@ -45,7 +45,7 @@ from fastapi.responses import (
 from fastapi.staticfiles import StaticFiles
 
 from .. import __version__, settings
-from .._util import json_line, now, pid_alive, read_json, safe_join
+from .._util import json_line, now, read_json, safe_join
 from ..envs import JobManager
 from ..launcher import queue as job_queue
 from ..paths import queue_dir, runs_dir, tt_home
@@ -941,7 +941,8 @@ def create_app(
     def queue_state() -> dict[str, Any]:
         lock = read_json(queue_dir(home) / "worker.lock") or {}
         worker = None
-        if lock.get("pid") and pid_alive(lock["pid"]):
+        # As the queue itself judges it: this machine's, and still the process that took it.
+        if job_queue._holder_alive(lock, socket.gethostname()):
             worker = {"started": lock.get("started")}  # its process id and host stay here
         # The working directory is a local path; it stays out of the browser.
         return {"jobs": [_public_job(job) for job in job_queue.list_jobs()], "worker": worker}

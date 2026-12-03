@@ -20,6 +20,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A loss landscape measured on `max_batches` batches uses the same batches at every point, so a shuffling loader no longer adds its sampling to the curve.
 - `top_eigenvalue` reports `converged` only when the vector is an eigenvector as well as the quotient still; between two eigenvalues of equal size and opposite sign it used to report a value that is neither.
 - Patching and steering call the model through the `call` adapter, as the other analyses do.
+- A search takes back a run id whose launch was refused before the run existed, so the next attempt starts the run instead of resuming nothing.
+- `tt diagnose` and the dashboard's queue page no longer take another program with a reused process id for the run or the worker.
+- GPU energy judges a gap by the sampling interval the run recorded, when there is one: two samples an hour apart are no longer integrated across.
 - A resumed session forgets the previous session's process id and, without the launcher, its supervisor's. A checkpoint is counted only once the manifest names it. `log_artifact` refuses the manifest's name in any letter case or with a trailing dot or space. The queue worker removes only its own lock. `tt repro` gives no pasteable line on Windows for an argument with a comma or an `@`.
 - Dashboard: going from one run's page to another's starts a new page, so the first run's name, integrity check and reproducibility result no longer stay over the second run while the buttons act on it. A chart's x axis follows a change between steps and elapsed time. A small result such as 0.0004 is shown with significant digits and not as 0.
 - `tt ls --json` preserves its array and adds matching total, limit and truncation metadata to each row.

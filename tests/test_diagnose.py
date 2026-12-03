@@ -462,3 +462,20 @@ def test_missing_output_explanation_for_bundle(store, imported):
     failure = _fact(report, "failure")
     assert failure["type"] == "OutOfMemoryError"
     assert failure["message"] == "out of memory"
+
+
+def test_a_process_id_now_held_by_another_program_is_not_the_run(store):
+    reader = _run(values={"loss": [1.0]})
+    # This test's own process: alive, but begun long after the run says its session did.
+    _mark(reader, "running", pid=os.getpid())
+    status = reader.status()
+    status.pop("ended_at", None)
+    status.pop("host", None)
+    status["started_at"] = status["session_started_at"] = 1_000_000.0
+    atomic_write_json(reader.paths.status_json, status)
+    for path in (reader.paths.system, reader.paths.scalars, reader.paths.stdout):
+        if path.exists():
+            os.utime(path, (1, 1))
+    os.utime(reader.paths.status_json, (1, 1))
+    fact = _fact(diagnose(reader)["completion"], "process_gone")
+    assert fact["process_alive"] is False

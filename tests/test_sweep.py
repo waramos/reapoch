@@ -247,6 +247,19 @@ def test_a_search_out_of_time_pauses_and_goes_on_later(script):
     assert record["state"] == "out_of_time" and record["candidates"][0]["run"] is None
 
 
+def test_a_launch_refused_before_the_run_exists_leaves_no_run_id_behind(script):
+    from training_tracker.launcher.supervisor import EnvironmentMissing
+
+    make(script, rates(0.2), confirm_seeds=0)
+
+    def refuse(request):
+        raise EnvironmentMissing("the venv environment has no Python interpreter")
+
+    with pytest.raises(EnvironmentMissing):
+        go(launcher=refuse)
+    assert [c["run"] for c in sweep.load("sweep-test")["candidates"]] == [None]
+
+
 def test_a_search_waits_its_turn_behind_a_queue_worker(script):
     make(script, rates(0.2), confirm_seeds=0)
     with jobs.worker_lock():

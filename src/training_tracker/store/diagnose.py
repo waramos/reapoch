@@ -18,12 +18,12 @@ import socket
 from datetime import UTC, datetime
 from typing import Any
 
-from .._util import pid_alive, read_jsonl, unreadable_jsonl_tail
+from .._util import read_jsonl, unreadable_jsonl_tail
 from .compare import timing_breakdown
 from .declarations import best as best_declared
 from .declarations import load as load_declarations
 from .read_output import frame_info, read_logs, recorded_traceback, traceback_info
-from .reader import RunReader
+from .reader import RunReader, run_process_alive
 from .retention import saves
 from .summary import stale_duration_text, summarize
 
@@ -114,7 +114,8 @@ def _process_alive(status: dict[str, Any]) -> bool | None:
     if status.get("host") and status["host"] != socket.gethostname():
         return None
     pids = [status.get(k) for k in ("pid", "supervisor_pid") if status.get(k)]
-    return any(pid_alive(pid) for pid in pids) if pids else None
+    # Against the session's start too: after a restart the id may be another program's.
+    return any(run_process_alive(pid, status) for pid in pids) if pids else None
 
 
 def _stop_request(reader: RunReader, info: dict[str, Any]) -> dict[str, Any] | None:

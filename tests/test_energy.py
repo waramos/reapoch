@@ -1123,3 +1123,19 @@ def test_audit_split_without_events_is_explicit(isolated):
     assert result["audit_split_complete"] is False
     assert result["audit"]["kwh"] is None
     assert result["total"]["joules"] == result["training"]["joules"] == 1000
+
+
+def test_two_samples_an_hour_apart_are_a_gap_when_the_run_asked_for_two_seconds(
+    isolated: Path,
+) -> None:
+    samples = [
+        {"t": 0.0, "m": {"gpu/power_w": 200.0}},
+        {"t": 3600.0, "m": {"gpu/power_w": 200.0}},
+    ]
+    reader = _write_run(isolated, "20261117-100010-eeee", samples)
+    reader.paths.provenance_json.write_text(
+        json.dumps({"settings": {"capture": {"telemetry_interval": 2.0}}}), encoding="utf-8"
+    )
+    result = gpu_energy(RunReader(reader.paths.root))
+    assert result["seconds_not_covered"] == pytest.approx(3600.0)
+    assert not result["joules"]

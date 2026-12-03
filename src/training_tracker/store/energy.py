@@ -125,6 +125,17 @@ _SENSOR_NAMES = {
 }
 
 
+def _asked_interval(reader: RunReader) -> float | None:
+    """The sampling interval the run recorded in its provenance, or None."""
+    try:
+        value = reader.provenance()["settings"]["capture"]["telemetry_interval"]
+    except (KeyError, TypeError):
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value) if math.isfinite(value) and value > 0 else None
+
+
 def gpu_energy(reader: RunReader) -> dict[str, Any]:
     """Integrate `gpu/power_w` in `metrics/system.jsonl` using the trapezoid rule."""
     records = reader.system()
@@ -183,7 +194,10 @@ def gpu_energy(reader: RunReader) -> dict[str, Any]:
     # The lower of the two middle values: with few samples, the mean of an ordinary
     # interval and a gap would make the gap itself look ordinary.
     median_dt = statistics.median_low(dts) if dts else 0.0
-    gap_limit = max(_MIN_GAP_SECONDS, _GAP_MEDIAN_FACTOR * median_dt)
+    # The interval the run asked for, when it was recorded, is the better measure: two
+    # samples an hour apart have an hour as their median, and nothing in them says gap.
+    asked = _asked_interval(reader)
+    gap_limit = max(_MIN_GAP_SECONDS, _GAP_MEDIAN_FACTOR * (asked or median_dt))
 
     price_samples = []
     grid_samples = []
