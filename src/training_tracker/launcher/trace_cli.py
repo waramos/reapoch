@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -155,6 +157,24 @@ def cmd_verify(args: argparse.Namespace) -> int:
     return 0 if result["ok"] else 1
 
 
+_PLAIN_ARGUMENT = re.compile(r"[\w@%+=:,./\\-]+")
+
+
+def _for_pasting(command: list[str]) -> str:
+    """The command as one line that a shell reads back as the same arguments.
+
+    The line is printed to be pasted, and for an imported run its arguments were written by
+    someone else. Joined with bare spaces, an argument such as `; other-command` would run.
+    """
+    words = [str(word) for word in command]
+    if sys.platform != "win32":
+        return shlex.join(words)
+    return " ".join(
+        word if _PLAIN_ARGUMENT.fullmatch(word) else '"' + word.replace('"', '\\"') + '"'
+        for word in words
+    )
+
+
 def cmd_repro(args: argparse.Namespace) -> int:
     from .cli import _resolve, _table
 
@@ -176,7 +196,7 @@ def cmd_repro(args: argparse.Namespace) -> int:
             print(f"  {check['name']}: {check['note']}")
     print(f"\nseed: {result['seed'] if result['seed'] is not None else 'not recorded'}")
     print("to run it again:")
-    print("  " + " ".join(result["command"]))
+    print("  " + _for_pasting(result["command"]))
     if result.get("command_note"):
         print(result["command_note"])
     differing = [c["name"] for c in result["checks"] if c["status"] == "differs"]

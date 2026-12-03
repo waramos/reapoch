@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import math
+import shlex
+import sys
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -108,6 +110,26 @@ def test_old_commands_are_redacted_in_logs_and_reproduction(store, monkeypatch, 
     assert result["reproducible"] is False
     trace_cli.cmd_repro(SimpleNamespace(run=reader.id, json=False))
     assert "cannot be rerun as printed" in capsys.readouterr().out
+
+
+def test_the_printed_reproduction_command_is_quoted_for_a_shell(store, monkeypatch, capsys):
+    """An imported run's command is someone else's text, and the line is printed to be pasted."""
+    command = ["python", "train.py", "; echo owned", "$(whoami)", "two words"]
+    reader = record(store, command=command)
+    atomic_write_json(reader.paths.launch_json, {"command": command})
+    monkeypatch.setattr(provenance, "git_info", lambda *a, **k: ({"available": False}, None))
+    import training_tracker.probes.hardware as hardware
+
+    monkeypatch.setattr(hardware, "system_info", lambda: {})
+    capsys.readouterr()
+    trace_cli.cmd_repro(SimpleNamespace(run=reader.id, json=False))
+    lines = capsys.readouterr().out.splitlines()
+    printed = lines[lines.index("to run it again:") + 1].strip()
+    assert "; echo owned" in printed
+    for word in ("; echo owned", "$(whoami)", "two words"):
+        assert f"'{word}'" in printed or f'"{word}"' in printed
+    if sys.platform != "win32":
+        assert shlex.split(printed)[-3:] == command[-3:]
 
 
 def test_comparison_shortens_old_environment_paths(store):
