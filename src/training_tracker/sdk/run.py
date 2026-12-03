@@ -29,6 +29,7 @@ from .._util import (
     now,
     private_mkdir,
     read_json,
+    safe_join,
     sha256_file,
     warn,
 )
@@ -293,7 +294,16 @@ class Run:
             return None
         try:
             source = Path(path)
-            target = self.paths.artifacts_dir / (name or source.name)
+            # The name is joined as given, so `../run.json` or an absolute path would write
+            # over the run's own record or a file elsewhere.
+            target = safe_join(self.paths.artifacts_dir, str(name or source.name))
+            if (
+                target is None
+                or target.name == "manifest.jsonl"
+                and target.parent == self.paths.artifacts_dir
+            ):
+                warn(f"log_artifact({path}) refused: {name or source.name!r} is outside artifacts/")
+                return None
             private_mkdir(target.parent)
             if source.resolve() != target.resolve():
                 shutil.copy2(source, target)

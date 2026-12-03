@@ -394,6 +394,12 @@ def _taskkill() -> str:
     return os.path.join(root, "System32", "taskkill.exe")
 
 
+def windows_powershell() -> str:
+    """Windows PowerShell by its full path, for the same reason as `_taskkill`."""
+    root = os.environ.get("SystemRoot") or os.environ.get("windir") or "C:\\Windows"
+    return os.path.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+
+
 @contextmanager
 def windows_kill_event(pid: int, *, create: bool = False):
     """A local event lets even a supervisor without a console receive a kill request."""

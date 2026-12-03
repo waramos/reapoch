@@ -303,6 +303,18 @@ def test_checkpoint_retention_keeps_last_k_and_best(tmp_path):
     assert sorted(e["step"] for e in CheckpointManager(tmp_path).entries()) == [2, 4, 5]
 
 
+def test_checkpoint_metrics_given_as_scalar_objects_are_kept(tmp_path):
+    class Scalar:
+        """Stands in for a 0-d tensor or a NumPy scalar: not a float, but it holds one."""
+
+        def item(self):
+            return 0.25
+
+    manager = CheckpointManager(tmp_path)
+    manager.save({}, step=1, metrics={"val/loss": Scalar(), "note": "text"})
+    assert manager.entries()[-1]["metrics"] == {"val/loss": 0.25}
+
+
 def test_nothing_is_pruned_when_the_manifest_cannot_be_written(tmp_path, monkeypatch):
     manager = CheckpointManager(tmp_path, keep_last=1)
     manager.save({}, step=1)
@@ -320,6 +332,18 @@ def test_nothing_is_pruned_when_the_manifest_cannot_be_written(tmp_path, monkeyp
     # The manifest still names only the first checkpoint, and that file is still there.
     assert first.exists()
     assert [entry["step"] for entry in CheckpointManager(tmp_path).entries()] == [1]
+
+
+@pytest.mark.parametrize("name", ["../run.json", "manifest.jsonl", "a/../../status.json"])
+def test_log_artifact_refuses_a_name_outside_artifacts(store, tmp_path, name):
+    run = tt.init(project="p", argv=[])
+    source = tmp_path / "plot.txt"
+    source.write_text("x", encoding="utf-8")
+    before = run.paths.run_json.read_bytes()
+    assert run.log_artifact(source, name=name) is None
+    assert run.paths.run_json.read_bytes() == before
+    assert run.log_artifact(source, name="plots/plot.txt") is not None
+    run.finish()
 
 
 def test_failed_save_leaves_no_partial_file(tmp_path):

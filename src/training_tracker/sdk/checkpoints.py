@@ -216,11 +216,21 @@ class CheckpointManager:
             tmp.unlink(missing_ok=True)
             raise
 
-        clean = {
-            k: float(v)
-            for k, v in (metrics or {}).items()
-            if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
-        }
+        clean = {}
+        for key, value in (metrics or {}).items():
+            # A script passes the same values it logs: a 0-d tensor or a NumPy scalar is a
+            # number. Dropped, the best checkpoint could not be told and would be pruned.
+            if not isinstance(value, (int, float)) and hasattr(value, "item"):
+                try:
+                    value = value.item()
+                except (TypeError, ValueError, RuntimeError):
+                    continue
+            if (
+                isinstance(value, (int, float))
+                and not isinstance(value, bool)
+                and math.isfinite(value)
+            ):
+                clean[key] = float(value)
         entry = {
             "file": name,
             "step": int(step),
