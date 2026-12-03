@@ -74,6 +74,17 @@ LONG_AGO = time.time() - 30 * 24 * 3600
 STARTS_READABLE = process_started(os.getpid()) is not None
 
 
+def test_the_queue_worker_too_removes_only_its_own_lock(store, monkeypatch):
+    other = {"pid": os.getpid() + 1, "host": "elsewhere", "started": time.time()}
+
+    def taken_over() -> None:
+        jobs._lock_path().write_text(json.dumps(other), encoding="utf-8")
+
+    monkeypatch.setattr(jobs, "_recover_crashed", taken_over)
+    assert _worker() == []
+    assert json.loads(jobs._lock_path().read_text(encoding="utf-8")) == other
+
+
 def test_a_worker_removes_only_its_own_lock(store):
     with jobs.worker_lock():
         lock = jobs._lock_path()

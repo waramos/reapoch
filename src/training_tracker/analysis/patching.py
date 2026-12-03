@@ -13,7 +13,17 @@ from typing import Any
 
 import torch
 
-from . import Context, Sink, Skip, blocks, prepare_metric, require, timer, to_device
+from . import (
+    Context,
+    Sink,
+    Skip,
+    blocks,
+    call_model,
+    prepare_metric,
+    require,
+    timer,
+    to_device,
+)
 from .hooks import capture, first_tensor, intervene, preserved, unit_axis
 
 Metric = Callable[..., torch.Tensor]
@@ -580,7 +590,11 @@ def steering(
 
 def _context_call(ctx: Context) -> tuple[Callable, Metric]:
     if ctx.metric is not None:
-        return ctx.model, ctx.metric
+        if ctx.call is None:
+            return ctx.model, ctx.metric
+        # A model that is not called with one positional input comes with an adapter, and
+        # the other analyses use it. Without it here the model was called the plain way.
+        return (lambda inputs: call_model(ctx.model, inputs, ctx.call)), ctx.metric
     if ctx.forward is not None and ctx.targets is not None:
 
         def metric(output):

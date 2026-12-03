@@ -299,7 +299,9 @@ class Run:
             target = safe_join(self.paths.artifacts_dir, str(name or source.name))
             if (
                 target is None
-                or target.name == "manifest.jsonl"
+                # Windows and a default macOS volume ignore letter case, and Windows drops
+                # a trailing dot or space: all of these are the manifest's own file.
+                or target.name.rstrip(". ").casefold() == "manifest.jsonl"
                 and target.parent == self.paths.artifacts_dir
             ):
                 warn(f"log_artifact({path}) refused: {name or source.name!r} is outside artifacts/")
@@ -951,6 +953,8 @@ def init(
         **({"host": socket.gethostname()} if capture_settings["host_details"] else {}),
         started_at=previous.get("started_at") or now(),
         session_started_at=now(),
+        # Without the launcher there is no supervisor now, whatever an earlier session had.
+        **({} if supervised else {"supervisor_pid": None}),
         ended_at=None,
         failure=None,
         supervised=supervised,

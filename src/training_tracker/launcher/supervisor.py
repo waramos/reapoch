@@ -388,7 +388,13 @@ def _launch_locked(
             # `failed`, a script that died before it reached the SDK would be recorded as
             # the old session ended, and `tt stop` would call the live process already over.
             "state": "created",
-            **({"ended_at": None, "exit_code": None, "failure": None} if resuming else {}),
+            # The old session's process id goes too. With a fresh start time beside it, a
+            # program that has since been given that id would pass for this run.
+            **(
+                {"ended_at": None, "exit_code": None, "failure": None, "pid": None}
+                if resuming
+                else {}
+            ),
             "supervisor_pid": os.getpid(),
             **({"host": socket.gethostname()} if capture_settings["host_details"] else {}),
             "started_at": previous.get("started_at") or now(),
@@ -477,7 +483,7 @@ def _launch_locked(
         # The child's process id goes into the record at once, so that a run whose script never
         # calls the SDK can still be found and ended.
         status = read_json(paths.status_json, {}) or {}
-        if status.get("pid") == previous.get("pid"):
+        if status.get("pid") in (None, previous.get("pid")):
             status["pid"] = proc.pid
         if not resuming:
             status["started_at"] = now()

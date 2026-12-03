@@ -191,3 +191,10 @@ def test_context_examples_use_the_adapter(tmp_path, name):
     sink = Sink(tmp_path)
     runner.ANALYSES[name](ctx, sink, {"steps": 2, "max_units": 1, "units": [0]})
     assert sink.recorded
+
+    # Patching and steering reach the model through the same adapter.
+    from training_tracker.analysis import patching
+
+    ctx.metric = lambda output: output.flatten(1).mean(dim=1)
+    call, _ = patching._context_call(ctx)
+    assert call(torch.ones(2, 1, 3, 3)).shape == (2, 2, 3, 3)

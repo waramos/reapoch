@@ -65,7 +65,12 @@ class JsonlWriter:
                 handle.write(payload)
                 if self.durable:
                     handle.flush()
-                    os.fsync(handle.fileno())
+                    try:
+                        os.fsync(handle.fileno())
+                    except OSError:
+                        # Some filesystems refuse it. The line is written all the same,
+                        # and calling it unwritten would stop checkpoints being counted.
+                        pass
             self.written = True
         except OSError as exc:
             self.written = False

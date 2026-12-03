@@ -239,12 +239,14 @@ class CheckpointManager:
             "sha256": sha256_file(final),
             "metrics": clean,
         }
-        self._entries = [e for e in self._entries if e["file"] != name] + [entry]
-        self._entries.sort(key=lambda r: (r["step"], r["t"]))
-        self._history.append(entry)
         self._record_policy()
         self._manifest.write(entry)
         if self._manifest.written:
+            # Counted only once the manifest names it. Counted regardless, a checkpoint no
+            # reader can find could be the one kept as best while a real one is removed.
+            self._entries = [e for e in self._entries if e["file"] != name] + [entry]
+            self._entries.sort(key=lambda r: (r["step"], r["t"]))
+            self._history.append(entry)
             self._prune()
         else:
             # The new file is on disk but the manifest does not name it, so a later reader
@@ -264,7 +266,8 @@ class CheckpointManager:
         policy = self._policy()
         if policy != self._recorded_policy:
             self._manifest.write({"policy": policy, "t": now()})
-            self._recorded_policy = policy
+            if self._manifest.written:
+                self._recorded_policy = policy
 
     def _policy(self) -> dict[str, Any]:
         return {

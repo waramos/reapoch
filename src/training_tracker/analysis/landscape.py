@@ -30,6 +30,7 @@ run.
 
 from __future__ import annotations
 
+import itertools
 import math
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
@@ -360,6 +361,10 @@ def _evaluate_points(
     """
     if chunk < 0:
         raise ValueError("chunk must be 0 (chosen from free memory) or more")
+    if max_batches is not None:
+        # The same batches at every point. A loader that shuffles would give each point
+        # other examples, and the curve would show the sampling as well as the weights.
+        loader = list(itertools.islice(iter(loader), max_batches))
     live = model.state_dict()
     modes = [(module, module.training) for module in model.modules()]
     model.eval()

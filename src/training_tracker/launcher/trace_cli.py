@@ -157,7 +157,8 @@ def cmd_verify(args: argparse.Namespace) -> int:
     return 0 if result["ok"] else 1
 
 
-_PLAIN_ARGUMENT = re.compile(r"[\w@+=:,./\\-]+")
+# No comma and no `@`: PowerShell reads `32,64` as two values and `@name` as splatting.
+_PLAIN_ARGUMENT = re.compile(r"[\w+=:./\\-]+", re.ASCII)
 
 
 def _for_pasting(command: list[str]) -> str:

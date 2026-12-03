@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import math
+import os
 import sys
 import time
 
@@ -360,6 +361,18 @@ def test_the_checkpoint_manifest_waits_for_the_disk_and_other_files_do_not(tmp_p
     assert CheckpointManager(tmp_path / "checkpoints")._manifest.durable is True
 
 
+def test_a_session_without_the_launcher_forgets_the_last_supervisor(store, monkeypatch):
+    run = tt.init(project="p", argv=[])
+    run.finish(status="failed")
+    status = json.loads(run.paths.status_json.read_text(encoding="utf-8"))
+    status["supervisor_pid"] = os.getpid()  # as a session under `tt run` leaves it
+    run.paths.status_json.write_text(json.dumps(status), encoding="utf-8")
+    monkeypatch.setenv("TT_RESUME_FROM", run.id)
+    resumed = tt.init(project="p", argv=[])
+    assert RunReader(run.dir).status().get("supervisor_pid") is None
+    resumed.finish()
+
+
 def test_a_stop_asked_of_a_resumed_session_under_the_launcher_is_kept(store, monkeypatch):
     run = tt.init(project="p", argv=[])
     root, stop_file = run.paths.root, run.paths.stop_file
@@ -401,10 +414,16 @@ def test_nothing_is_pruned_when_the_manifest_cannot_be_written(tmp_path, monkeyp
     monkeypatch.undo()
     # The manifest still names only the first checkpoint, and that file is still there.
     assert first.exists()
+    # A later save that the manifest does take must not count the one it never named:
+    # the first checkpoint is still the only other one a reader can find.
+    assert [entry["step"] for entry in manager.entries()] == [1]
     assert [entry["step"] for entry in CheckpointManager(tmp_path).entries()] == [1]
 
 
-@pytest.mark.parametrize("name", ["../run.json", "manifest.jsonl", "a/../../status.json"])
+@pytest.mark.parametrize(
+    "name",
+    ["../run.json", "manifest.jsonl", "a/../../status.json", "MANIFEST.JSONL", "manifest.jsonl. "],
+)
 def test_log_artifact_refuses_a_name_outside_artifacts(store, tmp_path, name):
     run = tt.init(project="p", argv=[])
     source = tmp_path / "plot.txt"

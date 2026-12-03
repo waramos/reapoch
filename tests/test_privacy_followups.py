@@ -138,7 +138,7 @@ def test_a_plain_command_is_still_printed_as_one_line(monkeypatch):
     assert trace_cli._for_pasting(["python", "train.py", "lr=0.1"]) == "python train.py lr=0.1"
     monkeypatch.setattr(trace_cli.sys, "platform", "win32")
     assert trace_cli._for_pasting(["python", "train.py", "lr=0.1"]) == "python train.py lr=0.1"
-    for hostile in ("$(calc)", "%PATH%", "a b", "x&y", "`id`", 'say "hi"'):
+    for hostile in ("$(calc)", "%PATH%", "a b", "x&y", "`id`", 'say "hi"', "32,64", "@args.txt"):
         assert trace_cli._for_pasting(["python", hostile]).startswith("(not shown as one line")
 
 

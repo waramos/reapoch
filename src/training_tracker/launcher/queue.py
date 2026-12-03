@@ -305,14 +305,22 @@ def worker_lock() -> Iterator[None]:
     try:
         yield
     finally:
-        # Only its own: if this worker's lock was taken over, the file is another worker's.
-        try:
-            with _lock_changes():
-                info = read_json(lock, {})
-                if isinstance(info, dict) and info.get("pid") == os.getpid():
-                    lock.unlink(missing_ok=True)
-        except (RuntimeError, OSError):
-            pass
+        _release_lock(lock)
+
+
+def _release_lock(lock: Path) -> None:
+    """Remove the worker lock if it is still this process's own.
+
+    If this worker's lock was taken over, the file is another worker's now.
+    """
+    try:
+        with _lock_changes():
+            info = read_json(lock, {})
+            mine = isinstance(info, dict) and info.get("pid") == os.getpid()
+            if mine and info.get("host") == socket.gethostname():
+                lock.unlink(missing_ok=True)
+    except (RuntimeError, OSError):
+        pass
 
 
 def _recover_crashed() -> None:
@@ -475,7 +483,7 @@ def run_worker(
             if job.get("run_state") == "stopped":
                 break  # a human stopped it; do not start the next one
     finally:
-        lock.unlink(missing_ok=True)
+        _release_lock(lock)
     return ran
 
 
