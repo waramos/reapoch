@@ -505,7 +505,9 @@ def report(record: dict[str, Any], measured: dict[str, Any] | None = None) -> di
     finished = {
         c["id"]: c["final"]["value"]
         for c in candidates
-        if c.get("final") and c["final"].get("value") is not None
+        # A candidate whose last stage failed keeps the score of the stage before it;
+        # that is not a result, and it must not be named the winner.
+        if c.get("final") and c["final"].get("value") is not None and not c["final"].get("failed")
     }
     order = rank(finished, mode)
     winner = order[0] if order else None

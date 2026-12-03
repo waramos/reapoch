@@ -363,7 +363,11 @@ class Trainer:
                         self._stale_epochs += 1
             run.callbacks.emit("on_epoch_end", {**self._context(), "metrics": metrics})
             epoch_stop = epoch_stop or bool(run.should_stop(at="epoch", epoch=self.epoch))
-            if self.epoch % self.checkpoint_every == 0 or self.epoch == epochs or epoch_stop:
+            # The epoch that ends training is always saved, also when patience ends it:
+            # otherwise the last checkpoint is an older one, or none at all.
+            out_of_patience = self.patience is not None and self._stale_epochs >= self.patience
+            last = self.epoch == epochs or epoch_stop or out_of_patience
+            if self.epoch % self.checkpoint_every == 0 or last:
                 save_checkpoint(
                     run,
                     self.step,

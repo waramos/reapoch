@@ -13,6 +13,7 @@ torch = pytest.importorskip("torch")
 
 import training_tracker as tt  # noqa: E402
 from training_tracker.sdk.callbacks import Callback  # noqa: E402
+from training_tracker.store import RunReader  # noqa: E402
 from training_tracker.torch import load_checkpoint, save_checkpoint  # noqa: E402
 from training_tracker.trainer import Trainer  # noqa: E402
 
@@ -71,6 +72,18 @@ def test_patience_carries_over_resume_including_an_exhausted_budget(
     assert result["stopped_early"] and result["epochs"] == 3
     assert result["steps"] == 3
     resumed.finish()
+
+
+def test_early_stopping_saves_the_epoch_it_stops_at(store):
+    options = {"patience": 1, "eval_step": lambda model, batch, ctx: torch.tensor(1.0)}
+    batches = [torch.ones(1, 1)]
+    run = tt.init(project="p", argv=[])
+    trainer = make_trainer(run, checkpoint_every=10, **options)
+    result = trainer.fit(batches, batches, epochs=100)
+    assert result["stopped_early"] and result["epochs"] == 2
+    saved = [entry["step"] for entry in RunReader(run.paths.root).checkpoints()]
+    assert saved == [2]
+    run.finish()
 
 
 def test_scaler_state_carries_over_trainer_resume(store, monkeypatch):

@@ -238,11 +238,24 @@ def _combine(
     return value
 
 
-def _varying(anchors: Sequence[dict[str, torch.Tensor]]) -> list[str]:
-    """The keys whose value differs from point to point."""
+def _varying(
+    anchors: Sequence[dict[str, torch.Tensor]], coefs: Sequence[Sequence[float]]
+) -> list[str]:
+    """The keys whose value differs from point to point.
+
+    A key varies when some anchor that is not zero for it has a coefficient that changes
+    between points. On a surface the first anchor keeps the coefficient 1; along a line
+    between two checkpoints both coefficients change, so an entry that is zero at the far
+    end still moves.
+    """
+    moving = [
+        index
+        for index in range(len(anchors))
+        if any(point[index] != coefs[0][index] for point in coefs)
+    ]
     keys = []
     for key in anchors[0]:
-        if any(key in anchor and bool(anchor[key].any()) for anchor in anchors[1:]):
+        if any(key in anchors[i] and bool(anchors[i][key].any()) for i in moving):
             keys.append(key)
     return keys
 
@@ -352,7 +365,7 @@ def _evaluate_points(
     model.eval()
     note = None
     try:
-        varying = _varying(anchors)
+        varying = _varying(anchors, coefs)
         if chunk == 0 and not _stacking_pays(model, device):
             chunk = 1
         elif chunk == 0:

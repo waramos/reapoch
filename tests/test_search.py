@@ -281,6 +281,13 @@ def test_the_report_sets_each_cuts_margin_against_the_seed_noise():
     assert "seed spread" not in " ".join(alone["sentences"])
 
 
+def test_a_candidate_whose_final_stage_failed_is_not_the_winner():
+    record = a_search()
+    record["candidates"][0]["final"]["failed"] = "the run failed"
+    record["candidates"][1]["final"] = {"value": 0.88}
+    assert search.report(record)["winner"] == record["candidates"][1]["id"]
+
+
 def test_the_report_says_what_the_first_cut_would_have_cost_and_reads_an_audit():
     record = a_search()
     record["candidates"][1]["final"] = {"value": 0.88}  # the survivor that led at the first cut
