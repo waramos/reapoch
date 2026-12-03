@@ -652,7 +652,7 @@ def test_only_what_the_planner_would_remove_now_is_removed(isolated, monkeypatch
     # A manifest that is there and cannot be read is not an empty one: nothing is chosen.
     failing_reads(monkeypatch, reader.paths.checkpoint_manifest)
     blind = gc.plan(isolated, at=later(20))
-    assert blind["runs"][0]["checkpoints"] == [] and blind["runs"][0]["temporary"] == []
+    assert blind["runs"] == []
     assert "a manifest is not followed" in [s["why"] for s in blind["skipped"]]
     done = gc.apply(json.loads(json.dumps(found)), isolated, at=later(400))
     assert done["checkpoints"] == 0 and len(files(reader)) == len(LOSSES)
@@ -762,8 +762,7 @@ def test_a_manifest_that_opens_and_cannot_be_read_is_not_an_empty_one(isolated, 
 
     failing_reads(monkeypatch, reader.paths.artifact_manifest)
     blind = gc.plan(isolated, at=later(20))
-    (run,) = blind["runs"]
-    assert run["temporary"] == [] and run["checkpoints"] == []
+    assert blind["runs"] == []
     assert {"run_id": reader.id, "why": "a manifest is not followed"} in blind["skipped"]
     # A plan that lists the recorded file as debris removes nothing while the record of
     # it cannot be read.
@@ -779,7 +778,7 @@ def test_a_whole_manifest_line_that_is_not_json_leaves_the_run_alone(isolated):
     with open(reader.paths.checkpoint_manifest, "a", encoding="utf-8") as handle:
         handle.write('{"file": "step-0000\n')
     found = gc.plan(isolated, at=later(20))
-    assert found["runs"][0]["checkpoints"] == []
+    assert found["runs"] == []
     assert {"run_id": reader.id, "why": "a manifest is not followed"} in found["skipped"]
 
 
@@ -789,16 +788,147 @@ def test_what_a_crash_leaves_at_the_end_of_a_manifest_does_not_stop_a_cleanup(is
         handle.write('{"file": "step-0000')
     found = gc.plan(isolated, at=later(20))
     assert found["runs"][0]["checkpoints"] and found["skipped"] == []
+    # Recording the removal does not close the piece into a line no cleanup reads past.
+    done = gc.apply(found, isolated, at=later(400))
+    assert done["checkpoints"] == len(found["runs"][0]["checkpoints"])
+    assert b'"step-0000\n' not in reader.paths.checkpoint_manifest.read_bytes()
+    debris = reader.paths.checkpoints_dir / ".step-000000009.pkl.1.tmp"
+    debris.write_bytes(b"x")
+    os.utime(debris, (later(-2), later(-2)))
+    again = gc.plan(isolated, at=later(20))
+    assert again["skipped"] == [] and len(again["runs"][0]["temporary"]) == 1
 
 
-def test_settings_that_cannot_be_read_leave_the_run_alone(isolated, monkeypatch):
+def test_nothing_is_removed_through_a_linked_runs_directory(isolated, tmp_path):
+    from training_tracker.paths import runs_dir
+
     reader = make_run("a")
-    assert reader.paths.provenance_json.is_file()
-    assert gc.plan(isolated, at=later(20))["runs"][0]["checkpoints"]
-    failing_reads(monkeypatch, reader.paths.provenance_json)
+    honest = gc.plan(isolated, at=later(20))
+    assert honest["runs"][0]["checkpoints"]
+    elsewhere = tmp_path / "elsewhere"
+    os.rename(runs_dir(isolated), elsewhere)
+    _link(elsewhere, runs_dir(isolated))
+    assert len(files(reader)) == len(LOSSES)  # still reached through the link
     found = gc.plan(isolated, at=later(20))
-    assert found["runs"][0]["checkpoints"] == []
-    assert {"run_id": reader.id, "why": "its settings cannot be read"} in found["skipped"]
+    assert found["runs"] == []
+    assert {"why": "the runs directory is a link, not a directory"} in found["skipped"]
+    done = gc.apply(honest, isolated, at=later(400))
+    assert done["checkpoints"] == 0 and len(files(reader)) == len(LOSSES)
+
+
+@pytest.mark.parametrize("record", ["provenance_json", "status_json", "run_json"])
+@pytest.mark.parametrize("damage", ["read fails", "cut short", "a directory"])
+def test_a_record_that_cannot_be_read_leaves_the_run_alone(isolated, monkeypatch, record, damage):
+    reader = make_run("a")
+    path = getattr(reader.paths, record)
+    assert path.is_file()
+    honest = gc.plan(isolated, at=later(20))
+    assert honest["runs"][0]["checkpoints"]
+    if damage == "read fails":
+        failing_reads(monkeypatch, path)
+    elif damage == "cut short":
+        path.write_bytes(path.read_bytes()[:10])
+    else:
+        path.unlink()
+        path.mkdir()
+    # Without its status a run looks abandoned, and without `run.json` it looks like a
+    # run of no project: neither is a reason to delete from it.
+    for policy in (gc.Policy(), gc.Policy(project="unsorted"), gc.Policy(older_than_days=0)):
+        found = gc.plan(isolated, policy, at=later(20))
+        assert found["runs"] == [] and found["active_runs"] == 0
+        # A directory with neither record file is not listed as a run in the first place.
+        if (record, damage) != ("run_json", "a directory"):
+            why = f"its {path.name} cannot be read"
+            assert {"run_id": reader.id, "why": why} in found["skipped"]
+    done = gc.apply(honest, isolated, at=later(400))
+    assert done["checkpoints"] == 0 and len(files(reader)) == len(LOSSES)
+
+
+def test_a_manifest_that_is_a_link_leaves_the_run_alone(isolated, tmp_path):
+    reader = make_run("a")
+    empty = tmp_path / "empty.jsonl"
+    empty.write_bytes(b"")
+    reader.paths.artifacts_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.symlink(empty, reader.paths.artifact_manifest)
+    except OSError:
+        pytest.skip("this system does not let the test make a symbolic link")
+    found = gc.plan(isolated, at=later(20))
+    assert found["runs"] == []
+    assert {"run_id": reader.id, "why": "a manifest is not followed"} in found["skipped"]
+
+
+def test_a_last_manifest_record_with_no_line_break_counts(isolated):
+    reader = make_run("a")
+    # The best checkpoint by a record the ordinary reader passes over: it has no line break.
+    last = dict(reader.checkpoints()[0], metrics={"val/loss": 0.0})
+    with open(reader.paths.checkpoint_manifest, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(last))
+    (run,) = gc.plan(isolated, at=later(20))["runs"]
+    assert {"file": name_of(1), "why": "best"} in run["kept"]
+
+
+def test_what_a_damaged_run_started_from_is_still_kept(isolated):
+    first = make_run("a")
+    second = make_run("b")
+    entry = first.checkpoints()[2]  # neither newest nor best
+    going = gc.plan(isolated, at=later(20))["runs"][0]["checkpoints"]
+    assert entry["file"] in [item["file"] for item in going]
+    second.paths.lineage.write_text(
+        json.dumps({"sha256": entry["sha256"], "path": "start.pkl"}) + "\n", encoding="utf-8"
+    )
+    # No longer listed as a run at all, and its declaration still stands.
+    second.paths.run_json.unlink()
+    second.paths.run_json.mkdir()
+    found = gc.plan(isolated, at=later(20))
+    (run,) = found["runs"]
+    assert run["run_id"] == first.id
+    assert {"file": entry["file"], "why": "another run started from it"} in run["kept"]
+
+
+@pytest.mark.parametrize("tail", ["\n", ""])
+def test_a_lineage_line_that_does_not_read_stops_every_checkpoint_removal(isolated, tail):
+    make_run("a")
+    second = make_run("b")
+    second.paths.lineage.write_text('{"sha256": "0000' + tail, encoding="utf-8")
+    found = gc.plan(isolated, at=later(20))
+    assert [run["checkpoints"] for run in found["runs"]] == [[], []]
+    assert second.id in [item.get("run_id") for item in found["skipped"]]
+
+
+@pytest.mark.parametrize("age", [None, -1, float("nan"), "99"])
+def test_a_trash_entry_whose_wait_the_plan_does_not_give_stays(isolated, age):
+    make_run("a")
+    waiting = trash_dir(isolated) / "waiting"
+    waiting.mkdir(parents=True)
+    os.utime(waiting, (later(-100), later(-100)))
+    found = gc.plan(isolated, at=later(20))
+    assert [item["name"] for item in found["trash"]] == ["waiting"]
+    forged = json.loads(json.dumps(found))
+    forged["trash"][0]["age_days"] = age
+    done = gc.apply(forged, isolated, at=later(400))
+    assert waiting.is_dir() and done["trash"] == 0
+    assert {"trash": "waiting", "why": "the plan does not say how long it had waited"} in done[
+        "skipped"
+    ]
+    done = gc.apply(found, isolated, at=later(400))
+    assert not waiting.exists() and done["trash"] == 1
+
+
+def test_a_number_too_large_in_a_manifest_or_as_the_time_does_not_stop_a_cleanup(isolated):
+    reader = make_run("a")
+    with pytest.raises(ValueError, match="at must be a time"):
+        gc.plan(isolated, at=10**400)
+    run = tt.init(project="p", name="kept", config={}, argv=[])
+    run.checkpoints.configure(keep_last=0, keep_improved=True)
+    run.checkpoints.save({"step": 1}, step=1, metrics={"val/loss": 0.5})
+    run.finish()
+    for one in (reader, RunReader(run.dir)):
+        last = dict(one.checkpoints()[0], metrics={"val/loss": 10**400})
+        with open(one.paths.checkpoint_manifest, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(last) + "\n")
+    found = gc.plan(isolated, at=later(20))
+    assert len(found["runs"]) == 2
 
 
 def test_a_lineage_that_cannot_be_read_stops_every_checkpoint_removal(isolated, monkeypatch):

@@ -29,7 +29,29 @@ def _number(value: Any) -> float | None:
     """A finite number, else None; a record can hold null or text where one belongs."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return float(value) if math.isfinite(value) else None
+    try:
+        return float(value) if math.isfinite(value) else None
+    except OverflowError:  # a whole number too large to be a float
+        return None
+
+
+def listed_checkpoints(records: list[Any], directory: Path) -> list[dict]:
+    """The checkpoints a manifest's records leave standing, oldest first.
+
+    An entry whose `file` would lead outside the checkpoint directory is
+    left out: a manifest can come from someone else's bundle.
+    """
+    entries: dict[str, dict] = {}
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        if "deleted" in record:
+            if isinstance(record["deleted"], str):
+                entries.pop(record["deleted"], None)
+        elif isinstance(record.get("file"), str):
+            entries[record["file"]] = record
+    safe = [r for r in entries.values() if safe_join(directory, r["file"]) is not None]
+    return sorted(safe, key=lambda r: (r.get("step", 0), r.get("t", 0.0)))
 
 
 def process_started(pid: int) -> float | None:
@@ -235,7 +257,7 @@ class RunReader:
 
         The fallback covers scripts that never called `tt.init()`.
         """
-        meta = _object(self.paths.run_json)
+        meta = self._run_record()
         if meta:
             return meta
         launch = self.launch()
@@ -250,6 +272,9 @@ class RunReader:
             "prediction": launch.get("prediction"),
             "instrumented": False,
         }
+
+    def _run_record(self) -> dict[str, Any]:
+        return _object(self.paths.run_json)
 
     def config(self) -> dict[str, Any]:
         return _object(self.paths.config_json)
@@ -386,18 +411,9 @@ class RunReader:
         An entry whose `file` would lead outside the checkpoint directory is
         left out: a manifest can come from someone else's bundle.
         """
-        entries: dict[str, dict] = {}
-        for record in read_jsonl(self.paths.checkpoint_manifest):
-            if not isinstance(record, dict):
-                continue
-            if "deleted" in record:
-                if isinstance(record["deleted"], str):
-                    entries.pop(record["deleted"], None)
-            elif isinstance(record.get("file"), str):
-                entries[record["file"]] = record
-        directory = self.paths.checkpoints_dir
-        safe = [r for r in entries.values() if safe_join(directory, r["file"]) is not None]
-        return sorted(safe, key=lambda r: (r.get("step", 0), r.get("t", 0.0)))
+        return listed_checkpoints(
+            read_jsonl(self.paths.checkpoint_manifest), self.paths.checkpoints_dir
+        )
 
     def artifacts(self) -> list[dict]:
         """Recorded artifacts, leaving out any whose `file` leads outside `artifacts/`."""

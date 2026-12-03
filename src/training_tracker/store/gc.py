@@ -36,7 +36,7 @@ from typing import Any
 from .._util import now, read_jsonl, safe_join
 from ..paths import runs_dir, trash_dir, tt_home
 from . import retention
-from .reader import RunReader, list_runs
+from .reader import RunReader, list_runs, listed_checkpoints
 from .trash import record_purged, store_lock
 from .writer import JsonlWriter
 
@@ -129,26 +129,43 @@ def _identities(path: Path) -> set[Any]:
     return found
 
 
-def _lines(path: Path, strict: bool = True) -> list[Any] | None:
+_MISSING: Any = object()
+
+
+def _plain_bytes(path: Path) -> Any:
+    """What a file holds, `_MISSING` when there is no such file, or None when it is there
+    and what it holds cannot be told: a link, something that is not a file, or a read
+    that fails, at opening or after."""
+    try:
+        info = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return _MISSING
+    except OSError:
+        return None
+    if _is_link(info) or not stat.S_ISREG(info.st_mode):
+        return None
+    try:
+        with open(path, "rb") as handle:
+            return handle.read()
+    except OSError:
+        return None
+
+
+def _lines(path: Path, whole: bool = False) -> list[Any] | None:
     """The records of a JSON-lines file, or None when what it holds cannot be told.
 
     The store's ordinary readers take a file that cannot be read for an empty one, which
     is right for showing a run and wrong for deciding what to delete: a manifest that
     opens and then fails to read would leave every file it records looking unrecorded.
-    Here a file that is not there has no records, and one that is there and cannot be
-    read, or (when strict) holds a whole line that is not JSON, is unknown. What follows
-    the last line break is what a crash leaves: it counts if it reads as a record.
+    Here a file that is not there has no records, and one that is a link, cannot be
+    read, or holds a whole line that is not JSON is unknown. What follows the last line
+    break is what a crash leaves: it counts if it reads as a record, and is passed over
+    if not, unless `whole` asks for every piece to read.
     """
-    try:
-        os.lstat(path)
-    except FileNotFoundError:
+    data = _plain_bytes(path)
+    if data is _MISSING:
         return []
-    except OSError:
-        return None
-    try:
-        with open(path, "rb") as handle:
-            data = handle.read()
-    except OSError:
+    if data is None:
         return None
     records = []
     pieces = data.split(b"\n")
@@ -159,32 +176,84 @@ def _lines(path: Path, strict: bool = True) -> list[Any] | None:
         try:
             records.append(json.loads(raw))
         except (ValueError, RecursionError):
-            if strict and number < len(pieces) - 1:
+            if whole or number < len(pieces) - 1:
                 return None
     return records
 
 
-def _settings_known(reader: RunReader) -> bool:
-    """Whether the settings the run recorded for its checkpoints can be read.
+def _record(path: Path) -> dict[str, Any] | None:
+    """The object a JSON file holds, an empty one for a file that is not there, or None
+    when the file is there and does not read as an object."""
+    data = _plain_bytes(path)
+    if data is _MISSING:
+        return {}
+    if data is None:
+        return None
+    try:
+        found = json.loads(data)
+    except (ValueError, RecursionError):
+        return None
+    return found if isinstance(found, dict) else None
 
-    They say which checkpoints the run keeps for good. A record that is there and does
-    not read as one leaves that unknown.
+
+class _Frozen(RunReader):
+    """A run as its records were read, once and strictly.
+
+    Whether a run is over, which project it is in, what it was set to keep and which
+    files it records all decide what is deleted. Each is read one time, and everything
+    the cleanup works out comes from that one reading, so a read that fails the second
+    time cannot change the answer half-way.
     """
-    path = reader.paths.provenance_json
-    try:
-        os.lstat(path)
-    except FileNotFoundError:
-        return True
-    except OSError:
-        return False
-    try:
-        with open(path, "rb") as handle:
-            return isinstance(json.loads(handle.read()), dict)
-    except (OSError, ValueError, RecursionError):
-        return False
+
+    def __init__(self, root: Path, records: dict[str, dict[str, Any]], manifests: list[Any]):
+        super().__init__(root)
+        self._records = records
+        self.manifest, self.artifact_lines = manifests
+
+    def _run_record(self) -> dict[str, Any]:
+        return self._records["run"]
+
+    def launch(self) -> dict[str, Any]:
+        return self._records["launch"]
+
+    def status(self) -> dict[str, Any]:
+        return self._records["status"]
+
+    def provenance(self) -> dict[str, Any]:
+        return self._records["provenance"]
+
+    def checkpoints(self) -> list[dict]:
+        return listed_checkpoints(self.manifest, self.paths.checkpoints_dir)
 
 
-def _recorded(reader: RunReader) -> set[Any] | None:
+def _frozen(reader: RunReader) -> _Frozen | str:
+    """The run read strictly, or why it cannot be: then nothing of it is removed."""
+    paths = reader.paths
+    records = {}
+    for key, path in (
+        ("run", paths.run_json),
+        ("launch", paths.launch_json),
+        ("status", paths.status_json),
+        ("provenance", paths.provenance_json),
+    ):
+        found = _record(path)
+        if found is None:
+            return f"its {path.name} cannot be read"
+        records[key] = found
+    manifests = []
+    for path in (paths.checkpoint_manifest, paths.artifact_manifest):
+        lines = _lines(path)
+        if lines is None:
+            return "a manifest is not followed"
+        manifests.append(lines)
+    # A removal is recorded in the event log, which is written where it is.
+    events = _lstat(paths.events)
+    if events is not None and (_is_link(events) or not stat.S_ISREG(events.st_mode)):
+        return "its event log is not a plain file"
+    return _Frozen(paths.root, records, manifests)
+
+
+def _recorded(reader: _Frozen) -> set[Any] | None:
     """The files a run's manifests name, as they are on disk, or None when that cannot be told.
 
     A file that is recorded is not debris, whatever its name ends in: a checkpoint saved
@@ -194,14 +263,10 @@ def _recorded(reader: RunReader) -> set[Any] | None:
     recorded, and then nothing of the run is removed as debris.
     """
     found: set[Any] = set()
-    for directory, manifest in (
-        (reader.paths.checkpoints_dir, reader.paths.checkpoint_manifest),
-        (reader.paths.artifacts_dir, reader.paths.artifact_manifest),
+    for directory, records in (
+        (reader.paths.checkpoints_dir, reader.manifest),
+        (reader.paths.artifacts_dir, reader.artifact_lines),
     ):
-        # A manifest that is there and cannot be read is not an empty one.
-        records = _lines(manifest)
-        if records is None:
-            return None
         for record in records:
             if not isinstance(record, dict) or "file" not in record:
                 continue
@@ -252,18 +317,28 @@ def _resolved(path: Path) -> Path | None:
 # --- deciding what to keep --------------------------------------------------------------
 
 
-def _declared_hashes(runs: list[RunReader]) -> tuple[set[str], list[str]]:
+def _declared_hashes(home: Path) -> tuple[set[str], list[str]]:
     """SHA-256 of every file some run declared as an input, and the runs whose
     declarations cannot be read. With any of those, which checkpoints another run
-    started from is unknown."""
-    hashes = set()
-    unread = []
-    for reader in runs:
-        # A run that is still going may be part-way through a line, so only a file that
-        # cannot be read at all counts as unknown.
-        records = _lines(reader.paths.lineage, strict=False)
+    started from is unknown.
+
+    Every directory under `runs/` is looked in, whether or not the rest of it still
+    reads as a run: a run whose `run.json` is damaged still started from what it
+    started from. A line that does not read, the last included, is unknown too.
+    """
+    hashes: set[str] = set()
+    unread: list[str] = []
+    root = runs_dir(home)
+    try:
+        names = sorted(os.listdir(root))
+    except (FileNotFoundError, NotADirectoryError):
+        return hashes, unread
+    except OSError:
+        return hashes, ["."]
+    for name in names:
+        records = _lines(RunReader(root / name).paths.lineage, whole=True)
         if records is None:
-            unread.append(reader.id)
+            unread.append(name)
             continue
         for record in records:
             value = record.get("sha256") if isinstance(record, dict) else None
@@ -341,7 +416,7 @@ def _best(entries: list[dict[str, Any]], metric: tuple[str, str] | None) -> str 
     scored = []
     for entry in entries:
         value = (entry.get("metrics") or {}).get(name)
-        if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+        if _finite(value):
             scored.append((float(value), entry["file"]))
     if not scored:
         return None
@@ -372,23 +447,18 @@ def _own_directory(reader: RunReader, runs_root: Path | None) -> str | None:
 
 
 def _plan_run(
-    reader: RunReader, policy: Policy, protected: set[str] | None, cutoff: float, at: float
+    reader: _Frozen, policy: Policy, protected: set[str] | None, cutoff: float, at: float
 ) -> dict[str, Any]:
     """What to remove from one run that is over. Reads only."""
     directory = reader.paths.checkpoints_dir
     present = []
     odd = []
-    # Read once and strictly: what the run keeps is worked out from these same records.
-    manifest = _lines(reader.paths.checkpoint_manifest)
-    recorded = _recorded(reader) if manifest is not None else None
-    why = None
+    manifest = reader.manifest
+    recorded = _recorded(reader)
     if recorded is None:
         # Which files this run records cannot be told, so none of them is chosen for
         # removal, as a checkpoint or as debris.
         why = "a manifest is not followed"
-    elif not _settings_known(reader):
-        why = "its settings cannot be read"
-    if why:
         return {"checkpoints": [], "kept": [], "temporary": [], "skipped": [{"why": why}]}
     manifests = _identities(reader.paths.checkpoint_manifest)
     linked: set[Any] = set()
@@ -469,9 +539,13 @@ def plan(
     home = Path(home) if home is not None else tt_home()
     policy = policy or Policy()
     at = now() if at is None else at
+    if not _finite(at):
+        raise ValueError("at must be a time")
     cutoff = at - policy.older_than_days * _DAY
-    runs = list_runs(home)
-    declared, unread = _declared_hashes(runs)
+    # Nothing is deleted through a link, and that holds for the directory of runs too.
+    linked_runs = _lstat(runs_dir(home)) is not None and _plain_dir(runs_dir(home)) is None
+    runs = [] if linked_runs else list_runs(home)
+    declared, unread = _declared_hashes(home)
     protected = None if unread else declared
     runs_root = _resolved(runs_dir(home))
 
@@ -484,10 +558,16 @@ def plan(
         "active_runs": 0,
         "recent_runs": 0,
     }
+    if linked_runs:
+        result["skipped"].append({"why": "the runs directory is a link, not a directory"})
     for run_id in unread:
         why = "its lineage cannot be read, so no checkpoint of any run is removed"
         result["skipped"].append({"run_id": run_id, "why": why})
-    for reader in runs:
+    for listed in runs:
+        reader = _frozen(listed)
+        if isinstance(reader, str):
+            result["skipped"].append({"run_id": listed.id, "why": reader})
+            continue
         project = reader.meta().get("project")
         project = project if isinstance(project, str) and project else "unsorted"
         if policy.project is not None and project != policy.project:
@@ -551,6 +631,8 @@ def totals(result: dict[str, Any]) -> dict[str, Any]:
 
 def _remove_tree(root: Path) -> None:
     """Delete a directory and everything in it, removing links without following them."""
+    if _plain_dir(root) is None:
+        raise NotADirectoryError("not a plain directory")
     for name in os.listdir(root):
         path = root / name
         info = _lstat(path)
@@ -605,7 +687,12 @@ def apply(
     # wish to remove: the planner is asked again, with the plan's own policy and time, and
     # only what both name is removed. A run or a file under a name the planner does not
     # use (another spelling of a directory, a file the planner keeps) is in no fresh plan.
-    fresh = _planned_again(result, home, now() if at is None else at)
+    applied = now() if at is None else at
+    fresh = _planned_again(result, home, applied)
+    # The time ages are judged from: the plan's, and never later than this clock's.
+    judged = None
+    if _finite(result.get("at")) and _finite(applied):
+        judged = min(float(result["at"]), float(applied))
     agreed = {run["run_id"]: run for run in fresh["runs"]} if fresh else {}
     # What one entry keeps protects only that entry's removals, so a run that a plan
     # names twice (in any letters) is left alone: the planner never writes such a plan.
@@ -618,12 +705,15 @@ def apply(
         if names.count(str(run.get("run_id")).casefold()) > 1:
             skip({"run_id": run.get("run_id")}, "named more than once in the plan")
             continue
-        reader = RunReader(root)
-        problem = _own_directory(reader, resolved_runs)
-        if problem is None and reader.state() not in ENDED_STATES:
-            problem = "the run is active again"
-        if problem:
-            skip({"run_id": reader.id}, problem)
+        listed = RunReader(root)
+        if _plain_dir(runs_root) is None:
+            skip({"run_id": run.get("run_id")}, "the runs directory is a link, not a directory")
+            continue
+        reader = _own_directory(listed, resolved_runs) or _frozen(listed)
+        if not isinstance(reader, str) and reader.state() not in ENDED_STATES:
+            reader = "the run is active again"
+        if isinstance(reader, str):
+            skip({"run_id": listed.id}, reader)
             continue
         removed = []
         freed = 0
@@ -669,6 +759,7 @@ def apply(
             removed.append(item["file"])
             freed += info.st_size
         if removed:
+            _drop_torn_tail(reader.paths.checkpoint_manifest)
             manifest = JsonlWriter(reader.paths.checkpoint_manifest)
             for name in removed:
                 manifest.append({"deleted": name, "t": now()})
@@ -728,8 +819,12 @@ def apply(
             # The lock `tt rm` and `tt restore` take: a run is never deleted
             # while one of them is moving it.
             with store_lock(home):
-                if _trashed_after_plan(path, item, result):
-                    skip({"trash": name}, "it came to the trash after the plan was made")
+                # Looked at again under the lock: a link can be put there while waiting.
+                changed = _trash_changed(path, item, judged)
+                if _plain_dir(trash) is None:
+                    changed = "not a plain directory in the trash"
+                if changed:
+                    skip({"trash": name}, changed)
                     continue
                 if name not in may_empty:
                     skip({"trash": name}, _NOT_NOW)
@@ -745,6 +840,25 @@ def apply(
 
 
 _NOT_NOW = "the planner would not remove it now"
+
+
+def _drop_torn_tail(path: Path) -> None:
+    """Cut off what a crash left after a manifest's last line break, if it is not a record.
+
+    Every reader passes such a piece over. Writing after it would close it with a line
+    break and make it a whole line that is not JSON, which a later cleanup refuses to
+    read past. A last piece that does read as a record is left: the writer closes it.
+    """
+    data = _plain_bytes(path)
+    if not isinstance(data, bytes):
+        return
+    tail = data[data.rfind(b"\n") + 1 :]
+    if not tail.strip():
+        return
+    try:
+        json.loads(tail)
+    except (ValueError, RecursionError):
+        os.truncate(path, len(data) - len(tail))
 
 
 def _planned_again(result: dict[str, Any], home: Path, applied: float) -> dict[str, Any] | None:
@@ -765,14 +879,19 @@ def _planned_again(result: dict[str, Any], home: Path, applied: float) -> dict[s
     return plan(home, policy, min(float(at), float(applied)))
 
 
-def _trashed_after_plan(path: Path, item: dict[str, Any], result: dict[str, Any]) -> bool:
-    """True if the directory under this name is newer than the one the plan chose.
+def _trash_changed(path: Path, item: dict[str, Any], at: float | None) -> str | None:
+    """Why the directory under this name may not be the one the plan chose, or None.
 
     Between `plan` and `apply` a run can be restored and another put in the
-    trash under the same name. That one has not waited its days.
+    trash under the same name. That one has not waited its days. A plan that does not
+    say how long its entry had waited leaves that unknown, and then it stays.
     """
-    at, age = result.get("at"), item.get("age_days")
+    age = item.get("age_days")
     info = _plain_dir(path)
-    if info is None or not _finite(at) or not _finite(age):
-        return False
-    return info.st_mtime > at - age * _DAY + 1.0
+    if info is None:
+        return "not a plain directory in the trash"
+    if at is None or not _finite(age) or age < 0:
+        return "the plan does not say how long it had waited"
+    if info.st_mtime > at - age * _DAY + 1.0:
+        return "it came to the trash after the plan was made"
+    return None

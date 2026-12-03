@@ -410,7 +410,8 @@ def _refusal(request: Request, loopback_only: bool) -> JSONResponse | None:
     if source is None:
         source = headers.get("referer")
     if source is not None:
-        text = source.strip()
+        # Only what HTTP allows around a value is trimmed; anything else is looked at.
+        text = source.strip(" \t")
         try:
             origin = urlsplit(text)
             origin_netloc = origin.netloc.lower()

@@ -1030,6 +1030,10 @@ def test_the_ipv6_loopback_address_is_a_loopback_host_with_or_without_a_port(cli
         ("http://localhost:8765?#", 403),
         ("http://local\thost:8765", 403),
         ("HTTP://LOCALHOST:8765", 200),
+        ("http://127.0.0.1:8765\x0c", 403),
+        ("\x0bhttp://127.0.0.1:8765", 403),
+        ("http://127.0.0.1:8765\x1f", 403),
+        (" http://127.0.0.1:8765\t", 200),
     ],
 )
 def test_an_origin_is_read_as_strictly_as_a_host(client, run, origin, status):

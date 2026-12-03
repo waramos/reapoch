@@ -29,9 +29,12 @@ def score(entry: dict[str, Any], metric: str | None) -> float | None:
     if not metric:
         return None
     value = (entry.get("metrics") or {}).get(metric)
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return float(value)
+    try:
+        return float(value) if math.isfinite(value) else None
+    except OverflowError:  # a whole number too large to be a float
+        return None
 
 
 def saves(records: Iterable[Any]) -> list[dict[str, Any]]:
