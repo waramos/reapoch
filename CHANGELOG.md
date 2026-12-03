@@ -17,6 +17,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The checkpoint manifest reaches the disk before an older checkpoint is removed. `log_artifact` keeps a name inside `artifacts/`.
 - With `capture.host_details` off, a `Path`, a tuple or a path with a space in a config is cut to its last part, and a resume no longer records the full paths as a config change.
 - The HTML report shows the Data table when the data differs.
+- Dashboard: going from one run's page to another's starts a new page, so the first run's name, integrity check and reproducibility result no longer stay over the second run while the buttons act on it. A chart's x axis follows a change between steps and elapsed time. A small result such as 0.0004 is shown with significant digits and not as 0.
 - `tt ls --json` preserves its array and adds matching total, limit and truncation metadata to each row.
 - Representation and SSL rank reports withhold collapse verdicts when too few examples can reach the threshold; the dashboard explains the sample limit.
 - The text fine-tuning memory sample selects intact pairs by combined tokenised length, using the model's tokeniser.

@@ -57,7 +57,9 @@ function App() {
   let view = <Runs />;
   let current = "runs";
   if (parts[0] === "runs" && parts[1]) {
-    view = <RunDetail id={decodeURIComponent(parts[1])} theme={themeKey} />;
+    // Keyed by the run: going from one run to another starts a new page. Kept, the page
+    // would show the first run's name and results while its buttons acted on the second.
+    view = <RunDetail key={parts[1]} id={decodeURIComponent(parts[1])} theme={themeKey} />;
   } else if (parts[0] === "compare") {
     const ids = (params.get("runs") ?? "").split(",").filter(Boolean);
     view = <Compare ids={ids} theme={themeKey} />;

@@ -315,5 +315,6 @@ export function Runs() {
 }
 
 export function RunResult({ row }: { row: RunRow }) {
-  return row.result ? <>{row.result.metric} {row.result.value.toLocaleString("en-US", { maximumFractionDigits: 2 })}</> : null;
+  // Significant digits, not decimal places: two losses of 0.0004 and 0.004 must not both read 0.
+  return row.result ? <>{row.result.metric} {fmtNum(row.result.value)}</> : null;
 }

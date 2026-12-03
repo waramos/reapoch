@@ -1,6 +1,7 @@
 // Run with: .pixi/envs/web/bin/node web/src/dashboard.test.mjs
 import assert from "node:assert/strict";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 
 const result = await build({
@@ -11,13 +12,15 @@ const result = await build({
       export { RegionMap, RegionPanel } from "./Region";
       export { SettingsProvider } from "./settings";
       export { RunResult, defaultColumns } from "./Runs";
+      export { chartShape } from "./Chart";
       export { LoggedOnce, MetricsTab } from "./RunDetail";
       export { keysWithCurves, DiffTable } from "./Compare";
       export { default as worldmap } from "./worldmap.json";
       export { categoricalPalette, DEFAULT_OKABE_ITO, ELECTRICITY_COLORS } from "./colors";
       export { createElement } from "react";
       export { renderToStaticMarkup } from "react-dom/server";`,
-    resolveDir: new URL(".", import.meta.url).pathname,
+    // As a file path: on Windows the URL's own path begins with a slash before the drive.
+    resolveDir: fileURLToPath(new URL(".", import.meta.url)),
   },
   loader: { ".css": "empty" },
   banner: { js: 'import { createRequire } from "node:module"; const require = createRequire(process.cwd() + "/web/package.json");' },
@@ -26,7 +29,7 @@ const result = await build({
   format: "esm",
   write: false,
 });
-const { SettingsProvider, RunResult, defaultColumns, Result, Scatter, MetricsTab, EnergyView, EnergyCharts, MixBar, RegionMap, RegionPanel, LoggedOnce, keysWithCurves, DiffTable, worldmap, ELECTRICITY_COLORS, BarsBlock, GalleryBlock, TableBlock, ReportSection, ScatterLegend, categoricalPalette, DEFAULT_OKABE_ITO, createElement, renderToStaticMarkup, plain, energyText, carbonText } = await import(
+const { SettingsProvider, chartShape, RunResult, defaultColumns, Result, Scatter, MetricsTab, EnergyView, EnergyCharts, MixBar, RegionMap, RegionPanel, LoggedOnce, keysWithCurves, DiffTable, worldmap, ELECTRICITY_COLORS, BarsBlock, GalleryBlock, TableBlock, ReportSection, ScatterLegend, categoricalPalette, DEFAULT_OKABE_ITO, createElement, renderToStaticMarkup, plain, energyText, carbonText } = await import(
   `data:text/javascript;base64,${Buffer.from(result.outputFiles[0].text).toString("base64")}`
 );
 const render = (component, props) => renderToStaticMarkup(createElement(component, props));
@@ -305,6 +308,18 @@ test("Result defaults before metric columns and renders the declared best", () =
   assert.deepEqual(defaultColumns(["train/loss"]), ["result", "m:train/loss"]);
   assert.equal(render(RunResult, { row: { result: { metric: "val/chrf", value: 44.014 } } }), "val/chrf 44.01");
   assert.equal(render(RunResult, { row: {} }), "");
+  assert.equal(render(RunResult, { row: { result: { metric: "val/loss", value: 0.0004 } } }), "val/loss 4.000e-4");
+  assert.equal(render(RunResult, { row: { result: { metric: "val/loss", value: 0.004 } } }), "val/loss 0.004");
+});
+
+test("a chart is rebuilt when its x axis changes", () => {
+  const lines = [{ label: "loss", color: "#000", x: [0, 1], y: [1, 0.5] }];
+  const options = { logY: false, smooth: 0, themeKey: "light", height: 200 };
+  function elapsed(value) { return `${value}s`; }
+  const steps = chartShape(lines, { ...options, xLabel: "step" });
+  assert.equal(steps, chartShape(lines, { ...options, xLabel: "step" }));
+  assert.notEqual(steps, chartShape(lines, { ...options, xLabel: "elapsed", xFormat: elapsed }));
+  assert.notEqual(steps, chartShape(lines, { ...options, xLabel: "step", xFormat: elapsed }));
 });
 
 test("token attribution omits only trailing padding and reports each row's count", () => {
