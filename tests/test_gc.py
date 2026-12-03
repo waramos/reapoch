@@ -1063,18 +1063,28 @@ def test_the_store_is_locked_from_the_asking_again_to_the_last_removal(isolated,
         monkeypatch.setattr(gc, name, call)
 
     monkeypatch.setattr(gc, "store_lock", lock)
-    for name in ("_planned_again", "_frozen", "_remove_tree", "record_purged", "_drop_torn_tail"):
+    for name in ("_recorded", "_remove_tree", "record_purged", "_drop_torn_tail"):
         watched(name)
+    real_frozen = gc._frozen
+    frozen_under_lock = []
+
+    def frozen(listed):
+        frozen_under_lock.append(bool(held))
+        return real_frozen(listed)
+
+    monkeypatch.setattr(gc, "_frozen", frozen)
     done = gc.apply(found, isolated, at=later(400))
     assert done["trash"] == 1 and done["checkpoints"] >= 1
     assert {name for name, _ in seen} == {
-        "_planned_again",
-        "_frozen",
+        "_recorded",
         "_remove_tree",
         "record_purged",
         "_drop_torn_tail",
     }
-    assert all(locked for _, locked in seen), seen
+    # Everything that removes or records a removal runs with the lock held, and so does
+    # the last reading of the run (the first asking, before it, reads without).
+    assert all(locked for name, locked in seen if name != "_recorded"), seen
+    assert seen[-1][1] and frozen_under_lock[-1] is True
 
     # A lock that cannot be had: nothing is removed, and it says so.
     other = make_run("c")
@@ -1085,5 +1095,95 @@ def test_the_store_is_locked_from_the_asking_again_to_the_last_removal(isolated,
     monkeypatch.setattr(gc, "store_lock", busy)
     done = gc.apply(gc.plan(isolated, at=later(20)), isolated, at=later(400))
     assert done["checkpoints"] == 0 and len(files(other)) == len(LOSSES)
-    assert done["skipped"] == [{"why": "another tt command is moving runs; nothing was removed"}]
+    assert {item["why"] for item in done["skipped"]} == {
+        "another tt command holds the store; try again shortly"
+    }
     assert reader.paths.root.is_dir()
+
+
+def test_what_is_declared_or_changed_after_the_first_asking_still_counts(isolated, monkeypatch):
+    first = make_run("a")
+    second = make_run("b")
+    found = gc.plan(isolated, at=later(20))
+    going = {run["run_id"]: [c["file"] for c in run["checkpoints"]] for run in found["runs"]}
+    wanted = first.checkpoints()[2]
+    assert wanted["file"] in going[first.id] and name_of(1) in going[second.id]
+    real = gc._planned_again
+
+    def then_things_change(*args):
+        fresh = real(*args)
+        # After the planner has been asked again and before anything is removed: another
+        # run declares one checkpoint as its input, and a new record makes another the best.
+        second.paths.lineage.write_text(
+            json.dumps({"sha256": wanted["sha256"], "path": "start.pkl"}) + "\n", encoding="utf-8"
+        )
+        best = dict(second.checkpoints()[0], metrics={"val/loss": 0.0})
+        with open(second.paths.checkpoint_manifest, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(best) + "\n")
+        return fresh
+
+    monkeypatch.setattr(gc, "_planned_again", then_things_change)
+    done = gc.apply(found, isolated, at=later(400))
+    assert wanted["file"] in files(first) and name_of(1) in files(second)
+    assert done["checkpoints"] == len(going[first.id]) + len(going[second.id]) - 2
+
+
+def test_a_run_whose_supervisor_is_alive_is_not_cleaned(isolated):
+    reader = make_run("a")
+    found = gc.plan(isolated, at=later(20))
+    assert found["runs"][0]["checkpoints"]
+    status = json.loads(reader.paths.status_json.read_text(encoding="utf-8"))
+    assert status["state"] == "finished"
+    # Finished, by its own account, and the process that supervises it has more to write.
+    status.update(supervisor_pid=os.getpid(), pid=None)
+    status.pop("host", None)
+    reader.paths.status_json.write_text(json.dumps(status), encoding="utf-8")
+    again = gc.plan(isolated, at=later(20))
+    assert again["runs"] == [] and again["active_runs"] == 1
+    done = gc.apply(found, isolated, at=later(400))
+    assert done["checkpoints"] == 0 and len(files(reader)) == len(LOSSES)
+    assert {"run_id": reader.id, "why": "the run is active again"} in done["skipped"]
+
+
+def _watch_the_lock(monkeypatch, look):
+    """Replace the store's lock by one that notes what `look()` sees as it is taken and let go."""
+    import contextlib
+
+    from training_tracker.store import trash as trash_store
+
+    seen = []
+
+    @contextlib.contextmanager
+    def lock(home=None, timeout=None):
+        before = look()
+        yield
+        seen.append((before, look()))
+
+    monkeypatch.setattr(trash_store, "store_lock", lock)
+    return seen
+
+
+def test_a_run_declares_what_it_starts_from_under_the_store_lock(isolated, monkeypatch):
+    source = make_run("a")
+    run = tt.init(project="p", name="child", config={}, argv=[])
+    lineage = RunReader(run.dir).paths.lineage
+    seen = _watch_the_lock(monkeypatch, lambda: lineage.is_file() and lineage.stat().st_size)
+    run.use_checkpoint(source.paths.checkpoints_dir / name_of(3))
+    run.finish()
+    # Not there when the lock was taken, written when it was let go.
+    assert (False, True) in [(bool(before), bool(after)) for before, after in seen]
+
+
+def test_a_run_becomes_running_under_the_store_lock(isolated, monkeypatch):
+    from training_tracker.paths import runs_dir
+
+    def states():
+        found = []
+        for path in sorted(runs_dir(isolated).glob("*/status.json")):
+            found.append(json.loads(path.read_text(encoding="utf-8")).get("state"))
+        return found
+
+    seen = _watch_the_lock(monkeypatch, states)
+    run = tt.init(project="p", name="starting", config={}, argv=[])
+    assert ([], ["running"]) in seen
+    run.finish()

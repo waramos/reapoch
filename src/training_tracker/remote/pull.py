@@ -44,6 +44,7 @@ from ..paths import ensure_store, runs_dir
 from ..store.bundle import _unsafe_part
 from ..store.layout import valid_run_id
 from ..store.shareable import LOCAL_STATUS_KEYS
+from ..store.trash import store_lock_if_free
 from .agent import NEVER_SENT
 from .transport import Remote
 
@@ -415,7 +416,12 @@ def pull_once(
         tail = (result.stderr or b"").decode("utf-8", "replace").strip().splitlines()[-3:]
         raise PullError(f"{remote.label()}: exit code {result.returncode}: " + " | ".join(tail))
     try:
-        with tarfile.open(fileobj=io.BytesIO(result.stdout), mode="r|") as archive:
+        # What came is all here already, so only the writing is under the lock a cleanup
+        # holds: a manifest or a lineage is not changed while a cleanup decides from it.
+        with (
+            store_lock_if_free(home),
+            tarfile.open(fileobj=io.BytesIO(result.stdout), mode="r|") as archive,
+        ):
             changed = _apply(
                 archive,
                 home,

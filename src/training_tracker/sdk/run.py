@@ -39,7 +39,7 @@ from ..probes import provenance as prov
 from ..store.control import StopKind, read_stop
 from ..store.layout import SCHEMA_VERSION, RunPaths
 from ..store.reader import find_run
-from ..store.trash import StoreBusy, store_lock
+from ..store.trash import StoreBusy, store_lock, store_lock_if_free
 from ..store.writer import JsonlWriter
 from .callbacks import Callback, CallbackList
 from .checkpoints import CheckpointManager
@@ -538,7 +538,11 @@ class Run:
 
         path = Path(path)
         try:
-            self._record_input({"type": "checkpoint", **source_of_file(path)})
+            # Hashed and written down under the lock a cleanup holds while it decides and
+            # deletes: either the cleanup sees this declaration, or the file was gone
+            # before this run could be said to have started from it.
+            with store_lock_if_free(self.paths.root.parent.parent):
+                self._record_input({"type": "checkpoint", **source_of_file(path)})
         except Exception as exc:  # noqa: BLE001
             warn(f"could not record checkpoint lineage for {path.name}: {exc!r}")
         return path
@@ -547,16 +551,17 @@ class Run:
         """Declare that this run starts from a registered model. Returns the checkpoint path."""
         from ..store import registry
 
-        model = registry.get_model(name, version)
-        self._record_input(
-            {
-                "type": "model",
-                "name": model["name"],
-                "version": model["version"],
-                "sha256": model.get("sha256"),
-                "source_run": model.get("run_id"),
-            }
-        )
+        with store_lock_if_free(self.paths.root.parent.parent):
+            model = registry.get_model(name, version)
+            self._record_input(
+                {
+                    "type": "model",
+                    "name": model["name"],
+                    "version": model["version"],
+                    "sha256": model.get("sha256"),
+                    "source_run": model.get("run_id"),
+                }
+            )
         return Path(model["path"])
 
     def use_run(self, run_ref: str, role: str = "parent") -> str:
@@ -946,23 +951,26 @@ def init(
         capture=capture_settings,
         checkpoints=effective.section("checkpoints"),
     )
-    previous = read_json(paths.status_json, {}) or {}
-    run._write_status(
-        state="running",
-        pid=os.getpid(),
-        **({"host": socket.gethostname()} if capture_settings["host_details"] else {}),
-        started_at=previous.get("started_at") or now(),
-        session_started_at=now(),
-        # Without the launcher there is no supervisor now, whatever an earlier session had,
-        # and nothing else would replace that session's exit code. Under the launcher the
-        # exit code is the supervisor's to write: a reader waits for it to appear.
-        **({} if supervised else {"supervisor_pid": None}),
-        **({"exit_code": None} if not supervised and "exit_code" in previous else {}),
-        ended_at=None,
-        failure=None,
-        supervised=supervised,
-        resumes=run.session,
-    )
+    # Under the lock a cleanup holds while it reads a run's state and deletes from it: a
+    # run that is resumed is either seen as running or not touched until it is.
+    with store_lock_if_free(root.parent.parent):
+        previous = read_json(paths.status_json, {}) or {}
+        run._write_status(
+            state="running",
+            pid=os.getpid(),
+            **({"host": socket.gethostname()} if capture_settings["host_details"] else {}),
+            started_at=previous.get("started_at") or now(),
+            session_started_at=now(),
+            # Without the launcher there is no supervisor now, whatever an earlier session had,
+            # and nothing else would replace that session's exit code. Under the launcher the
+            # exit code is the supervisor's to write: a reader waits for it to appear.
+            **({} if supervised else {"supervisor_pid": None}),
+            **({"exit_code": None} if not supervised and "exit_code" in previous else {}),
+            ended_at=None,
+            failure=None,
+            supervised=supervised,
+            resumes=run.session,
+        )
     # Persist the counter before emitting any timing, including after a crash.
     stored = read_json(paths.provenance_json, {}) or {}
     sessions = list(stored.get("backend_sessions") or [])

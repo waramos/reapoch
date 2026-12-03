@@ -151,6 +151,26 @@ def store_lock(home: Path | None = None, timeout: float = LOCK_TIMEOUT_S) -> Ite
         os.close(fd)
 
 
+@contextlib.contextmanager
+def store_lock_if_free(home: Path | None = None, timeout: float = LOCK_TIMEOUT_S) -> Iterator[bool]:
+    """Hold the store's lock if it can be had in time, and go on without it if not.
+
+    For a write that a cleanup must not cross (a run becoming active again, a run
+    declaring what it starts from) and that must still happen when the lock is busy.
+    Yields whether the lock is held.
+    """
+    lock = store_lock(home, timeout)
+    try:
+        lock.__enter__()
+    except (OSError, StoreBusy):
+        lock = None
+    try:
+        yield lock is not None
+    finally:
+        if lock is not None:
+            lock.__exit__(None, None, None)
+
+
 # --- the journal ---------------------------------------------------------------------------
 
 

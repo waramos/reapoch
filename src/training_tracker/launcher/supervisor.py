@@ -44,6 +44,7 @@ from ..store.control import read_stop, request_stop
 from ..store.layout import SCHEMA_VERSION, TERMINAL_STATES, RunPaths
 from ..store.reader import run_process_alive
 from ..store.shareable import shareable_argv, shareable_launch, shareable_text
+from ..store.trash import store_lock_if_free
 from ..store.writer import JsonlWriter
 from .envspec import EnvSpec, build
 from .guard import agent_mode, launch_lock, record_launch_child
@@ -379,28 +380,30 @@ def _launch_locked(
             # repeat it. `tt resume` and `tt analyze` read the mark.
             launch_info = {**shareable_launch(launch_info), "relaunchable": False}
         atomic_write_json(paths.launch_json, launch_info)
-    previous = read_json(paths.status_json, {}) or {}
-    atomic_write_json(
-        paths.status_json,
-        {
-            **previous,
-            # A resumed run is a run that has not started yet. Left at `stopped` or
-            # `failed`, a script that died before it reached the SDK would be recorded as
-            # the old session ended, and `tt stop` would call the live process already over.
-            "state": "created",
-            # The old session's process id goes too. With a fresh start time beside it, a
-            # program that has since been given that id would pass for this run.
-            **(
-                {"ended_at": None, "exit_code": None, "failure": None, "pid": None}
-                if resuming
-                else {}
-            ),
-            "supervisor_pid": os.getpid(),
-            **({"host": socket.gethostname()} if capture_settings["host_details"] else {}),
-            "started_at": previous.get("started_at") or now(),
-            "session_started_at": now(),
-        },
-    )
+    # Under the lock a cleanup holds while it reads a run's state and deletes from it.
+    with store_lock_if_free(paths.root.parent.parent):
+        previous = read_json(paths.status_json, {}) or {}
+        atomic_write_json(
+            paths.status_json,
+            {
+                **previous,
+                # A resumed run is a run that has not started yet. Left at `stopped` or
+                # `failed`, a script that died before it reached the SDK would be recorded as
+                # the old session ended, and `tt stop` would call the live process already over.
+                "state": "created",
+                # The old session's process id goes too. With a fresh start time beside it, a
+                # program that has since been given that id would pass for this run.
+                **(
+                    {"ended_at": None, "exit_code": None, "failure": None, "pid": None}
+                    if resuming
+                    else {}
+                ),
+                "supervisor_pid": os.getpid(),
+                **({"host": socket.gethostname()} if capture_settings["host_details"] else {}),
+                "started_at": previous.get("started_at") or now(),
+                "session_started_at": now(),
+            },
+        )
 
     env = dict(os.environ)
     env.update(

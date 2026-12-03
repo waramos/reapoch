@@ -36,7 +36,7 @@ from typing import Any
 from .._util import now, read_jsonl, safe_join
 from ..paths import runs_dir, trash_dir, tt_home
 from . import retention
-from .reader import RunReader, list_runs, listed_checkpoints
+from .reader import RunReader, list_runs, listed_checkpoints, run_being_written
 from .trash import StoreBusy, record_purged, store_lock
 from .writer import JsonlWriter
 
@@ -317,7 +317,7 @@ def _resolved(path: Path) -> Path | None:
 # --- deciding what to keep --------------------------------------------------------------
 
 
-def _declared_hashes(home: Path) -> tuple[set[str], list[str]]:
+def _declared_hashes(home: Path, cache: dict[str, Any] | None = None) -> tuple[set[str], list[str]]:
     """SHA-256 of every file some run declared as an input, and the runs whose
     declarations cannot be read. With any of those, which checkpoints another run
     started from is unknown.
@@ -339,14 +339,29 @@ def _declared_hashes(home: Path) -> tuple[set[str], list[str]]:
             unread.append(prefix or ".")
             continue
         for name in names:
-            records = _lines(RunReader(root / name).paths.lineage, whole=True)
-            if records is None:
+            path = RunReader(root / name).paths.lineage
+            # Applying asks again before each run. A file that has not changed since it
+            # was last read is not read again.
+            info = _lstat(path)
+            mark = (info.st_mtime_ns, info.st_size, info.st_ino) if info is not None else None
+            known = cache.get(str(path)) if cache is not None else None
+            if known is not None and mark is not None and known[0] == mark:
+                found = known[1]
+            else:
+                records = _lines(path, whole=True)
+                found = None
+                if records is not None:
+                    found = set()
+                    for record in records:
+                        value = record.get("sha256") if isinstance(record, dict) else None
+                        if isinstance(value, str) and value:
+                            found.add(value.lower())
+                if cache is not None and mark is not None:
+                    cache[str(path)] = (mark, found)
+            if found is None:
                 unread.append(prefix + name)
-                continue
-            for record in records:
-                value = record.get("sha256") if isinstance(record, dict) else None
-                if isinstance(value, str) and value:
-                    hashes.add(value.lower())
+            else:
+                hashes |= found
     return hashes, unread
 
 
@@ -576,7 +591,8 @@ def plan(
         if policy.project is not None and project != policy.project:
             continue
         state = reader.state()
-        if state not in ENDED_STATES:
+        # A script may call `finish()` and go on; its supervisor writes once more after it.
+        if state not in ENDED_STATES or run_being_written(reader.status()):
             result["active_runs"] += 1
             continue
         problem = _own_directory(reader, runs_root)
@@ -671,28 +687,16 @@ def apply(
     followed. Each run records what was removed from it, in its checkpoint
     manifest and as one `gc` event.
 
-    The store's lock is held from the asking again to the last removal, so no run is
-    replaced, restored, removed or started in between by a command that takes it. If
-    another command holds it for too long, nothing is removed.
+    Each run, and each entry of the trash, is dealt with under the store's lock: with
+    it held the run is read again, the planner is asked about that run once more, with
+    what every run declares as its inputs read afresh, and only then is anything of it
+    removed. A forced import, `tt rm`, `tt restore`, `tt pull`, a run starting or being
+    resumed and a run declaring a checkpoint as its input take the same lock, so none
+    of them falls between the decision and the deletion. The lock is let go between
+    runs so that a large cleanup does not hold the others up. A run or entry for which
+    the lock cannot be had is skipped.
     """
     home = Path(home) if home is not None else tt_home()
-    try:
-        with store_lock(home):
-            return _apply(result, home, at)
-    except StoreBusy:
-        why = "another tt command is moving runs; nothing was removed"
-        return {
-            "checkpoints": 0,
-            "temporary_files": 0,
-            "trash": 0,
-            "bytes": 0,
-            "projects": {},
-            "skipped": [{"why": why}],
-        }
-
-
-def _apply(result: dict[str, Any], home: Path, at: float | None) -> dict[str, Any]:
-    """`apply`, with the store's lock held."""
     runs_root = runs_dir(home)
     resolved_runs = _resolved(runs_root)
     done: dict[str, Any] = {
@@ -718,6 +722,8 @@ def _apply(result: dict[str, Any], home: Path, at: float | None) -> dict[str, An
     if _finite(result.get("at")) and _finite(applied):
         judged = min(float(result["at"]), float(applied))
     agreed = {run["run_id"]: run for run in fresh["runs"]} if fresh else {}
+    policy = Policy(**result["policy"]) if fresh else None
+    lineage_read: dict[str, Any] = {}
     # What one entry keeps protects only that entry's removals, so a run that a plan
     # names twice (in any letters) is left alone: the planner never writes such a plan.
     names = [str(run.get("run_id")).casefold() for run in result.get("runs", [])]
@@ -729,94 +735,125 @@ def _apply(result: dict[str, Any], home: Path, at: float | None) -> dict[str, An
         if names.count(str(run.get("run_id")).casefold()) > 1:
             skip({"run_id": run.get("run_id")}, "named more than once in the plan")
             continue
-        listed = RunReader(root)
-        if _plain_dir(runs_root) is None:
-            skip({"run_id": run.get("run_id")}, "the runs directory is a link, not a directory")
-            continue
-        reader = _own_directory(listed, resolved_runs) or _frozen(listed)
-        if not isinstance(reader, str) and reader.state() not in ENDED_STATES:
-            reader = "the run is active again"
-        if isinstance(reader, str):
-            skip({"run_id": listed.id}, reader)
-            continue
-        removed = []
-        freed = 0
-        # Read before anything is removed: removing rewrites the manifest.
-        recorded = _recorded(reader)
-        if recorded is None:
-            skip({"run_id": reader.id}, "the manifest is not followed")
-            continue
-        again = agreed.get(run.get("run_id"))
-        may_go = {item["file"] for item in again["checkpoints"]} if again else set()
-        may_sweep = {item["file"] for item in again["temporary"]} if again else set()
-        # What the plan says is kept is found on disk again, and nothing that is the same
-        # file as one of those is removed, whatever name the plan gives it.
-        held: set[Any] = set()
-        unread = False
-        for item in run.get("kept", []):
-            path = safe_join(reader.paths.checkpoints_dir, item.get("file"))
-            if path is None:
-                unread = True
-            else:
-                held |= _identities(path)
-        if unread:
-            # Which file that entry keeps cannot be told, so nothing of this run is removed.
-            skip({"run_id": reader.id}, "the plan keeps a name that is not followed")
-            continue
-        for item in run.get("checkpoints", []):
-            path = safe_join(reader.paths.checkpoints_dir, item.get("file"))
-            info = _plain_file(path) if path is not None else None
-            if info is None:
-                skip({"run_id": reader.id, "file": item.get("file")}, "not a regular file")
-                continue
-            if _identity(path, info) in held:
-                skip({"run_id": reader.id, "file": item.get("file")}, "the same file as a kept one")
-                continue
-            if item.get("file") not in may_go:
-                skip({"run_id": reader.id, "file": item.get("file")}, _NOT_NOW)
-                continue
-            try:
-                os.unlink(path)
-            except OSError as exc:
-                skip({"run_id": reader.id, "file": item["file"]}, type(exc).__name__)
-                continue
-            removed.append(item["file"])
-            freed += info.st_size
-        if removed:
-            _drop_torn_tail(reader.paths.checkpoint_manifest)
-            manifest = JsonlWriter(reader.paths.checkpoint_manifest)
-            for name in removed:
-                manifest.append({"deleted": name, "t": now()})
-            manifest.flush()
-            JsonlWriter(reader.paths.events).write(
-                {"t": now(), "type": "gc", "files": removed, "bytes": freed}
-            )
-            project = done["projects"].setdefault(
-                run.get("project") or "unsorted", {"runs": 0, "checkpoints": 0, "bytes": 0}
-            )
-            project["runs"] += 1
-            project["checkpoints"] += len(removed)
-            project["bytes"] += freed
-            done["checkpoints"] += len(removed)
-            done["bytes"] += freed
-        for item in run.get("temporary", []):
-            path = safe_join(root, item.get("file"))
-            info = _plain_file(path) if path is not None else None
-            if info is None or not path.name.endswith(".tmp"):
-                continue
-            if _identity(path, info) in recorded | held:
-                skip({"run_id": reader.id, "file": item.get("file")}, "a recorded file")
-                continue
-            if item.get("file") not in may_sweep:
-                skip({"run_id": reader.id, "file": item.get("file")}, _NOT_NOW)
-                continue
-            try:
-                os.unlink(path)
-            except OSError as exc:
-                skip({"run_id": reader.id, "file": item["file"]}, type(exc).__name__)
-                continue
-            done["temporary_files"] += 1
-            done["bytes"] += info.st_size
+        try:
+            with store_lock(home):
+                listed = RunReader(root)
+                if _plain_dir(runs_root) is None:
+                    skip(
+                        {"run_id": run.get("run_id")},
+                        "the runs directory is a link, not a directory",
+                    )
+                    continue
+                reader = _own_directory(listed, resolved_runs) or _frozen(listed)
+                if not isinstance(reader, str) and (
+                    reader.state() not in ENDED_STATES or run_being_written(reader.status())
+                ):
+                    reader = "the run is active again"
+                if isinstance(reader, str):
+                    skip({"run_id": listed.id}, reader)
+                    continue
+                removed = []
+                freed = 0
+                # Read before anything is removed: removing rewrites the manifest.
+                recorded = _recorded(reader)
+                if recorded is None:
+                    skip({"run_id": reader.id}, "the manifest is not followed")
+                    continue
+                again = agreed.get(run.get("run_id"))
+                may_go = {item["file"] for item in again["checkpoints"]} if again else set()
+                may_sweep = {item["file"] for item in again["temporary"]} if again else set()
+                if again and policy is not None and judged is not None:
+                    # Asked once more, of this run alone, from the reading just made of it and
+                    # with the lock held: what a run declared, or a pull brought, since the first
+                    # asking counts.
+                    declared, unread_lineage = _declared_hashes(home, lineage_read)
+                    cutoff = judged - policy.older_than_days * _DAY
+                    protected = None if unread_lineage else declared
+                    latest = _plan_run(reader, policy, protected, cutoff, judged)
+                    may_go &= {item["file"] for item in latest["checkpoints"]}
+                    may_sweep &= {item["file"] for item in latest["temporary"]}
+                manifest_file = reader.paths.checkpoint_manifest
+                if (
+                    may_go
+                    and _lstat(manifest_file) is not None
+                    and not os.access(manifest_file, os.W_OK)
+                ):
+                    # A removal that cannot be written down is not made.
+                    skip({"run_id": reader.id}, "its manifest cannot be written")
+                    continue
+                # What the plan says is kept is found on disk again, and nothing that is the same
+                # file as one of those is removed, whatever name the plan gives it.
+                held: set[Any] = set()
+                unread = False
+                for item in run.get("kept", []):
+                    path = safe_join(reader.paths.checkpoints_dir, item.get("file"))
+                    if path is None:
+                        unread = True
+                    else:
+                        held |= _identities(path)
+                if unread:
+                    # Which file that entry keeps cannot be told, so nothing of this run is removed.
+                    skip({"run_id": reader.id}, "the plan keeps a name that is not followed")
+                    continue
+                for item in run.get("checkpoints", []):
+                    path = safe_join(reader.paths.checkpoints_dir, item.get("file"))
+                    info = _plain_file(path) if path is not None else None
+                    if info is None:
+                        skip({"run_id": reader.id, "file": item.get("file")}, "not a regular file")
+                        continue
+                    if _identity(path, info) in held:
+                        skip(
+                            {"run_id": reader.id, "file": item.get("file")},
+                            "the same file as a kept one",
+                        )
+                        continue
+                    if item.get("file") not in may_go:
+                        skip({"run_id": reader.id, "file": item.get("file")}, _NOT_NOW)
+                        continue
+                    try:
+                        os.unlink(path)
+                    except OSError as exc:
+                        skip({"run_id": reader.id, "file": item["file"]}, type(exc).__name__)
+                        continue
+                    removed.append(item["file"])
+                    freed += info.st_size
+                if removed:
+                    _drop_torn_tail(reader.paths.checkpoint_manifest)
+                    manifest = JsonlWriter(reader.paths.checkpoint_manifest)
+                    for name in removed:
+                        manifest.append({"deleted": name, "t": now()})
+                    manifest.flush()
+                    JsonlWriter(reader.paths.events).write(
+                        {"t": now(), "type": "gc", "files": removed, "bytes": freed}
+                    )
+                    project = done["projects"].setdefault(
+                        run.get("project") or "unsorted", {"runs": 0, "checkpoints": 0, "bytes": 0}
+                    )
+                    project["runs"] += 1
+                    project["checkpoints"] += len(removed)
+                    project["bytes"] += freed
+                    done["checkpoints"] += len(removed)
+                    done["bytes"] += freed
+                for item in run.get("temporary", []):
+                    path = safe_join(root, item.get("file"))
+                    info = _plain_file(path) if path is not None else None
+                    if info is None or not path.name.endswith(".tmp"):
+                        continue
+                    if _identity(path, info) in recorded | held:
+                        skip({"run_id": reader.id, "file": item.get("file")}, "a recorded file")
+                        continue
+                    if item.get("file") not in may_sweep:
+                        skip({"run_id": reader.id, "file": item.get("file")}, _NOT_NOW)
+                        continue
+                    try:
+                        os.unlink(path)
+                    except OSError as exc:
+                        skip({"run_id": reader.id, "file": item["file"]}, type(exc).__name__)
+                        continue
+                    done["temporary_files"] += 1
+                    done["bytes"] += info.st_size
+        except StoreBusy:
+            skip({"run_id": run.get("run_id")}, _BUSY)
 
     trash = trash_dir(home)
     resolved_trash = _resolved(trash)
@@ -839,28 +876,40 @@ def _apply(result: dict[str, Any], home: Path, at: float | None) -> dict[str, An
             skip({"trash": name}, "not inside the trash")
             continue
         size = tree_size(path)
-        # The lock `tt rm` and `tt restore` take is held: a run is never deleted while
-        # one of them is moving it, and the name is not used again before the purge is
-        # written down.
-        changed = _trash_changed(path, item, judged)
-        if changed:
-            skip({"trash": name}, changed)
-            continue
-        if name not in may_empty:
-            skip({"trash": name}, _NOT_NOW)
-            continue
         try:
-            _remove_tree(path)
-        except OSError as exc:
-            skip({"trash": name}, type(exc).__name__)
-            continue
-        record_purged(home, name, size)
-        done["trash"] += 1
-        done["bytes"] += size
+            with store_lock(home):
+                # The lock `tt rm` and `tt restore` take is held: a run is never deleted while
+                # one of them is moving it, and the name is not used again before the purge is
+                # written down.
+                changed = _trash_changed(path, item, judged)
+                if changed:
+                    skip({"trash": name}, changed)
+                    continue
+                waited = _plain_dir(path)
+                if (
+                    name not in may_empty
+                    or policy is None
+                    or judged is None
+                    or waited is None
+                    or waited.st_mtime > judged - policy.trash_days * _DAY
+                ):
+                    skip({"trash": name}, _NOT_NOW)
+                    continue
+                try:
+                    _remove_tree(path)
+                except OSError as exc:
+                    skip({"trash": name}, type(exc).__name__)
+                    continue
+                record_purged(home, name, size)
+                done["trash"] += 1
+                done["bytes"] += size
+        except StoreBusy:
+            skip({"trash": name}, _BUSY)
     return done
 
 
 _NOT_NOW = "the planner would not remove it now"
+_BUSY = "another tt command holds the store; try again shortly"
 
 
 def _drop_torn_tail(path: Path) -> None:
@@ -873,17 +922,20 @@ def _drop_torn_tail(path: Path) -> None:
     info = _lstat(path)
     if info is None or _is_link(info) or not stat.S_ISREG(info.st_mode):
         return
-    # Read and cut through the one open file, so what is cut is what was read.
-    with open(path, "r+b") as handle:
-        data = handle.read()
-        tail = data[data.rfind(b"\n") + 1 :]
-        # The same reading as `_lines`: what that takes for a record stays.
-        if not tail.strip():
-            return
-        try:
-            json.loads(tail.strip())
-        except (ValueError, RecursionError):
-            handle.truncate(len(data) - len(tail))
+    try:
+        # Read and cut through the one open file, so what is cut is what was read.
+        with open(path, "r+b") as handle:
+            data = handle.read()
+            tail = data[data.rfind(b"\n") + 1 :]
+            # The same reading as `_lines`: what that takes for a record stays.
+            if not tail.strip():
+                return
+            try:
+                json.loads(tail.strip())
+            except (ValueError, RecursionError):
+                handle.truncate(len(data) - len(tail))
+    except OSError:
+        return  # the writer that follows says so if the file cannot be written
 
 
 def _planned_again(result: dict[str, Any], home: Path, applied: float) -> dict[str, Any] | None:

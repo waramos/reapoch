@@ -467,3 +467,29 @@ def test_cli_failing_run_returns_the_exit_code(store, tmp_path):
 def test_cli_unknown_run_is_a_clean_error(store, capsys):
     assert cli_main(["show", "nope"]) == 3
     assert "no runs" in capsys.readouterr().err
+
+
+def test_a_resumed_run_is_marked_as_starting_under_the_store_lock(store, tmp_path, monkeypatch):
+    import contextlib
+
+    from training_tracker.store import trash as trash_store
+
+    command = _script(tmp_path, RESUMABLE) + ["crash_at=4"]
+    reader, result = _launch(command)
+    assert result.state == "failed"
+    seen = []
+
+    def state():
+        return json.loads(reader.paths.status_json.read_text(encoding="utf-8")).get("state")
+
+    @contextlib.contextmanager
+    def lock(home=None, timeout=None):
+        before = state()
+        yield
+        seen.append((before, state()))
+
+    monkeypatch.setattr(trash_store, "store_lock", lock)
+    _, resumed = _launch(command, resume_dir=reader.paths.root)
+    assert resumed.state == "finished"
+    # A cleanup holding the lock sees the run as it ended, or as one about to start.
+    assert ("failed", "created") in seen

@@ -387,3 +387,26 @@ def test_an_identity_file_is_passed_as_a_key_never_as_an_option():
     assert ssh[ssh.index("-i") + 1] == "/k" and ssh.index("-i") < ssh.index("--")
     with pytest.raises(ValueError):
         parse_url("colab://s/x?identity=-oProxyCommand=evil")
+
+
+def test_what_a_pull_brings_is_written_under_the_store_lock(stores, monkeypatch):
+    import contextlib
+
+    from training_tracker.store import trash as trash_store
+
+    far, local, remote = stores
+    write_run(far)
+    seen = []
+
+    def there():
+        return (local / "runs" / RUN).is_dir()
+
+    @contextlib.contextmanager
+    def lock(home=None, timeout=None):
+        before = there()
+        yield
+        seen.append((before, there()))
+
+    monkeypatch.setattr(trash_store, "store_lock", lock)
+    pull_once(remote, home=local)
+    assert (False, True) in seen
