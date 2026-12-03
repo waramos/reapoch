@@ -79,8 +79,11 @@ class Remote:
             destination = f"{self.user}@{self.host}" if self.user else self.host
             port = ["-p", str(self.port)] if self.port else []
             key = ["-i", self.identity] if self.identity else []
-            # The remote is not trusted, whatever the user's own ssh settings forward.
-            return ["ssh", "-o", "BatchMode=yes", "-o", "ForwardAgent=no", *port, *key,
+            # The remote is not trusted, whatever the user's own ssh settings forward. And
+            # a pull starts no connection that outlives it: a master the person opened is
+            # still used, but one started here would hold the pipes after ssh has gone.
+            return ["ssh", "-o", "BatchMode=yes", "-o", "ForwardAgent=no",
+                    "-o", "ControlMaster=no", "-o", "ControlPersist=no", *port, *key,
                     "--", destination,
                     remote_command(program)]  # fmt: skip
         if self.kind == "colab":

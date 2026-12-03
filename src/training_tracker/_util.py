@@ -226,7 +226,10 @@ def durable_replace(tmp: Path, final: Path, replace=None) -> OSError | None:
             finally:
                 os.close(descriptor)
         except OSError as exc:
-            error = exc
+            # The file's own failure is the graver news. A directory that cannot be synced
+            # at all must not take its place.
+            if error is None or (sync_not_offered(error) and not sync_not_offered(exc)):
+                error = exc
     return error
 
 
@@ -576,8 +579,9 @@ def program_on_path(name: str) -> str | None:
     empty or relative entry of `PATH` means that same directory.
     """
     windows = sys.platform == "win32"
-    # A name with a dot may say its own kind (`tool.exe`) or not (`python3.12`).
-    suffixes = ("",) if not windows else (".exe", "") if os.path.splitext(name)[1] else (".exe",)
+    # Only a program is started this way, never a script or a batch file that happens to
+    # lie earlier on `PATH`: on Windows the name must be, or become, an `.exe`.
+    suffixes = ("",) if not windows or name.lower().endswith(".exe") else (".exe",)
     for directory in os.environ.get("PATH", "").split(os.pathsep):
         if windows:
             directory = directory.strip('"')  # an entry with a space in it is often quoted

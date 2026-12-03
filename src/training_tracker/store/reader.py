@@ -95,10 +95,11 @@ def run_being_written(status: dict) -> bool:
     ended = status.get("state", "created") not in ("running", "created")
     # The supervisor writes the status once more when the script exits, whatever state the
     # script itself has recorded: a script may call `finish()` and go on with its cleanup.
-    # The exit code is in that last write. Once it is there the supervisor has done with
-    # the run, though its process may live on: a queue worker goes on to the next job.
-    waited_for = not (ended and status.get("exit_code") is not None)
-    if waited_for and run_process_alive(status.get("supervisor_pid"), status):
+    # When it has written the run for the last time it says so, though its process may
+    # live on: a queue worker goes on to the next job. A run recorded before it said so is
+    # held for as long as that process lives.
+    done = status.get("supervisor_done") is True
+    if not done and run_process_alive(status.get("supervisor_pid"), status):
         return True
     # The script's own process counts only until it has ended the run: a notebook that has
     # finished a run stays alive and writes nothing more. `created` counts: the supervisor

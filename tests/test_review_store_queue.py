@@ -196,10 +196,20 @@ def test_bad_crc_preserves_existing_run(home, tmp_path):
 def test_forced_import_replaces_a_run_its_live_supervisor_has_done_with(home, tmp_path):
     reader = make_run(home)
     # A queue worker supervises its jobs itself and goes on to the next one. The exit code
-    # in the status says it has written this run for the last time.
-    status = {"state": "finished", "supervisor_pid": os.getpid(), "exit_code": 0}
+    # in the status is not enough; the worker says when it has written for the last time.
+    status = {"state": "failed", "supervisor_pid": os.getpid(), "supervisor_done": True}
     atomic_write_json(reader.paths.status_json, status)
     import_run(bundle(tmp_path / "good.zip", reader.id), home, force=True)
+
+
+def test_an_exit_code_alone_does_not_say_the_supervisor_is_done():
+    from training_tracker.store.reader import run_being_written
+
+    # The supervisor writes the exit code and then the record of a script that never
+    # called the SDK. Only its own word ends the wait.
+    status = {"state": "finished", "supervisor_pid": os.getpid(), "exit_code": 0}
+    assert run_being_written(status)
+    assert not run_being_written({**status, "supervisor_done": True})
 
 
 def test_a_run_recorded_on_another_machine_is_not_judged_by_this_machines_processes(home):

@@ -149,6 +149,8 @@ def test_on_windows_a_tool_is_started_from_path_and_never_from_the_working_direc
         raise Started
 
     monkeypatch.setattr(pull.subprocess, "Popen", popen)
+    # Only the lookup is Windows here; the process flags are this machine's own.
+    monkeypatch.setattr(pull, "own_process_group", lambda: {})
     with pytest.raises(Started):
         pull._run(["ssh", "host"])
     assert started == [str(tools / "ssh.exe")]
@@ -157,6 +159,11 @@ def test_on_windows_a_tool_is_started_from_path_and_never_from_the_working_direc
     (tools / "python3.12.exe").chmod(0o755)
     assert _util.program_on_path("python3.12") == str(tools / "python3.12.exe")
     assert _util.program_on_path("ssh.exe") == str(tools / "ssh.exe")
+    # A script of that name earlier on PATH is not a program.
+    (here / "python3.12").write_bytes(b"#!/bin/sh")
+    (here / "python3.12").chmod(0o755)
+    monkeypatch.setenv("PATH", os.pathsep.join([str(here), str(tools)]))
+    assert _util.program_on_path("python3.12") == str(tools / "python3.12.exe")
     monkeypatch.setenv("PATH", f'"{tools}"')
     assert _util.program_on_path("ssh") == str(tools / "ssh.exe")
 
@@ -195,21 +202,32 @@ def test_the_transport_is_stopped_when_it_sends_more_than_a_pull_may_bring(monke
         pull._run([sys.executable, "-c", flood], input=b"", timeout=60)
 
 
-def test_a_transport_that_does_not_answer_is_stopped_with_what_it_started(monkeypatch):
+def test_a_transport_that_does_not_answer_is_stopped_with_what_it_started(tmp_path):
     import time
 
     from training_tracker.remote import pull
 
-    # The child outlives its parent and holds the pipes, as ssh's helpers do.
-    child = "import time; time.sleep(60)"
+    # The child outlives its parent's attention and holds the pipes, as ssh's helpers do.
+    # The parent says who the child is before it sleeps, so the test can look for it.
+    note = tmp_path / "child.pid"
+    child = "import time; time.sleep(120)"
     parent = (
-        "import subprocess, sys, time; "
-        f"subprocess.Popen([sys.executable, '-c', {child!r}]); time.sleep(60)"
+        "import pathlib, subprocess, sys, time; "
+        f"p = subprocess.Popen([sys.executable, '-c', {child!r}]); "
+        f"pathlib.Path({str(note)!r}).write_text(str(p.pid)); time.sleep(120)"
     )
-    began = time.monotonic()
-    with pytest.raises(subprocess.TimeoutExpired):
-        pull._run([sys.executable, "-c", parent], input=b"x" * 1_000_000, timeout=1)
-    assert time.monotonic() - began < 30
+    pid = None
+    try:
+        with pytest.raises(subprocess.TimeoutExpired):
+            pull._run([sys.executable, "-c", parent], input=b"x" * 1_000_000, timeout=10)
+        pid = int(note.read_text())
+        deadline = time.monotonic() + 20
+        while _util.pid_alive(pid) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert not _util.pid_alive(pid), "what the transport started is stopped with it"
+    finally:
+        if pid is not None and _util.pid_alive(pid):
+            os.kill(pid, 9)
 
 
 def test_git_is_given_no_way_to_start_a_program(monkeypatch, tmp_path):

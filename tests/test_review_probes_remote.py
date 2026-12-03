@@ -137,7 +137,9 @@ def test_remote_interpreters(interpreter):
     command = remote.command()
     # The remote is not trusted: no agent is forwarded, whatever the user's ssh settings say.
     assert command[:-1] == [
-        "ssh", "-o", "BatchMode=yes", "-o", "ForwardAgent=no", "-p", "2222", "--", "user@::1",
+        "ssh", "-o", "BatchMode=yes", "-o", "ForwardAgent=no",
+        # A pull starts no connection that outlives it.
+        "-o", "ControlMaster=no", "-o", "ControlPersist=no", "-p", "2222", "--", "user@::1",
     ]  # fmt: skip
     if interpreter.startswith("~/"):
         assert command[-1].startswith('"$HOME"/venv/bin/python ')

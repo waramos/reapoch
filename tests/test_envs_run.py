@@ -1023,3 +1023,24 @@ def test_an_empty_path_for_the_child_is_not_replaced_by_the_launchers_own(tmp_pa
     assert child_path(other) == ("x" if sys.platform == "win32" else None)
     with pytest.raises(FileNotFoundError):
         resolve_command("trainer", child_path({"PATH": ""}))
+
+
+def test_path_is_read_as_the_system_reads_it(tmp_path, monkeypatch):
+    from training_tracker.envs import tools
+
+    (tmp_path / "trainer.exe").write_bytes(b"")
+    (tmp_path / "trainer.exe").chmod(0o755)
+    monkeypatch.setattr(tools.sys, "platform", "linux")
+    assert tools.child_path({"Path": "x"}) is None and tools.child_path({"PATH": "y"}) == "y"
+    monkeypatch.setattr(tools.sys, "platform", "win32")
+    assert tools.child_path({"path": "x"}) == "x"
+    # An entry with a space in it is often written in quotes there.
+    assert tools.on_path("trainer", f'"{tmp_path}"') == str(tmp_path / "trainer.exe")
+
+
+def test_env_check_looks_for_its_program_on_the_childs_path():
+    import inspect
+
+    from training_tracker.envs import checker
+
+    assert "child_path(env)" in inspect.getsource(checker)

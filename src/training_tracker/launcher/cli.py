@@ -45,7 +45,7 @@ from ..store.control import cancel_stop, request_stop
 from ..store.energy import configured_energy_settings, run_energy
 from ..store.layout import TERMINAL_STATES
 from ..store.read_output import SafeStream, safe_text
-from ..store.reader import run_process_alive
+from ..store.reader import run_being_written, run_process_alive
 from ..store.summary import stale_duration_text, summarize, training_duration
 from ..store.usage import PARTS, run_usage
 from . import detach, envspec
@@ -1547,17 +1547,10 @@ def cmd_rm(args: argparse.Namespace) -> int:
 
     readers = [_resolve(ref) for ref in args.runs]
     for reader in readers:
-        state = reader.state()
-        status = reader.status()
-        # A supervisor that is still alive is still writing the run's last files, whatever
-        # the state says. The script's own process is different: a notebook that finished
-        # its run stays alive, and its finished run must still be removable.
-        ended = state in TERMINAL_STATES
-        if (
-            state == "running"
-            or run_process_alive(status.get("supervisor_pid"), status)
-            or (not ended and run_process_alive(status.get("pid"), status))
-        ):
+        # The same question an import and a restore ask: a supervisor that has not said it
+        # is done is still writing the run's last files, whatever the state says, while a
+        # notebook that finished its run stays alive and its run must still be removable.
+        if reader.state() == "running" or run_being_written(reader.status()):
             print(
                 f"tt rm: {reader.id} is still running; stop it first with `tt stop {reader.id}`",
                 file=sys.stderr,

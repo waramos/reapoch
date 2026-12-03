@@ -73,6 +73,7 @@ def test_instrumented_script_is_recorded_end_to_end(store, tmp_path):
     status = reader.status()
     assert status["supervised"] is True and status["exit_code"] == 0
     assert status["pid"] != status["supervisor_pid"]
+    assert status["supervisor_done"] is True, "the last thing the supervisor writes"
 
 
 def test_script_that_never_calls_init_still_gets_a_complete_record(store, tmp_path):

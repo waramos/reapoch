@@ -396,6 +396,7 @@ def _launch_locked(
                 else {}
             ),
             "supervisor_pid": os.getpid(),
+            "supervisor_done": False,
             **({"host": socket.gethostname()} if capture_settings["host_details"] else {}),
             "started_at": previous.get("started_at") or now(),
             "session_started_at": now(),
@@ -442,6 +443,7 @@ def _launch_locked(
         _finalize_uninstrumented(
             paths, request, effective, capture_settings, strict_device, code_at_start
         )
+        _supervisor_done(paths)
         return LaunchResult(paths.run_id, paths.root, "failed", None)
 
     try:
@@ -649,6 +651,7 @@ def _launch_locked(
         _finalize_uninstrumented(
             paths, request, effective, capture_settings, strict_device, code_at_start
         )
+        _supervisor_done(paths)
         return LaunchResult(paths.run_id, paths.root, state, exit_code)
     except BaseException as exc:
         kill_process_tree(proc, grace=KILL_GRACE_S)
@@ -661,6 +664,7 @@ def _launch_locked(
                 "ended_at": now(),
                 "exit_code": proc.returncode,
                 "failure": {"type": type(exc).__name__, "message": "supervision failed"},
+                "supervisor_done": True,
             },
         )
         raise
@@ -668,6 +672,16 @@ def _launch_locked(
         if proc.returncode is None:
             kill_process_tree(proc, grace=KILL_GRACE_S)
             proc.wait()
+
+
+def _supervisor_done(paths: RunPaths) -> None:
+    """Record that this supervisor has written the run for the last time.
+
+    Its process may live on: a queue worker supervises its jobs itself and goes on to the
+    next. Until this is written, the run's directory must not be replaced or moved away.
+    """
+    status = read_json(paths.status_json, {}) or {}
+    atomic_write_json(paths.status_json, {**status, "supervisor_done": True})
 
 
 def _code_now() -> tuple[dict[str, Any], str | None] | None:

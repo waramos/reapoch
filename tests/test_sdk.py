@@ -479,6 +479,26 @@ def test_nothing_is_pruned_when_only_the_new_checkpoint_missed_the_disk(tmp_path
     assert first.exists()
 
 
+def test_a_directory_that_cannot_be_synced_does_not_hide_a_file_that_was_not(tmp_path, monkeypatch):
+    import errno
+
+    from training_tracker import _util
+
+    final, tmp = tmp_path / "weights.pt", tmp_path / "weights.tmp"
+    tmp.write_bytes(b"x")
+    answers = iter([OSError(errno.EIO, "input/output error"), OSError(errno.EINVAL, "invalid")])
+
+    def fsync(fd):
+        raise next(answers)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    monkeypatch.setattr(os, "name", "posix")
+    monkeypatch.setattr(os, "open", lambda *a, **k: 0)
+    monkeypatch.setattr(os, "close", lambda fd: None)
+    error = _util.durable_replace(tmp, final)
+    assert error.errno == errno.EIO and not _util.sync_not_offered(error)
+
+
 def test_a_disk_that_offers_no_sync_still_has_its_old_checkpoints_removed(tmp_path, monkeypatch):
     import errno
 
