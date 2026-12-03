@@ -219,6 +219,15 @@ def answering(payload, returncode=0, stderr=b""):
     return run
 
 
+def test_a_pull_that_stops_part_of_the_way_leaves_the_run_marked(stores):
+    _, here, remote = stores
+    good = (f"{RUN}/run.json", b'{"id": "x"}', tarfile.REGTYPE, None)
+    bad = (f"{RUN}/control/stop", b"step", tarfile.REGTYPE, None)
+    with pytest.raises(PullError, match="refused"):
+        pull_once(remote, home=here, run_command=answering(archive(good, bad)))
+    assert RunReader(here / "runs" / RUN).is_imported()
+
+
 @pytest.mark.parametrize(
     "member",
     [
@@ -231,6 +240,12 @@ def answering(payload, returncode=0, stderr=b""):
         (f"{RUN}/LAUNCH.JSON", b'{"command": ["evil"]}', tarfile.REGTYPE, None),
         (f"{RUN}/Status.json", b'{"pid": 1}', tarfile.REGTYPE, None),
         (f"{RUN}/Control/stop", b"step", tarfile.REGTYPE, None),
+        # A short name that Windows would resolve to launch.json or status.json.
+        (f"{RUN}/LAUNCH~1.JSO", b"{}", tarfile.REGTYPE, None),
+        (f"{RUN}/STATUS~1.JSO", b"{}", tarfile.REGTYPE, None),
+        # A piece appended to a file that is rewritten whole.
+        (f"{RUN}/launch.json", b"x", tarfile.REGTYPE, {"tt.offset": "5", "tt.size": "6"}),
+        (f"{RUN}/status.json", b"x", tarfile.REGTYPE, {"tt.offset": "5", "tt.size": "6"}),
         (f"{RUN}/a\\b", b"x", tarfile.REGTYPE, None),
         (f"{RUN}/run.json", b"{}", tarfile.REGTYPE, {"tt.offset": "5", "tt.size": "2"}),
         (

@@ -2629,6 +2629,13 @@ def main(argv: list[str] | None = None) -> int:
         if not covered:
             raise SystemExit(str(exc)) from None
         return _handle_covered_error(exc, words)
+    except EnvironmentMissing as exc:
+        # Raised before any run is written, from every command that launches: run, resume,
+        # the queue and a search. It is the user's mistake to fix, not an unexpected error.
+        if covered:
+            return _handle_covered_error(exc, words)
+        print(f"tt: {exc}; check the path given with -e", file=sys.stderr)
+        return 1
     except (LookupError, OSError, ValueError) as exc:
         if covered:
             return _handle_covered_error(exc, words)

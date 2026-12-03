@@ -1089,9 +1089,9 @@ def attribute_tokens(
 def _run_attribution(ctx: Context, sink: Sink, options: dict[str, Any]) -> None:
     require(ctx, "forward", "inputs")
     inputs = to_device(ctx.inputs, ctx.device)
-    if inputs.dim() not in (3, 4):
-        # A table or a volume has no image to draw the map on. The analysis does not apply,
-        # which is not a failure of the whole `tt analyze` run.
+    if not hasattr(inputs, "dim") or inputs.dim() not in (3, 4):
+        # A table, a volume, or the keyword inputs of a text model have no image to draw the
+        # map on. The analysis does not apply, which is not a failure of the whole run.
         raise Skip("attribution records images: inputs must be (N, C, H, W) or (N, H, W)")
     targets = to_device(ctx.targets, ctx.device)
     baseline = to_device(ctx.baseline, ctx.device)
@@ -1145,7 +1145,7 @@ def _run_token_attribution(ctx: Context, sink: Sink, options: dict[str, Any]) ->
 def _run_shap(method: str, ctx: Context, sink: Sink, options: dict[str, Any]) -> None:
     require(ctx, "forward", "inputs", "background")
     inputs = to_device(ctx.inputs, ctx.device)
-    if inputs.dim() not in (3, 4):
+    if not hasattr(inputs, "dim") or inputs.dim() not in (3, 4):
         raise Skip("the SHAP analyses record images: inputs must be (N, C, H, W) or (N, H, W)")
     attribute_images(
         sink,

@@ -24,6 +24,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import subprocess
 import tarfile
 import time
@@ -122,6 +123,9 @@ def _header(member: tarfile.TarInfo, key: str) -> int:
 
 # Files a pull rewrites before they are stored: the remote's command and process ids.
 _REWRITTEN = ("launch.json", "status.json")
+# The shape of a short name Windows generates beside a long one: up to six characters, a
+# tilde and a digit.
+_SHORT_NAME = re.compile(r"^[^.~]{1,6}~\d", re.ASCII)
 
 
 def _apply(
@@ -149,7 +153,14 @@ def _apply(
         folded = [part.casefold() for part in parts]
         if folded[0] in NEVER_SENT or ("/".join(folded) in _REWRITTEN and folded != parts):
             raise PullError(f"refused: unsafe path {member.name!r}")
+        # Windows also answers to a generated short name such as `LAUNCH~1.JSO`.
+        if any(_SHORT_NAME.match(part) for part in parts):
+            raise PullError(f"refused: unsafe path {member.name!r}")
         offset, size, mtime = (_header(member, f"tt.{k}") for k in ("offset", "size", "mtime_ns"))
+        # These two are rewritten whole on arrival. An appended piece would go in as sent,
+        # after the mark, and could close the object and open another.
+        if offset and "/".join(parts) in _REWRITTEN:
+            raise PullError(f"refused: {member.name!r} is never sent in pieces")
         if offset > size or member.size != size - offset or member.size > MAX_FILE_BYTES:
             raise PullError(f"refused: {member.name!r} does not add up")
         source = archive.extractfile(member)
@@ -160,6 +171,11 @@ def _apply(
         rel = "/".join(parts)
         run_dir = root / run
         run_dir.mkdir(parents=True, exist_ok=True)
+        launch = run_dir / "launch.json"
+        if not launch.exists():
+            # Marked before its first file lands: a pull that stops part of the way through
+            # must not leave a run that reads as one started here.
+            launch.write_bytes(_mark_launch(b"{}", remote))
         target = _target(run_dir, parts)
         target.parent.mkdir(parents=True, exist_ok=True)
         known = state["runs"].setdefault(run, {})

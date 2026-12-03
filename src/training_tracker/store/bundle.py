@@ -26,6 +26,7 @@ from typing import Any
 
 from .._util import (
     atomic_write_json,
+    is_link,
     is_windows_device,
     json_line,
     now,
@@ -62,7 +63,7 @@ MAX_BUNDLE_BYTES = 4 * 1024**3
 MAX_BUNDLE_MEMBERS = 100_000
 _MAX_RUN_JSON_BYTES = 1024**2
 
-_LOGS = ("stdout.log", "stderr.log")
+_LOGS = ("stdout.log", "stderr.log", "supervisor.log")
 
 _SEPARATOR = re.compile(r"[\\/]")
 _ANY_SEPARATORS = r"[\\/]+"
@@ -306,7 +307,9 @@ def export_run(
     scrubber = None if keep_local else _local_scrubber(reader)
     with zipfile.ZipFile(destination, "w", zipfile.ZIP_DEFLATED) as archive:
         for path in sorted(root.rglob("*")):
-            if not path.is_file():
+            # A link inside a run can point anywhere on the machine; what it points at is
+            # not part of the run and must not leave in the bundle.
+            if is_link(os.lstat(path)) or not path.is_file():
                 continue
             rel = path.relative_to(root).as_posix()
             # A file can be named after the machine: TensorBoard does that.
@@ -439,9 +442,12 @@ def _checked_members(infos: list[zipfile.ZipInfo]) -> list[tuple[zipfile.ZipInfo
         parts = tuple(info.filename[len(_PREFIX) :].split("/"))
         if any(_unsafe_part(part) for part in parts):
             raise ValueError(f"unsafe path in bundle: {info.filename!r}")
-        if parts in seen:
+        # Folded: `run.json` and `RUN.JSON` are one file where case is not kept, and the
+        # second would replace the one that was checked.
+        folded = tuple(part.casefold() for part in parts)
+        if folded in seen:
             raise ValueError(f"unsafe bundle: {info.filename!r} is listed twice")
-        seen.add(parts)
+        seen.add(folded)
         members.append((info, parts))
     return members
 

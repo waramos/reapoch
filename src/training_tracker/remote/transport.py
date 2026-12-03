@@ -79,7 +79,9 @@ class Remote:
             destination = f"{self.user}@{self.host}" if self.user else self.host
             port = ["-p", str(self.port)] if self.port else []
             key = ["-i", self.identity] if self.identity else []
-            return ["ssh", "-o", "BatchMode=yes", *port, *key, "--", destination,
+            # The remote is not trusted, whatever the user's own ssh settings forward.
+            return ["ssh", "-o", "BatchMode=yes", "-o", "ForwardAgent=no", *port, *key,
+                    "--", destination,
                     remote_command(program)]  # fmt: skip
         if self.kind == "colab":
             key = ["-i", self.identity] if self.identity else []

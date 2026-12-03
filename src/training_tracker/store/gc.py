@@ -228,6 +228,10 @@ def _own_directory(reader: RunReader, runs_root: Path | None) -> str | None:
     resolved = _resolved(reader.paths.root)
     if runs_root is None or resolved is None or resolved.parent != runs_root:
         return "the run directory is not inside the store"
+    # safe_join looks for links below the directory it is given, not at the directory itself.
+    checkpoints = _lstat(reader.paths.checkpoints_dir)
+    if checkpoints is not None and _is_link(checkpoints):
+        return "the checkpoints directory is a link, not a directory"
     return None
 
 
