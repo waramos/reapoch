@@ -748,6 +748,31 @@ def _install_excepthook() -> None:
     hook._tt_hook = True  # type: ignore[attr-defined]
     if not getattr(sys.excepthook, "_tt_hook", False):
         sys.excepthook = hook
+    _install_exit_watch()
+
+
+def _install_exit_watch() -> None:
+    """Note a non-zero `sys.exit`, which never reaches the exception hook.
+
+    A script that catches its error, prints it and calls `sys.exit(1)` has failed, but the
+    interpreter then runs the exit handlers as for a clean end. Under the launcher the exit
+    code corrects the record; a script started with plain `python` has only this. A bare
+    `raise SystemExit(1)` does not pass through `sys.exit` and is not seen.
+    """
+    if getattr(sys.exit, "_tt_exit", False):
+        return
+    leave = sys.exit
+
+    def exit(code=None):  # noqa: ANN001, A001
+        run = _active
+        failed = code not in (None, 0, False)
+        if failed and run is not None and not run._finished and run._failure is None:
+            shown = code if isinstance(code, int) else 1
+            run._failure = {"type": "SystemExit", "message": f"the script exited with code {shown}"}
+        leave(code)
+
+    exit._tt_exit = True  # type: ignore[attr-defined]
+    sys.exit = exit
 
 
 def _default_name(launch: dict[str, Any], run_id: str) -> str:

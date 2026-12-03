@@ -1,0 +1,50 @@
+"""How a run ends when its script leaves through `sys.exit`, with no launcher watching."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from training_tracker.store import list_runs
+
+SRC = Path(__file__).resolve().parents[1] / "src"
+
+
+def _run(tmp_path: Path, ending: str) -> tuple[int, dict]:
+    home = tmp_path / "home"
+    script = tmp_path / "train.py"
+    script.write_text(
+        "import sys\n"
+        "import training_tracker as tt\n"
+        "run = tt.init(project='p')\n"
+        "run.log({'loss': 1.0})\n"
+        f"{ending}\n",
+        encoding="utf-8",
+    )
+    env = {**os.environ, "TT_HOME": str(home), "PYTHONPATH": str(SRC)}
+    for name in ("TT_RUN_DIR", "TT_SUPERVISED", "TT_AGENT"):
+        env.pop(name, None)
+    done = subprocess.run(
+        [sys.executable, str(script)], env=env, cwd=tmp_path, capture_output=True, check=False
+    )
+    (reader,) = list_runs(home)
+    return done.returncode, reader.status()
+
+
+@pytest.mark.parametrize("ending", ["sys.exit(3)", "sys.exit('could not open the data')"])
+def test_a_script_that_exits_with_an_error_is_recorded_as_failed(tmp_path, ending):
+    code, status = _run(tmp_path, ending)
+    assert code != 0
+    assert status["state"] == "failed"
+    assert status["failure"]["type"] == "SystemExit"
+
+
+@pytest.mark.parametrize("ending", ["sys.exit(0)", "sys.exit()", "pass"])
+def test_a_script_that_exits_cleanly_is_recorded_as_finished(tmp_path, ending):
+    code, status = _run(tmp_path, ending)
+    assert code == 0
+    assert status["state"] == "finished" and status["failure"] is None
