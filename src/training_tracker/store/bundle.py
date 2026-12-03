@@ -38,7 +38,7 @@ from .._util import (
 from ..paths import ensure_store, runs_dir, staging_dir, tt_home
 from . import trash
 from .layout import RunPaths, valid_run_id
-from .reader import RunReader
+from .reader import RunReader, run_process_alive
 from .shareable import (
     LOCAL_STATUS_KEYS,
     is_absolute_path,
@@ -491,6 +491,15 @@ def _present(path: Path) -> bool:
     return path.exists() or path.is_symlink()
 
 
+def _being_written(reader: RunReader) -> bool:
+    """Whether a process recorded for the run is alive now, so that it may write again."""
+    status = reader.status()
+    if reader.state() != "running":
+        return False
+    pids = [pid for pid in (status.get("pid"), status.get("supervisor_pid")) if pid]
+    return any(run_process_alive(pid, status) for pid in pids)
+
+
 def import_run(bundle: Path, home: Path | None = None, force: bool = False) -> RunReader:
     """Add a bundle to the local store and return the imported run.
 
@@ -550,6 +559,11 @@ def import_run(bundle: Path, home: Path | None = None, force: bool = False) -> R
                 with trash.store_lock(home):
                     if _present(target) and not force:
                         raise FileExistsError(f"run {run_id} is already in the store (use --force)")
+                    # A run that is still being written cannot be displaced: its process
+                    # writes by path, so its next records would land in the bundle's copy.
+                    # `tt restore` refuses for the same reason.
+                    if _present(target) and _being_written(RunReader(target)):
+                        raise FileExistsError(f"run {run_id} is still running; stop it first")
                     # --force over a run that is here already. That run leaves
                     # whole, for the trash, where `tt rm` would have put it:
                     # nothing of it is mixed with the bundle's files, and

@@ -158,6 +158,18 @@ def test_bad_crc_preserves_existing_run(home, tmp_path):
     assert sorted(p.name for p in runs_dir(home).iterdir()) == [reader.id]
 
 
+def test_forced_import_refuses_a_run_that_is_still_running(home, tmp_path):
+    reader = make_run(home)
+    # This test's own process stands in for a training process that is alive.
+    atomic_write_json(reader.paths.status_json, {"state": "running", "pid": os.getpid()})
+    assert RunReader(reader.paths.root).state() == "running"
+    before = sorted(p.name for p in reader.paths.root.rglob("*"))
+    with pytest.raises(FileExistsError, match="still running"):
+        import_run(bundle(tmp_path / "good.zip", reader.id), home, force=True)
+    assert sorted(p.name for p in reader.paths.root.rglob("*")) == before
+    assert not _imported_events(RunReader(reader.paths.root))
+
+
 def test_forced_import_does_not_follow_existing_symlink(home, tmp_path):
     reader = make_run(home)
     outside = tmp_path / "outside.txt"
