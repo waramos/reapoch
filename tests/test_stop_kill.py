@@ -129,16 +129,15 @@ def test_kill_ignoring_run_and_child(kill_store, tmp_path, capsys, mode):
         assert cli.main(["stop", reader.id, "--kill"]) == 0
         assert f"{reader.id} stopped" in capsys.readouterr().out
         if proc is not None:
-            # This test is the script's parent. Until it collects the script, the script's
-            # id still answers on macOS, where an ended process cannot be told from a live one.
+            # Where the test started the script itself, it is the script's parent: until it
+            # collects the script, the script's id still answers on macOS, where an ended
+            # process cannot be told from a live one. Elsewhere this waits for the launcher.
             proc.wait(timeout=15)
         until(lambda: all(not running(pid) for pid in pids))
         assert reader.status()["state"] == "stopped"
         assert reader.status()["forced_stop"] is True
         assert reader.status().get("failure") is None
         assert reader.status()["ended_at"]
-        if proc is not None:
-            proc.wait(timeout=15)
         assert cli.main(["stop", reader.id, "--kill"]) == 0
         assert "already ended (stopped)" in capsys.readouterr().out
     finally:
