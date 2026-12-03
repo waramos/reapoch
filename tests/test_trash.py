@@ -215,6 +215,18 @@ def test_a_swap_that_fails_half_way_is_undone(store, monkeypatch):
     assert trash.journal_path().read_bytes() == before, "nothing happened, so nothing is written"
 
 
+def test_a_run_whose_supervisor_may_still_write_is_never_displaced(store):
+    reader = make_run()
+    assert main(["rm", reader.id]) == 0
+    atomic_write_json(reader.paths.run_json, {"id": reader.id})
+    # The script has called finish(); its supervisor has yet to write the exit code.
+    status = {"state": "finished", "supervisor_pid": os.getpid()}
+    atomic_write_json(reader.paths.status_json, status)
+    with pytest.raises(RuntimeError, match="still running"):
+        trash.restore(reader.id, force=True)
+    assert (trash_dir() / reader.id).is_dir() and reader.paths.status_json.is_file()
+
+
 def test_a_running_run_is_never_displaced(store):
     reader = make_run()
     assert main(["rm", reader.id]) == 0

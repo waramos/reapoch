@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import math
@@ -195,6 +196,17 @@ def _resolves_inside(base: Path, candidate: Path) -> bool:
     except (OSError, RuntimeError, ValueError):
         return False
     return resolved != root and resolved.is_relative_to(root)
+
+
+def sync_not_offered(error: OSError) -> bool:
+    """Whether a failed sync means the filesystem has no such operation at all.
+
+    Some network and user-space filesystems refuse to sync a file or a directory. That is
+    how the person's disk is, every time, and holding back on its account would never end.
+    Any other failure (an input/output error, a full disk) is news about this one write.
+    """
+    codes = {errno.EINVAL, errno.ENOSYS, errno.ENOTSUP, getattr(errno, "EOPNOTSUPP", None)}
+    return error.errno in codes
 
 
 def durable_replace(tmp: Path, final: Path, replace=None) -> OSError | None:
@@ -563,12 +575,18 @@ def program_on_path(name: str) -> str | None:
     was started in, which may be a project that arrived from someone else, and elsewhere an
     empty or relative entry of `PATH` means that same directory.
     """
-    # A name that says its own kind (`tool.exe`) is looked for as written.
-    suffix = ".exe" if sys.platform == "win32" and not os.path.splitext(name)[1] else ""
+    windows = sys.platform == "win32"
+    # A name with a dot may say its own kind (`tool.exe`) or not (`python3.12`).
+    suffixes = ("",) if not windows else (".exe", "") if os.path.splitext(name)[1] else (".exe",)
     for directory in os.environ.get("PATH", "").split(os.pathsep):
-        candidate = os.path.join(directory, name + suffix)
-        if os.path.isabs(directory) and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-            return os.path.abspath(candidate)
+        if windows:
+            directory = directory.strip('"')  # an entry with a space in it is often quoted
+        if not os.path.isabs(directory):
+            continue
+        for suffix in suffixes:
+            candidate = os.path.join(directory, name + suffix)
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return os.path.abspath(candidate)
     return None
 
 

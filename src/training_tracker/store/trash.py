@@ -38,7 +38,7 @@ from typing import Any
 from .._util import is_link, json_line, now, private_mkdir, read_jsonl, safe_join, sha256_file, warn
 from ..paths import runs_dir, trash_dir, tt_home
 from .layout import valid_run_id
-from .reader import RunAmbiguous, RunNotFound, RunReader, is_run_dir
+from .reader import RunAmbiguous, RunNotFound, RunReader, is_run_dir, run_being_written
 from .writer import JsonlWriter
 
 JOURNAL_NAME = "journal.jsonl"
@@ -494,7 +494,8 @@ def restore(
                     f"run {run_id} is in the store; --force swaps the two, "
                     "and the copy in the store goes to the trash"
                 )
-            if RunReader(target).state() == "running":
+            present = RunReader(target)
+            if present.state() == "running" or run_being_written(present.status()):
                 raise RuntimeError(f"run {run_id} is still running; stop it first")
             displaced = free_slot(home, run_id)
 

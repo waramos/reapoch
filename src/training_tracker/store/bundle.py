@@ -39,7 +39,7 @@ from .._util import (
 from ..paths import ensure_store, runs_dir, staging_dir, tt_home
 from . import trash
 from .layout import RunPaths, valid_run_id
-from .reader import RunReader, run_process_alive
+from .reader import RunReader, run_being_written
 from .shareable import (
     LOCAL_STATUS_KEYS,
     is_absolute_path,
@@ -507,19 +507,7 @@ def _present(path: Path) -> bool:
 
 def _being_written(reader: RunReader) -> bool:
     """Whether a process recorded for the run is alive now, so that it may write again."""
-    status = reader.status()
-    # `created` too: the supervisor writes that state and both process ids before the script
-    # reaches `tt.init()`, and a script that never calls the SDK stays in it while it runs.
-    # The supervisor writes the status once more when the script exits, whatever state the
-    # script itself has recorded: a script may call `finish()` and go on with its cleanup.
-    supervisor = status.get("supervisor_pid")
-    if supervisor and run_process_alive(supervisor, status):
-        return True
-    # The script's own process counts only until it has ended the run: a notebook that has
-    # finished a run stays alive and writes nothing more.
-    if status.get("state", "created") not in ("running", "created"):
-        return False
-    return bool(status.get("pid")) and run_process_alive(status.get("pid"), status)
+    return run_being_written(reader.status())
 
 
 def import_run(bundle: Path, home: Path | None = None, force: bool = False) -> RunReader:

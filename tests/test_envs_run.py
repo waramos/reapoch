@@ -1017,6 +1017,9 @@ def test_an_empty_path_for_the_child_is_not_replaced_by_the_launchers_own(tmp_pa
     (tmp_path / f"trainer{suffix}").chmod(0o755)
     monkeypatch.setenv("PATH", str(tmp_path))
     assert child_path({"PATH": ""}) == ""
-    assert child_path({"Path": "x"}) == "x" and child_path({}) is None
+    assert child_path({}) is None
+    # Only Windows spells it another way, and there any case is the same variable.
+    other = {"Path": "x"}
+    assert child_path(other) == ("x" if sys.platform == "win32" else None)
     with pytest.raises(FileNotFoundError):
         resolve_command("trainer", child_path({"PATH": ""}))

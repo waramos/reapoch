@@ -123,7 +123,9 @@ def test_on_windows_a_tool_is_started_from_path_and_never_from_the_working_direc
         directory.mkdir()
     for name in ("git.exe", "ssh.exe"):
         (here / name).write_bytes(b"")
+        (here / name).chmod(0o755)
     (tools / "ssh.exe").write_bytes(b"")
+    (tools / "ssh.exe").chmod(0o755)
     monkeypatch.chdir(here)
     monkeypatch.setattr(_util.sys, "platform", "win32")
     monkeypatch.setenv("PATH", os.pathsep.join(["", ".", str(tools)]))
@@ -150,6 +152,13 @@ def test_on_windows_a_tool_is_started_from_path_and_never_from_the_working_direc
     with pytest.raises(Started):
         pull._run(["ssh", "host"])
     assert started == [str(tools / "ssh.exe")]
+    # A dot in a name does not always say its kind, and an entry with a space is quoted.
+    (tools / "python3.12.exe").write_bytes(b"")
+    (tools / "python3.12.exe").chmod(0o755)
+    assert _util.program_on_path("python3.12") == str(tools / "python3.12.exe")
+    assert _util.program_on_path("ssh.exe") == str(tools / "ssh.exe")
+    monkeypatch.setenv("PATH", f'"{tools}"')
+    assert _util.program_on_path("ssh") == str(tools / "ssh.exe")
 
 
 def test_a_tool_is_never_started_through_a_relative_entry_of_path(monkeypatch, tmp_path):
@@ -174,11 +183,33 @@ def test_the_transport_is_stopped_when_it_sends_more_than_a_pull_may_bring(monke
     result = pull._run([sys.executable, "-c", echo], input=b"request", timeout=60)
     assert (result.returncode, result.stdout, result.stderr) == (0, b"request", b"e" * 9)
 
-    monkeypatch.setattr(pull, "MAX_RESPONSE_BYTES", 1000)
     monkeypatch.setattr(pull, "MAX_STDERR_BYTES", 4)
+    last = "import sys; sys.stderr.write('e' * 9 + 'last')"
+    result = pull._run([sys.executable, "-c", last], input=b"", timeout=60)
+    # The end of the messages is what is kept, and the loss is said.
+    assert result.stderr == b"[tt] earlier messages were dropped\nlast"
+
+    monkeypatch.setattr(pull, "MAX_RESPONSE_BYTES", 1000)
     flood = "import sys; sys.stderr.write('e' * 9); sys.stdout.buffer.write(b'x' * 10_000_000)"
     with pytest.raises(pull.PullError, match="more than one pull may bring"):
         pull._run([sys.executable, "-c", flood], input=b"", timeout=60)
+
+
+def test_a_transport_that_does_not_answer_is_stopped_with_what_it_started(monkeypatch):
+    import time
+
+    from training_tracker.remote import pull
+
+    # The child outlives its parent and holds the pipes, as ssh's helpers do.
+    child = "import time; time.sleep(60)"
+    parent = (
+        "import subprocess, sys, time; "
+        f"subprocess.Popen([sys.executable, '-c', {child!r}]); time.sleep(60)"
+    )
+    began = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        pull._run([sys.executable, "-c", parent], input=b"x" * 1_000_000, timeout=1)
+    assert time.monotonic() - began < 30
 
 
 def test_git_is_given_no_way_to_start_a_program(monkeypatch, tmp_path):

@@ -7,7 +7,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from .._util import json_line, private_mkdir, warn
+from .._util import json_line, private_mkdir, sync_not_offered, warn
 
 
 class JsonlWriter:
@@ -41,6 +41,9 @@ class JsonlWriter:
             line = json_line(obj)
         except (TypeError, ValueError) as exc:
             warn(f"dropped a record for {self.path.name}: {exc}")
+            # Nothing of it will reach the file, and a caller about to delete on its
+            # strength must be able to tell.
+            self.written = self.synced = False
             return
         with self._lock:
             self._buffer.append(line)
@@ -71,11 +74,12 @@ class JsonlWriter:
                     try:
                         os.fsync(handle.fileno())
                         self.synced = True
-                    except OSError:
-                        # Some filesystems refuse it. The line is written all the same, so
-                        # it counts as written; what may not be done is to delete on its
-                        # strength, and `synced` says so.
-                        self.synced = False
+                    except OSError as exc:
+                        # The line is written all the same, so it counts as written; what
+                        # may not be done is to delete on its strength, and `synced` says
+                        # so. A filesystem that offers no sync at all is another matter:
+                        # there nothing is ever more certain than this.
+                        self.synced = sync_not_offered(exc)
             self.written = True
         except OSError as exc:
             self.written = False

@@ -22,7 +22,7 @@ from ..launcher.supervisor import _sdk_path
 from . import registry
 from .probe import PREFIX
 from .runner import Stopped, run_command
-from .tools import on_path
+from .tools import child_path, on_path
 
 PROBE = Path(__file__).with_name("probe.py")
 # Importing torch for the first time can take a while on a cold disk.
@@ -41,7 +41,7 @@ def _command(entry: Any) -> tuple[list[str], dict[str, str]]:
     if not os.path.isabs(argv[0]):
         # A pixi environment is started through pixi, which is looked for on
         # PATH and nowhere else.
-        program = on_path(argv[0], env.get("PATH") or env.get("Path"))
+        program = on_path(argv[0], child_path(env))
         if program is None:
             raise FileNotFoundError(f"{argv[0]} is not installed: it was not found on PATH")
         argv[0] = program

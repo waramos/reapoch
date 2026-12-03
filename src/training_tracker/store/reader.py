@@ -88,6 +88,24 @@ def _windows_process_started(pid: int) -> float | None:
         return None
 
 
+def run_being_written(status: dict) -> bool:
+    """Whether a process recorded for the run is alive on this machine and may write again."""
+    if status.get("host") and status["host"] != socket.gethostname():
+        return False
+    ended = status.get("state", "created") not in ("running", "created")
+    # The supervisor writes the status once more when the script exits, whatever state the
+    # script itself has recorded: a script may call `finish()` and go on with its cleanup.
+    # The exit code is in that last write. Once it is there the supervisor has done with
+    # the run, though its process may live on: a queue worker goes on to the next job.
+    waited_for = not (ended and status.get("exit_code") is not None)
+    if waited_for and run_process_alive(status.get("supervisor_pid"), status):
+        return True
+    # The script's own process counts only until it has ended the run: a notebook that has
+    # finished a run stays alive and writes nothing more. `created` counts: the supervisor
+    # writes that state before the script reaches `tt.init()`.
+    return not ended and run_process_alive(status.get("pid"), status)
+
+
 def run_process_alive(pid: Any, status: dict) -> bool:
     """Whether this process exists and is the one the run recorded, not a later one with its id.
 

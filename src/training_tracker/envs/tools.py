@@ -59,8 +59,7 @@ def on_path(name: str, path: str | None = None) -> str | None:
     `PATH`. conda and mamba are often there twice, as `conda.bat` and as
     `conda.exe`, and a batch file goes through cmd.exe (see `batch_file_problem`).
     """
-    text = os.environ.get("PATH", "") if path is None else path
-    directories = [entry for entry in text.split(os.pathsep) if os.path.isabs(entry)]
+    directories = _path_directories(os.environ.get("PATH", "") if path is None else path)
     if sys.platform != "win32":
         return _in_directories(name, directories, ("",))
     return _in_directories(name, directories, (".exe",)) or _in_directories(
@@ -74,7 +73,18 @@ def child_path(env: dict[str, str]) -> str | None:
     An empty `PATH` is an answer, not an absence: the launcher's own directories may all
     have been taken out of it, and falling back to this process's `PATH` would put them back.
     """
-    return env["PATH"] if "PATH" in env else env.get("Path")
+    if sys.platform != "win32":
+        return env.get("PATH")
+    # Windows does not mind the letters' case, and `Path` is how it usually spells it.
+    return next((value for key, value in env.items() if key.upper() == "PATH"), None)
+
+
+def _path_directories(text: str) -> list[str]:
+    """The absolute directories a `PATH` names."""
+    entries = text.split(os.pathsep)
+    if sys.platform == "win32":
+        entries = [entry.strip('"') for entry in entries]  # quoted when it holds a space
+    return [entry for entry in entries if os.path.isabs(entry)]
 
 
 def resolve_command(program: str, path: str | None = None) -> str:
@@ -91,8 +101,7 @@ def resolve_command(program: str, path: str | None = None) -> str:
         return program
     found = on_path(program, path)
     if found is None and sys.platform == "win32" and os.path.splitext(program)[1]:
-        text = os.environ.get("PATH", "") if path is None else path
-        directories = [entry for entry in text.split(os.pathsep) if os.path.isabs(entry)]
+        directories = _path_directories(os.environ.get("PATH", "") if path is None else path)
         found = _in_directories(program, directories, ("",))
     if found is None:
         raise FileNotFoundError(errno.ENOENT, "not found on PATH", program)

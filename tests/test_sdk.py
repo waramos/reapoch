@@ -452,6 +452,54 @@ def test_a_record_after_a_broken_manifest_line_starts_on_a_line_of_its_own(tmp_p
     assert again.entries()[-1]["step"] == 3 and again.latest().exists()
 
 
+def test_nothing_is_pruned_when_only_the_new_checkpoint_missed_the_disk(tmp_path, monkeypatch):
+    from training_tracker.sdk import checkpoints
+
+    manager = CheckpointManager(tmp_path, keep_last=1)
+    manager.save({}, step=1)
+    first = manager.latest()
+
+    def not_synced(tmp, final, replace=None):
+        (replace or os.replace)(tmp, final)
+        return OSError(5, "input/output error")
+
+    monkeypatch.setattr(checkpoints, "durable_replace", not_synced)
+    manager.save({}, step=2)
+    assert first.exists()
+
+
+def test_a_disk_that_offers_no_sync_still_has_its_old_checkpoints_removed(tmp_path, monkeypatch):
+    import errno
+
+    manager = CheckpointManager(tmp_path, keep_last=1)
+    manager.save({}, step=1)
+    first = manager.latest()
+
+    def not_offered(fd):
+        raise OSError(errno.EINVAL, "invalid argument")
+
+    monkeypatch.setattr(os, "fsync", not_offered)
+    manager.save({}, step=2)
+    # Held back here, nothing would ever be removed and the disk would fill.
+    assert not first.exists() and manager.latest().exists()
+
+
+def test_a_record_that_cannot_be_written_as_json_licenses_nothing(tmp_path):
+    from training_tracker.store.writer import JsonlWriter
+
+    writer = JsonlWriter(tmp_path / "lines.jsonl", durable=True)
+    writer.write({"fine": 1})
+    assert writer.written and writer.synced
+    writer.write({(1, 2): "a key json cannot hold"})
+    assert not writer.written and not writer.synced
+    # And a checkpoint whose metrics have such a key is recorded under the key's text.
+    manager = CheckpointManager(tmp_path / "run", keep_last=1)
+    manager.save({}, step=1)
+    manager.save({}, step=2, metrics={(1, 2): 0.5})
+    again = CheckpointManager(tmp_path / "run", keep_last=1)
+    assert again.entries()[-1]["step"] == 2 and again.latest().exists()
+
+
 def test_nothing_is_pruned_when_the_manifest_cannot_be_written(tmp_path, monkeypatch):
     manager = CheckpointManager(tmp_path, keep_last=1)
     manager.save({}, step=1)

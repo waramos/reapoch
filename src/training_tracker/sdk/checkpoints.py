@@ -16,7 +16,16 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from .._util import durable_replace, now, private_mkdir, read_jsonl, safe_join, sha256_file, warn
+from .._util import (
+    durable_replace,
+    now,
+    private_mkdir,
+    read_jsonl,
+    safe_join,
+    sha256_file,
+    sync_not_offered,
+    warn,
+)
 from ..store import retention
 from ..store.writer import JsonlWriter
 
@@ -231,7 +240,7 @@ class CheckpointManager:
                 and not isinstance(value, bool)
                 and math.isfinite(value)
             ):
-                clean[key] = float(value)
+                clean[str(key)] = float(value)
         entry = {
             "file": name,
             "step": int(step),
@@ -248,13 +257,18 @@ class CheckpointManager:
             self._entries = [e for e in self._entries if e["file"] != name] + [entry]
             self._entries.sort(key=lambda r: (r["step"], r["t"]))
             self._history.append(entry)
-            if self._manifest.synced:
+            # The new file must be known to be on the disk as well as its line: an older
+            # checkpoint removed on the strength of either alone could be the last one.
+            if self._manifest.synced and (error is None or sync_not_offered(error)):
                 self._prune()
             elif not self._warned_unsynced:
                 # Written but not known to be on the disk: after a power cut the line could
                 # be gone while a deletion made on its strength is not.
                 self._warned_unsynced = True
-                warn("the checkpoint manifest did not reach the disk; older checkpoints are kept")
+                warn(
+                    "the new checkpoint is not known to be on the disk; older checkpoints are "
+                    "kept until a save is"
+                )
         else:
             # The new file is on disk but the manifest does not name it, so a later reader
             # cannot find it. Removing older checkpoints now could leave none it can use.

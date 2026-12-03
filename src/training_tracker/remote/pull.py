@@ -33,7 +33,13 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from .._util import atomic_write_json, program_on_path, read_json
+from .._util import (
+    atomic_write_json,
+    kill_process_tree,
+    own_process_group,
+    program_on_path,
+    read_json,
+)
 from ..paths import ensure_store, runs_dir
 from ..store.bundle import _unsafe_part
 from ..store.layout import valid_run_id
@@ -275,57 +281,75 @@ def _run(command: list[str], **options: Any) -> subprocess.CompletedProcess:
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        # ssh starts helpers of its own. They hold the pipes open, so stopping the transport
+        # means stopping all of them.
+        **own_process_group(),
     )
     out, err = bytearray(), bytearray()
-    too_much = threading.Event()
+    too_much, dropped = threading.Event(), threading.Event()
 
     def feed() -> None:
         try:
             proc.stdin.write(options.get("input") or b"")
-            proc.stdin.close()
         except OSError:
             pass  # it ended without reading its request; its exit code says so
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
 
-    def take(stream: Any, into: bytearray, limit: int, fatal: bool) -> None:
-        while chunk := stream.read(65536):
-            if len(into) + len(chunk) <= limit:
-                into.extend(chunk)
-            elif fatal:
+    def take_answer() -> None:
+        while chunk := proc.stdout.read1(65536):
+            if len(out) + len(chunk) > MAX_RESPONSE_BYTES:
                 # The remote is not trusted. What it sends is counted as it arrives, not
                 # after all of it is in memory.
                 too_much.set()
-                proc.kill()
                 return
-            # Messages past their allowance are read and dropped, so the pipe never fills.
+            out.extend(chunk)
+
+    def take_messages() -> None:
+        while chunk := proc.stderr.read1(65536):
+            err.extend(chunk)
+            if len(err) > MAX_STDERR_BYTES:
+                # The end is kept: the last lines say what went wrong and what was skipped.
+                del err[: len(err) - MAX_STDERR_BYTES]
+                dropped.set()
 
     threads = [
-        threading.Thread(target=feed, daemon=True),
-        threading.Thread(
-            target=take, args=(proc.stdout, out, MAX_RESPONSE_BYTES, True), daemon=True
-        ),
-        threading.Thread(
-            target=take, args=(proc.stderr, err, MAX_STDERR_BYTES, False), daemon=True
-        ),
+        threading.Thread(target=work, daemon=True) for work in (feed, take_answer, take_messages)
     ]
     for thread in threads:
         thread.start()
+    timeout = options.get("timeout")
+    deadline = None if timeout is None else time.monotonic() + timeout
+    timed_out = False
     try:
-        proc.wait(timeout=options.get("timeout"))
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait()
-        raise
+        while proc.poll() is None and not too_much.is_set():
+            if deadline is not None and time.monotonic() > deadline:
+                timed_out = True
+                break
+            time.sleep(0.05)
     finally:
+        # Also on Ctrl+C: the transport has a group of its own and would not hear it.
+        if proc.poll() is None:
+            kill_process_tree(proc, grace=2.0)
         for thread in threads:
             thread.join(timeout=5)
-        for stream in (proc.stdout, proc.stderr):
-            stream.close()
+        if not any(thread.is_alive() for thread in threads):
+            # A reader still blocked holds its stream's lock, and closing would wait for it
+            # for ever. Such a thread ends with this process.
+            for stream in (proc.stdout, proc.stderr):
+                stream.close()
+    if timed_out:
+        raise subprocess.TimeoutExpired(command, timeout)
     if too_much.is_set():
         raise PullError(
             f"the remote sent more than one pull may bring ({MAX_RESPONSE_BYTES} bytes); "
             "nothing was copied"
         )
-    return subprocess.CompletedProcess(command, proc.returncode, bytes(out), bytes(err))
+    messages = (b"[tt] earlier messages were dropped\n" if dropped.is_set() else b"") + bytes(err)
+    return subprocess.CompletedProcess(command, proc.returncode, bytes(out), messages)
 
 
 def pull_once(

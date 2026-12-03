@@ -194,11 +194,11 @@ def gpu_energy(reader: RunReader) -> dict[str, Any]:
     # The lower of the two middle values: with few samples, the mean of an ordinary
     # interval and a gap would make the gap itself look ordinary.
     median_dt = statistics.median_low(dts) if dts else 0.0
-    # With only one or two intervals the samples cannot say what is ordinary: two samples
-    # an hour apart have an hour as their median. Then the interval the run asked for is
-    # used, when it was recorded. With more, what was observed stands: a sampler may run
-    # slower than it was asked to, and its samples are still one unbroken record.
-    asked = _asked_interval(reader) if len(dts) < 3 else None
+    # A single interval cannot say what is ordinary: two samples an hour apart have an
+    # hour as their median. Then the interval the run asked for is used, when it was
+    # recorded. With more, what was observed stands: a sampler may run slower than it was
+    # asked to, and its samples are still one unbroken record.
+    asked = _asked_interval(reader) if len(dts) < 2 else None
     gap_limit = max(_MIN_GAP_SECONDS, _GAP_MEDIAN_FACTOR * (asked or median_dt))
 
     price_samples = []

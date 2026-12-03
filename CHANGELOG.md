@@ -23,7 +23,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A search takes back a run id whose launch was refused before the run existed, so the next attempt starts the run instead of resuming nothing.
 - `tt diagnose` and the dashboard's queue page no longer take another program with a reused process id for the run or the worker.
 - On Windows a program named without a directory is started only from `PATH`: one that `PATH` lacks is refused instead of being looked for in the working directory, and `tt analyze`, `tt preflight`, `tt pull` and the tracker's own calls to git follow the same rule.
-- No older checkpoint is removed on a manifest line that is not known to be on the disk, and a record written after a broken manifest line starts on a line of its own.
+- No older checkpoint is removed unless the new one and its manifest line are known to be on the disk (a filesystem that offers no sync at all is taken as it is), and a record written after a broken manifest line starts on a line of its own.
 - `tt import --force` refuses a run whose supervisor is still alive, whatever state the script has recorded.
 - A program named without a directory is refused when no absolute directory of `PATH` has it, on every system: an empty or relative entry of `PATH` is never searched.
 - `tt pull` counts the transport's answer as it arrives and stops it past the limit, instead of holding all of it in memory first.

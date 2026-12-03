@@ -1150,3 +1150,13 @@ def test_a_sampler_slower_than_it_was_asked_to_be_is_still_one_record(isolated: 
     result = gpu_energy(RunReader(reader.paths.root))
     assert result["seconds_covered"] == pytest.approx(600.0)
     assert result["joules"] == pytest.approx(60_000.0)
+
+
+def test_three_samples_from_a_slow_sampler_are_one_record(isolated: Path) -> None:
+    samples = [{"t": float(t), "m": {"gpu/power_w": 100.0}} for t in (0, 60, 120)]
+    reader = _write_run(isolated, "20261117-100012-abab", samples)
+    reader.paths.provenance_json.write_text(
+        json.dumps({"settings": {"capture": {"telemetry_interval": 2.0}}}), encoding="utf-8"
+    )
+    result = gpu_energy(RunReader(reader.paths.root))
+    assert result["seconds_covered"] == pytest.approx(120.0)
