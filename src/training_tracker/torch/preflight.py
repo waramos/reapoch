@@ -784,6 +784,12 @@ def include_data(report, loader, batch, *, held=False):
     report["data"] = data
     resource = report["resources"]["system"]
     counted = 0 if held else (data["resident_bytes"] or 0)
+    if held and "sources" in report:
+        report["sources"]["system"] = (
+            report["sources"]["system"]
+            .replace("plus resident data", "(resident data is already out of the free reading)")
+            .replace("+ resident data", "(resident data is already out of the free reading)")
+        )
     needed = resource["needed_low_bytes"] + counted
     report["resources"]["system"] = _verdict(
         needed, math.ceil(needed * HIGH_FACTOR), resource["free_bytes"]

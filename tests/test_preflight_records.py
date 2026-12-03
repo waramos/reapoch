@@ -155,3 +155,13 @@ def test_show_native_bfloat16(record, capsys, native, passed, emulated):
     assert ("bf16 (emulated)" in line) is emulated
     assert "bf16_native" not in line
     assert "fp16=yes" in line
+
+
+def test_a_word_that_holds_the_letters_oom_is_not_out_of_memory(record):
+    failure = {"type": "FileNotFoundError", "message": "no such file: data/bedroom/001.png"}
+    write_record(record, status="tight", mode="error", failure=failure)
+    facts = diagnose(RunReader(record))["completion"]["facts"]
+    assert not [fact for fact in facts if fact["id"] == "preflight_oom"]
+    write_record(record, status="tight", mode="error", failure={"type": "X", "message": "OOM."})
+    facts = diagnose(RunReader(record))["completion"]["facts"]
+    assert [fact for fact in facts if fact["id"] == "preflight_oom"]

@@ -704,7 +704,10 @@ def price_samples(
             priced += kwh
     # A manual price in another currency cannot be added to fetched money.
     incompatible = (
-        fetched_currency and fallback_kwh and fallback is not None and currency != fetched_currency
+        fetched_currency
+        and fallback_kwh
+        and fallback is not None
+        and (currency or "").upper() != fetched_currency.upper()
     )
     if incompatible:
         missing_kwh += fallback_kwh

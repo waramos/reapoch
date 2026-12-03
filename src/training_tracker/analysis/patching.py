@@ -66,14 +66,31 @@ def _score(output: Any, metric: Metric, notes: list[str], batch: Any = None) -> 
     return score
 
 
+def _other_form(output: Any, scored: float, metric: Any, batch: Any) -> bool:
+    """Whether the metric gives another value for this output once it has no gradient.
+
+    Only a remark depends on the answer, so an output that cannot be rebuilt without its
+    graph (a container this module does not know) counts as no difference found.
+    """
+    try:
+        with torch.no_grad():
+            plain = float(_score(_detached(output), metric, [], batch))
+    except Exception:  # noqa: BLE001
+        return False
+    return abs(plain - scored) > 1e-6
+
+
 def _detached(output: Any) -> Any:
     """The same output with every tensor cut from the graph."""
     if isinstance(output, torch.Tensor):
         return output.detach()
     if isinstance(output, Mapping):
-        return type(output)((key, _detached(value)) for key, value in output.items())
+        values = {key: _detached(value) for key, value in output.items()}
+        return values if type(output) is dict else type(output)(values)
     if isinstance(output, (list, tuple)):
-        return type(output)(_detached(value) for value in output)
+        items = [_detached(value) for value in output]
+        # A named tuple takes its fields one by one.
+        return type(output)(*items) if hasattr(output, "_fields") else type(output)(items)
     return output
 
 
@@ -333,10 +350,13 @@ def attribution_patching(
     max_patches = _limit(max_patches, "max_patches", 400)
     if clean_inputs.shape != corrupted_inputs.shape:
         raise ValueError("clean and corrupted inputs must have matching shapes")
-    clean = _batch(clean_inputs, device, max_samples)
+    clean = _batch(clean_inputs, device, max_samples).detach().clone()
     corrupted = _batch(corrupted_inputs, device, max_samples).detach().clone()
-    if corrupted.is_floating_point():
-        corrupted.requires_grad_(True)
+    # Both ends alike, so a metric that asks whether its output has a gradient gets the
+    # same answer for each, even through a model with no trainable weights.
+    for end in (clean, corrupted):
+        if end.is_floating_point():
+            end.requires_grad_(True)
     call, notes = forward or model, []
     targets = to_device(targets[: len(clean)] if targets is not None else None, device)
     # Corruption and patched mixtures are judged against the clean examples' targets.
@@ -352,17 +372,21 @@ def attribution_patching(
         with capture(model, names, to_cpu=True) as clean_seen:
             clean_output = call(clean)
             clean_score = float(_score(clean_output, metric, notes, (clean, targets)).detach())
-            with torch.no_grad():
-                plain = float(_score(_detached(clean_output), metric, [], (clean, targets)))
+            two_forms = _other_form(clean_output, clean_score, metric, (clean, targets))
             del clean_output
-        if abs(plain - clean_score) > 1e-6:
+        with capture(model, names, detach=False) as seen:
+            corrupted_output = call(corrupted)
+            score = _score(corrupted_output, metric, notes, (corrupted, targets))
+        # An end whose output is saturated can hide the difference; the other may show it.
+        if two_forms or _other_form(
+            corrupted_output, float(score.detach()), metric, (corrupted, targets)
+        ):
             notes.append(
                 "The metric takes a differentiable form where a gradient is needed. Both ends "
                 "of this estimate use that form, so its scores are not those of activation "
                 "patching, which uses the metric as it is."
             )
-        with capture(model, names, detach=False) as seen:
-            score = _score(call(corrupted), metric, notes, (corrupted, targets))
+        del corrupted_output
         if set(seen) != set(names) or set(clean_seen) != set(names):
             raise ValueError("a selected layer did not run on both input batches")
         corrupted_score = float(score.detach())
@@ -632,6 +656,10 @@ def _context_call(ctx: Context) -> tuple[Callable, Metric]:
 
         def call(inputs):
             targets = ctx.targets if ctx.targets is not None else ctx.intervention_targets
+            if targets is not None and len(inputs) > len(targets):
+                # More examples than there are targets: one of steering's two groups, run
+                # for what its layers do. The targets belong to other examples.
+                return ctx.forward(inputs) if ctx.forward is not None else ctx.model(inputs)
             batch = (
                 inputs
                 if targets is None

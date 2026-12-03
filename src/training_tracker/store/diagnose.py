@@ -209,7 +209,8 @@ def _preflight_facts(reader, failure):
         )
     elif isinstance(failure, dict):
         message = (str(failure.get("type", "")) + " " + str(failure.get("message", ""))).lower()
-        oom = "outofmemory" in message or "out of memory" in message or "oom" in message
+        # The word, not the letters: `bedroom/001.png not found` is not out of memory.
+        oom = bool(re.search(r"outofmemory|out of memory|\boom\b", message))
         tight = any(
             resource.get("status") == "tight" for resource in report.get("resources", {}).values()
         )

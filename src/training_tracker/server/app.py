@@ -74,6 +74,7 @@ from ..store.shareable import (
     shareable_name,
     shareable_provenance,
     shareable_status,
+    shareable_text,
 )
 from ..store.summary import summarize
 from . import envs_api
@@ -125,13 +126,20 @@ _FALLBACK_PAGE = """<!doctype html><meta charset="utf-8"><title>Reapoch</title>
 
 
 def _clean(value: Any, redact: Callable[[str], str] | None = None) -> Any:
-    """JSON has no NaN or infinity; send null instead. `redact` rewrites every string value."""
+    """JSON has no NaN or infinity; send null instead.
+
+    `redact` rewrites every string, a mapping's keys included: a path is as readable as
+    the name of a setting as it is as its value.
+    """
     if isinstance(value, float):
         return value if math.isfinite(value) else None
     if isinstance(value, str):
         return value if redact is None else redact(value)
     if isinstance(value, dict):
-        return {k: _clean(v, redact) for k, v in value.items()}
+        return {
+            (redact(k) if redact is not None and isinstance(k, str) else k): _clean(v, redact)
+            for k, v in value.items()
+        }
     if isinstance(value, (list, tuple)):
         return [_clean(v, redact) for v in value]
     return value
@@ -251,10 +259,29 @@ def _public_status(status: Any) -> dict[str, Any]:
 
 
 def _public_row(row: Any) -> Any:
-    """A run row whose environment is a name, never a directory."""
-    if isinstance(row, dict) and "environment" in row:
-        return {**row, "environment": shareable_name(row["environment"])}
-    return row
+    """A run row whose environment is a name, never a directory, and whose failure
+    message has no directory in it either."""
+    if not isinstance(row, dict):
+        return row
+    shown = dict(row)
+    if "environment" in shown:
+        shown["environment"] = shareable_name(shown["environment"])
+    failure = shown.get("failure")
+    if isinstance(failure, dict) and "message" in failure:
+        shown["failure"] = {**failure, "message": shareable_text(failure["message"])}
+    return shown
+
+
+def _public_version(version: dict[str, Any]) -> dict[str, Any]:
+    """A registered model version without where it is kept or where its environment is."""
+    shown = {key: value for key, value in version.items() if key != "path"}
+    lineage_block = shown.get("lineage")
+    if isinstance(lineage_block, dict) and isinstance(lineage_block.get("environment"), dict):
+        shown["lineage"] = {
+            **lineage_block,
+            "environment": shareable_environment(lineage_block["environment"]),
+        }
+    return shown
 
 
 def _public_events(events: list[Any]) -> list[Any]:
@@ -305,7 +332,14 @@ def _refusal(request: Request, loopback_only: bool) -> JSONResponse | None:
     host = (headers.get("host") or "").lower()
     # Refuse requests addressed to another host name. This stops a web page
     # on another origin from reaching the API through DNS rebinding.
-    if loopback_only and host.rsplit(":", 1)[0] not in _LOOPBACK_HOSTS:
+    # An IPv6 address is in brackets and holds colons of its own: `[::1]` has no port.
+    # Only digits after `]:` are a port; anything else is part of another name.
+    address, bracket, rest = host.partition("]")
+    if host.startswith("[") and (not rest or (rest[0] == ":" and rest[1:].isdigit())):
+        name = address + bracket
+    else:
+        name = host.rsplit(":", 1)[0]
+    if loopback_only and name not in _LOOPBACK_HOSTS:
         return _refuse(403, "host not allowed")
 
     changes_state = request.method not in _SAFE_METHODS
@@ -972,7 +1006,7 @@ def create_app(
             listed.append(
                 {
                     "name": model["name"],
-                    "versions": [{k: v for k, v in ver.items() if k != "path"} for ver in versions],
+                    "versions": [_public_version(ver) for ver in versions],
                 }
             )
         return listed

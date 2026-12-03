@@ -413,5 +413,66 @@ def test_a_supervised_spec_judged_by_its_loss_gives_the_loss_its_targets(tmp_pat
     )
     # Attribution is not handed class targets it was not asked to explain.
     assert ctx.targets is None and len(ctx.intervention_targets) == len(ctx.clean_inputs)
+    from collections import namedtuple
+
+    Output = namedtuple("Output", "logits extra")
+    graph = torch.ones(2, requires_grad=True) * 2
+    cut = patching._detached(Output(graph, [graph, "text"]))
+    assert isinstance(cut, Output) and not cut.logits.requires_grad
+    assert not cut.extra[0].requires_grad and cut.extra[1] == "text"
     patching.ANALYSES["activation_patching"](ctx, Sink(tmp_path / "run", step=3), {})
     assert load_result(tmp_path / "run", "activation-patching-step3")["data"]["blocks"]
+
+
+def test_attribution_patching_treats_both_ends_alike_whatever_the_model_returns(tmp_path):
+    from collections import namedtuple
+
+    from training_tracker.analysis import patching
+
+    Output = namedtuple("Output", "logits extra")
+
+    class Pooled(torch.nn.Module):
+        """No weights at all, and an output in a container of its own."""
+
+        def __init__(self):
+            super().__init__()
+            self.pool = torch.nn.AvgPool2d(1)
+
+        def forward(self, x):
+            return Output(self.pool(x) * 4 - 2, "text")
+
+    seen = []
+
+    def metric(output):
+        seen.append(output.logits.requires_grad)
+        soft = torch.sigmoid(output.logits)
+        return (soft if output.logits.requires_grad else (soft > 0.5).float()).mean()
+
+    torch.manual_seed(0)
+    images = torch.rand(4, 1, 4, 4)
+    result = patching.attribution_patching(None, Pooled(), images, images.clone(), ["pool"], metric)
+    # Scored with a gradient at both ends; once more without, to look for a second form of
+    # the metric, which the clean end already shows.
+    assert seen == [True, False, True]
+    text = " ".join(str(block) for block in result["blocks"])
+    assert "differentiable form" in text
+
+
+def test_a_steering_group_larger_than_the_targets_is_run_for_its_activations(tmp_path):
+    from training_tracker.analysis import patching
+
+    images, labels = class_data()
+    ctx = spec.supervised(
+        request(),
+        classifier(),
+        images,
+        labels,
+        loss=torch.nn.functional.cross_entropy,
+        corrupt=lambda x: 1 - x,
+    )
+    call, _ = patching._context_call(ctx)
+    more = torch.cat([ctx.clean_inputs, ctx.clean_inputs, ctx.clean_inputs[:1]])
+    assert len(more) > len(ctx.intervention_targets)
+    # Not a loss: there are no targets for these examples.
+    assert call(more).shape[0] == len(more)
+    assert call(ctx.clean_inputs).dim() == 0

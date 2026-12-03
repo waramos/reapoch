@@ -802,6 +802,12 @@ def _link_directory(link: Path, target: Path) -> None:
         _winapi.CreateJunction(str(target), str(link))
 
 
+@pytest.mark.parametrize("name", ["step-1.pt.", "step-1.pt ", "sub./file.bin", "sub /file"])
+def test_safe_join_refuses_a_second_spelling_of_a_name(tmp_path, name):
+    # Windows drops trailing dots and spaces, so these would name a file that has another name.
+    assert safe_join(tmp_path, name) is None
+
+
 def test_safe_join_refuses_a_link_that_points_outside(tmp_path):
     outside = tmp_path / "outside"
     outside.mkdir()

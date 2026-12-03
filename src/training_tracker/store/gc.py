@@ -250,7 +250,12 @@ def _plan_run(
         if _is_link(info) or not stat.S_ISREG(info.st_mode):
             odd.append({"file": entry["file"], "why": "not a regular file"})
             continue
-        present.append({**entry, "size": info.st_size})
+        # Which file this is, whatever the record calls it: on a file system that ignores
+        # case, `STEP-1.PT` and `step-1.pt` are one file under two names.
+        identity = (
+            (info.st_dev, info.st_ino) if info.st_ino else os.path.normcase(os.path.abspath(path))
+        )
+        present.append({**entry, "size": info.st_size, "_identity": identity})
 
     remove: list[dict[str, Any]] = []
     kept: list[dict[str, str]] = []
@@ -272,10 +277,18 @@ def _plan_run(
                 keep.setdefault(entry["file"], "no recorded hash")
             elif digest.lower() in protected:
                 keep.setdefault(entry["file"], "another run started from it")
+        held = {entry["_identity"]: entry["file"] for entry in present if entry["file"] in keep}
+        going: set[Any] = set()
         for entry in present:
             if entry["file"] in keep:
                 kept.append({"file": entry["file"], "why": keep[entry["file"]]})
-            else:
+            elif entry["_identity"] in held:
+                # Another record of a file that is kept: removing it by this name would
+                # remove the kept file.
+                same = held[entry["_identity"]]
+                kept.append({"file": entry["file"], "why": f"the same file as {same}"})
+            elif entry["_identity"] not in going:
+                going.add(entry["_identity"])
                 remove.append(
                     {"file": entry["file"], "size": entry["size"], "step": entry.get("step")}
                 )

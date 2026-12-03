@@ -27,7 +27,7 @@ The server sends no `Access-Control-Allow-Origin` header, so a page on another o
 
 ### Actions
 
-By default no request can make the server start a program. `tt serve --allow-actions` lets the dashboard create environments and start their interpreters: it turns on `POST /api/envs/jobs`, `POST /api/envs/jobs/{id}/cancel` and `POST /api/envs/check`. Without the flag those three answer 403 with `{"detail": "actions are off: start the dashboard with tt serve --allow-actions"}`, and everything else under `/api/envs` still answers, so the page can show the plan and the command to copy.
+By default no request can make the server start a program. `tt serve --allow-actions` lets the dashboard create environments and start their interpreters: it turns on `POST /api/envs/jobs`, `POST /api/envs/jobs/{id}/cancel` and `POST /api/envs/check`. The flag also allows `PUT /api/settings/energy` (below), which starts no program but writes `energy.region` and `energy.live` to the global settings file. Without the flag the three `/api/envs` requests answer 403 with `{"detail": "actions are off: start the dashboard with tt serve --allow-actions"}`, and everything else under `/api/envs` still answers, so the page can show the plan and the command to copy.
 
 - The flag exists on the command line only. No settings file and no environment variable turns it on, so nothing that arrives with a project can.
 - It is refused together with a `--host` that is not a loopback address: `tt serve` then prints why and exits with status 2.

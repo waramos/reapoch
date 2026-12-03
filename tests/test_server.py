@@ -407,3 +407,31 @@ def test_logs_endpoint(client):
     body = client.get(f"/api/runs/{client.first.id}/logs?stream=stdout&tail=9").json()
     assert body["text"] == "line two\n" and body["size"] == 18
     assert client.get(f"/api/runs/{client.first.id}/logs?stream=nope").status_code == 400
+
+
+def test_keys_failure_messages_and_model_environments_carry_no_directory(client, monkeypatch):
+    from training_tracker.server import app as server_app
+    from training_tracker.store import registry
+
+    cleaned = server_app._clean({"a/b": [{"k": "v"}], 3: "x"}, str.upper)
+    assert cleaned == {"A/B": [{"K": "V"}], 3: "X"}
+
+    row = {"environment": "D:/venvs/example", "failure": {"message": "no D:/data/set/train.csv"}}
+    shown = server_app._public_row(row)
+    assert shown == {"environment": "example", "failure": {"message": "no train.csv"}}
+    assert server_app._public_row({"failure": None}) == {"failure": None}
+
+    run = tt.init(project="proj", name="src", argv=[])
+    run.checkpoints.save({"w": 1}, step=5, metrics={"val/loss": 0.5})
+    run.finish()
+    registry.promote(RunReader(run.dir), "demo-model")
+    real = registry.get_model
+
+    def elsewhere(*args):
+        model = real(*args)
+        model["lineage"]["environment"] = {"kind": "venv", "name": "D:/venvs/example"}
+        return model
+
+    monkeypatch.setattr(registry, "get_model", elsewhere)
+    (model,) = client.get("/api/models").json()
+    assert model["versions"][0]["lineage"]["environment"] == {"kind": "venv", "name": "example"}

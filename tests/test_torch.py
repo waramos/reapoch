@@ -469,7 +469,7 @@ def test_fidelity_check_fails_for_a_model_that_computes_something_else(store):
     assert fidelity["outputs"][0]["cosine"] < 0.999
 
 
-@pytest.mark.parametrize("works", [True, False])
+@pytest.mark.parametrize("works", [True, False, "fails at its step"])
 def test_float16_autocast_is_used_only_with_a_working_gradient_scaler(
     store, monkeypatch, capsys, works
 ):
@@ -482,19 +482,28 @@ def test_float16_autocast_is_used_only_with_a_working_gradient_scaler(
         asked.append(name)
         if not works:
             raise RuntimeError("no float64 on this device")
-        return real("cpu")
+        scaler = real("cpu")
+        if works is not True:
+            # A scaler that constructs and then cannot unscale, as on a device with no float64.
+            def unscale(optimizer):
+                raise RuntimeError("no float64 on this device")
+
+            scaler.unscale_ = unscale
+        return scaler
 
     monkeypatch.setattr(torch.amp, "GradScaler", make)
     run = tt.init(project="p", argv=[])
     backend = _cpu(run)
     backend.name, backend._backend, backend.capabilities = "mps", MpsBackend(), {"amp": True}
     model = _model()
-    trainer = Trainer(run, model, torch.optim.SGD(model.parameters(), lr=0.05), _step,
-                      backend=backend, amp=True)  # fmt: skip
+    # Made with gradients switched off, as a script might: the check still needs them.
+    with torch.no_grad():
+        trainer = Trainer(run, model, torch.optim.SGD(model.parameters(), lr=0.05), _step,
+                          backend=backend, amp=True)  # fmt: skip
     run.finish()
     events = [e for e in RunReader(run.dir).events() if e["type"] == "amp_unavailable"]
     assert asked and set(asked) == {"mps"}
-    if works:
+    if works is True:
         assert trainer.autocast_type == "mps" and trainer.scaler is not None and not events
     else:
         # Float16 without a scaler lets small gradients round to zero: full precision instead.

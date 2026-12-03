@@ -435,6 +435,12 @@ def test_missing_day_fallback_no_price_and_mixed_currencies(store, monkeypatch):
     assert "No price could be had for 2026-11-19" in text
     assert "the entered price is in GBP and the fetched one in EUR" in text
     assert "the cost is not computed" in text
+    # The same currency in other letters is the same currency.
+    for spelling in ("EUR", "eur"):
+        live = prices.price_samples(
+            [(START, 3_600_000, 1), (START + 86400, 3_600_000, 1)], SOURCE, 0.3, spelling, None
+        )
+        assert live["cost"] == pytest.approx(0.2 + 0.3)
 
 
 def record(run_id):

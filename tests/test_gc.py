@@ -485,3 +485,25 @@ def test_the_command_takes_its_defaults_from_the_settings(isolated, capsys, tmp_
 
     with pytest.raises(SystemExit, match="keep_last"):
         gc_cli.cmd_gc(_args("--keep-last", "-3"))
+
+
+def test_a_second_name_for_a_kept_checkpoint_does_not_remove_it(isolated):
+    reader = make_run("a")
+    best = name_of(2)
+    alias = best.upper()
+    records = read_jsonl(reader.paths.checkpoint_manifest)
+    # A manifest from elsewhere that names the best checkpoint a second time in other
+    # letters. Where the file system ignores case both names are one file.
+    records.insert(0, {"file": alias, "step": 0, "sha256": "0" * 64})
+    reader.paths.checkpoint_manifest.write_text(
+        "".join(json.dumps(record) + "\n" for record in records), encoding="utf-8"
+    )
+    one_file = (reader.paths.checkpoints_dir / alias).exists()
+    found = gc.plan(isolated, at=later(20))
+    (run,) = found["runs"]
+    assert alias not in [item["file"] for item in run["checkpoints"]]
+    if one_file:
+        assert {"file": alias, "why": f"the same file as {best}"} in run["kept"]
+    gc.apply(found, isolated)
+    assert (reader.paths.checkpoints_dir / best).is_file()
+    assert "_identity" not in json.dumps(found)

@@ -63,12 +63,14 @@ def _working_scaler(device_type: str, device: Any) -> tuple[Any, str | None]:
         scaler = torch.amp.GradScaler(device_type)
         if not scaler.is_enabled():
             return None, "GradScaler is disabled by this torch build"
-        weight = torch.nn.Parameter(torch.ones(1, device=device))
-        optimizer = torch.optim.SGD([weight], lr=0.0)
-        scaler.scale((weight * 1.0).sum()).backward()
-        scaler.unscale_(optimizer)
-        scaler.step(optimizer)
-        scaler.update()
+        # A Trainer made where gradients are switched off still trains with them on.
+        with torch.inference_mode(False), torch.enable_grad():
+            weight = torch.nn.Parameter(torch.ones(1, device=device))
+            optimizer = torch.optim.SGD([weight], lr=0.0)
+            scaler.scale((weight * 1.0).sum()).backward()
+            scaler.unscale_(optimizer)
+            scaler.step(optimizer)
+            scaler.update()
         return torch.amp.GradScaler(device_type), None
     except Exception as exc:  # noqa: BLE001
         return None, f"{type(exc).__name__}: {str(exc)[:200]}"
@@ -179,7 +181,8 @@ class Trainer:
                     # Any other device autocasts to float16 (the CPU uses bfloat16, which
                     # has float32's range). Without a scaler a small gradient rounds to
                     # zero in float16 and the step is taken with it, so float16 is used
-                    # only where a scaled step was seen to work.
+                    # only where a scaled step was seen to work. XPU above is the one
+                    # exception: it goes on without a scaler and records that it does.
                     self.scaler, reason = _working_scaler(device_type, self.device)
                     if self.scaler is None:
                         self.autocast_type = None

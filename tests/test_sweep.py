@@ -674,3 +674,43 @@ def test_the_default_cut_window_is_three(script):
     assert parser.parse_args(["sweep", "--grid", "lr=0.2"]).cut_window is None
     with pytest.raises(SystemExit, match="--cut-window needs --cuts"):
         cli(["sweep", "--grid", "lr=0.2", "--cut-window", "3", "--", *script])
+
+
+def test_a_cut_that_was_decided_stands_when_the_search_goes_on(monkeypatch):
+    def candidate(name, state, *cuts):
+        return {"id": name, "batch": 0, "state": state, "cuts": list(cuts), "final": None}
+
+    record = {
+        "id": "s",
+        "cuts": [2, 5],
+        "keep": [2, 1],
+        "mode": "max",
+        "sampler": {},
+        "audit": 0,
+        "candidates": [
+            # Kept at the first cut, then failed on the way to the second.
+            candidate(
+                "c1",
+                "failed",
+                {"value": 0.9, "rank": 1, "kept": True},
+                {"value": None, "failed": "the run crashed", "kept": False},
+            ),
+            candidate("c2", "waiting", {"value": 0.8, "rank": 2, "kept": True}),
+            candidate("c3", "cut", {"value": 0.7, "rank": 3, "kept": False}),
+            candidate("c4", "cut", {"value": 0.6, "rank": 4, "kept": False}),
+        ],
+    }
+    stages = []
+
+    def stage(record, index, live, *rest):
+        stages.append((index, [c["id"] for c in live]))
+        return "out_of_time" if index == 1 else None
+
+    monkeypatch.setattr(sweep, "_stage", stage)
+    monkeypatch.setattr(sweep, "save", lambda record: None)
+    assert sweep._search(record, None, False, None, print, None) == "out_of_time"
+    # Only the candidate the cut kept and that still stands goes on: the one it dropped is
+    # not put in the failed one's place.
+    assert stages[-1] == (1, ["c2"])
+    third = record["candidates"][2]
+    assert third["cuts"][0] == {"value": 0.7, "rank": 3, "kept": False} and third["state"] == "cut"

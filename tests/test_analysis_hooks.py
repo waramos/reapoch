@@ -113,14 +113,22 @@ def test_recorded_activations_are_reduced_where_they_are_produced(monkeypatch):
         return Leaving()
 
     monkeypatch.setattr(activations, "capture", watching)
-    monkeypatch.setattr(activations, "PROBE_BATCH", 4)
     values = activations.layer_activations(model, ["0", "2"], inputs)
     # One value per example and unit, the same as reducing the whole output afterwards.
     assert values["0"].shape == (10, 3) and values["2"].shape == (10, 2)
     for name in whole:
         assert torch.allclose(values[name], whole[name], atol=1e-6)
     # What the hooks held was already reduced: no (N, C, H, W) tensor waits for the pass to end.
-    assert all(tensor.dim() == 2 and len(tensor) <= 4 for tensor in kept[0].values())
+    assert all(tensor.dim() == 2 for tensor in kept[0].values())
+    # The examples go through together: a layer that uses its batch's statistics in eval
+    # mode gives what it gives for the whole batch.
+    normed = torch.nn.Sequential(
+        torch.nn.Linear(2, 2), torch.nn.BatchNorm1d(2, track_running_stats=False)
+    ).eval()
+    many = torch.cat([torch.rand(64, 2), torch.rand(1, 2) + 5])
+    with torch.no_grad():
+        together = normed(many)
+    assert torch.allclose(activations.layer_activations(normed, ["1"], many)["1"], together)
     with pytest.raises(ValueError, match="reduce needs detach"):
         with hooks.capture(model, ["0"], detach=False, reduce=lambda t: t):
             pass

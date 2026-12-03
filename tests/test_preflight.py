@@ -1360,8 +1360,11 @@ def test_data_already_in_memory_is_not_asked_for_twice(hardware, monkeypatch):
     assert report["resources"]["system"]["status"] == "fits"
     assert report["data"]["resident_bytes"] == held
     assert report["data"]["resident_in_account"] is False
+    assert "already out of the free reading" in report["sources"]["system"]
+    assert "plus resident data" not in pf.format_report(report)
     # A reading taken before the data was loaded still has to make room for it.
     supplied = pf.estimate(model, batch, batch_size=2, target="cpu", hardware=after_loading)
     pf.include_data(supplied, loader, batch)
     assert supplied["data"]["resident_in_account"] is True
+    assert "plus resident data" in supplied["sources"]["system"]
     assert supplied["resources"]["system"]["status"] != "fits"

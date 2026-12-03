@@ -79,10 +79,6 @@ def read_history(run_dir: Path | str) -> tuple[Path, list[dict[str, Any]]]:
     return directory, [by_step[step] for step in sorted(by_step)]
 
 
-# Examples run through the model at once while activations are recorded.
-PROBE_BATCH = 64
-
-
 @torch.no_grad()
 def layer_activations(
     model: torch.nn.Module, layers: list[str], inputs: torch.Tensor
@@ -92,30 +88,22 @@ def layer_activations(
     A channel of a convolution or a position-wise unit of a token model counts as one unit, its
     value averaged over positions. The model runs in eval mode and is put back as it was.
 
-    Each layer is reduced to its units as it is produced, and a batch of examples is run a
-    part at a time, so no more is held on the device than the forward pass itself needs.
+    Each layer is reduced to its units as it is produced, so the layers' full outputs are
+    not all held on the device until the pass ends. The examples still go through together:
+    a layer that uses the statistics of its batch in eval mode would answer differently to
+    a part of them.
     """
     device = next(model.parameters(), inputs).device
-    parts = (
-        [inputs[start : start + PROBE_BATCH] for start in range(0, len(inputs), PROBE_BATCH)]
-        if isinstance(inputs, torch.Tensor) and len(inputs) > PROBE_BATCH
-        else [inputs]
-    )
-    kept: dict[str, list[torch.Tensor]] = {name: [] for name in layers}
 
     def units(tensor: torch.Tensor) -> torch.Tensor:
         return unit_activations(tensor.float())
 
     with preserved(model), capture(model, layers, to_cpu=True, reduce=units) as seen:
-        for part in parts:
-            seen.clear()
-            model(to_device(part, device))
-            missing = [name for name in layers if name not in seen]
-            if missing:
-                raise ValueError(f"these layers did not run in the forward pass: {missing}")
-            for name in layers:
-                kept[name].append(seen[name])
-    return {name: torch.cat(values) for name, values in kept.items()}
+        model(to_device(inputs, device))
+        missing = [name for name in layers if name not in seen]
+        if missing:
+            raise ValueError(f"these layers did not run in the forward pass: {missing}")
+        return {name: seen[name] for name in layers}
 
 
 class ActivationRecorder(Callback):

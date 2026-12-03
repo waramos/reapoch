@@ -589,7 +589,13 @@ def _search(
                 live = [c for c in live if c["state"] != "failed"]
                 if not live:
                     break
-                live = _select(record, index, live)
+                if all("kept" in c["cuts"][index] for c in live):
+                    # This cut was decided before the search paused. Ranking again would
+                    # leave out a kept candidate that failed later and promote one that
+                    # was cut in its place.
+                    live = [c for c in live if c["cuts"][index]["kept"] is True]
+                else:
+                    live = _select(record, index, live)
                 save(record)
         wanted = int(sampler.get("trials") or 0) - len(record["candidates"])
         if propose is None or wanted <= 0:

@@ -158,8 +158,10 @@ def safe_join(base: Path, name: str) -> Path | None:
     of a manifest, a run id in a lineage record. Such files can come from
     another person's bundle, so the name is not trusted. Refused: anything that
     is not a non-empty string, NUL characters, absolute paths, drive letters
-    (any colon), `.` and `..` components, Windows device names, and any name
-    whose resolved location is not below `base`, which covers symbolic links.
+    (any colon), `.` and `..` components, components that end in a dot or a
+    space (Windows drops those, so `a.pt.` names the file `a.pt`), Windows device
+    names, and any name whose resolved location is not below `base`, which covers
+    symbolic links.
     Both `/` and `\\` count as separators on every platform.
     """
     if not isinstance(name, str) or not name or "\x00" in name or ":" in name:
@@ -168,6 +170,10 @@ def safe_join(base: Path, name: str) -> Path | None:
     # A part of only dots and spaces is empty (an absolute path or a doubled
     # slash), `.`, `..`, or something Windows reads as one of those.
     if any(not part.strip(". ") or is_windows_device(part) for part in parts):
+        return None
+    # Two spellings of one file would let a record of the second undo what was
+    # decided about the first.
+    if any(part != part.rstrip(". ") for part in parts):
         return None
     base = Path(base)
     candidate = base.joinpath(*parts)

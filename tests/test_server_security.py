@@ -982,3 +982,17 @@ def test_free_text_loses_a_home_directory_however_a_tool_spells_it(store, tmp_pa
         "50% of users",
     ):
         assert redact(text) == text
+
+
+@pytest.mark.parametrize(
+    "host,status",
+    [
+        ("[::1]", 200),
+        ("[::1]:8000", 200),
+        ("127.0.0.1", 200),
+        ("[::2]", 403),
+        ("[::1].example", 403),
+    ],
+)
+def test_the_ipv6_loopback_address_is_a_loopback_host_with_or_without_a_port(client, host, status):
+    assert client.get("/api/runs", headers={"Host": host}).status_code == status
