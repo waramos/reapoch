@@ -1025,6 +1025,11 @@ def test_the_ipv6_loopback_address_is_a_loopback_host_with_or_without_a_port(cli
         ("http://localhost:8765/page#part", 403),
         ("http://localhost:8765/", 403),
         ("http://user@localhost:8765", 403),
+        ("http://localhost:8765?", 403),
+        ("http://localhost:8765#", 403),
+        ("http://localhost:8765?#", 403),
+        ("http://local\thost:8765", 403),
+        ("HTTP://LOCALHOST:8765", 200),
     ],
 )
 def test_an_origin_is_read_as_strictly_as_a_host(client, run, origin, status):
@@ -1078,3 +1083,23 @@ def test_a_server_open_to_other_names_still_wants_a_web_origin(run, origin, refu
             headers={"Origin": origin},
         )
     assert (response.status_code == 403) == refused, response.text
+
+
+@pytest.mark.parametrize(
+    "host,name",
+    [
+        ("user@localhost", None),
+        ("user@server.example:8765", None),
+        (":8765", None),
+        ("", None),
+        ("[]", None),
+        ("[]:8765", None),
+        ("localhost:\u0668", None),
+        ("server.example:8765", "server.example"),
+        ("[::1]:8765", "[::1]"),
+    ],
+)
+def test_a_host_that_is_not_well_formed_has_no_name(host, name):
+    from training_tracker.server import app as server_app
+
+    assert server_app._host_name(host) == name

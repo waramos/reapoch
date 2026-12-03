@@ -23,6 +23,7 @@ link or junction or outside the store.
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import stat
@@ -63,12 +64,23 @@ class Policy:
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 raise ValueError(f"{name} must be a number of days")
-            if not math.isfinite(value) or value < 0:
+            if not _finite(value) or value < 0:
                 raise ValueError(f"{name} must be zero or more days")
         if isinstance(self.keep_last, bool) or not isinstance(self.keep_last, int):
             raise ValueError("keep_last must be a whole number")
         if self.keep_last < 0:
             raise ValueError("keep_last must be zero or more")
+
+
+def _finite(value: Any) -> bool:
+    """Whether this is a number a time or a count of days can be: a whole number too
+    large for a float is not, and asking `math.isfinite` about one raises."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 # --- looking at files without following links -----------------------------------------
@@ -117,11 +129,58 @@ def _identities(path: Path) -> set[Any]:
     return found
 
 
-def _readable(path: Path) -> bool:
+def _lines(path: Path, strict: bool = True) -> list[Any] | None:
+    """The records of a JSON-lines file, or None when what it holds cannot be told.
+
+    The store's ordinary readers take a file that cannot be read for an empty one, which
+    is right for showing a run and wrong for deciding what to delete: a manifest that
+    opens and then fails to read would leave every file it records looking unrecorded.
+    Here a file that is not there has no records, and one that is there and cannot be
+    read, or (when strict) holds a whole line that is not JSON, is unknown. What follows
+    the last line break is what a crash leaves: it counts if it reads as a record.
+    """
     try:
-        with open(path, "rb"):
-            return True
+        os.lstat(path)
+    except FileNotFoundError:
+        return []
     except OSError:
+        return None
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read()
+    except OSError:
+        return None
+    records = []
+    pieces = data.split(b"\n")
+    for number, raw in enumerate(pieces):
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            records.append(json.loads(raw))
+        except (ValueError, RecursionError):
+            if strict and number < len(pieces) - 1:
+                return None
+    return records
+
+
+def _settings_known(reader: RunReader) -> bool:
+    """Whether the settings the run recorded for its checkpoints can be read.
+
+    They say which checkpoints the run keeps for good. A record that is there and does
+    not read as one leaves that unknown.
+    """
+    path = reader.paths.provenance_json
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    try:
+        with open(path, "rb") as handle:
+            return isinstance(json.loads(handle.read()), dict)
+    except (OSError, ValueError, RecursionError):
         return False
 
 
@@ -140,9 +199,10 @@ def _recorded(reader: RunReader) -> set[Any] | None:
         (reader.paths.artifacts_dir, reader.paths.artifact_manifest),
     ):
         # A manifest that is there and cannot be read is not an empty one.
-        if _lstat(manifest) is not None and not _readable(manifest):
+        records = _lines(manifest)
+        if records is None:
             return None
-        for record in read_jsonl(manifest):
+        for record in records:
             if not isinstance(record, dict) or "file" not in record:
                 continue
             path = safe_join(directory, record["file"])
@@ -192,21 +252,34 @@ def _resolved(path: Path) -> Path | None:
 # --- deciding what to keep --------------------------------------------------------------
 
 
-def _declared_hashes(runs: list[RunReader]) -> set[str]:
-    """SHA-256 of every file some run declared as an input."""
+def _declared_hashes(runs: list[RunReader]) -> tuple[set[str], list[str]]:
+    """SHA-256 of every file some run declared as an input, and the runs whose
+    declarations cannot be read. With any of those, which checkpoints another run
+    started from is unknown."""
     hashes = set()
+    unread = []
     for reader in runs:
-        for record in read_jsonl(reader.paths.lineage):
+        # A run that is still going may be part-way through a line, so only a file that
+        # cannot be read at all counts as unknown.
+        records = _lines(reader.paths.lineage, strict=False)
+        if records is None:
+            unread.append(reader.id)
+            continue
+        for record in records:
             value = record.get("sha256") if isinstance(record, dict) else None
             if isinstance(value, str) and value:
                 hashes.add(value.lower())
-    return hashes
+    return hashes, unread
 
 
-def _best_metric(reader: RunReader, entries: list[dict[str, Any]]) -> tuple[str, str] | None:
+def _best_metric(
+    reader: RunReader, entries: list[dict[str, Any]], manifest: list[Any] | None = None
+) -> tuple[str, str] | None:
     """The metric this run's best checkpoint is judged by, and whether lower or higher is better."""
+    if manifest is None:
+        manifest = read_jsonl(reader.paths.checkpoint_manifest)
     # What the run itself last said, which a script may have set after it started.
-    for record in reversed(read_jsonl(reader.paths.checkpoint_manifest)):
+    for record in reversed(manifest):
         policy = record.get("policy") if isinstance(record, dict) else None
         if isinstance(policy, dict):
             name = policy.get("best_metric")
@@ -225,13 +298,16 @@ def _best_metric(reader: RunReader, entries: list[dict[str, Any]]) -> tuple[str,
     return None
 
 
-def _kept_by_the_run(reader: RunReader, entries: list[dict[str, Any]]) -> dict[str, str]:
+def _kept_by_the_run(
+    reader: RunReader, entries: list[dict[str, Any]], manifest: list[Any] | None = None
+) -> dict[str, str]:
     """Checkpoints the run was set to keep for good: every Nth save, and each that improved.
 
     Someone who asked for every tenth checkpoint wants a history of the training. A cleanup
     that took those away because the run is old would undo the setting.
     """
-    manifest = read_jsonl(reader.paths.checkpoint_manifest)
+    if manifest is None:
+        manifest = read_jsonl(reader.paths.checkpoint_manifest)
     policy: Any = None
     # What the run itself last said, which a script may have set after it started.
     for record in reversed(manifest):
@@ -247,7 +323,7 @@ def _kept_by_the_run(reader: RunReader, entries: list[dict[str, Any]]) -> dict[s
     wants_improved = policy.get("keep_improved") is True
     if not every and not wants_improved:
         return {}
-    name, mode = _best_metric(reader, entries) or (None, "min")
+    name, mode = _best_metric(reader, entries, manifest) or (None, "min")
     nth, improved = retention.marks(retention.saves(manifest), every, name, mode)
     reasons = {}
     for entry in entries:
@@ -296,17 +372,23 @@ def _own_directory(reader: RunReader, runs_root: Path | None) -> str | None:
 
 
 def _plan_run(
-    reader: RunReader, policy: Policy, protected: set[str], cutoff: float, at: float
+    reader: RunReader, policy: Policy, protected: set[str] | None, cutoff: float, at: float
 ) -> dict[str, Any]:
     """What to remove from one run that is over. Reads only."""
     directory = reader.paths.checkpoints_dir
     present = []
     odd = []
-    recorded = _recorded(reader)
+    # Read once and strictly: what the run keeps is worked out from these same records.
+    manifest = _lines(reader.paths.checkpoint_manifest)
+    recorded = _recorded(reader) if manifest is not None else None
+    why = None
     if recorded is None:
         # Which files this run records cannot be told, so none of them is chosen for
         # removal, as a checkpoint or as debris.
         why = "a manifest is not followed"
+    elif not _settings_known(reader):
+        why = "its settings cannot be read"
+    if why:
         return {"checkpoints": [], "kept": [], "temporary": [], "skipped": [{"why": why}]}
     manifests = _identities(reader.paths.checkpoint_manifest)
     linked: set[Any] = set()
@@ -334,14 +416,16 @@ def _plan_run(
             for entry in present[-policy.keep_last :]:
                 keep[entry["file"]] = "newest"
         if policy.keep_best:
-            best = _best(present, _best_metric(reader, present))
+            best = _best(present, _best_metric(reader, present, manifest))
             if best is not None:
                 keep.setdefault(best, "best")
-        for name, why in _kept_by_the_run(reader, present).items():
+        for name, why in _kept_by_the_run(reader, present, manifest).items():
             keep.setdefault(name, why)
         for entry in present:
             digest = entry.get("sha256")
-            if not isinstance(digest, str) or not digest:
+            if protected is None:
+                keep.setdefault(entry["file"], "what other runs started from cannot be told")
+            elif not isinstance(digest, str) or not digest:
                 # Without a hash there is no telling whether another run started from it.
                 keep.setdefault(entry["file"], "no recorded hash")
             elif digest.lower() in protected:
@@ -387,7 +471,8 @@ def plan(
     at = now() if at is None else at
     cutoff = at - policy.older_than_days * _DAY
     runs = list_runs(home)
-    protected = _declared_hashes(runs)
+    declared, unread = _declared_hashes(runs)
+    protected = None if unread else declared
     runs_root = _resolved(runs_dir(home))
 
     result: dict[str, Any] = {
@@ -399,6 +484,9 @@ def plan(
         "active_runs": 0,
         "recent_runs": 0,
     }
+    for run_id in unread:
+        why = "its lineage cannot be read, so no checkpoint of any run is removed"
+        result["skipped"].append({"run_id": run_id, "why": why})
     for reader in runs:
         project = reader.meta().get("project")
         project = project if isinstance(project, str) and project else "unsorted"
@@ -484,11 +572,16 @@ def _remove_tree(root: Path) -> None:
     os.rmdir(root)
 
 
-def apply(result: dict[str, Any], home: Path | None = None) -> dict[str, Any]:
+def apply(
+    result: dict[str, Any], home: Path | None = None, at: float | None = None
+) -> dict[str, Any]:
     """Carry out a plan made by `plan`. Returns what was actually removed.
 
-    The planner is asked again first, with the plan's own policy and time, and only
-    what both the plan and the planner name is removed. A run that is active again is
+    The planner is asked again first, with the plan's own policy and its time or the
+    time of applying, whichever is earlier, and only what both the plan and the planner
+    name is removed. `at` is the time of applying, which is now unless given: a plan
+    that claims to be from the future does not make anything older than it is. A run
+    that is active again is
     skipped, a name that leads outside its directory is skipped, and a link is never
     followed. Each run records what was removed from it, in its checkpoint
     manifest and as one `gc` event.
@@ -512,7 +605,7 @@ def apply(result: dict[str, Any], home: Path | None = None) -> dict[str, Any]:
     # wish to remove: the planner is asked again, with the plan's own policy and time, and
     # only what both name is removed. A run or a file under a name the planner does not
     # use (another spelling of a directory, a file the planner keeps) is in no fresh plan.
-    fresh = _planned_again(result, home)
+    fresh = _planned_again(result, home, now() if at is None else at)
     agreed = {run["run_id"]: run for run in fresh["runs"]} if fresh else {}
     # What one entry keeps protects only that entry's removals, so a run that a plan
     # names twice (in any letters) is left alone: the planner never writes such a plan.
@@ -654,17 +747,22 @@ def apply(result: dict[str, Any], home: Path | None = None) -> dict[str, Any]:
 _NOT_NOW = "the planner would not remove it now"
 
 
-def _planned_again(result: dict[str, Any], home: Path) -> dict[str, Any] | None:
+def _planned_again(result: dict[str, Any], home: Path, applied: float) -> dict[str, Any] | None:
     """The plan the planner makes now from the given plan's own policy and time, or None
-    when the plan does not say how it was made. Then nothing is agreed and nothing goes."""
+    when the plan does not say how it was made. Then nothing is agreed and nothing goes.
+
+    The time is the plan's, so that what has aged since is not added to it, but never
+    later than the time of applying: ages are measured on this machine's clock, not on
+    what a plan says the time is.
+    """
     at = result.get("at")
-    if isinstance(at, bool) or not isinstance(at, (int, float)) or not math.isfinite(at):
+    if not _finite(at) or not _finite(applied):
         return None
     try:
         policy = Policy(**result["policy"])
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError, OverflowError):
         return None
-    return plan(home, policy, at)
+    return plan(home, policy, min(float(at), float(applied)))
 
 
 def _trashed_after_plan(path: Path, item: dict[str, Any], result: dict[str, Any]) -> bool:
@@ -675,8 +773,6 @@ def _trashed_after_plan(path: Path, item: dict[str, Any], result: dict[str, Any]
     """
     at, age = result.get("at"), item.get("age_days")
     info = _plain_dir(path)
-    if info is None or not all(
-        isinstance(value, (int, float)) and not isinstance(value, bool) for value in (at, age)
-    ):
+    if info is None or not _finite(at) or not _finite(age):
         return False
     return info.st_mtime > at - age * _DAY + 1.0

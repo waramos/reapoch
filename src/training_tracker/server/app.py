@@ -410,12 +410,18 @@ def _refusal(request: Request, loopback_only: bool) -> JSONResponse | None:
     if source is None:
         source = headers.get("referer")
     if source is not None:
+        text = source.strip()
         try:
-            origin = urlsplit(source.strip())
+            origin = urlsplit(text)
             origin_netloc = origin.netloc.lower()
             scheme = origin.scheme.lower()
-            # An origin is a scheme, a name and a port. A referer is a page's address.
-            if not whole_page and (origin.path or origin.query or origin.fragment):
+            # The parser drops tabs and line breaks and an empty `?` or `#` before it
+            # reads, so what it returns can look cleaner than what was sent. No address
+            # holds a space or a control character, and an origin is a scheme, a name
+            # and a port and nothing else (a referer is a page's address).
+            if any(ch.isspace() or ch < " " or ch == "\x7f" for ch in text):
+                scheme = ""
+            if not whole_page and text.lower() != f"{scheme}://{origin_netloc}":
                 scheme = ""
         except ValueError:
             origin_netloc = scheme = ""

@@ -95,7 +95,7 @@ def test_runs_that_ended_recently_or_have_not_ended_are_left_alone(isolated):
 
     found = gc.plan(isolated, at=later(20))
     assert [run["run_id"] for run in found["runs"]] == [recent.id], "a running run is never listed"
-    gc.apply(found, isolated)
+    gc.apply(found, isolated, at=later(400))
     assert files(running) == [name_of(step) for step in LOSSES]
     assert files(recent) == [name_of(2), name_of(5)]
 
@@ -201,7 +201,7 @@ def test_one_project_can_be_cleaned_on_its_own(isolated):
     found = gc.plan(isolated, gc.Policy(project="mine"), at=later(400))
     assert [run["run_id"] for run in found["runs"]] == [mine.id]
     assert found["trash"] == [], "the trash belongs to no project"
-    gc.apply(found, isolated)
+    gc.apply(found, isolated, at=later(400))
     assert files(mine) == [name_of(2), name_of(5)]
     assert files(theirs) == [name_of(step) for step in LOSSES]
     assert (trash_dir(isolated) / "old-run").is_dir()
@@ -214,7 +214,7 @@ def test_apply_removes_the_files_and_records_it(isolated):
     reader = make_run("a")
     found = gc.plan(isolated, at=later(20))
     expected = found["totals"]["bytes"]
-    done = gc.apply(found, isolated)
+    done = gc.apply(found, isolated, at=later(400))
     assert done["checkpoints"] == 3 and done["bytes"] == expected and done["skipped"] == []
     assert done["projects"] == {"p": {"runs": 1, "checkpoints": 3, "bytes": expected}}
     assert files(reader) == [name_of(2), name_of(5)]
@@ -231,7 +231,7 @@ def test_apply_removes_the_files_and_records_it(isolated):
 
     again = gc.plan(isolated, at=later(20))
     assert again["totals"]["checkpoints"] == 0 and again["totals"]["bytes"] == 0
-    assert gc.apply(again, isolated)["checkpoints"] == 0
+    assert gc.apply(again, isolated, at=later(400))["checkpoints"] == 0
     assert len([e for e in reader.events() if e["type"] == "gc"]) == 1
 
 
@@ -240,7 +240,7 @@ def test_a_run_that_became_active_again_is_skipped(isolated):
     found = gc.plan(isolated, at=later(20))
     status = reader.status()
     atomic_write_json(reader.paths.status_json, {**status, "state": "running", "pid": os.getpid()})
-    done = gc.apply(found, isolated)
+    done = gc.apply(found, isolated, at=later(400))
     assert done["checkpoints"] == 0
     assert done["skipped"] == [{"run_id": reader.id, "why": "the run is active again"}]
     assert files(reader) == [name_of(step) for step in LOSSES]
@@ -283,7 +283,7 @@ def test_a_plan_cannot_reach_outside_the_store(isolated, tmp_path):
         ],
     }
     trash_dir(isolated).mkdir(parents=True, exist_ok=True)
-    done = gc.apply(forged, isolated)
+    done = gc.apply(forged, isolated, at=later(400))
     assert done["checkpoints"] == 0 and done["temporary_files"] == 0 and done["trash"] == 0
     assert done["bytes"] == 0
     assert outside.read_bytes() == b"keep me" and inside.is_file()
@@ -316,7 +316,7 @@ def test_old_temporary_files_are_removed_and_fresh_ones_kept(isolated):
         "checkpoints/.step-000000009.pkl.1234.tmp",
     ]
     assert found["totals"]["temporary_files"] == 2 and found["totals"]["bytes"] == 20
-    done = gc.apply(found, isolated)
+    done = gc.apply(found, isolated, at=later(400))
     assert done["temporary_files"] == 2 and done["bytes"] == 20
     assert not old.exists() and not nested.exists()
     assert fresh.exists() and not_temporary.exists() and busy.exists()
@@ -340,7 +340,7 @@ def test_the_trash_is_emptied_of_what_has_been_there_long_enough(isolated):
     assert {"trash": "loose-file.txt", "why": "not a plain directory"} in found["skipped"]
     assert gc.plan(isolated, gc.Policy(trash_days=60))["trash"] == []
 
-    done = gc.apply(found, isolated)
+    done = gc.apply(found, isolated, at=later(400))
     assert done["trash"] == 1 and done["bytes"] == 102
     assert not old.exists() and recent.is_dir() and (trash / "loose-file.txt").is_file()
 
@@ -388,13 +388,13 @@ def test_links_are_removed_or_skipped_but_never_followed(isolated, tmp_path):
         "why": "the run directory is a link, not a directory",
     } in found["skipped"]
 
-    done = gc.apply(found, isolated)
+    done = gc.apply(found, isolated, at=later(400))
     assert done["trash"] == 1 and not doomed.exists()
     assert sorted(path.name for path in precious.iterdir()) == ["data.bin", "old.tmp"]
     assert (trash / "linked-run").exists() and reader.paths.root.is_dir()
 
     forged = {"runs": [{"run_id": "20200101-000000-zzzz", "checkpoints": [{"file": name_of(1)}]}]}
-    assert gc.apply(forged, isolated)["checkpoints"] == 0
+    assert gc.apply(forged, isolated, at=later(400))["checkpoints"] == 0
     assert files(reader) == [name_of(1)]
 
 
@@ -511,7 +511,7 @@ def test_a_second_name_for_a_kept_checkpoint_does_not_remove_it(isolated):
     # removal beside the first as kept: applying it leaves the file where it is.
     older = json.loads(json.dumps(found))
     older["runs"][0]["checkpoints"].append({"file": alias, "size": 1, "step": 0})
-    done = gc.apply(older, isolated)
+    done = gc.apply(older, isolated, at=later(400))
     assert (reader.paths.checkpoints_dir / best).is_file()
     assert (reader.paths.checkpoints_dir / alias).exists()
     assert {"run_id": reader.id, "file": alias, "why": "the same file as a kept one"} in [
@@ -553,7 +553,7 @@ def test_a_recorded_file_whose_name_ends_in_tmp_is_not_debris(isolated):
     ]
     # A plan from elsewhere that lists the checkpoint as debris does not remove it either.
     planned["temporary"].append({"file": "checkpoints/step-000000001.tmp", "size": 1})
-    done = gc.apply(found, isolated)
+    done = gc.apply(found, isolated, at=later(400))
     assert kept.is_file() and not debris.exists() and done["temporary_files"] == 1
     assert [item["why"] for item in done["skipped"]] == ["a recorded file"]
 
@@ -570,12 +570,12 @@ def test_applying_a_plan_spares_what_it_keeps_and_what_a_manifest_leads_to(isola
     assert [item["file"] for item in run["temporary"]] == ["checkpoints/best.tmp"]
     # A plan that keeps a file and lists it as debris too: kept wins.
     run["kept"].append({"file": "best.tmp", "why": "best"})
-    done = gc.apply(json.loads(json.dumps(found)), isolated)
+    done = gc.apply(json.loads(json.dumps(found)), isolated, at=later(400))
     assert unrecorded.is_file() and done["temporary_files"] == 0
     # A plan that keeps a name this module does not follow removes nothing of the run.
     run["kept"] = [{"file": "best.tmp.", "why": "best"}]
     run["checkpoints"] = [{"file": name_of(1), "size": 1, "step": 1}]
-    done = gc.apply(json.loads(json.dumps(found)), isolated)
+    done = gc.apply(json.loads(json.dumps(found)), isolated, at=later(400))
     assert unrecorded.is_file() and files(reader) == [name_of(1)]
     assert "the plan keeps a name that is not followed" in [s["why"] for s in done["skipped"]]
 
@@ -585,7 +585,7 @@ def test_applying_a_plan_spares_what_it_keeps_and_what_a_manifest_leads_to(isola
         handle.write(json.dumps({"file": "sub./step-1.tmp", "step": 9}) + "\n")
     assert gc.plan(isolated)["runs"][0]["temporary"] == []
     run["kept"], run["checkpoints"] = [], []
-    done = gc.apply(json.loads(json.dumps(found)), isolated)
+    done = gc.apply(json.loads(json.dumps(found)), isolated, at=later(400))
     assert unrecorded.is_file()
     assert "the manifest is not followed" in [s["why"] for s in done["skipped"]]
 
@@ -603,7 +603,7 @@ def test_a_run_named_twice_in_a_plan_is_left_alone(isolated):
             {"run_id": reader.id, "temporary": [{"file": "checkpoints/best.tmp", "size": 1}]},
         ]
     }
-    done = gc.apply(plan, isolated)
+    done = gc.apply(plan, isolated, at=later(400))
     assert unrecorded.is_file() and done["temporary_files"] == 0
     assert [s["why"] for s in done["skipped"]] == ["named more than once in the plan"] * 2
 
@@ -624,7 +624,7 @@ def test_the_file_a_recorded_link_leads_to_is_not_debris(isolated):
     found = gc.plan(isolated)
     assert found["runs"][0]["temporary"] == []
     found["runs"][0]["temporary"].append({"file": "checkpoints/data.tmp", "size": 1})
-    gc.apply(found, isolated)
+    gc.apply(found, isolated, at=later(400))
     assert data.is_file()
 
 
@@ -638,28 +638,28 @@ def test_only_what_the_planner_would_remove_now_is_removed(isolated, monkeypatch
 
     # A plan that does not say how it was made removes nothing.
     bare = {"runs": [{"run_id": reader.id, "checkpoints": [{"file": going[0]}]}]}
-    done = gc.apply(bare, isolated)
+    done = gc.apply(bare, isolated, at=later(400))
     assert done["checkpoints"] == 0 and len(files(reader)) == len(LOSSES)
 
     # A plan that lists what the planner keeps, and forgets to say it is kept.
     forged = json.loads(json.dumps(found))
     forged["runs"][0]["kept"] = []
     forged["runs"][0]["checkpoints"] = [{"file": name, "size": 1} for name in kept]
-    done = gc.apply(forged, isolated)
+    done = gc.apply(forged, isolated, at=later(400))
     assert done["checkpoints"] == 0 and len(files(reader)) == len(LOSSES)
     assert {s["why"] for s in done["skipped"]} == {"the planner would not remove it now"}
 
     # A manifest that is there and cannot be read is not an empty one: nothing is chosen.
-    monkeypatch.setattr(gc, "_readable", lambda path: False)
+    failing_reads(monkeypatch, reader.paths.checkpoint_manifest)
     blind = gc.plan(isolated, at=later(20))
     assert blind["runs"][0]["checkpoints"] == [] and blind["runs"][0]["temporary"] == []
     assert "a manifest is not followed" in [s["why"] for s in blind["skipped"]]
-    done = gc.apply(json.loads(json.dumps(found)), isolated)
+    done = gc.apply(json.loads(json.dumps(found)), isolated, at=later(400))
     assert done["checkpoints"] == 0 and len(files(reader)) == len(LOSSES)
     monkeypatch.undo()
 
     # The plan as the planner made it is carried out.
-    done = gc.apply(found, isolated)
+    done = gc.apply(found, isolated, at=later(400))
     assert done["checkpoints"] == len(going) and sorted(files(reader)) == sorted(kept)
 
 
@@ -675,19 +675,16 @@ def test_the_manifest_is_never_a_checkpoint_to_remove(isolated):
     assert {"run_id": reader.id, "file": "manifest.jsonl", "why": "the manifest itself"} in found[
         "skipped"
     ]
-    gc.apply(found, isolated)
+    gc.apply(found, isolated, at=later(400))
     assert reader.paths.checkpoint_manifest.is_file()
 
 
-def test_links_protect_what_they_lead_to_and_a_linked_trash_is_left_alone(isolated, tmp_path):
+def test_a_recorded_link_protects_what_it_leads_to(isolated):
     reader = make_run("a")
     directory = reader.paths.checkpoints_dir
     target = directory / name_of(1)  # neither newest nor best: removable on its own
-    outside = tmp_path / "outside"
-    (outside / "precious").mkdir(parents=True)
     try:
         os.symlink(target, directory / "best.pt")
-        os.symlink(outside, trash_dir(isolated), target_is_directory=True)
     except OSError:
         pytest.skip("this system does not let the test make a symbolic link")
     with open(reader.paths.checkpoint_manifest, "a", encoding="utf-8") as handle:
@@ -695,6 +692,179 @@ def test_links_protect_what_they_lead_to_and_a_linked_trash_is_left_alone(isolat
     found = gc.plan(isolated, at=later(20))
     (run,) = found["runs"]
     assert {"file": name_of(1), "why": "a recorded link leads to it"} in run["kept"]
+    gc.apply(found, isolated, at=later(400))
+    assert target.is_file()
+
+
+def test_a_linked_trash_is_left_alone(isolated, tmp_path):
+    make_run("a")
+    outside = tmp_path / "outside"
+    (outside / "precious").mkdir(parents=True)
+    # Old enough that only the link stands between it and removal.
+    os.utime(outside / "precious", (later(-100), later(-100)))
+    _link(outside, trash_dir(isolated))
+    found = gc.plan(isolated, at=later(20))
+    assert found["trash"] == []
     found["trash"] = [{"name": "precious", "size": 1, "age_days": 99}]
-    done = gc.apply(found, isolated)
-    assert target.is_file() and (outside / "precious").is_dir() and done["trash"] == 0
+    done = gc.apply(found, isolated, at=later(400))
+    assert (outside / "precious").is_dir() and done["trash"] == 0
+    assert {"trash": "precious", "why": "not a plain directory in the trash"} in done["skipped"]
+
+
+def failing_reads(monkeypatch, *paths):
+    """Make these files open as usual and then fail when read, as a failing disk does."""
+    import builtins
+
+    real = builtins.open
+    names = {os.path.normcase(os.path.abspath(path)) for path in paths}
+
+    class Broken:
+        def __init__(self, handle):
+            self.handle = handle
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.handle.close()
+
+        def seek(self, *args):
+            return 0
+
+        def read(self, *args):
+            raise OSError(5, "Input/output error")
+
+        def __iter__(self):
+            raise OSError(5, "Input/output error")
+
+    def opened(file, *args, **kwargs):
+        handle = real(file, *args, **kwargs)
+        try:
+            broken = os.path.normcase(os.path.abspath(file)) in names
+        except TypeError:
+            broken = False
+        return Broken(handle) if broken else handle
+
+    monkeypatch.setattr(builtins, "open", opened)
+
+
+def test_a_manifest_that_opens_and_cannot_be_read_is_not_an_empty_one(isolated, monkeypatch):
+    reader = make_run("a")
+    reader.paths.artifacts_dir.mkdir(parents=True, exist_ok=True)
+    result = reader.paths.artifacts_dir / "results.tmp"
+    result.write_bytes(b"kept")
+    os.utime(result, (later(-2), later(-2)))
+    reader.paths.artifact_manifest.write_text(
+        json.dumps({"file": "results.tmp"}) + "\n", encoding="utf-8"
+    )
+    honest = gc.plan(isolated, at=later(20))
+    assert honest["runs"][0]["temporary"] == [] and honest["runs"][0]["checkpoints"]
+
+    failing_reads(monkeypatch, reader.paths.artifact_manifest)
+    blind = gc.plan(isolated, at=later(20))
+    (run,) = blind["runs"]
+    assert run["temporary"] == [] and run["checkpoints"] == []
+    assert {"run_id": reader.id, "why": "a manifest is not followed"} in blind["skipped"]
+    # A plan that lists the recorded file as debris removes nothing while the record of
+    # it cannot be read.
+    forged = json.loads(json.dumps(honest))
+    forged["runs"][0]["temporary"] = [{"file": "artifacts/results.tmp", "size": 4}]
+    done = gc.apply(forged, isolated, at=later(400))
+    assert result.is_file() and done["temporary_files"] == 0 and done["checkpoints"] == 0
+    assert len(files(reader)) == len(LOSSES)
+
+
+def test_a_whole_manifest_line_that_is_not_json_leaves_the_run_alone(isolated):
+    reader = make_run("a")
+    with open(reader.paths.checkpoint_manifest, "a", encoding="utf-8") as handle:
+        handle.write('{"file": "step-0000\n')
+    found = gc.plan(isolated, at=later(20))
+    assert found["runs"][0]["checkpoints"] == []
+    assert {"run_id": reader.id, "why": "a manifest is not followed"} in found["skipped"]
+
+
+def test_what_a_crash_leaves_at_the_end_of_a_manifest_does_not_stop_a_cleanup(isolated):
+    reader = make_run("a")
+    with open(reader.paths.checkpoint_manifest, "a", encoding="utf-8") as handle:
+        handle.write('{"file": "step-0000')
+    found = gc.plan(isolated, at=later(20))
+    assert found["runs"][0]["checkpoints"] and found["skipped"] == []
+
+
+def test_settings_that_cannot_be_read_leave_the_run_alone(isolated, monkeypatch):
+    reader = make_run("a")
+    assert reader.paths.provenance_json.is_file()
+    assert gc.plan(isolated, at=later(20))["runs"][0]["checkpoints"]
+    failing_reads(monkeypatch, reader.paths.provenance_json)
+    found = gc.plan(isolated, at=later(20))
+    assert found["runs"][0]["checkpoints"] == []
+    assert {"run_id": reader.id, "why": "its settings cannot be read"} in found["skipped"]
+
+
+def test_a_lineage_that_cannot_be_read_stops_every_checkpoint_removal(isolated, monkeypatch):
+    first = make_run("a")
+    second = make_run("b")
+    second.paths.lineage.write_text(
+        json.dumps({"sha256": "0" * 64, "path": "start.pkl"}) + "\n", encoding="utf-8"
+    )
+    honest = gc.plan(isolated, at=later(20))
+    assert all(run["checkpoints"] for run in honest["runs"])
+
+    failing_reads(monkeypatch, second.paths.lineage)
+    found = gc.plan(isolated, at=later(20))
+    assert [run["checkpoints"] for run in found["runs"]] == [[], []]
+    assert {item["why"] for run in found["runs"] for item in run["kept"]} >= {
+        "what other runs started from cannot be told"
+    }
+    assert {
+        "run_id": second.id,
+        "why": "its lineage cannot be read, so no checkpoint of any run is removed",
+    } in found["skipped"]
+    # The plan made while it could be read is not carried out while it cannot.
+    done = gc.apply(json.loads(json.dumps(honest)), isolated, at=later(400))
+    assert done["checkpoints"] == 0
+    assert len(files(first)) == len(LOSSES) and len(files(second)) == len(LOSSES)
+    monkeypatch.undo()
+    done = gc.apply(honest, isolated, at=later(400))
+    assert done["checkpoints"] == sum(len(run["checkpoints"]) for run in honest["runs"])
+
+
+def test_a_plan_from_the_future_does_not_make_a_file_older_than_it_is(isolated):
+    reader = make_run("a")
+    fresh = reader.paths.checkpoints_dir / ".step-000000009.pkl.1.tmp"
+    fresh.write_bytes(b"x")
+    found = gc.plan(isolated, at=later(2))
+    assert [item["file"] for item in found["runs"][0]["temporary"]] == [
+        "checkpoints/.step-000000009.pkl.1.tmp"
+    ]
+    # Applied now, by this machine's clock, the file is seconds old and stays.
+    done = gc.apply(json.loads(json.dumps(found)), isolated)
+    assert fresh.is_file() and done["temporary_files"] == 0
+    assert "the planner would not remove it now" in [item["why"] for item in done["skipped"]]
+    # Two days on, it goes.
+    done = gc.apply(found, isolated, at=later(2))
+    assert not fresh.exists() and done["temporary_files"] == 1
+
+
+def test_numbers_too_large_to_be_times_are_refused_not_raised(isolated):
+    huge = 10**400
+    with pytest.raises(ValueError, match="older_than_days"):
+        gc.Policy(older_than_days=huge)
+    with pytest.raises(ValueError, match="trash_days"):
+        gc.Policy(trash_days=huge)
+    reader = make_run("a")
+    waiting = trash_dir(isolated) / "waiting"
+    waiting.mkdir(parents=True)
+    found = gc.plan(isolated, at=later(20))
+    for change in (
+        {"at": huge},
+        {"policy": {"older_than_days": huge}},
+        {"policy": {"trash_days": huge}},
+        {},
+    ):
+        plan = {**json.loads(json.dumps(found)), **change}
+        plan["trash"] = [{"name": "waiting", "size": 1, "age_days": huge}]
+        done = gc.apply(plan, isolated, at=later(400))
+        assert waiting.is_dir() and done["trash"] == 0
+        if change:
+            assert done["checkpoints"] == 0 and len(files(reader)) == len(LOSSES)
