@@ -65,7 +65,7 @@ from .read_cli import (
     primary_result_text,
     process_alive,
 )
-from .supervisor import LaunchRequest, _sdk_path, launch
+from .supervisor import EnvironmentMissing, LaunchRequest, _sdk_path, launch
 
 # --- formatting ------------------------------------------------------------
 
@@ -480,6 +480,9 @@ def cmd_run(args: argparse.Namespace) -> int:
         except LaunchLockedError as exc:
             print(f"tt run: {exc}", file=sys.stderr)
             return AGENT_REFUSAL_CODE
+        except EnvironmentMissing as exc:
+            print(f"tt run: {exc}; check the path given with -e", file=sys.stderr)
+            return 1
         print(
             f"[tt] run {result.run_id} {result.state} (exit code {result.exit_code})",
             file=sys.stderr,

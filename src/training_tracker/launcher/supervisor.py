@@ -218,6 +218,10 @@ def _pump(  # noqa: ANN001
     stream.close()
 
 
+class EnvironmentMissing(FileNotFoundError):
+    """The environment named for a new run has no interpreter. Its message names no path."""
+
+
 def launch(request: LaunchRequest) -> LaunchResult:
     """Run the command to completion and return the final state."""
     pending: list[int] = []
@@ -258,6 +262,13 @@ def _launch(request: LaunchRequest, pending: list[int], kill_event=None) -> Laun
     resuming = request.resume_dir is not None
     root = Path(request.resume_dir) if resuming else runs_dir() / (request.run_id or new_run_id())
     effective_backend = request.backend or os.environ.get("TT_BACKEND")
+    if not resuming:
+        # Checked before anything is written: a mistyped environment must leave no run behind.
+        try:
+            build(request.env_spec, request.command, dict(os.environ))
+        except FileNotFoundError:
+            kind = request.env_spec.kind
+            raise EnvironmentMissing(f"the {kind} environment has no Python interpreter") from None
     with launch_lock(root.name, effective_backend):
         return _launch_locked(
             request,

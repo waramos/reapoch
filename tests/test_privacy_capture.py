@@ -141,19 +141,6 @@ def test_a_command_that_cannot_start_records_no_credential_typed_as_the_program(
     assert reader.meta()["name"].startswith(f"api_key={REDACTED}-")
 
 
-def test_an_environment_with_no_interpreter_ends_as_a_failed_run(store, tmp_path):
-    """A mistyped `-e venv:PATH` used to raise after the run directory was made."""
-    missing = tmp_path / "private-project" / "venv-typo"
-    reader = _launch(["python", "train.py"], env_spec=EnvSpec("venv", path=str(missing)))
-    assert reader.state() == "failed"
-    message = reader.status()["failure"]["message"]
-    assert message == "could not start the command: the venv environment has no Python"
-    (event,) = [event for event in reader.events() if event["type"] == "launch_failed"]
-    assert event["error"] == message
-    # The reason names the kind of environment, never the directory that was typed.
-    assert "venv-typo" not in reader.paths.status_json.read_text(encoding="utf-8")
-
-
 def test_a_command_that_cannot_start_records_the_reason_without_a_directory(store, monkeypatch):
     start = subprocess.Popen
 

@@ -419,6 +419,19 @@ def test_an_environment_that_cannot_be_built_leaves_no_run_directory(store, tmp_
     assert list(store.glob("runs/*")) == []  # not even a run left at "created"
 
 
+def test_a_foreground_run_in_a_missing_environment_says_so_and_leaves_no_run(
+    store, tmp_path, capsys
+):
+    capsys.readouterr()
+    missing = tmp_path / "private-project" / "venv-typo"
+    code = cli.main(["run", "-e", f"venv:{missing}", "--", "python", "train.py"])
+    out = capsys.readouterr()
+    assert code == 1
+    assert "tt run: the venv environment has no Python interpreter" in out.err
+    assert "unexpected error" not in out.err and "Traceback" not in out.err
+    assert list(store.glob("runs/*")) == []
+
+
 def test_the_supervisor_log_path_is_absolute(store, tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("TT_HOME", "./relative-store")
