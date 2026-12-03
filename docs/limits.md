@@ -204,3 +204,5 @@ Sample-limited representation collapse checks have regression coverage using CPU
 Gaussian noise and rank-one controls at 2, 32, 80 and 160 examples (1,472 features).
 Text memory-sample selection is checked with a fake tokeniser without downloads;
 this change has not been measured on a GPU. Dashboard wording has a render test.
+
+A job that `tt queue run` has finished cannot be removed with `tt rm`, or replaced with `tt import --force` or `tt restore --force`, until the worker itself ends: the worker supervises its jobs in its own process, and a run is held for as long as its supervisor's process is alive.

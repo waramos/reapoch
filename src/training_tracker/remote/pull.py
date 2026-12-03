@@ -25,9 +25,7 @@ import io
 import json
 import os
 import re
-import signal
 import subprocess
-import sys
 import tarfile
 import threading
 import time
@@ -336,19 +334,12 @@ def _run(command: list[str], **options: Any) -> subprocess.CompletedProcess:
         # Also on Ctrl+C: the transport has a group of its own and would not hear it.
         if proc.poll() is None:
             kill_process_tree(proc, grace=2.0)
+        patience = time.monotonic() + 5
         for thread in threads:
-            thread.join(timeout=5)
+            thread.join(timeout=max(0.0, patience - time.monotonic()))
+        # The transport has gone and something it started may still hold its pipes. Nothing
+        # is signalled now: once the leader is gone its number can belong to anyone.
         held = any(thread.is_alive() for thread in threads)
-        if held and sys.platform != "win32":
-            # The transport has gone and something it started still holds its pipes. It is
-            # in the transport's group, which outlives its leader.
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except OSError:
-                pass
-            for thread in threads:
-                thread.join(timeout=2)
-            held = any(thread.is_alive() for thread in threads)
         if not held:
             # A reader still blocked holds its stream's lock, and closing would wait for it
             # for ever. Such a thread ends with this process.
@@ -356,16 +347,16 @@ def _run(command: list[str], **options: Any) -> subprocess.CompletedProcess:
                 stream.close()
     if timed_out:
         raise subprocess.TimeoutExpired(command, timeout)
-    if held:
-        # The answer may still be growing under a reader; it is not read half-made.
-        raise PullError(
-            "the transport ended but a program it started still holds its output; "
-            "nothing was copied"
-        )
     if too_much.is_set():
         raise PullError(
             f"the remote sent more than one pull may bring ({MAX_RESPONSE_BYTES} bytes); "
             "nothing was copied"
+        )
+    if held:
+        # The answer may still be growing under a reader; it is not read half-made.
+        raise PullError(
+            "the transport ended but a program it started still holds its output, so "
+            "nothing was copied; that program may still be running"
         )
     messages = (b"[tt] earlier messages were dropped\n" if dropped.is_set() else b"") + bytes(err)
     return subprocess.CompletedProcess(command, proc.returncode, bytes(out), messages)

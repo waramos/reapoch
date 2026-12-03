@@ -95,11 +95,12 @@ def run_being_written(status: dict) -> bool:
     ended = status.get("state", "created") not in ("running", "created")
     # The supervisor writes the status once more when the script exits, whatever state the
     # script itself has recorded: a script may call `finish()` and go on with its cleanup.
-    # When it has written the run for the last time it says so, though its process may
-    # live on: a queue worker goes on to the next job. A run recorded before it said so is
-    # held for as long as that process lives.
-    done = status.get("supervisor_done") is True
-    if not done and run_process_alive(status.get("supervisor_pid"), status):
+    # So the run is held for as long as that process lives. Nothing in the record says
+    # earlier that it has done: the status, the record of a script that never called the
+    # SDK, the logs and the telemetry are all written by it, some from threads of their
+    # own. The cost is known: a queue worker supervises its jobs itself, so a job it has
+    # finished is held until the worker ends.
+    if run_process_alive(status.get("supervisor_pid"), status):
         return True
     # The script's own process counts only until it has ended the run: a notebook that has
     # finished a run stays alive and writes nothing more. `created` counts: the supervisor

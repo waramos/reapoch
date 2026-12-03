@@ -24,8 +24,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `tt diagnose` and the dashboard's queue page no longer take another program with a reused process id for the run or the worker.
 - On Windows a program named without a directory is started only from `PATH`: one that `PATH` lacks is refused instead of being looked for in the working directory, and `tt analyze`, `tt preflight`, `tt pull` and the tracker's own calls to git follow the same rule.
 - No older checkpoint is removed unless the new one and its manifest line are known to be on the disk (a filesystem that offers no sync at all is taken as it is), and a record written after a broken manifest line starts on a line of its own.
-- `status.json` records `supervisor_done` once the launcher's supervisor has written a run for the last time. Until then `tt import --force`, `tt restore --force` and `tt rm` refuse the run, whatever state the script has recorded; afterwards they accept it even while a queue worker that supervised it lives on.
-- `tt pull` over ssh starts no connection that outlives it (`ControlMaster=no`, `ControlPersist=no`), and stops what its transport started.
+- `tt import --force`, `tt restore --force` and `tt rm` ask one question about a run in the store: they refuse it while its supervisor's process is alive, whatever state the script has recorded, and while its own process is alive and has not ended the run. A run recorded on another machine is not judged by this machine's processes.
+- `tt pull` over ssh starts no connection that outlives it (`ControlMaster=no`, `ControlPersist=no`), stops what its transport started when it gives up on it, and copies nothing when the transport has ended but something it started still holds its output.
 - A program named without a directory is refused when no absolute directory of `PATH` has it, on every system: an empty or relative entry of `PATH` is never searched.
 - `tt pull` counts the transport's answer as it arrives and stops it past the limit, instead of holding all of it in memory first.
 - A session resumed without the launcher forgets the previous session's exit code.

@@ -202,32 +202,61 @@ def test_the_transport_is_stopped_when_it_sends_more_than_a_pull_may_bring(monke
         pull._run([sys.executable, "-c", flood], input=b"", timeout=60)
 
 
+def _running(pid: int) -> bool:
+    """Whether the process is still executing: one that is dead and unreaped is not."""
+    if not _util.pid_alive(pid):
+        return False
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except OSError:
+        return True
+    return stat.rpartition(")")[2].split()[0] != "Z"
+
+
+def _holding_child(note: Path, parent_sleeps: int) -> str:
+    """A program that starts a child holding its pipes, says who it is, then sleeps."""
+    child = "import time; time.sleep(120)"
+    return (
+        "import os, pathlib, subprocess, sys, time; "
+        f"p = subprocess.Popen([sys.executable, '-c', {child!r}]); "
+        f"t = pathlib.Path({str(note) + '.part'!r}); t.write_text(str(p.pid)); "
+        f"os.replace(t, {str(note)!r}); time.sleep({parent_sleeps})"
+    )
+
+
 def test_a_transport_that_does_not_answer_is_stopped_with_what_it_started(tmp_path):
     import time
 
     from training_tracker.remote import pull
 
-    # The child outlives its parent's attention and holds the pipes, as ssh's helpers do.
-    # The parent says who the child is before it sleeps, so the test can look for it.
     note = tmp_path / "child.pid"
-    child = "import time; time.sleep(120)"
-    parent = (
-        "import pathlib, subprocess, sys, time; "
-        f"p = subprocess.Popen([sys.executable, '-c', {child!r}]); "
-        f"pathlib.Path({str(note)!r}).write_text(str(p.pid)); time.sleep(120)"
-    )
     pid = None
     try:
         with pytest.raises(subprocess.TimeoutExpired):
-            pull._run([sys.executable, "-c", parent], input=b"x" * 1_000_000, timeout=10)
+            command = [sys.executable, "-c", _holding_child(note, 120)]
+            pull._run(command, input=b"x" * 1_000_000, timeout=10)
         pid = int(note.read_text())
         deadline = time.monotonic() + 20
-        while _util.pid_alive(pid) and time.monotonic() < deadline:
+        while _running(pid) and time.monotonic() < deadline:
             time.sleep(0.1)
-        assert not _util.pid_alive(pid), "what the transport started is stopped with it"
+        assert not _running(pid), "what the transport started is stopped with it"
     finally:
-        if pid is not None and _util.pid_alive(pid):
+        if pid is not None and _running(pid):
             os.kill(pid, 9)
+
+
+def test_an_answer_still_held_open_after_the_transport_ended_is_not_read(tmp_path):
+    from training_tracker.remote import pull
+
+    # The transport ends at once; what it started keeps the pipes. The answer could still
+    # grow, so it is refused, and nothing is signalled: the leader's number is no longer its own.
+    note = tmp_path / "child.pid"
+    try:
+        with pytest.raises(pull.PullError, match="still holds its output"):
+            pull._run([sys.executable, "-c", _holding_child(note, 0)], input=b"", timeout=60)
+    finally:
+        if note.is_file() and _running(int(note.read_text())):
+            os.kill(int(note.read_text()), 9)
 
 
 def test_git_is_given_no_way_to_start_a_program(monkeypatch, tmp_path):
