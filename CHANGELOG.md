@@ -9,6 +9,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Removed the duplicate electricity-price mirror builder and its tests. The public mirror at `raw.githubusercontent.com/waramos/reapoch-energy-data/main` is now the default for Energinet DK1 and DK2 only, within existing price lookup gates. Explicit mirror URLs still apply to all sources; an empty string disables the default. Mirror failures retain the existing behaviour, including no direct Energinet fallback.
 
 - CI runs for a pull request into `main` and when started by hand, no longer for every pull request: a stack of pull requests spent a free plan's minutes several times over.
+- A resumed run starts again from `created` and drops the previous session's failure, end time and exit code: a script that died before reaching the SDK was recorded as the old session had ended, and `tt stop` called the live process already over. A run whose process is still alive is not resumed, by `tt resume` or by a continued search, and a missing environment is refused on resume before anything is written.
+- `status.json` records `session_started_at` for each session, so a process id reused after a resume is recognised as another program.
+- The launcher looks for a command's program on `PATH` only, never in the working directory, and starts PowerShell by its full path.
+- `tt pull` names each file it did not copy because more than 256 MiB of it was to be sent, sends the new lines of a log that has grown past that size, and refuses a run, a checkpoint or a total it did not ask for.
+- A queued job put back to wait keeps its directory and command; the worker's lock is taken over and released under a mutex, and a crashed worker's job is recovered when its process id now belongs to another program.
+- The checkpoint manifest reaches the disk before an older checkpoint is removed. `log_artifact` keeps a name inside `artifacts/`.
+- With `capture.host_details` off, a `Path`, a tuple or a path with a space in a config is cut to its last part, and a resume no longer records the full paths as a config change.
+- The HTML report shows the Data table when the data differs.
 - `tt ls --json` preserves its array and adds matching total, limit and truncation metadata to each row.
 - Representation and SSL rank reports withhold collapse verdicts when too few examples can reach the threshold; the dashboard explains the sample limit.
 - The text fine-tuning memory sample selects intact pairs by combined tokenised length, using the model's tokeniser.

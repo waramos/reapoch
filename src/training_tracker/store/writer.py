@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import threading
 from pathlib import Path
 from typing import Any
@@ -19,8 +20,11 @@ class JsonlWriter:
     lines to the same file without interleaving partial lines.
     """
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, durable: bool = False) -> None:
         self.path = Path(path)
+        # Whether each flush waits for the disk. For a file whose lines license a deletion:
+        # after a power cut the line must be there if the deletion is.
+        self.durable = durable
         self._buffer: list[str] = []
         self._lock = threading.Lock()
         self._failed = False
@@ -59,6 +63,9 @@ class JsonlWriter:
                 self._first_append = False
             with open(self.path, "a", encoding="utf-8", newline="\n") as handle:
                 handle.write(payload)
+                if self.durable:
+                    handle.flush()
+                    os.fsync(handle.fileno())
             self.written = True
         except OSError as exc:
             self.written = False

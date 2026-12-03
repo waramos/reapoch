@@ -793,7 +793,8 @@ def _install_exit_watch() -> None:
         run = _active
         failed = code not in (None, 0, False)
         if run is not None and threading.current_thread() is threading.main_thread():
-            run._exit_code = (code if isinstance(code, int) else 1) if failed else None
+            numbered = isinstance(code, int) and not isinstance(code, bool)
+            run._exit_code = (code if numbered else 1) if failed else None
         leave(code)
 
     exit._tt_exit = True  # type: ignore[attr-defined]
@@ -949,6 +950,7 @@ def init(
         pid=os.getpid(),
         **({"host": socket.gethostname()} if capture_settings["host_details"] else {}),
         started_at=previous.get("started_at") or now(),
+        session_started_at=now(),
         ended_at=None,
         failure=None,
         supervised=supervised,
@@ -965,9 +967,12 @@ def init(
         }
     )
     run._amend_provenance("backend_sessions", sessions)
-    # A stop request left over from the previous session must not stop this one.
     if existing:
-        paths.stop_file.unlink(missing_ok=True)
+        # A stop request left over from the previous session must not stop this one. Under
+        # the launcher it has been removed already, before this process began, and one that
+        # is here now was made for this session: a time limit that ran out during imports.
+        if not supervised:
+            paths.stop_file.unlink(missing_ok=True)
         latest = run.checkpoints.latest_step()
         run.resume_step = latest
         from_step = latest if latest is not None else 0
@@ -988,7 +993,15 @@ def init(
             run._amend_provenance("environment_history", history)
             run.event("environment_changed", previous=original.get("name"), current=current["name"])
         original_config = flatten(read_json(paths.config_json, {}) or {})
-        current_config = flatten(redact(resolved))
+        compared = redact(resolved)
+        if not capture_settings["host_details"]:
+            # As it was stored. Compared with its paths, every path in the config would
+            # read as a change, and the event would carry the directories the setting
+            # is there to keep out.
+            from ..store.shareable import without_paths
+
+            compared = without_paths(compared)
+        current_config = flatten(compared)
         changes = {
             key: {"stored": original_config.get(key), "new": current_config.get(key)}
             for key in sorted(original_config.keys() | current_config.keys())

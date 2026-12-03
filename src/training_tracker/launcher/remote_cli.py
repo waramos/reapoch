@@ -19,7 +19,14 @@ from typing import Any
 
 from .. import settings
 from ..paths import tt_home
-from ..remote.pull import PullError, _load_state, _state_path, follow, pull_once
+from ..remote.pull import (
+    MAX_FILE_BYTES,
+    PullError,
+    _load_state,
+    _state_path,
+    follow,
+    pull_once,
+)
 from ..remote.transport import Remote, parse_url
 from .config_cli import target_file, write_setting
 from .guard import AGENT_REFUSAL_CODE, require_yes
@@ -121,14 +128,24 @@ def cmd_pull(args: argparse.Namespace) -> int:
         return AGENT_REFUSAL_CODE
     options: dict[str, Any] = {"runs": args.run or None, "checkpoints": args.checkpoints}
 
-    def report(changed: dict[str, dict[str, int]] | None, error: str | None) -> None:
+    told: set[tuple[str, str]] = set()
+
+    def report(changed: dict[str, dict[str, Any]] | None, error: str | None) -> None:
         stamp = time.strftime("%H:%M:%S")
         if error:
             print(f"[tt] {stamp} pull failed: {error}", file=sys.stderr, flush=True)
             return
         for run, entry in sorted((changed or {}).items()):
-            print(f"[tt] {stamp} {run}: {entry['files']} file(s), {_bytes(entry['bytes'])}",
-                  flush=True)  # fmt: skip
+            if entry["files"]:
+                print(f"[tt] {stamp} {run}: {entry['files']} file(s), {_bytes(entry['bytes'])}",
+                      flush=True)  # fmt: skip
+            for rel, size in entry.get("skipped") or []:
+                # Said once: while following, the same file is left out on every pull.
+                if (run, rel) not in told:
+                    told.add((run, rel))
+                    print(f"[tt] {stamp} {run}: {rel} ({_bytes(size)}) was not copied: it is "
+                          f"over the {_bytes(MAX_FILE_BYTES)} one pull brings of one file",
+                          file=sys.stderr, flush=True)  # fmt: skip
         if not changed and not args.follow:
             print("[tt] nothing new")
 

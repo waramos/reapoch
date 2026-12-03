@@ -60,3 +60,24 @@ def test_a_wheel_install_shares_only_the_tracker_with_the_child(tmp_path):
     assert _imports(shared, "decoy").returncode != 0
     # A second launch finds the same directory and does not build another.
     assert supervisor._sdk_path(package, home) == shared
+
+
+def test_a_launch_that_loses_the_race_for_the_shared_directory_cleans_up(tmp_path, monkeypatch):
+    package = _wheel_layout(tmp_path)
+    home = tmp_path / "home"
+    real_rename = os.rename
+
+    def another_launch_won(source, target):
+        # The other launch's directory is in place by the time this one tries to move its own.
+        winner = Path(target)
+        (winner / package.name).mkdir(parents=True)
+        (winner / package.name / "__init__.py").write_text("MARK = 'sdk'\n", encoding="utf-8")
+        monkeypatch.setattr(supervisor.os, "rename", real_rename)
+        raise FileExistsError(target)
+
+    monkeypatch.setattr(supervisor.os, "rename", another_launch_won)
+    shared = Path(supervisor._sdk_path(package, home))
+    assert (shared / package.name / "__init__.py").is_file()
+    # Nothing of the losing attempt is left beside it, and the installed package is whole.
+    assert [p.name for p in shared.parent.iterdir()] == [shared.name]
+    assert (package / "__init__.py").read_text(encoding="utf-8") == "MARK = 'sdk'\n"

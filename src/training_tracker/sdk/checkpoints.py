@@ -67,7 +67,7 @@ class CheckpointManager:
     ) -> None:
         self.directory = Path(directory)
         self.manifest_path = self.directory / "manifest.jsonl"
-        self._manifest = JsonlWriter(self.manifest_path)
+        self._manifest = JsonlWriter(self.manifest_path, durable=True)
         self._on_event = on_event
         self.keep_last = keep_last
         self.best_metric = best_metric

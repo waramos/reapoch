@@ -157,6 +157,68 @@ def test_checkpoints_come_only_when_asked(stores):
     assert (here / "runs" / RUN / "checkpoints" / "step-1.pt").read_bytes() == b"weights"
 
 
+def test_a_file_too_large_for_one_pull_is_named_and_a_grown_log_still_comes(
+    stores, monkeypatch, capsys
+):
+    far, here, remote = stores
+    root = write_run(far)
+    monkeypatch.setattr(pull_mod, "MAX_FILE_BYTES", 400)
+    (root / "checkpoints" / "step-9.pt").write_bytes(b"w" * 1000)
+    changed = pull_once(remote, home=here, checkpoints=True)
+    assert changed[RUN]["skipped"] == [["checkpoints/step-9.pt", 1000]]
+    assert not (here / "runs" / RUN / "checkpoints" / "step-9.pt").exists()
+    assert (here / "runs" / RUN / "checkpoints" / "step-1.pt").exists()
+    # The log passes the limit as a whole file, but what is new of it is small.
+    line = json.dumps({"step": 9, "t": 2.0, "m": {"loss": 0.25}}) + "\n"
+    with open(root / "metrics" / "scalars.jsonl", "a", encoding="utf-8", newline="\n") as handle:
+        handle.write(line * 8)
+    assert (root / "metrics" / "scalars.jsonl").stat().st_size > 400 > len(line) * 8
+    again = pull_once(remote, home=here, checkpoints=True)
+    assert again[RUN]["files"] == 1 and again[RUN]["bytes"] == len(line) * 8
+    assert again[RUN]["skipped"] == [["checkpoints/step-9.pt", 1000]]
+
+    monkeypatch.setenv("TT_HOME", str(here))
+    monkeypatch.delenv("TT_AGENT", raising=False)
+    monkeypatch.chdir(far)  # outside any project: the remote goes to the isolated settings
+    assert main(["remote", "add", "lab", f"local://{far}"]) == 0
+    assert main(["pull", "lab", "--checkpoints"]) == 0
+    assert "checkpoints/step-9.pt (1000 B) was not copied" in capsys.readouterr().err
+
+
+def test_what_arrives_is_checked_against_what_was_asked(stores):
+    _, here, remote = stores
+    other = "20261116-090000-ffff"
+    run_file = (f"{RUN}/run.json", b'{"id": "x"}', tarfile.REGTYPE, None)
+    weights = (f"{RUN}/checkpoints/step-1.pt", b"weights", tarfile.REGTYPE, None)
+    manifest = (f"{RUN}/checkpoints/manifest.jsonl", b"{}\n", tarfile.REGTYPE, None)
+    with pytest.raises(PullError, match="not a run this pull asked for"):
+        pull_once(remote, home=here, runs=[other], run_command=answering(archive(run_file)))
+    with pytest.raises(PullError, match="none was asked for"):
+        pull_once(remote, home=here, run_command=answering(archive(run_file, weights)))
+    changed = pull_once(remote, home=here, run_command=answering(archive(run_file, manifest)))
+    assert changed[RUN]["files"] == 2
+
+
+def test_a_remote_cannot_send_more_than_one_pull_may_bring(stores, monkeypatch):
+    _, here, remote = stores
+    monkeypatch.setattr(pull_mod, "MAX_PULL_BYTES", 20)
+    members = [(f"{RUN}/notes-{n}.txt", b"x" * 8, tarfile.REGTYPE, None) for n in range(3)]
+    with pytest.raises(PullError, match="more bytes than one pull may bring"):
+        pull_once(remote, home=here, run_command=answering(archive(*members)))
+
+
+def test_a_skipped_name_from_the_remote_is_checked_before_it_is_shown(stores):
+    _, here, remote = stores
+    run_file = (f"{RUN}/run.json", b'{"id": "x"}', tarfile.REGTYPE, None)
+    said = json.dumps([
+        [f"{RUN}/checkpoints/big.pt", 5], [f"{RUN}/../../escape", 5], ["not-a-run/x", 5],
+        [f"{RUN}/bell\u0007.pt", 5], [f"{RUN}/big.pt", "5"], "junk",
+    ])  # fmt: skip
+    stderr = b"a banner\ntt-pull-skipped: " + said.encode() + b"\ntt-pull-skipped: {not json\n"
+    changed = pull_once(remote, home=here, run_command=answering(archive(run_file), stderr=stderr))
+    assert changed[RUN]["skipped"] == [["checkpoints/big.pt", 5]]
+
+
 def test_a_local_run_with_the_same_id_is_never_overwritten(stores):
     far, here, remote = stores
     write_run(far)

@@ -128,16 +128,61 @@ _REWRITTEN = ("launch.json", "status.json")
 _SHORT_NAME = re.compile(r"^[^.~]{1,6}~\d", re.ASCII)
 
 
+_SKIPPED_MARK = "tt-pull-skipped: "
+
+
+def _skipped(stderr: bytes, excluded: set[str]) -> dict[str, list[list[Any]]]:
+    """The files the remote said were too large to send: `{run: [[path, size], ...]}`.
+
+    The line comes from the remote machine, so each entry is checked like a member's name
+    before it is shown: it is only ever printed, never opened.
+    """
+    out: dict[str, list[list[Any]]] = {}
+    for line in stderr.decode("utf-8", "replace").splitlines():
+        if not line.startswith(_SKIPPED_MARK):
+            continue
+        try:
+            entries = json.loads(line[len(_SKIPPED_MARK) :])
+        except ValueError:
+            continue
+        for entry in entries if isinstance(entries, list) else []:
+            if not (isinstance(entry, list) and len(entry) == 2 and isinstance(entry[0], str)):
+                continue
+            name, size = entry
+            if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+                continue
+            run, _, rel = name.partition("/")
+            parts = rel.split("/")
+            if not valid_run_id(run) or run in excluded or not rel.isprintable():
+                continue
+            if "\\" in rel or any(_unsafe_part(part) for part in parts):
+                continue
+            out.setdefault(run, []).append([rel, size])
+    return out
+
+
 def _apply(
-    archive: tarfile.TarFile, home: Path, remote: Remote, state: dict, excluded: set[str]
-) -> dict[str, dict[str, int]]:
+    archive: tarfile.TarFile,
+    home: Path,
+    remote: Remote,
+    state: dict,
+    excluded: set[str],
+    *,
+    wanted: set[str] | None = None,
+    checkpoints: bool = True,
+) -> dict[str, dict[str, Any]]:
     root = runs_dir(home)
-    changed: dict[str, dict[str, int]] = {}
-    count = 0
+    changed: dict[str, dict[str, Any]] = {}
+    count = total = 0
     for member in archive:
         count += 1
         if count > MAX_MEMBERS:
             raise PullError(f"refused: more than {MAX_MEMBERS} files in one pull")
+        # The request told the remote how much to send, which runs, and whether checkpoints.
+        # A remote that sends more than was asked is not believed.
+        total += max(member.size, 0)
+        if total > MAX_PULL_BYTES:
+            raise PullError("refused: more bytes than one pull may bring")
         if not member.isreg():
             raise PullError(f"refused: {member.name!r} is not a regular file")
         if "\\" in member.name or "\x00" in member.name:
@@ -147,6 +192,15 @@ def _apply(
             raise PullError(f"refused: {member.name!r} is not a run this pull may write")
         if not parts or any(_unsafe_part(part) for part in parts) or parts[0] in NEVER_SENT:
             raise PullError(f"refused: unsafe path {member.name!r}")
+        if wanted and run not in wanted:
+            raise PullError(f"refused: {member.name!r} is not a run this pull asked for")
+        if (
+            not checkpoints
+            and len(parts) > 1
+            and parts[0].casefold() == "checkpoints"
+            and not parts[-1].casefold().endswith(".jsonl")
+        ):
+            raise PullError(f"refused: {member.name!r} is a checkpoint, and none was asked for")
         # On Windows and on a default macOS volume `LAUNCH.JSON` and `Control/` are the same
         # files as the names checked here. A member that differs from a guarded name only in
         # letter case would land on it unmarked, so it is refused on every system.
@@ -213,8 +267,12 @@ def pull_once(
     checkpoints: bool = False,
     timeout: float = PULL_TIMEOUT_S,
     run_command: Callable[..., subprocess.CompletedProcess] = subprocess.run,
-) -> dict[str, dict[str, int]]:
-    """Copy what is new on the remote. Returns `{run_id: {"files", "bytes"}}` for changed runs."""
+) -> dict[str, dict[str, Any]]:
+    """Copy what is new on the remote. Returns `{run_id: {"files", "bytes"}}` for changed runs.
+
+    A run with files the remote left out as too large also has `"skipped"`, a list of
+    `[path, size]`, whether or not anything else of it changed.
+    """
     home = ensure_store(home)
     state_path = _state_path(home, remote)
     state = _load_state(state_path, remote)
@@ -254,7 +312,18 @@ def pull_once(
         raise PullError(f"{remote.label()}: exit code {result.returncode}: " + " | ".join(tail))
     try:
         with tarfile.open(fileobj=io.BytesIO(result.stdout), mode="r|") as archive:
-            return _apply(archive, home, remote, state, excluded)
+            changed = _apply(
+                archive,
+                home,
+                remote,
+                state,
+                excluded,
+                wanted=set(runs or []),
+                checkpoints=checkpoints,
+            )
+        for run, files in _skipped(result.stderr or b"", excluded).items():
+            changed.setdefault(run, {"files": 0, "bytes": 0})["skipped"] = files
+        return changed
     except tarfile.TarError as exc:
         raise PullError(f"{remote.label()} sent an unreadable archive: {exc}") from None
     finally:

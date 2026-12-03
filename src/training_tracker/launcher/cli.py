@@ -65,7 +65,13 @@ from .read_cli import (
     primary_result_text,
     process_alive,
 )
-from .supervisor import EnvironmentMissing, LaunchRequest, _sdk_path, launch
+from .supervisor import (
+    EnvironmentMissing,
+    LaunchRequest,
+    RunStillRunning,
+    _sdk_path,
+    launch,
+)
 
 # --- formatting ------------------------------------------------------------
 
@@ -1774,9 +1780,11 @@ def _smoke(
     except (FileNotFoundError, ValueError) as exc:
         return {"ok": False, "error": str(exc)}
     env["PYTHONPATH"] = os.pathsep.join(p for p in (_sdk_path(), env.get("PYTHONPATH", "")) if p)
-    executable = shutil.which(argv[0], path=env.get("PATH") or env.get("Path"))
-    if executable:
-        argv[0] = executable
+    # Imported here: `envs` reads the launcher. Only `PATH` is searched, never the
+    # working directory, which may be a project that arrived from elsewhere.
+    from ..envs.tools import resolve_command
+
+    argv[0] = resolve_command(argv[0], env.get("PATH") or env.get("Path"))
     started = time.perf_counter()
     try:
         proc = subprocess.Popen(
@@ -2641,6 +2649,11 @@ def main(argv: list[str] | None = None) -> int:
         if covered:
             return _handle_covered_error(exc, words)
         print(f"tt: {exc}; check the path given with -e", file=sys.stderr)
+        return 1
+    except RunStillRunning as exc:
+        if covered:
+            return _handle_covered_error(exc, words)
+        print(f"tt: {exc}", file=sys.stderr)
         return 1
     except (LookupError, OSError, ValueError) as exc:
         if covered:

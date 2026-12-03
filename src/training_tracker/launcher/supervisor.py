@@ -42,6 +42,7 @@ from ..probes import provenance as prov
 from ..sdk.config import REDACTED, redact_argv, redacted_values
 from ..store.control import read_stop, request_stop
 from ..store.layout import SCHEMA_VERSION, TERMINAL_STATES, RunPaths
+from ..store.reader import run_process_alive
 from ..store.shareable import shareable_argv, shareable_launch, shareable_text
 from ..store.writer import JsonlWriter
 from .envspec import EnvSpec, build
@@ -184,9 +185,15 @@ def _package_only_dir(package: Path, home: Path | None) -> Path:
     finally:
         if building.exists():
             leftover = building / package.name
-            # A link or junction is removed as a name; only a copy is a tree to delete.
-            if leftover.is_symlink() or getattr(leftover, "is_junction", lambda: False)():
-                leftover.unlink(missing_ok=True)
+            # A link is removed as a name and a junction as a directory; which of the two
+            # Windows wants differs between Python versions, so both are tried. Neither
+            # removes a copy, which is a tree to delete.
+            for remove in (os.unlink, os.rmdir):
+                try:
+                    remove(leftover)
+                    break
+                except OSError:
+                    continue
             shutil.rmtree(building, ignore_errors=True)
     return root
 
@@ -238,6 +245,10 @@ def _pump(  # noqa: ANN001
     stream.close()
 
 
+class RunStillRunning(RuntimeError):
+    """A run was to be resumed while a process of its last session is still alive."""
+
+
 class EnvironmentMissing(FileNotFoundError):
     """The environment named for a new run has no interpreter. Its message names no path."""
 
@@ -282,13 +293,30 @@ def _launch(request: LaunchRequest, pending: list[int], kill_event=None) -> Laun
     resuming = request.resume_dir is not None
     root = Path(request.resume_dir) if resuming else runs_dir() / (request.run_id or new_run_id())
     effective_backend = request.backend or os.environ.get("TT_BACKEND")
-    if not resuming:
-        # Checked before anything is written: a mistyped environment must leave no run behind.
-        try:
-            build(request.env_spec, request.command, dict(os.environ))
-        except FileNotFoundError:
-            kind = request.env_spec.kind
-            raise EnvironmentMissing(f"the {kind} environment has no Python interpreter") from None
+    # Checked before anything is written: a mistyped environment must leave no run behind,
+    # and a run being resumed must keep the record of how it ended.
+    try:
+        build(request.env_spec, request.command, dict(os.environ))
+    except FileNotFoundError:
+        kind = request.env_spec.kind
+        raise EnvironmentMissing(f"the {kind} environment has no Python interpreter") from None
+    if resuming:
+        # `tt resume` checks this itself. A search that continues after its own process was
+        # killed does not, and its candidate may still be training: a second process in the
+        # same run directory would write over the first one's metrics and checkpoints.
+        recorded = read_json(RunPaths(root).status_json, {})
+        if (
+            isinstance(recorded, dict)
+            and recorded.get("state") not in TERMINAL_STATES
+            and recorded.get("host") in (None, socket.gethostname())
+            and any(
+                recorded.get(key) != os.getpid() and run_process_alive(recorded.get(key), recorded)
+                for key in ("pid", "supervisor_pid")
+            )
+        ):
+            raise RunStillRunning(
+                f"run {root.name} is still running; stop it with `tt stop {root.name}` first"
+            )
     with launch_lock(root.name, effective_backend):
         return _launch_locked(
             request,
@@ -356,10 +384,15 @@ def _launch_locked(
         paths.status_json,
         {
             **previous,
-            "state": previous.get("state", "created") if resuming else "created",
+            # A resumed run is a run that has not started yet. Left at `stopped` or
+            # `failed`, a script that died before it reached the SDK would be recorded as
+            # the old session ended, and `tt stop` would call the live process already over.
+            "state": "created",
+            **({"ended_at": None, "exit_code": None, "failure": None} if resuming else {}),
             "supervisor_pid": os.getpid(),
             **({"host": socket.gethostname()} if capture_settings["host_details"] else {}),
             "started_at": previous.get("started_at") or now(),
+            "session_started_at": now(),
         },
     )
 
@@ -414,9 +447,11 @@ def _launch_locked(
         kind = request.env_spec.kind
         return could_not_start(f"could not start the command: the {kind} environment has no Python")
     env["PYTHONPATH"] = os.pathsep.join(p for p in (_sdk_path(), env.get("PYTHONPATH", "")) if p)
-    executable = shutil.which(argv[0], path=env.get("PATH") or env.get("Path"))
-    if executable:
-        argv[0] = executable
+    # Imported here: `envs` reads the launcher. Only `PATH` is searched, never the
+    # working directory, which may be a project that arrived from elsewhere.
+    from ..envs.tools import resolve_command
+
+    argv[0] = resolve_command(argv[0], env.get("PATH") or env.get("Path"))
 
     try:
         proc = subprocess.Popen(
@@ -446,6 +481,8 @@ def _launch_locked(
             status["pid"] = proc.pid
         if not resuming:
             status["started_at"] = now()
+        # After the child began, so that its process can be told from a later one with its id.
+        status["session_started_at"] = now()
         atomic_write_json(paths.status_json, status)
 
         record_launch_child(paths.run_id, proc.pid)

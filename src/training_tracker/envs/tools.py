@@ -67,6 +67,24 @@ def on_path(name: str, path: str | None = None) -> str | None:
     )
 
 
+def resolve_command(program: str, path: str | None = None) -> str:
+    """The program a command names, by its full path when `PATH` has it.
+
+    A name with a directory in it is left alone: the person wrote where it is. A bare name
+    is looked for as `on_path` does, so `python` or `pixi` lying in the working directory
+    is not taken in place of the one on `PATH`. A name `PATH` does not have is returned
+    unchanged, and starting it fails or succeeds as it would have.
+    """
+    if os.path.dirname(program):
+        return program
+    found = on_path(program, path)
+    if found is None and sys.platform == "win32" and os.path.splitext(program)[1]:
+        text = os.environ.get("PATH", "") if path is None else path
+        directories = [entry for entry in text.split(os.pathsep) if os.path.isabs(entry)]
+        found = _in_directories(program, directories, ("",))
+    return found or program
+
+
 def read_version(program: str, timeout: float = VERSION_TIMEOUT_S) -> str | None:
     """What `PROGRAM --version` prints, reduced to the number. None if it does not answer."""
     try:

@@ -43,6 +43,12 @@ def test_a_script_that_exits_with_an_error_is_recorded_as_failed(tmp_path, endin
     assert status["failure"]["type"] == "SystemExit"
 
 
+def test_an_exit_with_true_is_code_one(tmp_path):
+    code, status = _run(tmp_path, "sys.exit(True)")
+    assert code == 1
+    assert status["state"] == "failed" and "code 1" in status["failure"]["message"]
+
+
 CAUGHT = """try:
     sys.exit(1)
 except SystemExit:

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+import subprocess
 import sys
 import textwrap
 import threading
@@ -15,7 +17,12 @@ from training_tracker import backends
 from training_tracker.backends.base import Backend
 from training_tracker.launcher import envspec
 from training_tracker.launcher.cli import main as cli_main
-from training_tracker.launcher.supervisor import LaunchRequest, launch
+from training_tracker.launcher.supervisor import (
+    EnvironmentMissing,
+    LaunchRequest,
+    RunStillRunning,
+    launch,
+)
 from training_tracker.settings import global_config_path
 from training_tracker.store import RunReader, list_runs, validate_run_dir
 
@@ -219,7 +226,71 @@ def test_killed_run_resumes_to_one_continuous_series(store, tmp_path):
     assert len(list_runs()) == 1
 
 
+def _end_as(reader: RunReader, state: str) -> None:
+    status = json.loads(reader.paths.status_json.read_text(encoding="utf-8"))
+    status.update(state=state, failure={"type": "Old", "message": "from the first session"})
+    reader.paths.status_json.write_text(json.dumps(status), encoding="utf-8")
+
+
+def test_a_resumed_script_that_dies_before_the_sdk_is_a_failure(store, tmp_path):
+    reader, _ = _launch(_script(tmp_path, "print('first session')"))
+    _end_as(reader, "stopped")
+    crash = tmp_path / "crash.py"
+    crash.write_text("import sys\nsys.exit(3)\n", encoding="utf-8")
+    again, result = _launch([sys.executable, str(crash)], resume_dir=reader.paths.root)
+    assert result.state == "failed" and result.exit_code == 3
+    assert again.status()["failure"]["type"] == "ExitCode"
+
+
+def test_a_resumed_script_that_ends_well_is_not_left_as_failed(store, tmp_path):
+    command = _script(tmp_path, "print('no sdk here')")
+    reader, _ = _launch(command)
+    _end_as(reader, "failed")
+    again, result = _launch(command, resume_dir=reader.paths.root)
+    assert result.state == "finished"
+    assert not again.status().get("failure")
+
+
+def test_a_run_whose_process_is_alive_is_not_resumed(store, tmp_path):
+    command = _script(tmp_path, "print('first session')")
+    reader, _ = _launch(command)
+    other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        status = json.loads(reader.paths.status_json.read_text(encoding="utf-8"))
+        # As a search leaves it when its own process is killed: running, the child alive.
+        status.update(state="running", pid=other.pid, session_started_at=time.time())
+        status.pop("host", None)
+        reader.paths.status_json.write_text(json.dumps(status), encoding="utf-8")
+        before = reader.paths.status_json.read_bytes()
+        with pytest.raises(RunStillRunning, match="still running"):
+            _launch(command, resume_dir=reader.paths.root)
+        assert reader.paths.status_json.read_bytes() == before
+    finally:
+        other.kill()
+        other.wait()
+
+
+def test_resuming_in_a_missing_environment_leaves_the_run_as_it_ended(store, tmp_path):
+    command = _script(tmp_path, "print('first session')")
+    reader, _ = _launch(command)
+    before = reader.paths.status_json.read_bytes()
+    record = reader.paths.events
+    events = record.read_bytes() if record.exists() else None
+    missing = envspec.from_flag(f"venv:{tmp_path / 'venv-typo'}")
+    with pytest.raises(EnvironmentMissing):
+        _launch(["python", command[1]], resume_dir=reader.paths.root, env_spec=missing)
+    assert reader.paths.status_json.read_bytes() == before
+    assert (record.read_bytes() if record.exists() else None) == events
+
+
 # --- environments ----------------------------------------------------------
+
+
+@pytest.mark.parametrize("flag", ["pixi:", "pixi:-e", "pixi:--manifest-path@x", "-x"])
+def test_an_environment_name_that_reads_as_an_option_is_refused(tmp_path, monkeypatch, flag):
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(ValueError, match="not the name of an environment"):
+        envspec.from_flag(flag)
 
 
 def test_env_flag_forms(tmp_path, monkeypatch):

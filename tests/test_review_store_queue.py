@@ -70,7 +70,7 @@ def test_recovery_refuses_surviving_process(home, key, monkeypatch):
     with pytest.raises(RuntimeError, match=f"tt stop {run_id}"):
         queue.run_worker()
     assert queue.get(job["id"])["state"] == "running"
-    monkeypatch.setattr(queue, "pid_alive", lambda pid: False)
+    monkeypatch.setattr(queue, "run_process_alive", lambda pid, status: False)
     assert queue.run_worker() == []
     assert queue.get(job["id"])["state"] == "failed"
 

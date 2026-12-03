@@ -51,6 +51,7 @@ from training_tracker.envs import (
 )
 from training_tracker.envs import checker as check_module
 from training_tracker.envs import tools as tools_module
+from training_tracker.envs.tools import resolve_command
 from training_tracker.launcher import envspec
 from training_tracker.store import list_runs
 
@@ -984,3 +985,22 @@ def test_the_script_of_a_new_project_runs_without_pytorch(tmp_path, store):
     (run,) = list_runs()
     assert run.meta()["project"] == "my vae", "the name comes from the tt.toml that was written"
     assert run.config()["epochs"] == 3 and "val/loss" in run.series() and run.state() == "finished"
+
+
+def test_a_command_is_found_on_path_and_never_in_the_working_directory(tmp_path, monkeypatch):
+    suffix = ".exe" if sys.platform == "win32" else ""
+    here, tools = tmp_path / "project", tmp_path / "tools"
+    for directory in (here, tools):
+        directory.mkdir()
+        (directory / f"trainer{suffix}").write_bytes(b"")
+        (directory / f"trainer{suffix}").chmod(0o755)
+    (here / f"planted{suffix}").write_bytes(b"")
+    (here / f"planted{suffix}").chmod(0o755)
+    monkeypatch.chdir(here)
+    path = os.pathsep.join(["", ".", str(tools)])
+    assert resolve_command("trainer", path) == str(tools / f"trainer{suffix}")
+    assert resolve_command(f"trainer{suffix}", path) == str(tools / f"trainer{suffix}")
+    # Not on PATH: left as written, never turned into the file in the working directory.
+    assert resolve_command("planted", path) == "planted"
+    written = os.path.join(".", "planted")
+    assert resolve_command(written, path) == written

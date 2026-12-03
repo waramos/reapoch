@@ -91,14 +91,16 @@ def _windows_process_started(pid: int) -> float | None:
 def run_process_alive(pid: Any, status: dict) -> bool:
     """Whether this process exists and is the one the run recorded, not a later one with its id.
 
-    A run's first session records `started_at` just after its process began, so
-    a process that began later than that reuses the id. A resumed run keeps the
-    first session's `started_at`, so it cannot be told this way.
+    Each session records `session_started_at` just after its process began, so a
+    process that began later than that reuses the id. A run written before that
+    field existed has only the first session's `started_at`, which says nothing
+    about a later session: such a run, once resumed, cannot be told this way.
     """
     if not isinstance(pid, int) or isinstance(pid, bool) or not pid_alive(pid):
         return False
-    started = _number(status.get("started_at"))
-    if started is None or status.get("resumes"):
+    session = _number(status.get("session_started_at"))
+    started = _number(status.get("started_at")) if session is None else session
+    if started is None or (session is None and status.get("resumes")):
         return True
     began = process_started(pid)
     return began is None or began <= started + START_TOLERANCE_S

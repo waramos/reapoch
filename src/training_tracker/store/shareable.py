@@ -29,6 +29,7 @@ store wherever they occur; the API replaces the store and home directories.
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import PureWindowsPath
 from typing import Any
@@ -119,9 +120,14 @@ def without_paths(value: Any) -> Any:
     `data=D:/datasets/x` is part of the config, and a dataset's location says
     as much about a machine as its user name does.
     """
+    if isinstance(value, os.PathLike):
+        # A `Path` in a config, as a dataclass keeps it, is written out as its text.
+        value = os.fspath(value)
     if isinstance(value, str):
-        return shareable_text(value)
-    if isinstance(value, list):
+        # A value that is a path as a whole is cut as one. Read as running text, a path
+        # with a space in it would end at the space and keep everything after it.
+        return final_component(value) if is_absolute_path(value) else shareable_text(value)
+    if isinstance(value, (list, tuple)):
         return [without_paths(item) for item in value]
     if isinstance(value, dict):
         return {key: without_paths(item) for key, item in value.items()}

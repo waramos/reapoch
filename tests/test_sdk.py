@@ -246,6 +246,50 @@ def test_a_point_logged_in_one_clock_tick_with_a_checkpoint_is_after_it(store, m
     assert [(p[0], p[2]) for p in points] == [(3, 3.0), (4, 40.0)]
 
 
+def test_a_resume_without_host_details_compares_the_config_as_it_was_stored(store, monkeypatch):
+    from training_tracker import settings
+    from training_tracker.settings import global_config_path
+
+    store.mkdir(parents=True, exist_ok=True)
+    global_config_path().write_text("[capture]\nhost_details = false\n", encoding="utf-8")
+    settings._forget()
+    config = {"data": "/srv/private-sets/mnist"}
+    run = tt.init(project="p", config=config, argv=[])
+    run.finish(status="failed")
+    monkeypatch.setenv("TT_RESUME_FROM", run.id)
+    resumed = tt.init(project="p", config=config, argv=[])
+    resumed.finish()
+    events = run.paths.events.read_text(encoding="utf-8")
+    assert "config_changed_on_resume" not in events and "private-sets" not in events
+
+
+def test_two_threads_writing_one_file_each_use_a_temporary_file_of_their_own(tmp_path, monkeypatch):
+    import threading
+    from pathlib import Path
+
+    from training_tracker._util import atomic_write_text
+
+    both_writing = threading.Barrier(2, timeout=10)
+    names, real = [], Path.write_text
+
+    def spy(self, *args, **kwargs):
+        names.append(self.name)
+        both_writing.wait()  # both threads are alive here, so their names can be compared
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", spy)
+    threads = [
+        threading.Thread(target=atomic_write_text, args=(tmp_path / "status.json", "{}"))
+        for _ in range(2)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert len(set(names)) == 2
+    assert (tmp_path / "status.json").read_text(encoding="utf-8") == "{}"
+
+
 def test_resume_continues_one_series_from_the_checkpoint(store, monkeypatch):
     run = tt.init(project="p", config={"lr": 0.1}, argv=[])
     for step in range(6):
@@ -301,6 +345,32 @@ def test_checkpoint_retention_keeps_last_k_and_best(tmp_path):
     ]
     # A new manager over the same directory sees the same state.
     assert sorted(e["step"] for e in CheckpointManager(tmp_path).entries()) == [2, 4, 5]
+
+
+def test_the_checkpoint_manifest_waits_for_the_disk_and_other_files_do_not(tmp_path, monkeypatch):
+    from training_tracker.store import writer
+
+    synced = []
+    monkeypatch.setattr(writer.os, "fsync", lambda fd: synced.append(fd))
+    writer.JsonlWriter(tmp_path / "events.jsonl").write({"a": 1})
+    assert synced == []
+    writer.JsonlWriter(tmp_path / "manifest.jsonl", durable=True).write({"a": 1})
+    assert len(synced) == 1
+    # An older checkpoint is removed on the strength of this file's newest line.
+    assert CheckpointManager(tmp_path / "checkpoints")._manifest.durable is True
+
+
+def test_a_stop_asked_of_a_resumed_session_under_the_launcher_is_kept(store, monkeypatch):
+    run = tt.init(project="p", argv=[])
+    root, stop_file = run.paths.root, run.paths.stop_file
+    run.finish()
+    stop_file.write_text("step", encoding="utf-8")
+    monkeypatch.setenv("TT_RUN_DIR", str(root))
+    monkeypatch.setenv("TT_SUPERVISED", "1")
+    resumed = tt.init(project="p", argv=[])
+    # The launcher cleared any old request before this process began: this one is new.
+    assert stop_file.exists()
+    resumed.finish()
 
 
 def test_checkpoint_metrics_given_as_scalar_objects_are_kept(tmp_path):

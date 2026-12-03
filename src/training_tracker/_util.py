@@ -226,7 +226,9 @@ def atomic_write_text(path: Path, text: str, retries: int = 40, delay: float = 0
     """
     path = Path(path)
     private_mkdir(path.parent)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    # Named for the thread as well as the process: two threads writing one file, as two
+    # requests to the server can, must not write over each other's unfinished copy.
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     tmp.write_text(text, encoding="utf-8", newline="\n")
     for attempt in range(retries):
         try:

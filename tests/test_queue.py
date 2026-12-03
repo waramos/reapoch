@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import socket
 import subprocess
 import sys
 import textwrap
@@ -13,11 +15,15 @@ from pathlib import Path
 
 import pytest
 
+from training_tracker import settings
 from training_tracker.launcher import queue as jobs
 from training_tracker.launcher import queue_cli, sweep_cli
+from training_tracker.launcher.guard import LaunchLockedError
 from training_tracker.launcher.supervisor import LaunchRequest
 from training_tracker.paths import queue_dir, runs_dir
+from training_tracker.settings import global_config_path
 from training_tracker.store import RunReader, list_runs
+from training_tracker.store.reader import process_started
 
 
 def _script(tmp_path: Path, body: str, name: str = "job.py") -> str:
@@ -42,6 +48,66 @@ def _request(command: list[str], **kwargs) -> LaunchRequest:
 def _worker(**kwargs) -> list[dict]:
     kwargs.setdefault("echo", False)
     return jobs.run_worker(**kwargs)
+
+
+def test_a_job_that_must_wait_again_is_stored_as_it_waited(store, tmp_path, monkeypatch):
+    store.mkdir(parents=True, exist_ok=True)
+    global_config_path().write_text("[capture]\nhost_details = false\n", encoding="utf-8")
+    settings._forget()
+    script = _script(tmp_path, APPEND_ARG)
+    job = jobs.add(_request([sys.executable, script, str(tmp_path / "out.txt"), "a"]))
+    waiting = jobs.get(job["id"])
+
+    def locked(request):
+        raise LaunchLockedError("another run holds the lock")
+
+    monkeypatch.setattr(jobs, "launch", locked)
+    with pytest.raises(LaunchLockedError):
+        jobs._run_job(jobs.get(job["id"]), False)
+    # The directory and the real command were dropped from the file when the job was
+    # marked running. Put back to wait, it must be able to run.
+    assert jobs.get(job["id"]) == waiting
+    assert waiting["cwd"] and waiting["request"]["command"][1] == script
+
+
+LONG_AGO = time.time() - 30 * 24 * 3600
+STARTS_READABLE = process_started(os.getpid()) is not None
+
+
+def test_a_worker_removes_only_its_own_lock(store):
+    with jobs.worker_lock():
+        lock = jobs._lock_path()
+        # Taken over while this worker was thought dead: the file is now another worker's.
+        other = {"pid": os.getpid() + 1, "host": "elsewhere", "started": time.time()}
+        lock.write_text(json.dumps(other), encoding="utf-8")
+    assert json.loads(lock.read_text(encoding="utf-8")) == other
+
+
+@pytest.mark.skipif(not STARTS_READABLE, reason="a process's start time is not read here")
+def test_a_lock_left_by_a_process_whose_id_was_reused_is_taken_over(store):
+    lock = jobs._lock_path()
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    stale = {"pid": os.getpid(), "host": socket.gethostname(), "started": LONG_AGO}
+    lock.write_text(json.dumps(stale), encoding="utf-8")
+    with jobs.worker_lock():
+        assert json.loads(lock.read_text(encoding="utf-8"))["started"] > LONG_AGO
+    assert not lock.exists()
+
+
+@pytest.mark.skipif(not STARTS_READABLE, reason="a process's start time is not read here")
+def test_a_crashed_job_is_recovered_when_its_process_id_now_belongs_to_another(store, tmp_path):
+    job = jobs.add(_request([sys.executable, _script(tmp_path, APPEND_ARG), "out.txt", "a"]))
+    run_id = "20261116-090000-abcd"
+    job.update(state="running", run_id=run_id)
+    jobs._save(job)
+    run_dir = runs_dir() / run_id
+    run_dir.mkdir(parents=True)
+    # The worker and its run died with the machine; this test's own process stands in for
+    # the unrelated program that was given the run's process id afterwards.
+    status = {"state": "running", "pid": os.getpid(), "started_at": LONG_AGO}
+    (run_dir / "status.json").write_text(json.dumps(status), encoding="utf-8")
+    jobs._recover_crashed()
+    assert jobs.get(job["id"])["state"] == "failed"
 
 
 def _stop_when_running(delay: float = 1.0) -> threading.Thread:
@@ -407,7 +473,7 @@ def test_cli_queue_run_with_a_live_worker_is_a_clean_error(store):
 
     queue_dir().mkdir(parents=True)
     (queue_dir() / "worker.lock").write_text(
-        json.dumps({"pid": os.getpid(), "host": socket.gethostname(), "started": 0}),
+        json.dumps({"pid": os.getpid(), "host": socket.gethostname(), "started": time.time()}),
         encoding="utf-8",
     )
     with pytest.raises(SystemExit, match="already running"):
