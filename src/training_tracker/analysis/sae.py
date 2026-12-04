@@ -316,6 +316,8 @@ def sparse_autoencoder(
         name = _name("sparse-autoencoder", layer, sink)
         artifact = None
         if sink is not None:
+            with sink.writing():
+                pass  # the dictionary is not written into a run that replaced this one
             name = unique_name(sink.run_dir, name)
             artifact = f"artifacts/analysis/{name}/dictionary.pt"
             target = safe_join(sink.run_dir, artifact)

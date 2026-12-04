@@ -40,6 +40,7 @@ from ..store.reader import RunReader
 from ..torch import load_checkpoint, select_device
 from . import (
     Context,
+    RunMoved,
     Sink,
     Skip,
     attribution,
@@ -377,6 +378,9 @@ def main(argv: list[str] | None = None) -> int:
         except Skip as reason:
             print(f"  skipped  {name}: {reason}")
             continue
+        except RunMoved as exc:
+            # No later analysis could write either, and each would take minutes to find out.
+            raise SystemExit(str(exc)) from None
         except Exception as exc:  # noqa: BLE001 - one failing analysis must not stop the rest
             failed += 1
             print(f"  FAILED   {name}: {type(exc).__name__}: {exc}")

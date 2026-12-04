@@ -27,10 +27,12 @@ Conventions shared by every analysis:
 
 from __future__ import annotations
 
+import contextlib
 import inspect
+import os
 import time
 import warnings
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -38,6 +40,7 @@ from typing import Any
 import torch
 
 from ..store import analysis as _store
+from ..store.trash import run_store, store_lock_if_free
 
 __all__ = [
     "Context",
@@ -241,6 +244,19 @@ def tensor_to_png(image: torch.Tensor, scale: int = 1) -> bytes:
 # --- recording -------------------------------------------------------------
 
 
+class RunMoved(RuntimeError):
+    """The run directory an analysis writes to is no longer the one it began with."""
+
+
+def _place(path: Path) -> tuple[int, int] | None:
+    """What tells this directory from another at the same path, or None if it is gone."""
+    try:
+        found = os.stat(path)
+    except OSError:
+        return None
+    return (found.st_dev, found.st_ino)
+
+
 class Sink:
     """Where analyses write their results: one run, at one training step.
 
@@ -264,6 +280,27 @@ class Sink:
         # settings, so a result says what it measured without the spec file to hand.
         self.about = about
         self.recorded: list[str] = []
+        # An analysis takes minutes, and the run it reads is finished: nothing stops
+        # `tt rm` or a forced import from moving it away meanwhile. The directory is
+        # known by more than its path, so that a result is never written into a run
+        # that has taken its place.
+        self._began_at = _place(self.run_dir)
+
+    @contextlib.contextmanager
+    def writing(self) -> Iterator[None]:
+        """Hold the store's lock, if it can be had, around a write into the run.
+
+        Whatever moves a run holds that lock, so the directory checked here is the one
+        written to. Raises `RunMoved` if it is not the one the analysis began with.
+        """
+        home = run_store(self.run_dir)
+        with store_lock_if_free(home) if home is not None else contextlib.nullcontext():
+            if self._began_at is not None and _place(self.run_dir) != self._began_at:
+                raise RunMoved(
+                    f"run {self.run_dir.name} was removed or replaced while it was being "
+                    "analysed; nothing more is written"
+                )
+            yield
 
     def record(
         self,
@@ -288,19 +325,20 @@ class Sink:
         }
         if self.about:
             params = {**(params or {}), "spec": dict(self.about)}
-        record = _store.save_result(
-            self.run_dir,
-            kind,
-            name,
-            data,
-            title=title,
-            step=self.step,
-            checkpoint=self.checkpoint,
-            params=params,
-            images=encoded,
-            seconds=seconds,
-            backend=self.backend,
-        )
+        with self.writing():
+            record = _store.save_result(
+                self.run_dir,
+                kind,
+                name,
+                data,
+                title=title,
+                step=self.step,
+                checkpoint=self.checkpoint,
+                params=params,
+                images=encoded,
+                seconds=seconds,
+                backend=self.backend,
+            )
         self.recorded.append(record["name"])
         return record
 

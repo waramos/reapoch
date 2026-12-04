@@ -394,3 +394,43 @@ def test_results_say_where_the_context_ran_not_what_was_selected(trained, monkey
     # A bare index is a device of the accelerator in use, and is not refused.
     assert _analyze(reader, f"{spec}:by_index") == 0
     assert runner._device_kind(0, "xpu") == "xpu" and runner._device_kind(True) == "true"
+
+
+def test_results_are_not_written_into_a_run_that_took_the_place_of_the_analysed_one(
+    trained, monkeypatch
+):
+    import os
+
+    from training_tracker.analysis import RunMoved, Sink
+
+    reader, spec = trained
+    root = reader.paths.root
+    sink = Sink(root, step=1)
+    sink.record("note", "before", {"x": 1})
+    # Removed, and another run put where it was, as `tt import --force` does.
+    os.rename(root, root.with_name(root.name + "-moved"))
+    root.mkdir()
+    with pytest.raises(RunMoved, match="removed or replaced"):
+        sink.record("note", "after", {"x": 2})
+    assert list(root.iterdir()) == []
+    # Removed and nothing in its place: the directory is not made again.
+    root.rmdir()
+    with pytest.raises(RunMoved):
+        sink.record("note", "after", {"x": 2})
+    assert not root.exists()
+    os.rename(root.with_name(root.name + "-moved"), root)
+    assert [r["name"] for r in list_results(root)] == ["before"]
+
+    # `tt analyze` stops at the first analysis that finds the run gone.
+    ran = []
+
+    def moved(ctx, sink, options):
+        ran.append("first")
+        os.rename(root, root.with_name(root.name + "-moved"))
+        sink.record("note", "late", {"x": 3})
+
+    monkeypatch.setitem(runner.ANALYSES, "landscape_1d", moved)
+    monkeypatch.setitem(runner.ANALYSES, "sharpness", lambda *a: ran.append("second"))
+    with pytest.raises(SystemExit, match="removed or replaced"):
+        _analyze(reader, spec, "--what", "landscape_1d,sharpness")
+    assert ran == ["first"] and not root.exists()

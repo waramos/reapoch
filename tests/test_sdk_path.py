@@ -94,3 +94,16 @@ def test_powershell_is_named_by_its_full_path(monkeypatch):
     path = _util.windows_powershell()
     assert path.startswith(r"X:\Invented") and path.endswith("powershell.exe")
     assert os.path.dirname(path), "a bare name would be looked for in the working directory"
+
+
+def test_a_wheel_put_back_at_the_same_path_is_not_read_from_the_older_copy(tmp_path):
+    package = _wheel_layout(tmp_path)
+    home = tmp_path / "home"
+    first = supervisor._sdk_path(package, home)
+    # Installed again with the same version: only the file's time says it is another copy.
+    init = package / "__init__.py"
+    stamp = init.stat().st_mtime_ns + 5 * 10**9
+    os.utime(init, ns=(stamp, stamp))
+    second = supervisor._sdk_path(package, home)
+    assert second != first and (Path(second) / package.name / "__init__.py").is_file()
+    assert supervisor._sdk_path(package, home) == second
