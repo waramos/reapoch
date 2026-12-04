@@ -7,6 +7,7 @@ failure is reported on stderr rather than raised into the training loop.
 from __future__ import annotations
 
 import atexit
+import functools
 import math
 import multiprocessing
 import os
@@ -38,7 +39,7 @@ from ..probes import Sampler
 from ..probes import provenance as prov
 from ..store.control import StopKind, read_stop
 from ..store.layout import SCHEMA_VERSION, RunPaths
-from ..store.reader import find_run
+from ..store.reader import find_run, run_being_written
 from ..store.trash import StoreBusy, run_lock_if_free, store_lock
 from ..store.writer import JsonlWriter
 from .callbacks import Callback, CallbackList
@@ -55,6 +56,8 @@ _ARTIFACT_KINDS = {
 }  # fmt: skip
 
 _active: Run | None = None
+# The status file of a run this process has claimed and not yet finished starting.
+_starting: Path | None = None
 _worker_warned = False
 
 
@@ -853,7 +856,36 @@ def _default_name(launch: dict[str, Any], run_id: str) -> str:
     return f"{entry or 'run'}-{run_id[-4:]}"
 
 
-def init(
+def init(*args: Any, **kwargs: Any) -> Run | NullRun:
+    global _starting
+    try:
+        return _init(*args, **kwargs)
+    except BaseException as exc:
+        # Stopped half-way, by an error or by a cell being interrupted: the process may
+        # live on (a notebook's does), and the run it claimed must not stay held by it.
+        claimed, _starting = _starting, None
+        if claimed is not None:
+            status = read_json(claimed, {}) or {}
+            if status.get("pid") == os.getpid() and status.get("state") in ("created", "running"):
+                try:
+                    atomic_write_json(
+                        claimed,
+                        {
+                            **status,
+                            "state": "failed",
+                            "ended_at": now(),
+                            "failure": {
+                                "type": type(exc).__name__,
+                                "message": "the run did not finish starting",
+                            },
+                        },
+                    )
+                except OSError:
+                    pass
+        raise
+
+
+def _init(
     project: str | None = None,
     config: Any = None,
     *,
@@ -873,7 +905,7 @@ def init(
     `key=value` arguments on the command line override it; pass `argv=[]` to
     ignore the command line.
     """
-    global _active, _worker_warned
+    global _active, _starting, _worker_warned
     if multiprocessing.parent_process() is not None:
         if not _worker_warned:
             _worker_warned = True
@@ -939,14 +971,18 @@ def init(
             "instrumented": True,
             "launcher": bool(launch),
         }
-        if not supervised and read_json(paths.status_json) is None:
+        left = read_json(paths.status_json, {}) or {}
+        if not supervised and not run_being_written(left):
             # Written before the file that makes this directory a run: gathering the
             # provenance takes seconds, and until the status is there nothing says that a
             # process is writing here, so `tt rm` or a forced import could take the run.
-            # Under the launcher the supervisor has written its own.
+            # Under the launcher the supervisor has written its own. A status left by a
+            # process that died here before is taken over; one a live process holds is not.
+            _starting = paths.status_json
             atomic_write_json(
                 paths.status_json,
                 {
+                    **left,
                     "state": "created",
                     "pid": os.getpid(),
                     "session_started_at": now(),
@@ -1088,6 +1124,7 @@ def init(
         run.event("config_unknown_keys", keys=sources["unknown_keys"])
 
     _active = run
+    _starting = None
     _install_excepthook()
     atexit.register(run._finish_at_exit)
     run._start()
@@ -1150,3 +1187,7 @@ def seed_everything(seed: int) -> list[str]:
     if _active is not None:
         _active.record_seed(seed, seeded)
     return seeded
+
+
+# The public name keeps the signature and the words of the function that does the work.
+init = functools.wraps(_init)(init)

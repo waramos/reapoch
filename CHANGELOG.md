@@ -37,7 +37,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A run resumed after a crash that left half a line at the end of its checkpoint manifest cuts that piece off before writing, so `tt gc` can still read the manifest afterwards.
 - A backend handed to the Trainer is recorded on its run, with its synchronise and memory calls, when it is not the one the run already has.
 - A job that could not be started no longer stays held by the queue worker that tried it: `tt rm` and a forced import take it at once.
-- A run started without the launcher records that a process is writing it before it can be found, so `tt rm` or a forced import no longer takes it while its provenance is gathered.
+- A run started without the launcher records that a process is writing it before it can be found, so `tt rm` or a forced import no longer takes it while its provenance is gathered. A start that is interrupted records the run as failed instead of leaving it held by a notebook that lives on.
 - `tt analyze` labels its results `cpu` when the spec built its context on the CPU while another backend was selected, and refuses a context on any other device than the selected one.
 - A live price is applied to the energy used while it held: a stretch of power that crosses a price change or UTC midnight is divided there, where before half of it was priced at each end.
 - Pre-flight does not ask again for a dataset that was already in memory when it read the free memory; `data.resident_in_account` says which was done.

@@ -57,6 +57,9 @@ SPEC = """
 
     def elsewhere(request):
         return Context(model=make_model(), device="cuda:1")
+
+    def by_index(request):
+        return Context(model=make_model(), device=0)
 """
 
 
@@ -388,3 +391,6 @@ def test_results_say_where_the_context_ran_not_what_was_selected(trained, monkey
     # A context on some third device is refused: nothing says which of the two is right.
     with pytest.raises(SystemExit, match="context is on a cuda device"):
         _analyze(reader, f"{spec}:elsewhere", "--what", "sharpness")
+    # A bare index is a device of the accelerator in use, and is not refused.
+    assert _analyze(reader, f"{spec}:by_index") == 0
+    assert runner._device_kind(0, "xpu") == "xpu" and runner._device_kind(True) == "true"

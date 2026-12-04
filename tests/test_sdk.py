@@ -804,3 +804,50 @@ def test_a_starting_run_is_held_before_its_provenance_is_gathered(store, monkeyp
     status = RunReader(run.dir).status()
     assert status["state"] == "running" and status["started_at"] >= status["session_started_at"] - 5
     run.finish()
+
+
+def test_a_start_that_is_interrupted_does_not_leave_the_run_held(store, monkeypatch):
+    from training_tracker.sdk import run as run_module
+    from training_tracker.store import list_runs
+    from training_tracker.store.reader import run_being_written
+
+    def interrupted(**kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(run_module.prov, "capture", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        tt.init(project="p", argv=[])
+    (reader,) = list_runs(store)
+    status = reader.status()
+    assert status["state"] == "failed" and status["failure"]["type"] == "KeyboardInterrupt"
+    assert reader.state() == "failed" and run_being_written(status) is False
+    assert run_module._starting is None
+    # The name the script calls keeps its signature and its words.
+    import inspect
+
+    assert "project" in inspect.signature(tt.init).parameters and "Create a run" in tt.init.__doc__
+
+
+def test_a_directory_a_dead_process_left_is_taken_over_before_it_can_be_found(
+    store, tmp_path, monkeypatch
+):
+    from training_tracker.sdk import run as run_module
+    from training_tracker.store.reader import run_being_written
+
+    root = store / "runs" / "20261117-100000-left"
+    root.mkdir(parents=True)
+    dead = {"state": "created", "pid": 2**22 + 12345, "session_started_at": 1.0}
+    (root / "status.json").write_text(json.dumps(dead), encoding="utf-8")
+    monkeypatch.setenv("TT_RUN_DIR", str(root))
+    seen = []
+    real = run_module.prov.capture
+
+    def capture(**kwargs):
+        status = json.loads((root / "status.json").read_text(encoding="utf-8"))
+        seen.append((status["pid"], run_being_written(status)))
+        return real(**kwargs)
+
+    monkeypatch.setattr(run_module.prov, "capture", capture)
+    run = tt.init(project="p", argv=[])
+    assert seen == [(os.getpid(), True)]
+    run.finish()

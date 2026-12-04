@@ -274,8 +274,13 @@ def _analysis_options(options: dict[str, Any], name: str) -> dict[str, Any]:
     return shared
 
 
-def _device_kind(device: Any) -> str:
-    """The kind of a device, without its index: `cuda:1` and `cuda` are one kind."""
+def _device_kind(device: Any, accelerator: str = "cuda") -> str:
+    """The kind of a device, without its index: `cuda:1` and `cuda` are one kind.
+
+    A bare index names a device of the accelerator in use, as it does for `Tensor.to`.
+    """
+    if isinstance(device, int) and not isinstance(device, bool):
+        return accelerator
     return str(device).split(":")[0].strip().lower()
 
 
@@ -349,7 +354,8 @@ def main(argv: list[str] | None = None) -> int:
         context.trajectory = _trajectory(reader)
 
     ran_on = backend.name
-    used, selected = _device_kind(context.device), _device_kind(backend.device)
+    selected = _device_kind(backend.device)
+    used = _device_kind(context.device, selected if selected != "cpu" else "cuda")
     if used != selected:
         if used != "cpu":
             raise SystemExit(
