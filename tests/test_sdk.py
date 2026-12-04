@@ -1234,3 +1234,18 @@ def test_no_sample_is_taken_in_after_the_gate_is_closed_or_a_start_is_aborted(st
     from training_tracker.sdk import run as run_module
 
     run_module._active = None
+
+
+def test_a_checkpoint_removed_between_two_looks_is_left_out_and_not_an_error(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from training_tracker.sdk.checkpoints import CheckpointManager
+
+    manager = CheckpointManager(tmp_path, keep_last=5)
+    manager.save({}, step=1)
+    gone = manager.save({}, step=2)
+    Path(gone).unlink()
+    real = Path.is_file
+    # As when a cleanup removes the file after it was seen and before it is measured.
+    monkeypatch.setattr(Path, "is_file", lambda self: self.name == Path(gone).name or real(self))
+    assert [entry["step"] for entry in CheckpointManager(tmp_path).entries()] == [1]

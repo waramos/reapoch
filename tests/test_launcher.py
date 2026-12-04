@@ -1003,3 +1003,26 @@ def test_a_stop_asked_once_the_resume_can_be_seen_is_obeyed(store, tmp_path, mon
     monkeypatch.setattr(supervisor, "atomic_write_json", write)
     _, result = _launch(command, resume_dir=reader.paths.root)
     assert asked == [True] and result.state == "stopped"
+
+
+def test_a_resumed_run_does_not_carry_the_old_process_id_into_its_new_session(
+    store, tmp_path, monkeypatch
+):
+    from training_tracker.launcher import supervisor
+
+    command = _script(tmp_path, "print('plain script')")
+    reader, _ = _launch(command)
+    old = reader.status()["pid"]
+    assert isinstance(old, int)
+    seen = []
+    real = supervisor.subprocess.Popen
+
+    def popen(*args, **kwargs):
+        # As the child starts: the id of the session before must not pass for this one.
+        seen.append(reader.status().get("pid"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(supervisor.subprocess, "Popen", popen)
+    _, again = _launch(command, resume_dir=reader.paths.root)
+    assert seen == [None] and again.state == "finished"
+    assert isinstance(reader.status()["pid"], int)
