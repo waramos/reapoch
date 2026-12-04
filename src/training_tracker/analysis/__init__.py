@@ -321,9 +321,12 @@ class Sink:
                     held.enter_context(store_lock(home, WRITE_WAIT_S))
                 except StoreBusy:
                     raise
-                except OSError:
-                    # No lock file can be made here, so no command can move a run either.
-                    pass
+                except OSError as exc:
+                    # That the lock file cannot be opened now does not say that no command
+                    # can move the run a moment later.
+                    raise StoreBusy(
+                        f"the store's lock cannot be taken ({exc}); nothing is written"
+                    ) from None
             if self._began_at is not None and run_place(self.run_dir) != self._began_at:
                 raise RunMoved(
                     f"run {self.run_dir.name} was removed or replaced while it was being "

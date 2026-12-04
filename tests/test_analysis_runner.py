@@ -477,17 +477,3 @@ def test_the_run_is_known_from_before_its_checkpoint_is_read(trained, monkeypatc
     assert run_place(root) == (3, 0, 77)
     monkeypatch.setattr(analysis.sys, "platform", "linux")
     assert run_place(root) == (3,)
-
-
-def test_the_dictionary_is_written_with_the_run_held(trained, monkeypatch):
-    import inspect
-
-    from training_tracker.analysis import sae
-
-    # The name is chosen, and the file saved and put in place, inside the one guard.
-    source = inspect.getsource(sae)
-    guard = source.index("with sink.writing():")
-    body = source[guard : source.index("notes.append(", guard)]
-    for needed in ("unique_name(", "torch.save(", "durable_replace("):
-        assert needed in body
-    assert "pass  #" not in body

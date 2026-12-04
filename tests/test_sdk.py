@@ -1184,3 +1184,30 @@ def test_a_sample_that_comes_back_after_the_run_ended_is_not_written(store):
     assert not [r for r in reader.system() if r.get("m") == {"proc/rss_mb": 7.0}]
     if before is not None:
         assert run._system._buffer == before
+
+
+def test_no_sample_is_taken_in_after_the_gate_is_closed_or_a_start_is_aborted(store):
+    run = tt.init(project="p", argv=[])
+    run._telemetry({"t": 1.0, "m": {"a": 1.0}})
+    held = len(run._system._buffer)
+    # An append that is under way finishes before the gate closes, and none follows it.
+    with run._telemetry_gate:
+        import threading
+
+        closer = threading.Thread(target=run._end_telemetry)
+        closer.start()
+        closer.join(0.2)
+        assert closer.is_alive() and run._telemetry_ended is False
+    closer.join(5)
+    assert run._telemetry_ended is True
+    run._telemetry({"t": 2.0, "m": {"a": 2.0}})
+    assert len(run._system._buffer) == held
+    run.finish()
+
+    aborted = tt.init(project="p", argv=[])
+    aborted._abort_start({"type": "RuntimeError", "message": "x"}, record=True)
+    aborted._telemetry({"t": 3.0, "m": {"a": 3.0}})
+    assert aborted._telemetry_ended is True and aborted._system._buffer == []
+    from training_tracker.sdk import run as run_module
+
+    run_module._active = None

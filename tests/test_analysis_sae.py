@@ -503,3 +503,61 @@ def test_early_stopped_dictionary_does_not_copy_inputs(tmp_path):
     similarities = (values / values.norm(dim=1, keepdim=True)) @ decoder
     assert similarities.abs().max() < 0.999
     assert tiles(data)["Training steps"] == 0
+
+
+def test_the_dictionary_is_named_saved_and_placed_with_the_store_held(tmp_path, monkeypatch):
+    from training_tracker.store import trash
+
+    home = tmp_path / "home"
+    (home / "trash").mkdir(parents=True)
+    root = home / "runs" / "r1"
+    root.mkdir(parents=True)
+    assert trash.run_store(root) == home
+    held = []
+
+    def watched(label, real):
+        def call(*args, **kwargs):
+            try:
+                with trash.store_lock(home, 0):
+                    held.append((label, False))
+            except trash.StoreBusy:
+                held.append((label, True))
+            return real(*args, **kwargs)
+
+        return call
+
+    monkeypatch.setattr(sae, "unique_name", watched("name", sae.unique_name))
+    monkeypatch.setattr(sae.torch, "save", watched("save", sae.torch.save))
+    monkeypatch.setattr(sae, "durable_replace", watched("place", sae.durable_replace))
+    values, _ = sparse_data()
+    sink = Sink(root, step=5)
+
+    def fit():
+        sae.sparse_autoencoder(
+            sink, identity(8), [values], "0", loss_fn=loss, features=4, k=2, steps=5, seed=12
+        )
+
+    fit()
+    assert [label for label, _ in held] == ["name", "save", "place"]
+    assert all(was for _, was in held)
+
+    # Another analysis has saved its dictionary and not yet recorded its report: its name
+    # is taken, and its file is left as it is.
+    first = sink.recorded[0]
+    (root / "analysis" / f"{first}.json").unlink()
+    saved = root / "artifacts" / "analysis" / first / "dictionary.pt"
+    before = saved.read_bytes()
+    saved.write_bytes(b"another analysis's dictionary")
+    fit()
+    assert saved.read_bytes() == b"another analysis's dictionary" and before
+    assert load_result(root, sink.recorded[1])["params"]["artifact"] != (
+        f"artifacts/analysis/{first}/dictionary.pt"
+    )
+
+    # A lock file that cannot be opened is not taken for leave to write.
+    def refused(*args, **kwargs):
+        raise PermissionError("no lock file")
+
+    monkeypatch.setattr(trash.os, "open", refused)
+    with pytest.raises(trash.StoreBusy, match="cannot be taken"):
+        sink.record("note", "unlocked", {"x": 1})
