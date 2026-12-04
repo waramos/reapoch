@@ -1275,6 +1275,15 @@ def test_a_run_kept_outside_any_store_makes_no_lock_file(isolated, monkeypatch, 
     elsewhere = tmp_path / "deep" / "elsewhere" / "run"
     assert trash_store.run_store(elsewhere) is None
     assert trash_store.run_store(Path(isolated) / "runs" / "x") == Path(isolated)
+    # A folder named `runs` in someone's project is not a store, and gets no lock file.
+    project = tmp_path / "project"
+    assert trash_store.run_store(project / "runs" / "exp1") is None
+    with trash_store.run_lock_if_free(project / "runs" / "exp1") as held:
+        assert held is False
+    assert not (project / "journal.lock").exists()
+    # Another store than the one in use is known by what it keeps.
+    (project / "trash").mkdir(parents=True)
+    assert trash_store.run_store(project / "runs" / "exp1") == project
     monkeypatch.setenv("TT_RUN_DIR", str(elsewhere))
     run = tt.init(project="p", name="outside", config={}, argv=[])
     run.finish()

@@ -819,6 +819,11 @@ def _install_exit_watch() -> None:
     So the code is only remembered here, and it counts when the interpreter's exit handler
     is what closes the run. A run the script closes itself with `finish()` is unaffected,
     and so is an exit asked for in a thread other than the main one.
+
+    A script that caught the exit and logged afterwards has gone on, and the code is
+    forgotten. Once the interpreter runs its exit handlers nothing counts as going on: a
+    handler that logs cannot be told from one that runs after an exit nobody caught, and
+    of the two mistakes a clean run recorded as failed is the one that is looked at.
     """
     if getattr(sys.exit, "_tt_exit", False):
         return

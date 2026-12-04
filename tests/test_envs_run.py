@@ -1038,9 +1038,25 @@ def test_path_is_read_as_the_system_reads_it(tmp_path, monkeypatch):
     assert tools.on_path("trainer", f'"{tmp_path}"') == str(tmp_path / "trainer.exe")
 
 
-def test_env_check_looks_for_its_program_on_the_childs_path():
-    import inspect
-
+def test_env_check_looks_for_its_program_on_the_childs_path(tmp_path, monkeypatch):
     from training_tracker.envs import checker
 
-    assert "child_path(env)" in inspect.getsource(checker)
+    child_bin = tmp_path / "child-bin"
+    child_bin.mkdir()
+    program = child_bin / ("starter.exe" if sys.platform == "win32" else "starter")
+    program.write_bytes(b"")
+    program.chmod(0o755)
+    child_env = {"PATH": str(child_bin)}
+    monkeypatch.setattr(checker.envspec, "from_config", lambda entry, cwd: entry)
+    monkeypatch.setattr(
+        checker.envspec, "build", lambda spec, argv, env: (["starter", "run"], dict(child_env))
+    )
+    # This process's own PATH does not have it: only the child's is asked.
+    monkeypatch.setenv("PATH", str(tmp_path / "nowhere"))
+    argv, env = checker._command({"pixi": "default"})
+    assert argv == [os.path.abspath(program), "run"] and env["PATH"] == str(child_bin)
+    # A child with an empty PATH finds nothing, even when this process would.
+    monkeypatch.setenv("PATH", str(child_bin))
+    child_env["PATH"] = ""
+    with pytest.raises(FileNotFoundError, match="starter is not installed"):
+        checker._command({"pixi": "default"})

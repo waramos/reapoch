@@ -251,10 +251,6 @@ def select_device(
         warn(message)
     if run is not None and hasattr(run, "register_backend"):
         register_backend(run, info)
-        if chosen.name != "cpu":
-            _watch_cpu_fallback(run)
-        if fallback_from:
-            run.event("backend_fallback", requested=fallback_from, used=chosen.name)
         for kind, message in hazards:
             run.event(kind, message=message)
     return info
@@ -423,3 +419,7 @@ def register_backend(run: Any, info: BackendInfo) -> None:
     if memory is not None and info.memory_stats() is None:
         memory = None
     run.register_backend(info.to_dict(), sync=info.synchronize, memory_stats=memory)
+    if info.name != "cpu":
+        _watch_cpu_fallback(run)
+    if info.fallback_from:
+        run.event("backend_fallback", requested=info.fallback_from, used=info.name)

@@ -56,3 +56,19 @@ def test_a_backend_handed_to_the_trainer_is_the_one_the_run_records(store):
     assert RunReader(run.dir).provenance().get("backend_history") in (None, [])
     assert "backend_changed" not in [e["type"] for e in RunReader(run.dir).events()]
     run.finish()
+
+
+def test_a_backend_handed_over_is_watched_and_its_fallback_recorded(store):
+    import dataclasses
+
+    from training_tracker import torch as tt_torch
+    from training_tracker.store import RunReader
+
+    run = tt.init(project="p", argv=[])
+    chosen = tt_torch.select_device(None, backend="cpu", probe=False)
+    handed = dataclasses.replace(chosen, name="directml", fallback_from="rocm")
+    tt_torch.register_backend(run, handed)
+    assert run in tt_torch._fallback_seen
+    events = [e for e in RunReader(run.dir).events() if e["type"] == "backend_fallback"]
+    assert [(e["requested"], e["used"]) for e in events] == [("rocm", "directml")]
+    run.finish()

@@ -174,7 +174,15 @@ def store_lock_if_free(home: Path | None = None, timeout: float = LOCK_TIMEOUT_S
 def run_store(root: Path) -> Path | None:
     """The store a run directory is in, or None for one that is kept somewhere else."""
     place = Path(os.path.abspath(root))
-    return place.parent.parent if place.parent.name == "runs" else None
+    if place.parent.name != "runs":
+        return None
+    home = place.parent.parent
+    # A folder named `runs` is a common place for experiments. It is a store's only when
+    # the directory above is the store in use, or already holds what a store keeps.
+    if os.path.normcase(home) == os.path.normcase(os.path.abspath(tt_home())):
+        return home
+    marks = ("journal.jsonl", "journal.lock", "index.sqlite", "trash", "cache")
+    return home if any(os.path.lexists(home / mark) for mark in marks) else None
 
 
 @contextlib.contextmanager
