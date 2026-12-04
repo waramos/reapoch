@@ -11,7 +11,7 @@ const result = await build({
       export { EnergyView, EnergyCharts, MixBar, plain, energyText, carbonText } from "./Energy";
       export { RegionMap, RegionPanel } from "./Region";
       export { SettingsProvider } from "./settings";
-      export { RunResult, defaultColumns } from "./Runs";
+      export { RunResult, defaultColumns, rowUpdate, runsFooter } from "./Runs";
       export { chartShape } from "./Chart";
       export { LoggedOnce, MetricsTab } from "./RunDetail";
       export { keysWithCurves, DiffTable } from "./Compare";
@@ -29,7 +29,7 @@ const result = await build({
   format: "esm",
   write: false,
 });
-const { SettingsProvider, chartShape, RunResult, defaultColumns, Result, Scatter, MetricsTab, EnergyView, EnergyCharts, MixBar, RegionMap, RegionPanel, LoggedOnce, keysWithCurves, DiffTable, worldmap, ELECTRICITY_COLORS, BarsBlock, GalleryBlock, TableBlock, ReportSection, ScatterLegend, categoricalPalette, DEFAULT_OKABE_ITO, createElement, renderToStaticMarkup, plain, energyText, carbonText } = await import(
+const { SettingsProvider, chartShape, RunResult, defaultColumns, rowUpdate, runsFooter, Result, Scatter, MetricsTab, EnergyView, EnergyCharts, MixBar, RegionMap, RegionPanel, LoggedOnce, keysWithCurves, DiffTable, worldmap, ELECTRICITY_COLORS, BarsBlock, GalleryBlock, TableBlock, ReportSection, ScatterLegend, categoricalPalette, DEFAULT_OKABE_ITO, createElement, renderToStaticMarkup, plain, energyText, carbonText } = await import(
   `data:text/javascript;base64,${Buffer.from(result.outputFiles[0].text).toString("base64")}`
 );
 const render = (component, props) => renderToStaticMarkup(createElement(component, props));
@@ -358,4 +358,30 @@ test("representation explains a sample-limited collapse verdict", () => {
   assert.match(html, /Insufficient examples for a collapse verdict/);
   assert.match(html, /31 attainable \(32 examples\)/);
   assert.doesNotMatch(html, /chip warn/);
+});
+
+test("a live update under a search never adds a run the server did not return", () => {
+  const row = (id, more = {}) => ({ id, project: "p", state: "running", archived: false, metrics: {}, params: {}, ...more });
+  const data = { runs: [row("a")], total: 1, metric_keys: [], param_keys: [] };
+  const filter = { project: "p", state: "", archived: false, query: "alpha" };
+  // Not in the list: left out, and the server is asked what the search matches now.
+  const unknown = rowUpdate(data, row("b"), filter);
+  assert.equal(unknown.data, data);
+  assert.equal(unknown.refetch, true);
+  // One the other filters exclude anyway needs no question.
+  assert.equal(rowUpdate(data, row("b", { project: "q" }), filter).refetch, false);
+  // One the search did return is kept up to date.
+  const known = rowUpdate(data, row("a", { state: "finished", metrics: { loss: { last: 1 } } }), filter);
+  assert.deepEqual([known.data.runs[0].state, known.data.total, known.data.metric_keys, known.refetch], ["finished", 1, ["loss"], false]);
+  // Without a search a new run is added and counted, and one that left the filter is dropped.
+  const open = { ...filter, query: " " };
+  const added = rowUpdate(data, row("b"), open);
+  assert.deepEqual([added.data.runs.map((r) => r.id), added.data.total], [["a", "b"], 2]);
+  const gone = rowUpdate(data, row("a", { archived: true }), open);
+  assert.deepEqual([gone.data.runs, gone.data.total], [[], 0]);
+});
+
+test("a list that holds only part of the runs says so under the table", () => {
+  assert.equal(runsFooter(3, 3), "3 run(s)");
+  assert.match(runsFooter(501, 500), /500 newest of 501 runs.*sorting orders only these/);
 });

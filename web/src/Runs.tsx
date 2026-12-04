@@ -7,7 +7,7 @@ import {
   Search,
   ViewColumns3,
 } from "iconoir-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, type RunRow, type StreamMessage, useFetch, useStream } from "./api";
 import { fmtDuration, fmtNum, loadSetting, saveSetting, shortId } from "./format";
 import { useSettings } from "./settings";
@@ -29,6 +29,46 @@ function liveDuration(row: RunRow): number | null {
   return null;
 }
 
+type Listing = { runs: RunRow[]; total: number; metric_keys: string[]; param_keys: string[] };
+type Filter = { project: string; state: string; archived: boolean; query: string };
+
+/** The list after a live update of one run, and whether the server must be asked again.
+ *
+ * What a search matches is the server's to say: it reads more of a run than a row holds.
+ * So under a search a run that is not in the list is never put there from here; if the
+ * other filters would let it in, the list is fetched again instead.
+ */
+export function rowUpdate<T extends Listing>(data: T, row: RunRow, filter: Filter): { data: T; refetch: boolean } {
+  const fits =
+    (!filter.project || row.project === filter.project) &&
+    (!filter.state || row.state === filter.state) &&
+    (filter.archived || !row.archived);
+  const others = data.runs.filter((existing) => existing.id !== row.id);
+  const known = others.length !== data.runs.length;
+  if (filter.query.trim() && !known) return { data, refetch: fits };
+  const metricKeys = new Set([...data.metric_keys, ...Object.keys(row.metrics ?? {})]);
+  const paramKeys = new Set([...data.param_keys, ...Object.keys(row.params ?? {})]);
+  return {
+    data: {
+      ...data,
+      runs: fits ? [...others, row] : others,
+      total: data.total + (fits ? 1 : 0) - (known ? 1 : 0),
+      metric_keys: [...metricKeys].sort(),
+      param_keys: [...paramKeys].sort(),
+    },
+    refetch: false,
+  };
+}
+
+/** What stands under the table: how many runs there are, and how many of them it holds. */
+export function runsFooter(total: number, shown: number): string {
+  if (total <= shown) return `${total} run(s)`;
+  return (
+    `The ${shown} newest of ${total} runs are shown, and sorting orders only these. ` +
+    "Narrow the project, state or search to reach the others."
+  );
+}
+
 export function defaultColumns(metricKeys: string[]): string[] {
   const losses = metricKeys.filter((key) => key.toLowerCase().includes("loss"));
   const rest = metricKeys.filter((key) => !losses.includes(key) && key !== "epoch");
@@ -47,6 +87,7 @@ export function Runs() {
   const [choosing, setChoosing] = useState(false);
   const [refresh, setRefresh] = useState(0);
   const [, tick] = useState(0);
+  const again = useRef<number | null>(null);
 
   useEffect(() => {
     setScope(project || null);
@@ -65,19 +106,26 @@ export function Runs() {
       if (message.type === "removed") {
         setData({ ...data, runs: data.runs.filter((row) => row.id !== message.run) });
       } else if (message.type === "run") {
-        const row = message.row;
-        const matches =
-          (!project || row.project === project) && (!state || row.state === state) && (archived || !row.archived);
-        const others = data.runs.filter((existing) => existing.id !== row.id);
-        const next = matches ? [...others, row] : others;
-        const metricKeys = new Set([...data.metric_keys, ...Object.keys(row.metrics ?? {})]);
-        const paramKeys = new Set([...data.param_keys, ...Object.keys(row.params ?? {})]);
-        setData({ ...data, runs: next, metric_keys: [...metricKeys].sort(), param_keys: [...paramKeys].sort() });
+        const update = rowUpdate(data, message.row, { project, state, archived, query });
+        if (update.data !== data) setData(update.data);
+        // A run writes many updates: one fetch answers all that came within two seconds.
+        if (update.refetch && again.current === null) {
+          again.current = window.setTimeout(() => {
+            again.current = null;
+            setRefresh((n) => n + 1);
+          }, 2000);
+        }
       }
     },
-    [data, setData, project, state, archived],
+    [data, setData, project, state, archived, query],
   );
   useStream(onMessage, charts.live);
+  useEffect(
+    () => () => {
+      if (again.current !== null) window.clearTimeout(again.current);
+    },
+    [],
+  );
 
   // Running durations tick once a second without refetching anything.
   const anyRunning = data?.runs.some((row) => row.state === "running") ?? false;
@@ -309,7 +357,7 @@ export function Runs() {
           </table>
         </div>
       )}
-      {data && <p className="muted small">{data.total} run(s)</p>}
+      {data && <p className="muted small">{runsFooter(data.total, data.runs.length)}</p>}
     </main>
   );
 }
