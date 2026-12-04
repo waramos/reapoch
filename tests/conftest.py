@@ -26,13 +26,18 @@ _TT_VARS = (
 
 
 @pytest.fixture(autouse=True)
-def isolated_settings(monkeypatch, tmp_path_factory):
-    """Keep every test and its child processes away from real user settings."""
+def isolated_settings(tmp_path_factory):
+    """Keep every test and its child processes away from real user settings.
+
+    With patches of its own: a test that calls `monkeypatch.undo()` to take back what it
+    patched must not take this back with it.
+    """
     directory = tmp_path_factory.mktemp("settings")
-    monkeypatch.setenv("TT_CONFIG_DIR", str(directory))
-    monkeypatch.setenv("TT_PROJECT_DIR", "")
-    settings._forget()
-    yield
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("TT_CONFIG_DIR", str(directory))
+        patch.setenv("TT_PROJECT_DIR", "")
+        settings._forget()
+        yield
     settings._forget()
 
 
@@ -62,17 +67,19 @@ def hardware_cache(tmp_path_factory):
 
 
 @pytest.fixture
-def store(monkeypatch, tmp_path, hardware_cache):
+def store(tmp_path, hardware_cache):
     """Point the tracker at a temporary store and clear launcher variables."""
     home = tmp_path / "home"
-    monkeypatch.setenv("TT_HOME", str(home))
-    for var in _TT_VARS:
-        monkeypatch.delenv(var, raising=False)
-    if hardware_cache.is_file():
-        (home / "cache").mkdir(parents=True)
-        shutil.copy(hardware_cache, home / "cache" / "hardware.json")
-    yield home
-    # The SDK keeps one active run per process; do not leak it into the next test.
-    active = run_module.active_run()
-    if active is not None:
-        active.finish()
+    # Patches of its own, as for the settings: they outlast a test's `monkeypatch.undo()`.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("TT_HOME", str(home))
+        for var in _TT_VARS:
+            patch.delenv(var, raising=False)
+        if hardware_cache.is_file():
+            (home / "cache").mkdir(parents=True)
+            shutil.copy(hardware_cache, home / "cache" / "hardware.json")
+        yield home
+        # The SDK keeps one active run per process; do not leak it into the next test.
+        active = run_module.active_run()
+        if active is not None:
+            active.finish()

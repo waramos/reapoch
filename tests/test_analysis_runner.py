@@ -657,7 +657,7 @@ def test_two_stores_that_share_one_runs_directory_are_both_locked(tmp_path, monk
     assert len(list_results(direct)) == 1
     # A store is one store however it is spelt, and two stores are two.
     assert analysis._store_identity(first) != analysis._store_identity(second)
-    assert analysis._store_identity(first / "runs" / "..") == analysis._store_identity(first)
+    assert analysis._store_identity(first / "trash" / "..") == analysis._store_identity(first)
     shouted = tmp_path / "A-STORE"
     if shouted.exists():
         # A volume that ignores case, where the platform's own folding may not (macOS).

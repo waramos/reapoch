@@ -20,3 +20,13 @@ def test_a_process_that_ended_and_was_not_reaped_is_not_alive(monkeypatch):
     assert _util.pid_alive(4242) is False and _util.pid_alive(4243) is True
     # Where the state cannot be read, the answer of the signal stands.
     assert _util.pid_alive(4244) is True
+
+
+def test_a_test_that_undoes_its_patches_stays_in_its_temporary_store(store, monkeypatch):
+    import os
+
+    monkeypatch.setenv("TT_BACKEND", "cpu")
+    settings_dir = os.environ["TT_CONFIG_DIR"]
+    monkeypatch.undo()
+    assert "TT_BACKEND" not in os.environ
+    assert os.environ["TT_HOME"] == str(store) and os.environ["TT_CONFIG_DIR"] == settings_dir
