@@ -130,7 +130,9 @@ def embed(
     return points, steps
 
 
-def _recorded(run_dir: Any, max_timepoints: int) -> tuple[list[int], list[dict], int] | None:
+def _recorded(
+    run_dir: Any, max_timepoints: int
+) -> tuple[list[int], list[dict], int, dict[str, Any]] | None:
     directory, records = read_history(run_dir)
     if len(records) < 3:
         return None
@@ -145,7 +147,7 @@ def _recorded(run_dir: Any, max_timepoints: int) -> tuple[list[int], list[dict],
         torch.load(directory / record["file"], map_location="cpu", weights_only=True)
         for record in chosen
     ]
-    return [record["step"] for record in chosen], snapshots, len(records)
+    return [record["step"] for record in chosen], snapshots, len(records), last
 
 
 def _from_checkpoints(
@@ -188,7 +190,8 @@ def m_phate(
     if max_timepoints < 3 or max_nodes < 3 * max(1, int(k)):
         raise ValueError("max_timepoints must be at least 3, and max_nodes at least 3 * k")
     with timer() as clock:
-        found = None if sink is None else _recorded(sink.run_dir, max_timepoints)
+        history = None if sink is None else _recorded(sink.run_dir, max_timepoints)
+        found = None if history is None else history[:3]
         source = "recorded activations"
         if found is None:
             found = _from_checkpoints(ctx, max_timepoints)
@@ -207,6 +210,18 @@ def m_phate(
             for name in layers
         }
         widths = {name: int(stack.shape[1]) for name, stack in stacks.items()}
+        # A recorder that was given a limit kept some of a layer's units, spread evenly. Its
+        # columns are numbered here as the units they hold, and the layer by its own width.
+        numbers = {name: list(range(width)) for name, width in widths.items()}
+        full = dict(widths)
+        if history is not None:
+            said, limit = history[3].get("widths"), history[3].get("max_units")
+            for name in layers:
+                whole = said.get(name) if isinstance(said, dict) else None
+                if type(whole) is int and type(limit) is int:
+                    columns = spread(whole, limit)
+                    if len(columns) == widths[name]:
+                        numbers[name], full[name] = columns, whole
         # The kernel has (times * units) squared entries, so the units have to be limited. Keep
         # those whose response changed most over training, taking the layers in turn.
         budget = max(1, max_nodes // len(steps))
@@ -226,7 +241,7 @@ def m_phate(
             raise Skip("needs at least two units; raise max_nodes or use fewer time points")
         points, diffusion = embed(values, k=k, alpha=alpha, kappa=kappa, t=t)
 
-    units = [[name, unit] for name in layers for unit in kept[name]]
+    units = [[name, numbers[name][unit]] for name in layers for unit in kept[name]]
     # A few bands of training time, so that early and late can be told apart by colour.
     bands = min(6, len(steps))
     band_of = [index * bands // len(steps) for index in range(len(steps))]
@@ -249,7 +264,7 @@ def m_phate(
         "source": source,
         "diffusion_time": diffusion,
         "available_timepoints": available,
-        "widths": widths,
+        "widths": full,
         "summary": (
             f"{len(units)} units of {len(layers)} layer(s) at {len(steps)} of {available} points "
             f"in training, from {source}. Row `i * {len(units)} + j` of `points` is unit j at "

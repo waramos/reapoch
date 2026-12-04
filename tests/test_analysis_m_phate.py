@@ -319,3 +319,23 @@ def test_the_analysis_is_skipped_without_three_points_in_training(tmp_path) -> N
     for option in ({"max_nodes": 2}, {"max_timepoints": 2}):
         with pytest.raises(ValueError, match="at least"):
             m_phate(Sink(tmp_path), ctx, **option)
+
+
+def test_units_of_a_thinned_recording_keep_their_own_numbers(tmp_path) -> None:
+    model = torch.nn.Sequential(torch.nn.Linear(8, 8, bias=False))
+    recorder = ActivationRecorder(tmp_path, model, ["0"], torch.eye(8), max_units=4)
+    generator = torch.Generator().manual_seed(0)
+    start = torch.randn(8, 8, generator=generator)
+    for time in range(4):
+        with torch.no_grad():
+            weight = start.clone()
+            weight[5] += time * torch.randn(8, generator=generator)
+            weight[7] += 3 * time * torch.randn(8, generator=generator)
+            model[0].weight.copy_(weight)
+        recorder.record(time)
+    # Units 0, 2, 5 and 7 were stored, as columns 0 to 3.
+    stored = torch.load(tmp_path / "artifacts" / "activations" / "step-000000000.pt")
+    assert stored["0"].shape[1] == 4
+    data = m_phate(Sink(tmp_path), Context(model, "cpu"), max_nodes=8)
+    assert data["units"] == [["0", 5], ["0", 7]]
+    assert data["widths"] == {"0": 8}
