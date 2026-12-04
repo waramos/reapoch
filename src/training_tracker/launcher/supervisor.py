@@ -469,7 +469,15 @@ def _launch_locked(
         # names the kind of environment and not its path, which is a local directory.
         kind = request.env_spec.kind
         return could_not_start(f"could not start the command: the {kind} environment has no Python")
-    env["PYTHONPATH"] = os.pathsep.join(p for p in (_sdk_path(), env.get("PYTHONPATH", "")) if p)
+    try:
+        sdk = _sdk_path()
+    except OSError as exc:
+        # The copy of the SDK the child imports could not be prepared (a cache directory
+        # that cannot be written). Nothing was started: the run ends as failed, not held.
+        return could_not_start(
+            f"could not prepare the tracker for the command: {type(exc).__name__}"
+        )
+    env["PYTHONPATH"] = os.pathsep.join(p for p in (sdk, env.get("PYTHONPATH", "")) if p)
     # Imported here: `envs` reads the launcher. Only `PATH` is searched, never the
     # working directory, which may be a project that arrived from elsewhere.
     from ..envs.tools import child_path, resolve_command
@@ -505,7 +513,7 @@ def _launch_locked(
         stuck: the thread that copies the one or takes the other may yet write.
         """
         return not any(pump.is_alive() for pump in pumps) and not (
-            sampler is not None and sampler.lingering
+            sampler is not None and getattr(sampler, "lingering", False)
         )
 
     try:
@@ -694,6 +702,13 @@ def _launch_locked(
         for pump in pumps:
             if pump.ident is not None:
                 pump.join(timeout=PUMP_JOIN_S)
+        if sampler is not None:
+            # Still sampling if the error came before the ordinary stop: it would go on
+            # writing telemetry into a run that had been let go of.
+            try:
+                sampler.stop()
+            except Exception:  # noqa: BLE001 - the error being handled is the one raised
+                sampler.lingering = True
         atomic_write_json(
             paths.status_json,
             {

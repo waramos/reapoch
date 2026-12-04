@@ -553,7 +553,10 @@ def test_a_job_whose_output_is_still_held_open_stays_held(store, tmp_path, monke
         (reader,) = list_runs(store)
         assert reader.state() == ("failed" if breaks else "finished")
         # The thread that copies the output may still write to the log: not let go of.
-        assert reader.status()["supervisor_pid"] == os.getpid()
+        # Where the failure's cleanup can end what was left behind (it is in the script's
+        # process group on POSIX), every writer has ended and the run is let go of.
+        ended = breaks and sys.platform != "win32"
+        assert reader.status()["supervisor_pid"] == (None if ended else os.getpid())
     finally:
         _end_left_behind(note)
 
@@ -622,3 +625,44 @@ def test_a_launch_that_fails_lets_go_even_when_its_record_cannot_be_completed(
     with pytest.raises(OSError, match="no space for the failure"):
         _launch([str(tmp_path / "does-not-exist.exe")])
     assert writes[-1]["supervisor_pid"] is None
+
+
+def test_supervision_that_fails_stops_its_sampler_before_letting_go(store, tmp_path, monkeypatch):
+    from training_tracker.launcher import supervisor
+    from training_tracker.store import list_runs
+
+    stopped = []
+    real_stop = supervisor.Sampler.stop
+
+    def stop(self):
+        stopped.append(self._thread is not None and self._thread.is_alive())
+        real_stop(self)
+
+    def broken(*args, **kwargs):
+        raise OSError("the stop file could not be replaced")
+
+    monkeypatch.setattr(supervisor.Sampler, "stop", stop)
+    # The error comes while the script runs, before the sampler's ordinary stop.
+    monkeypatch.setattr(supervisor, "read_stop", broken)
+    with pytest.raises(OSError, match="could not be replaced"):
+        _launch(_script(tmp_path, "import time; time.sleep(30)"))
+    (reader,) = list_runs(store)
+    assert stopped == [True]  # it was sampling, and was stopped by the cleanup
+    assert reader.status()["supervisor_pid"] is None and reader.state() == "failed"
+
+
+def test_a_tracker_that_cannot_be_prepared_is_a_failed_run_and_not_held(
+    store, tmp_path, monkeypatch
+):
+    from training_tracker.launcher import supervisor
+    from training_tracker.store.reader import run_being_written
+
+    def unwritable():
+        raise PermissionError(13, "the cache directory cannot be written")
+
+    monkeypatch.setattr(supervisor, "_sdk_path", unwritable)
+    reader, result = _launch(_script(tmp_path, 'print("never runs")'))
+    assert result.state == "failed" and result.exit_code is None
+    status = reader.status()
+    assert status["failure"]["type"] == "LaunchError" and "PermissionError" in str(status)
+    assert status["supervisor_pid"] is None and run_being_written(status) is False
