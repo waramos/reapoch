@@ -310,12 +310,14 @@ class _Report:
         portable_only: bool,
         tracked: bool,
         misnamed: bool = False,
+        unchecked: bool = False,
     ) -> None:
         self.label = _LABELS.get(layer, layer)
         self.base = base
         self.portable_only = portable_only
         self.tracked = tracked
         self.misnamed = misnamed
+        self.unchecked = unchecked
         self.problems: list[str] = []
 
     def add(self, message: str) -> None:
@@ -485,6 +487,12 @@ def _machine_message(key: str, report: _Report) -> str:
             f"one machine: take it out of version control (git rm --cached {LOCAL_FILE}) and "
             "list it in .gitignore"
         )
+    if report.unchecked:
+        return (
+            f"'{key}' is ignored because {LOCAL_FILE} is inside a git repository and git "
+            "could not be asked whether the file is committed. Install git or repair the "
+            "repository, or put the setting in your own settings with 'tt config set'"
+        )
     if report.label == LOCAL_FILE:
         return (
             f"'{key}' is ignored because this project directory has not been approved on this "
@@ -530,6 +538,7 @@ def validate(
     tracked: bool = False,
     trusted: bool = True,
     misnamed: bool = False,
+    unchecked: bool = False,
 ) -> tuple[dict[str, Any], list[str]]:
     """Check the contents of one settings file.
 
@@ -538,13 +547,21 @@ def validate(
     dropped from the project layer, and from the local layer when git tracks
     the file (`tracked`), the project has not been approved (`trusted` is
     false) or the file's name differs from `tt.local.toml` by letter case
-    (`misnamed`). With `base`, the directory holding the file, relative paths
-    are made absolute.
+    (`misnamed`), or the file is in a repository and git could not be asked
+    whether it tracks it (`unchecked`). With `base`, the directory holding the
+    file, relative paths are made absolute.
     """
     local = layer == "local"
-    portable_only = layer == "project" or (local and (tracked or misnamed or not trusted))
+    portable_only = layer == "project" or (
+        local and (tracked or misnamed or unchecked or not trusted)
+    )
     report = _Report(
-        layer, base, portable_only, tracked=local and tracked, misnamed=local and misnamed
+        layer,
+        base,
+        portable_only,
+        tracked=local and tracked,
+        misnamed=local and misnamed,
+        unchecked=local and unchecked,
     )
     if not isinstance(data, dict):
         return {}, [f"{report.label}: must hold a table of settings"]
@@ -751,23 +768,49 @@ def untrust_project(root: Path) -> bool:
     return True
 
 
-_TRACKED: dict[str, bool] = {}
+_TRACKED: dict[str, bool | None] = {}
 
 
-def _git_tracks(path: Path) -> bool:
-    """True if git tracks this file. False without git, or outside a repository."""
+def _git_state(path: Path) -> bool | None:
+    """Whether git tracks this file: True, False, or None when that cannot be known.
+
+    Outside a repository nothing tracks it. Inside one, git is asked; None is the answer
+    when git is missing, does not finish, or fails for a reason other than the file not
+    being tracked (a repository it will not open, a damaged index).
+    """
     key = str(path)
     if key in _TRACKED:
         return _TRACKED[key]
-    tracked = False
+    tracked: bool | None = False
     directory = path.parent
     if any(_exists(parent / ".git") for parent in (directory, *directory.parents)):
         # This directory is not trusted yet, and a repository's own
         # configuration can name programs for git to run: `run_git` starts none.
         result = run_git(["ls-files", "--error-unmatch", "--", path.name], directory, timeout=15)
-        tracked = result is not None and result.returncode == 0
+        if result is None:
+            tracked = None
+        elif result.returncode == 0:
+            tracked = True
+        elif result.returncode == 1 or "not a git repository" in (result.stderr or ""):
+            # A `.git` that git itself does not take for a repository commits nothing.
+            tracked = False
+        else:
+            tracked = None
     _TRACKED[key] = tracked
     return tracked
+
+
+def _git_tracks(path: Path) -> bool:
+    """True if git is known to track this file."""
+    return _git_state(path) is True
+
+
+def git_unchecked(path: Path) -> bool:
+    """True if the file is inside a repository and git could not say whether it tracks it.
+
+    Such a file may be a committed one, so it is given no more than a tracked file is.
+    """
+    return _git_state(path) is None
 
 
 # --- loading --------------------------------------------------------------------------
@@ -922,6 +965,7 @@ def _build(root: Path | None, files: list[tuple[str, Path]]) -> Settings:
         # Where letter case does not matter to the file system, `TT.LOCAL.TOML`
         # is read as the local file while git knows it under another name.
         misnamed = name == "local" and exists and not _named_exactly(path)
+        unchecked = name == "local" and exists and git_unchecked(path)
         settings.layers.append(Layer(name, path, exists, tracked, trusted))
         if not exists:
             continue
@@ -930,10 +974,18 @@ def _build(root: Path | None, files: list[tuple[str, Path]]) -> Settings:
             settings.warnings.append(f"{_LABELS[name]} is ignored: {problem}")
             continue
         clean, problems = validate(
-            data, name, base=path.parent, tracked=tracked, trusted=trusted, misnamed=misnamed
+            data,
+            name,
+            base=path.parent,
+            tracked=tracked,
+            trusted=trusted,
+            misnamed=misnamed,
+            unchecked=unchecked,
         )
         settings.warnings += problems
-        if name == "project" or (name == "local" and (tracked or misnamed or not trusted)):
+        if name == "project" or (
+            name == "local" and (tracked or misnamed or unchecked or not trusted)
+        ):
             _keep_switches_off(clean, values, name, settings.warnings)
         settings.by_layer[name] = clean
         _merge(values, sources, clean, name, _SCHEMA, "")

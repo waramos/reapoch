@@ -1150,3 +1150,41 @@ def test_a_project_file_above_a_directory_with_only_a_local_file_applies(env):
     # A nearer one still wins.
     write(sub / "tt.toml", 'project = "nearer"\n')
     assert load(cwd=sub, refresh=True).get("project") == "nearer"
+
+
+@pytest.mark.parametrize("answer", ["missing", "refuses", "untracked", "no repository"])
+def test_a_local_file_git_cannot_be_asked_about_gets_no_machine_settings(env, monkeypatch, answer):
+    from types import SimpleNamespace
+
+    write(env.project / "tt.local.toml", MACHINE)
+    settings.trust_project(env.project)
+    (env.project / ".git").mkdir()
+    answers = {
+        "missing": None,
+        "refuses": SimpleNamespace(returncode=128, stderr="fatal: detected dubious ownership"),
+        "untracked": SimpleNamespace(returncode=1, stderr="error: pathspec did not match"),
+        "no repository": SimpleNamespace(returncode=128, stderr="fatal: not a git repository"),
+    }
+    monkeypatch.setattr(settings, "run_git", lambda *a, **k: answers[answer])
+    settings._TRACKED.clear()
+    loaded = load(refresh=True)
+    if answer in ("missing", "refuses"):
+        assert_machine_settings_ignored(loaded)
+        assert any("git could not be asked" in message for message in loaded.warnings)
+        assert settings.git_unchecked(env.project / "tt.local.toml")
+        assert not loaded.layers[-1].tracked
+    else:
+        assert loaded.store() == env.project / "stolen"
+        assert not settings.git_unchecked(env.project / "tt.local.toml")
+    settings._TRACKED.clear()
+
+
+def test_outside_a_repository_git_is_not_asked(env, monkeypatch):
+    def asked(*args, **kwargs):
+        raise AssertionError("git was asked outside a repository")
+
+    write(env.project / "tt.local.toml", MACHINE)
+    settings.trust_project(env.project)
+    monkeypatch.setattr(settings, "run_git", asked)
+    settings._TRACKED.clear()
+    assert load(refresh=True).store() == env.project / "stolen"

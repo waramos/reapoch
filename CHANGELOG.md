@@ -39,6 +39,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A job that could not be started no longer stays held by the queue worker that tried it: `tt rm` and a forced import take it at once.
 - A run started without the launcher records that a process is writing it before it can be found, so `tt rm` or a forced import no longer takes it while its provenance is gathered. A start that is interrupted records the run as failed instead of leaving it held by a notebook that lives on.
 - `tt analyze` labels its results `cpu` when the spec built its context on the CPU while another backend was selected, and refuses a context on any other device than the selected one.
+- Inside a git repository, when git cannot be asked whether `tt.local.toml` is committed, the file's machine settings are ignored with a warning and `tt config` refuses to write machine settings into it. Before, a file git could not be asked about counted as not committed.
 - A live price is applied to the energy used while it held: a stretch of power that crosses a price change or UTC midnight is divided there, where before half of it was priced at each end.
 - Pre-flight does not ask again for a dataset that was already in memory when it read the free memory; `data.resident_in_account` says which was done.
 - The Trainer uses float16 mixed precision on MPS only with a gradient scaler that was seen to work, and trains in full precision (with an `amp_unavailable` event and a warning) where none does.

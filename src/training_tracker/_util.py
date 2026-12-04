@@ -618,6 +618,9 @@ def run_git(
         GIT_ALLOW_PROTOCOL="",
         GIT_TERMINAL_PROMPT="0",
         GIT_OPTIONAL_LOCKS="0",
+        # What git says is read, so it is asked to say it in one language.
+        LC_ALL="C",
+        LANGUAGE="C",
     )
     git = program_on_path("git")
     if git is None:
