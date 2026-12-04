@@ -250,7 +250,7 @@ class Indexer:
         # Live clients are sent only what this ingest read for the first time.
         fresh = {id(record) for record in scalars}
         if truncated & {"events", "scalars"} or any(
-            event.get("type") == "resume" for event in events
+            event.get("type") in ("resume", "resume_aborted") for event in events
         ):
             # A resume decides which earlier points still count, and that rule
             # is the reader's (`drop_superseded`), not a second copy in SQL. The

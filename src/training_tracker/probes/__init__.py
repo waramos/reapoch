@@ -184,7 +184,8 @@ class Sampler:
         if self._thread is None:
             return
         self._stop.set()
-        self._thread.join(timeout=self.interval + 2.0)
+        if self._thread.ident is not None:  # a thread that could not be started is not joined
+            self._thread.join(timeout=self.interval + 2.0)
         self._thread = None
         self._tick()
         for probe in self.probes:

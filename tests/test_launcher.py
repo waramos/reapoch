@@ -499,3 +499,15 @@ def test_a_resumed_run_is_marked_as_starting_under_the_store_lock(store, tmp_pat
     assert resumed.state == "finished"
     # A cleanup holding the lock sees the run as it ended, or as one about to start.
     assert ("failed", "created") in seen
+
+
+def test_a_finished_job_is_not_held_by_the_process_that_supervised_it(store, tmp_path):
+    from training_tracker.store.reader import run_being_written
+
+    # This process supervised it and lives on, as a queue worker does with its next job.
+    reader, result = _launch(_script(tmp_path, INSTRUMENTED))
+    assert result.state == "finished"
+    assert reader.status()["supervisor_pid"] is None
+    assert run_being_written(reader.status()) is False
+    plain, _ = _launch(_script(tmp_path, 'print("plain script")'))
+    assert plain.status()["supervisor_pid"] is None and plain.status()["exit_code"] == 0

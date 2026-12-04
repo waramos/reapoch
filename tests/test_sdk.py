@@ -933,3 +933,141 @@ def test_the_public_init_can_be_pickled_and_keeps_its_name():
 
     assert pickle.loads(pickle.dumps(tt.init)) is tt.init
     assert tt.init.__name__ == "init" and tt.init.__qualname__ == "init"
+
+
+def test_the_check_and_the_claim_of_a_start_are_one_step(store, monkeypatch, tmp_path):
+    from training_tracker.sdk import run as run_module
+
+    root = tmp_path / "elsewhere" / "run-a"  # in no store: the mark alone keeps starts apart
+    monkeypatch.setenv("TT_RUN_DIR", str(root))
+    seen = []
+    real_refuse = run_module._refuse_if_held
+    real_resolve = run_module.resolve_config
+
+    def refuse(status, run_id):
+        seen.append(("asked", (root / ".starting").exists(), status.get("pid")))
+        return real_refuse(status, run_id)
+
+    def resolve(*args, **kwargs):
+        status = json.loads((root / "status.json").read_text(encoding="utf-8"))
+        seen.append(("claimed", (root / ".starting").exists(), status["state"], status["pid"]))
+        return real_resolve(*args, **kwargs)
+
+    monkeypatch.setattr(run_module, "_refuse_if_held", refuse)
+    monkeypatch.setattr(run_module, "resolve_config", resolve)
+    run = tt.init(project="p", argv=[])
+    # Asked with the mark held and nothing claimed; claimed before anything else is read.
+    assert seen[0] == ("asked", True, None)
+    assert seen[1] == ("claimed", False, "created", os.getpid())
+    run.finish()
+    # A resume claims the run as running in that same step.
+    del seen[:]
+    monkeypatch.setenv("TT_RESUME", "1")
+    again = tt.init(project="p", argv=[])
+    assert seen[1] == ("claimed", False, "running", os.getpid())
+    again.finish()
+
+
+def test_two_starts_in_one_directory_wait_for_each_other(tmp_path, monkeypatch):
+    from training_tracker.sdk import run as run_module
+
+    root = tmp_path / "run-a"
+    root.mkdir()
+    monkeypatch.setattr(run_module, "CLAIM_WAIT_S", 0.2)
+    with run_module._start_claim(root):
+        assert (root / ".starting").exists()
+        with pytest.raises(RuntimeError, match="another process is starting"):
+            with run_module._start_claim(root):
+                raise AssertionError("two starts held the directory at once")
+        assert (root / ".starting").exists()  # the one that waited did not take it away
+    assert not (root / ".starting").exists()
+    # A mark left by a start that was killed is taken over once it is old.
+    (root / ".starting").write_bytes(b"")
+    old = time.time() - 2 * run_module.CLAIM_STALE_S
+    os.utime(root / ".starting", (old, old))
+    with run_module._start_claim(root):
+        pass
+    assert not (root / ".starting").exists()
+
+
+def test_an_interrupted_resume_hides_nothing_an_earlier_session_recorded(store, monkeypatch):
+    from training_tracker.sdk import run as run_module
+    from training_tracker.store.reader import drop_superseded
+
+    first = tt.init(project="p", argv=[])
+    for step in range(10):
+        first.log({"loss": 1.0 / (step + 1)}, step=step)
+    first.finish()
+    before = RunReader(first.dir).status()
+    assert len(RunReader(first.dir).scalars()) == 10
+    monkeypatch.setenv("TT_RESUME_FROM", first.id)
+
+    def interrupted():
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(run_module.prov, "environment_info", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        tt.init(project="p", argv=[])
+    reader = RunReader(first.dir)
+    kinds = [event["type"] for event in reader.events()]
+    assert kinds[-3:] == ["resume", "resume_aborted", "run_end"]
+    assert len(reader.scalars()) == 10
+    assert reader.status()["last_step"] == before["last_step"]
+    assert reader.status()["state"] == "failed"
+    # Only the resume that was withdrawn is passed over: a later one still counts.
+    points = [{"step": step, "t": float(step)} for step in range(4)]
+    events = [
+        {"type": "resume", "t": 10.0, "from_step": 0},
+        {"type": "resume_aborted", "t": 11.0},
+        {"type": "resume", "t": 12.0, "from_step": 2},
+    ]
+    assert [p["step"] for p in drop_superseded(points, events)] == [0, 1]
+    assert drop_superseded(points, events[:2]) == points
+    assert drop_superseded(points, events[:1]) == []
+
+
+def test_under_the_launcher_a_start_that_fails_late_is_not_handed_back(tmp_path, monkeypatch):
+    from training_tracker.sdk import run as run_module
+
+    root = tmp_path / "store" / "runs" / "20261117-100000-job"
+    root.mkdir(parents=True)
+    monkeypatch.setenv("TT_HOME", str(tmp_path / "store"))
+    monkeypatch.setenv("TT_RUN_DIR", str(root))
+    monkeypatch.setenv("TT_SUPERVISED", "1")
+    theirs = {"state": "created", "supervisor_pid": 424242, "session_started_at": 1.0}
+    (root / "status.json").write_text(json.dumps(theirs), encoding="utf-8")
+    started = []
+
+    def start(self):
+        import threading
+
+        # The flusher is running by the time something else cannot be started.
+        started.append(self)
+        self._flusher = threading.Thread(target=self._flush_loop, name="tt-flush", daemon=True)
+        self._flusher.start()
+        raise RuntimeError("can't start new thread")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(run_module.Run, "_start", start)
+        with pytest.raises(RuntimeError, match="can't start new thread"):
+            tt.init(project="p", argv=[])
+    (failed,) = started
+    assert run_module._active is None and failed._finished
+    assert failed._flusher is not None and not failed._flusher.is_alive()
+    # The status is the supervisor's to write: the SDK has not called the run failed.
+    assert json.loads((root / "status.json").read_text(encoding="utf-8"))["state"] == "running"
+    run = tt.init(project="p", argv=[])
+    assert run is not failed
+    run.finish()
+
+
+def test_a_sampler_whose_thread_never_started_can_be_stopped():
+    import threading
+
+    from training_tracker.probes import Sampler
+
+    sampler = Sampler(lambda record: None)
+    sampler.probes = []
+    sampler._thread = threading.Thread(target=lambda: None)  # made, and never started
+    sampler.stop()
+    assert sampler._thread is None

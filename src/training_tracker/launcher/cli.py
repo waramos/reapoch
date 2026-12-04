@@ -622,10 +622,16 @@ def _kill_run(reader: RunReader) -> int:
         deadline = time.monotonic() + 45
         while time.monotonic() < deadline:
             current = reader.status()
-            if current.get("state") in TERMINAL_STATES:
+            done = current.get("state") in TERMINAL_STATES
+            # The supervisor takes its id out of the status with its last write. Until
+            # then the run is still held, and a `tt rm` straight after would be refused.
+            if done and not current.get("supervisor_pid"):
                 print(f"{reader.id} {current['state']}")
                 return 0
             if not run_process_alive(supervisor_pid, status):
+                if done:
+                    print(f"{reader.id} {current['state']}")
+                    return 0
                 break
             if sys.platform != "win32" and time.monotonic() >= repeat_at:
                 try:

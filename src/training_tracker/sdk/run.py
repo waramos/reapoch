@@ -190,6 +190,8 @@ class Run:
         # Set when the interpreter starts running its exit handlers after a failed
         # `sys.exit`: from then on nothing the script does is carrying on.
         self._leaving = False
+        # Whether this session has written its `resume` event.
+        self._resume_logged = False
         self._step = 0
         self._warned: set[str] = set()
         self._stop_checked_at = 0.0
@@ -698,6 +700,37 @@ class Run:
         status.update(changes)
         atomic_write_json(self.paths.status_json, status)
 
+    def _abort_start(self, failure: dict[str, Any], record: bool) -> None:
+        """Close a run whose start did not finish: stop its threads and let go of it.
+
+        With `record`, the status says the run failed. What an earlier session of a
+        resumed run recorded is left as it was: its last step is not replaced, and the
+        resume this session announced is withdrawn so that it hides no earlier point.
+        """
+        if self._finished or not self._is_owner():
+            return
+        self._finished = True
+        self._failure = failure
+        self._flush_stop.set()
+        for stop in (
+            lambda: self._sampler is not None and self._sampler.stop(),
+            lambda: (
+                self._flusher is not None
+                and self._flusher.ident is not None
+                and self._flusher.join(timeout=3.0)
+            ),
+            self.flush,
+        ):
+            try:
+                stop()
+            except Exception as exc:  # noqa: BLE001 - each is tried whatever the other did
+                warn(f"a run that did not start could not be closed cleanly: {exc!r}")
+        if self._resume_logged:
+            self.event("resume_aborted")
+        if record:
+            self.event("run_end", status="failed", failure=failure)
+            self._write_status(state="failed", ended_at=now(), failure=failure)
+
     def _finish_at_exit(self) -> None:
         """Close a run its script left open, as the interpreter exits."""
         if not self._finished and self._failure is None and self._exit_code is not None:
@@ -732,7 +765,7 @@ class Run:
                 self._sampler.stop()
                 peaks = dict(self._sampler.peaks)
             self._flush_stop.set()
-            if self._flusher is not None:
+            if self._flusher is not None and self._flusher.ident is not None:
                 self._flusher.join(timeout=3.0)
             self.flush()
             # The event keeps the type and message only; status.json holds the traceback.
@@ -872,6 +905,57 @@ def _refuse_if_held(status: dict[str, Any], run_id: str) -> None:
     )
 
 
+# How long a start waits for another start in the same run directory, and how old
+# the mark of a start must be before it is taken for one that was killed.
+CLAIM_WAIT_S = 10.0
+CLAIM_STALE_S = 30.0
+
+
+@contextmanager
+def _start_claim(root: Path) -> Iterator[None]:
+    """One start at a time in a run directory, whether or not it is in a store.
+
+    Two processes that both read "nobody writes this run" would both go on to write it.
+    The mark is a file only one of them can create; it is there for the few lines between
+    reading the status and writing the claim, and removed after them.
+    """
+    mark = root / ".starting"
+    deadline = time.monotonic() + CLAIM_WAIT_S
+    made = False
+    while True:
+        try:
+            os.close(os.open(mark, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+            made = True
+            break
+        except FileExistsError:
+            try:
+                age = time.time() - mark.stat().st_mtime
+            except OSError:
+                continue  # removed just now: try again
+            if age > CLAIM_STALE_S:
+                # Left by a start that was killed inside those few lines.
+                try:
+                    mark.unlink()
+                except OSError:
+                    pass
+                continue
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    f"another process is starting a run in {root.name}; try again shortly"
+                ) from None
+            time.sleep(0.05)
+        except OSError:
+            break  # a directory that takes no such file: the start goes on without the mark
+    try:
+        yield
+    finally:
+        if made:
+            try:
+                mark.unlink()
+            except OSError:
+                pass
+
+
 def init(*args: Any, **kwargs: Any) -> Run | NullRun:
     global _active, _starting, _starting_run
     try:
@@ -882,12 +966,12 @@ def init(*args: Any, **kwargs: Any) -> Run | NullRun:
         claimed, _starting = _starting, None
         run, _starting_run = _starting_run, None
         failure = {"type": type(exc).__name__, "message": "the run did not finish starting"}
-        if run is not None and claimed is not None:
-            # It may have threads running and files open. Closed as a failed run it lets go
-            # of them, and it is no longer the run a second `init` would hand back.
-            run._failure = failure
+        if run is not None:
+            # It may have threads running and files open. Closed, it lets go of them, and it
+            # is no longer the run a second `init` would hand back. Under the launcher the
+            # status is the supervisor's to write, and only the closing is done here.
             try:
-                run.finish()
+                run._abort_start(failure, record=claimed is not None)
             except Exception:  # noqa: BLE001 - the error that stopped the start is the one raised
                 pass
             if _active is run:
@@ -961,7 +1045,27 @@ def _init(
     launch = read_json(paths.launch_json, {}) or {}
     supervised = env.get("TT_SUPERVISED") == "1"
     if not supervised:
-        _refuse_if_held(read_json(paths.status_json, {}) or {}, paths.run_id)
+        # Asked and claimed in one step, and under the lock a cleanup holds while it reads
+        # a run's state: of two processes started on one run, one is refused, and a run
+        # that is resumed is seen as running from here on. Written before the file that
+        # makes a new directory a run: gathering the provenance takes seconds, and until
+        # the status is there nothing would say that a process is writing here. A status
+        # left by a process that died is taken over.
+        with run_lock_if_free(root), _start_claim(root):
+            left = read_json(paths.status_json, {}) or {}
+            _refuse_if_held(left, paths.run_id)
+            _starting = paths.status_json
+            resuming = resumed and bool(read_json(paths.run_json))
+            atomic_write_json(
+                paths.status_json,
+                {
+                    **left,
+                    "state": "running" if resuming else "created",
+                    "pid": os.getpid(),
+                    "session_started_at": now(),
+                    **({"host": socket.gethostname()} if capture_settings["host_details"] else {}),
+                },
+            )
 
     default_config = effective.get("run.config")
     if default_config:
@@ -998,24 +1102,6 @@ def _init(
             "instrumented": True,
             "launcher": bool(launch),
         }
-        left = read_json(paths.status_json, {}) or {}
-        if not supervised and not run_being_written(left):
-            # Written before the file that makes this directory a run: gathering the
-            # provenance takes seconds, and until the status is there nothing says that a
-            # process is writing here, so `tt rm` or a forced import could take the run.
-            # Under the launcher the supervisor has written its own. A status left by a
-            # process that died here before is taken over; one a live process holds is not.
-            _starting = paths.status_json
-            atomic_write_json(
-                paths.status_json,
-                {
-                    **left,
-                    "state": "created",
-                    "pid": os.getpid(),
-                    "session_started_at": now(),
-                    **({"host": socket.gethostname()} if capture_settings["host_details"] else {}),
-                },
-            )
         atomic_write_json(paths.run_json, meta)
         recorded_config = redact(resolved)
         if not capture_settings["host_details"]:
@@ -1071,9 +1157,11 @@ def _init(
     with run_lock_if_free(root):
         previous = read_json(paths.status_json, {}) or {}
         if not supervised:
-            # Asked again where the claim is made: another process may have started since.
+            # The claim was made above; this holds only if something wrote over it since.
             _refuse_if_held(previous, paths.run_id)
-            _starting, _starting_run = paths.status_json, run
+        # Under the launcher too: the threads and the place as the active run are this
+        # process's own to give up, whoever writes the status.
+        _starting_run = run
         run._write_status(
             state="running",
             pid=os.getpid(),
@@ -1119,6 +1207,7 @@ def _init(
         if latest is not None:
             checkpoint_fields["checkpoint_t"] = run.checkpoints.entries()[-1]["t"]
         run.event("resume", from_step=from_step, checkpoint=latest is not None, **checkpoint_fields)
+        run._resume_logged = True
         stored = read_json(paths.provenance_json, {}) or {}
         original = stored.get("environment") or {}
         current = prov.environment_info()

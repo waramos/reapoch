@@ -118,10 +118,11 @@ def run_being_written(status: dict) -> bool:
     # The supervisor writes the status once more when the script exits, whatever state the
     # script itself has recorded: a script may call `finish()` and go on with its cleanup.
     # So the run is held for as long as that process lives. Nothing in the record says
-    # earlier that it has done: the status, the record of a script that never called the
-    # SDK, the logs and the telemetry are all written by it, some from threads of their
-    # own. The cost is known: a queue worker supervises its jobs itself, so a job it has
-    # finished is held until the worker ends.
+    # So the run is held until the supervisor has written all of it: the status, the
+    # record of a script that never called the SDK, the logs and the telemetry, some from
+    # threads of their own. Its last write takes its id out of the status, so a queue
+    # worker that goes on to its next job does not hold the one it has finished. A
+    # supervisor from before that was recorded holds the run for as long as it lives.
     if run_process_alive(status.get("supervisor_pid"), status):
         return True
     # The script's own process counts only until it has ended the run: a notebook that has
@@ -163,13 +164,20 @@ def drop_superseded(points: list[dict], events: list[dict]) -> list[dict]:
     `checkpoint_t`; for them every earlier point at step N or later is dropped,
     as it always was.
     """
-    resumes = [
-        e
-        for e in events
-        if isinstance(e, dict)
-        and e.get("type") == "resume"
-        and _number(e.get("from_step")) is not None
-    ]
+    resumes: list[dict] = []
+    latest: dict | None = None
+    for e in events:
+        if not isinstance(e, dict):
+            continue
+        if e.get("type") == "resume":
+            latest = e
+            if _number(e.get("from_step")) is not None:
+                resumes.append(e)
+        elif e.get("type") == "resume_aborted":
+            # The session that announced the resume never started: it replaced nothing.
+            if resumes and resumes[-1] is latest:
+                resumes.pop()
+            latest = None
     if not resumes:
         return points
     kept = points

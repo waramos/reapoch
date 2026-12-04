@@ -658,6 +658,12 @@ def _launch_locked(
         _finalize_uninstrumented(
             paths, request, effective, capture_settings, strict_device, code_at_start
         )
+        # The last write: nothing more is written for this run, and the record says so. A
+        # queue worker lives on to its next job, and would otherwise hold this one.
+        atomic_write_json(
+            paths.status_json,
+            {**(read_json(paths.status_json, {}) or {}), "supervisor_pid": None},
+        )
         return LaunchResult(paths.run_id, paths.root, state, exit_code)
     except BaseException as exc:
         kill_process_tree(proc, grace=KILL_GRACE_S)
@@ -670,6 +676,7 @@ def _launch_locked(
                 "ended_at": now(),
                 "exit_code": proc.returncode,
                 "failure": {"type": type(exc).__name__, "message": "supervision failed"},
+                "supervisor_pid": None,
             },
         )
         raise
