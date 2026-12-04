@@ -51,8 +51,7 @@ export function rowUpdate<T extends Listing>(data: T, row: RunRow, filter: Filte
   const known = others.length !== data.runs.length;
   const searching = filter.query !== "";
   const cut = data.total > data.runs.length;
-  if (searching && !known) return { data, refetch: fits };
-  if (!known && !fits) return { data, refetch: cut };
+  if (!known && (searching || !fits)) return { data, refetch: cut || (searching && fits) };
   const metricKeys = new Set([...data.metric_keys, ...Object.keys(row.metrics ?? {})]);
   const paramKeys = new Set([...data.param_keys, ...Object.keys(row.params ?? {})]);
   return {

@@ -396,6 +396,9 @@ test("a list that is cut leaves its count to the server", () => {
   // One that leaves the filter, or the store, may have been counted or not.
   assert.deepEqual(rowUpdate(data, row("c", { project: "q" }), open), { data, refetch: true });
   assert.deepEqual(rowRemoved(data, "zz"), { data, refetch: true });
+  // Under a search too: a run not shown that leaves the filter may have been counted.
+  const searched = { ...open, query: "alpha" };
+  assert.deepEqual(rowUpdate(data, row("c", { archived: true }), searched), { data, refetch: true });
   const removed = rowRemoved(data, "a");
   assert.deepEqual([removed.data.runs, removed.data.total, removed.refetch], [[], 2, true]);
 });
