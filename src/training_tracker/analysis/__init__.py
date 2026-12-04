@@ -290,6 +290,9 @@ class Sink:
         began_at: tuple[Any, ...] | None = None,
     ) -> None:
         self.run_dir = Path(getattr(target, "dir", target))
+        # A run that is being trained is held by its process: no command moves it, and a
+        # training script must not wait for, or fail on, a lock it has no need of.
+        self._live = hasattr(target, "dir")
         self.step = step
         self.checkpoint = checkpoint
         self.backend = backend
@@ -312,9 +315,10 @@ class Sink:
         Whatever moves a run holds that lock, so the directory checked here is the one
         written to. Raises `RunMoved` if it is not the one the analysis began with, and
         `StoreBusy` if the lock cannot be had: writing without it could cross a move.
-        A run kept outside any store has no lock, and only the check.
+        A run kept outside any store has no lock, and only the check; so has a run
+        handed over as an active `Run`.
         """
-        home = run_store(self.run_dir)
+        home = None if self._live else run_store(self.run_dir)
         with contextlib.ExitStack() as held:
             if home is not None:
                 try:

@@ -561,3 +561,24 @@ def test_the_dictionary_is_named_saved_and_placed_with_the_store_held(tmp_path, 
     monkeypatch.setattr(trash.os, "open", refused)
     with pytest.raises(trash.StoreBusy, match="cannot be taken"):
         sink.record("note", "unlocked", {"x": 1})
+
+
+def test_a_training_script_records_without_the_stores_lock(tmp_path, monkeypatch):
+    from training_tracker.store import trash
+
+    home = tmp_path / "home"
+    (home / "trash").mkdir(parents=True)
+    root = home / "runs" / "r1"
+    root.mkdir(parents=True)
+    live = type("Run", (), {"dir": root})()
+
+    def refused(*args, **kwargs):
+        raise PermissionError("no lock file")
+
+    monkeypatch.setattr(trash.os, "open", refused)
+    # The run is held by the process that trains it; its results need no lock.
+    Sink(live, step=1).record("note", "during", {"x": 1})
+    assert [r["name"] for r in list_results(root)] == ["during"]
+    # The same directory, analysed after the run, is not written without it.
+    with pytest.raises(trash.StoreBusy):
+        Sink(root, step=1).record("note", "after", {"x": 1})
