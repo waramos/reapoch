@@ -570,7 +570,7 @@ def test_a_training_script_records_without_the_stores_lock(tmp_path, monkeypatch
     (home / "trash").mkdir(parents=True)
     root = home / "runs" / "r1"
     root.mkdir(parents=True)
-    live = type("Run", (), {"dir": root, "_closed": False})()
+    live = type("Run", (), {"dir": root, "_closed": False, "_is_owner": lambda self: True})()
 
     def refused(*args, **kwargs):
         raise PermissionError("no lock file")

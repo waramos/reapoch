@@ -377,6 +377,14 @@ def pid_alive(pid: int | None) -> bool:
         return False
     except PermissionError:
         return True
+    if sys.platform.startswith("linux"):
+        # A process that has ended and was not reaped still answers a signal. It will
+        # write nothing more, and must not hold a run for as long as its parent lives.
+        try:
+            stat = Path(f"/proc/{int(pid)}/stat").read_text(encoding="utf-8", errors="replace")
+            return stat.rsplit(")", 1)[1].split()[0] != "Z"
+        except (OSError, IndexError):
+            return True
     return True
 
 

@@ -534,3 +534,47 @@ def test_a_run_that_is_training_or_closing_is_written_to_without_the_stores_lock
     for sink in (kept, Sink(run.dir, step=2)):
         with pytest.raises(StoreBusy):
             sink.record("note", "after", {"x": 1})
+
+
+def test_only_the_process_that_owns_a_run_writes_without_the_lock(store, monkeypatch):
+    import os
+
+    from training_tracker.analysis import Sink, StoreBusy
+    from training_tracker.sdk import run as run_module
+    from training_tracker.sdk.callbacks import Callback
+    from training_tracker.store import trash
+
+    run = tt.init(project="p", argv=[])
+    real = trash.os.open
+
+    def refused(path, *args, **kwargs):
+        if str(path).endswith(trash.LOCK_NAME):
+            raise PermissionError("no lock file")
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(trash.os, "open", refused)
+    # The same directory spelt relative to where the script runs is still the run's.
+    monkeypatch.chdir(run.dir.parent)
+    Sink(run.dir.name, step=1).record("note", "relative", {"x": 1})
+    # A forked worker has a copy of the run and is not its owner.
+    monkeypatch.setattr(run, "_owner_pid", os.getpid() + 1)
+    for target in (run, run.dir):
+        with pytest.raises(StoreBusy):
+            Sink(target, step=1).record("note", "worker", {"x": 1})
+    monkeypatch.setattr(run, "_owner_pid", os.getpid())
+
+    class Interrupted(Callback):
+        def on_run_end(self, ctx):
+            raise KeyboardInterrupt
+
+    run.callbacks.add(Interrupted())
+    kept = Sink(run, step=2)
+    with pytest.raises(KeyboardInterrupt):
+        run.finish()
+    # An ending that was interrupted still ends the exemption.
+    assert run._closed is True and run_module._active is None
+    with pytest.raises(StoreBusy):
+        kept.record("note", "after", {"x": 1})
+    if run._sampler is not None:
+        run._sampler.stop()
+    run._flush_stop.set()

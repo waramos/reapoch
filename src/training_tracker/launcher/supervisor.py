@@ -308,13 +308,19 @@ def _launch(request: LaunchRequest, pending: list[int], kill_event=None) -> Laun
         # killed does not, and its candidate may still be training: a second process in the
         # same run directory would write over the first one's metrics and checkpoints.
         recorded = read_json(RunPaths(root).status_json, {})
+        # The script's process counts until it has ended the run. A supervisor counts for
+        # as long as it lives, whatever state the script has recorded: it writes the
+        # result once more when the script exits, and would write it into this session.
         if (
             isinstance(recorded, dict)
-            and recorded.get("state") not in TERMINAL_STATES
             and recorded.get("host") in (None, socket.gethostname())
             and any(
                 recorded.get(key) != os.getpid() and run_process_alive(recorded.get(key), recorded)
-                for key in ("pid", "supervisor_pid")
+                for key in (
+                    ("supervisor_pid",)
+                    if recorded.get("state") in TERMINAL_STATES
+                    else ("pid", "supervisor_pid")
+                )
             )
         ):
             raise RunStillRunning(
@@ -642,6 +648,10 @@ def _launch_locked(
         exit_code = proc.returncode
 
         status = read_json(paths.status_json, {}) or {}
+        if status.get("supervisor_pid") not in (None, os.getpid()):
+            # Another session has taken the run over since this one began. Its record is
+            # not this supervisor's to end.
+            return LaunchResult(paths.run_id, paths.root, "superseded", exit_code)
         sdk_state = status.get("state")
         stop_seen = read_stop(paths.stop_file) is not None
         failure = status.get("failure")

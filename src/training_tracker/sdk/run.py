@@ -810,9 +810,12 @@ class Run:
             self._write_status(**changes)
         except Exception as exc:  # noqa: BLE001
             warn(f"finish() could not write the final state: {exc!r}")
-        self._closed = True
-        if _active is self:
-            _active = None
+        finally:
+            # Also when a callback is interrupted: the run is this process's no longer,
+            # whatever of its ending was written.
+            self._closed = True
+            if _active is self:
+                _active = None
 
 
 def _epoch_budget(text: str | None) -> int | None:

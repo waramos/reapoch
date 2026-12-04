@@ -273,6 +273,13 @@ def run_place(path: Path) -> tuple[Any, ...] | None:
     return (found.st_dev,)
 
 
+def _same_directory(one: Any, other: Any) -> bool:
+    try:
+        return os.path.samefile(one, other)
+    except OSError:
+        return os.path.normcase(os.path.abspath(one)) == os.path.normcase(os.path.abspath(other))
+
+
 class Sink:
     """Where analyses write their results: one run, at one training step.
 
@@ -316,11 +323,16 @@ class Sink:
 
         run = self._run
         if run is None:
-            # A script may hand over `run.dir` and not the run.
+            # A script may hand over `run.dir` and not the run, spelt in another way.
             active = sdk_run._active
-            if active is not None and Path(active.dir) == self.run_dir:
+            if active is not None and _same_directory(active.dir, self.run_dir):
                 run = active
-        return run is not None and getattr(run, "_closed", None) is False
+        if run is None or getattr(run, "_closed", None) is not False:
+            return False
+        # A process forked from the one that trains keeps a copy of the run that never
+        # learns of its end: only the process that owns the run is exempt.
+        owner = getattr(run, "_is_owner", None)
+        return bool(owner()) if callable(owner) else False
 
     @contextlib.contextmanager
     def writing(self) -> Iterator[None]:

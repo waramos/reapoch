@@ -535,7 +535,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
             "from its last checkpoint, run the script yourself in the same directory and "
             f"environment with TT_RESUME_FROM={reader.id} set."
         )
-    if reader.state() == "running":
+    if reader.state() == "running" or run_being_written(reader.status()):
         raise SystemExit(f"tt resume: run {reader.id} is still running")
     if args.backend:
         _validate_backend_names([args.backend.strip()], "tt resume")

@@ -764,3 +764,51 @@ def test_a_sampler_is_not_started_twice_and_a_close_that_hangs_is_not_waited_for
     assert time.monotonic() - began < 5 and unstarted.lingering is True
     release.set()
     assert probe.closed.wait(5)
+
+
+def test_a_run_a_live_supervisor_still_holds_is_not_resumed_whatever_its_state(store, tmp_path):
+    command = _script(tmp_path, "print('first session')")
+    reader, _ = _launch(command)
+    other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        status = json.loads(reader.paths.status_json.read_text(encoding="utf-8"))
+        # The script has ended the run and its supervisor is still at work.
+        status.update(state="finished", supervisor_pid=other.pid, session_started_at=time.time())
+        status.pop("host", None)
+        reader.paths.status_json.write_text(json.dumps(status), encoding="utf-8")
+        before = reader.paths.status_json.read_bytes()
+        with pytest.raises(RunStillRunning, match="still running"):
+            _launch(command, resume_dir=reader.paths.root)
+        with pytest.raises(SystemExit, match="still running"):
+            cli_main(["resume", reader.id])
+        assert reader.paths.status_json.read_bytes() == before
+        # A notebook that finished its run and lives on does not hold it.
+        status.update(supervisor_pid=None, pid=other.pid)
+        reader.paths.status_json.write_text(json.dumps(status), encoding="utf-8")
+        _, result = _launch(command, resume_dir=reader.paths.root)
+        assert result.state == "finished"
+    finally:
+        other.kill()
+        other.wait()
+
+
+def test_a_supervisor_does_not_end_a_session_that_took_its_run_over(store, tmp_path, monkeypatch):
+    from training_tracker.launcher import supervisor
+    from training_tracker.store import list_runs
+
+    real = supervisor.Sampler.stop
+    left = {}
+
+    def stop(self):
+        real(self)
+        # As the script exits, another session's supervisor is in the status.
+        (reader,) = list_runs(store)
+        status = json.loads(reader.paths.status_json.read_text(encoding="utf-8"))
+        status.update(state="running", supervisor_pid=os.getpid() + 1)
+        reader.paths.status_json.write_text(json.dumps(status), encoding="utf-8")
+        left["bytes"] = reader.paths.status_json.read_bytes()
+
+    monkeypatch.setattr(supervisor.Sampler, "stop", stop)
+    reader, result = _launch(_script(tmp_path, "print('plain script')"))
+    assert result.state == "superseded"
+    assert reader.paths.status_json.read_bytes() == left["bytes"]
