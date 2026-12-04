@@ -316,34 +316,35 @@ def sparse_autoencoder(
         name = _name("sparse-autoencoder", layer, sink)
         artifact = None
         if sink is not None:
+            # From choosing the name to putting the file in place, so that the dictionary
+            # is never written into a run that replaced this one.
             with sink.writing():
-                pass  # the dictionary is not written into a run that replaced this one
-            name = unique_name(sink.run_dir, name)
-            artifact = f"artifacts/analysis/{name}/dictionary.pt"
-            target = safe_join(sink.run_dir, artifact)
-            if target is None:
-                raise ValueError("the dictionary artifact must stay inside the run")
-            private_mkdir(target.parent)
-            temporary = target.with_suffix(".tmp")
-            try:
-                torch.save(
-                    {
-                        "state_dict": dictionary.state_dict(),
-                        "mode": mode,
-                        "k": k,
-                        "layer": layer,
-                        "unit_axis": axis,
-                        "features": feature_count,
-                        "width": width,
-                    },
-                    temporary,
-                )
-                error = durable_replace(temporary, target)
-                if error is not None and not getattr(sink, "_sync_warned", False):
-                    sink._sync_warned = True
-                    warn(f"artifact sync failed; may not survive a power cut: {error}")
-            finally:
-                temporary.unlink(missing_ok=True)
+                name = unique_name(sink.run_dir, name)
+                artifact = f"artifacts/analysis/{name}/dictionary.pt"
+                target = safe_join(sink.run_dir, artifact)
+                if target is None:
+                    raise ValueError("the dictionary artifact must stay inside the run")
+                private_mkdir(target.parent)
+                temporary = target.with_suffix(".tmp")
+                try:
+                    torch.save(
+                        {
+                            "state_dict": dictionary.state_dict(),
+                            "mode": mode,
+                            "k": k,
+                            "layer": layer,
+                            "unit_axis": axis,
+                            "features": feature_count,
+                            "width": width,
+                        },
+                        temporary,
+                    )
+                    error = durable_replace(temporary, target)
+                    if error is not None and not getattr(sink, "_sync_warned", False):
+                        sink._sync_warned = True
+                        warn(f"artifact sync failed; may not survive a power cut: {error}")
+                finally:
+                    temporary.unlink(missing_ok=True)
         notes.append(
             f"Dictionary saved at {artifact}."
             if artifact is not None

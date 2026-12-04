@@ -30,6 +30,7 @@ from __future__ import annotations
 import contextlib
 import inspect
 import os
+import sys
 import time
 import warnings
 from collections.abc import Callable, Iterable, Iterator, Mapping
@@ -40,10 +41,11 @@ from typing import Any
 import torch
 
 from ..store import analysis as _store
-from ..store.trash import run_store, store_lock_if_free
+from ..store.trash import StoreBusy, run_store, store_lock
 
 __all__ = [
     "Context",
+    "RunMoved",
     "Sink",
     "Skip",
     "batch_size",
@@ -248,13 +250,27 @@ class RunMoved(RuntimeError):
     """The run directory an analysis writes to is no longer the one it began with."""
 
 
-def _place(path: Path) -> tuple[int, int] | None:
-    """What tells this directory from another at the same path, or None if it is gone."""
+# How long a write waits for a command that is moving runs before it gives up.
+WRITE_WAIT_S = 60.0
+
+
+def run_place(path: Path) -> tuple[Any, ...] | None:
+    """What tells this directory from another at the same path, or None if it is gone.
+
+    A filesystem that numbers nothing gives every directory the number 0. On Windows the
+    time the directory was made stands in; elsewhere nothing does, and the result has one
+    element: two directories at one path cannot then be told apart, which `docs/limits.md`
+    says.
+    """
     try:
         found = os.stat(path)
     except OSError:
         return None
-    return (found.st_dev, found.st_ino)
+    if found.st_ino:
+        return (found.st_dev, found.st_ino)
+    if sys.platform == "win32":
+        return (found.st_dev, 0, found.st_ctime_ns)
+    return (found.st_dev,)
 
 
 class Sink:
@@ -271,6 +287,7 @@ class Sink:
         checkpoint: str | None = None,
         backend: str | None = None,
         about: dict[str, Any] | None = None,
+        began_at: tuple[Any, ...] | None = None,
     ) -> None:
         self.run_dir = Path(getattr(target, "dir", target))
         self.step = step
@@ -283,19 +300,31 @@ class Sink:
         # An analysis takes minutes, and the run it reads is finished: nothing stops
         # `tt rm` or a forced import from moving it away meanwhile. The directory is
         # known by more than its path, so that a result is never written into a run
-        # that has taken its place.
-        self._began_at = _place(self.run_dir)
+        # that has taken its place. `began_at` is what `run_place` gave before the
+        # run's checkpoint was read; without it the sink's own beginning is used, and a
+        # directory that is not there yet (a sink of one's own making) is not watched.
+        self._began_at = began_at if began_at is not None else run_place(self.run_dir)
 
     @contextlib.contextmanager
     def writing(self) -> Iterator[None]:
-        """Hold the store's lock, if it can be had, around a write into the run.
+        """Hold the store's lock around a write into the run.
 
         Whatever moves a run holds that lock, so the directory checked here is the one
-        written to. Raises `RunMoved` if it is not the one the analysis began with.
+        written to. Raises `RunMoved` if it is not the one the analysis began with, and
+        `StoreBusy` if the lock cannot be had: writing without it could cross a move.
+        A run kept outside any store has no lock, and only the check.
         """
         home = run_store(self.run_dir)
-        with store_lock_if_free(home) if home is not None else contextlib.nullcontext():
-            if self._began_at is not None and _place(self.run_dir) != self._began_at:
+        with contextlib.ExitStack() as held:
+            if home is not None:
+                try:
+                    held.enter_context(store_lock(home, WRITE_WAIT_S))
+                except StoreBusy:
+                    raise
+                except OSError:
+                    # No lock file can be made here, so no command can move a run either.
+                    pass
+            if self._began_at is not None and run_place(self.run_dir) != self._began_at:
                 raise RunMoved(
                     f"run {self.run_dir.name} was removed or replaced while it was being "
                     "analysed; nothing more is written"

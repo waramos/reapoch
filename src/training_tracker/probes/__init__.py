@@ -193,9 +193,15 @@ class Sampler:
             warn(f"telemetry sample failed: {exc!r}")
 
     def start(self, probes: list[Probe] | None = None) -> None:
-        """Start sampling. Pass `probes=[]` to emit only the `extra` readings."""
+        """Start sampling. Pass `probes=[]` to emit only the `extra` readings.
+
+        A sampler is started once: after `stop()` its thread may still be at work with
+        its probes, and a second thread would share them.
+        """
         if self._thread is not None:
             return
+        if self._stop.is_set():
+            raise RuntimeError("a sampler that was stopped is not started again; make a new one")
         self.probes = default_probes() if probes is None else probes
         self._thread = threading.Thread(target=self._loop, name="tt-sampler", daemon=True)
         self._thread.start()
@@ -212,7 +218,12 @@ class Sampler:
         thread, self._thread = self._thread, None
         if thread.ident is None:
             # A thread that could not be started took no sample and will close nothing.
-            self._close()
-            return
+            # The closing gets a thread of its own, so that a probe that does not close
+            # is waited for no longer than a sample would be.
+            thread = threading.Thread(target=self._close, name="tt-sampler-close", daemon=True)
+            try:
+                thread.start()
+            except RuntimeError:
+                return  # no thread can be had: the probes end with the process
         thread.join(timeout=self.stop_wait)
         self.lingering = thread.is_alive()

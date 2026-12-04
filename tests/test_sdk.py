@@ -1144,3 +1144,43 @@ def test_a_file_that_cannot_be_opened_for_a_moment_is_waited_for(tmp_path, monke
     with pytest.raises(RuntimeError, match="cannot be written"):
         with run_module._start_claim(root):
             raise AssertionError("the start went on without the lock")
+
+
+def test_a_sample_that_comes_back_after_the_run_ended_is_not_written(store):
+    import threading
+
+    release, asked = threading.Event(), threading.Event()
+
+    class Slow:
+        name = "slow"
+
+        def available(self):
+            return True
+
+        def sample(self, pid):
+            asked.set()
+            release.wait(10)
+            return {"proc/rss_mb": 7.0}
+
+        def close(self):
+            closed.set()
+
+    closed = threading.Event()
+    run = tt.init(project="p", argv=[])
+    if run._sampler is not None:
+        run._sampler.stop()
+    run._telemetry_ended = False
+    run._capture["telemetry"] = True
+    run._telemetry_interval = 30
+    run._start_sampler([Slow()])
+    run._sampler.stop_wait = 0.2
+    run.finish()
+    assert asked.is_set() and run._sampler.lingering is True
+    before = run._system._buffer[:] if hasattr(run._system, "_buffer") else None
+    release.set()
+    assert closed.wait(5)
+    reader = RunReader(run.dir)
+    assert reader.status()["state"] == "finished"
+    assert not [r for r in reader.system() if r.get("m") == {"proc/rss_mb": 7.0}]
+    if before is not None:
+        assert run._system._buffer == before

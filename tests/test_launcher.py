@@ -741,3 +741,26 @@ def test_an_ordinary_stop_takes_the_last_sample_and_closes_the_probes():
     assert sampler.lingering is False and len(emitted) == 1 and probe.closed.is_set()
     sampler.stop()  # a second stop asks for nothing more
     assert len(emitted) == 1
+
+
+def test_a_sampler_is_not_started_twice_and_a_close_that_hangs_is_not_waited_for():
+    from training_tracker.probes import Sampler
+
+    sampler = Sampler(lambda record: None, interval=30)
+    sampler.start(probes=[])
+    sampler.stop()
+    with pytest.raises(RuntimeError, match="not started again"):
+        sampler.start(probes=[])
+
+    # A thread that never started: the probes are closed on a thread of their own.
+    release = threading.Event()
+    probe = _SlowProbe(hold_close=release)
+    unstarted = Sampler(lambda record: None)
+    unstarted.probes = [probe]
+    unstarted.stop_wait = 0.2
+    unstarted._thread = threading.Thread(target=lambda: None)
+    began = time.monotonic()
+    unstarted.stop()
+    assert time.monotonic() - began < 5 and unstarted.lingering is True
+    release.set()
+    assert probe.closed.wait(5)

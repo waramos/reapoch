@@ -37,6 +37,7 @@ from .._util import safe_join
 from ..sdk.config import Config, parse_value
 from ..store import registry
 from ..store.reader import RunReader
+from ..store.trash import StoreBusy
 from ..torch import load_checkpoint, select_device
 from . import (
     Context,
@@ -48,6 +49,7 @@ from . import (
     m_phate,
     patching,
     representation,
+    run_place,
     sae,
     sharpness,
     timeline,
@@ -302,6 +304,11 @@ def main(argv: list[str] | None = None) -> int:
         options[key] = parse_value(value)
 
     reader = RunReader(Path(args.run_dir))
+    # Taken before anything of the run is read: what is computed from this run's
+    # checkpoint is written only into the directory it was read from.
+    began_at = run_place(reader.paths.root)
+    if began_at is None:
+        raise SystemExit(f"there is no run at {reader.paths.root}")
     backend = select_device(None, probe=False)
     entry = _pick_checkpoint(
         reader,
@@ -368,7 +375,14 @@ def main(argv: list[str] | None = None) -> int:
         # results must not carry the name of a device that did none of the work.
         ran_on = "cpu"
         print(f"note: the context runs on cpu, not on {backend.name}; results are labelled cpu")
-    sink = Sink(reader.paths.root, request.step, request.checkpoint, ran_on, context.about or None)
+    sink = Sink(
+        reader.paths.root,
+        request.step,
+        request.checkpoint,
+        ran_on,
+        context.about or None,
+        began_at=began_at,
+    )
     failed = 0
     for name in wanted:
         before = len(sink.recorded)
@@ -378,7 +392,7 @@ def main(argv: list[str] | None = None) -> int:
         except Skip as reason:
             print(f"  skipped  {name}: {reason}")
             continue
-        except RunMoved as exc:
+        except (RunMoved, StoreBusy) as exc:
             # No later analysis could write either, and each would take minutes to find out.
             raise SystemExit(str(exc)) from None
         except Exception as exc:  # noqa: BLE001 - one failing analysis must not stop the rest

@@ -207,6 +207,7 @@ class Run:
 
         self._scalars = JsonlWriter(paths.scalars)
         self._system = JsonlWriter(paths.system)
+        self._telemetry_ended = False
         self._timing = JsonlWriter(paths.timing)
         self._events = JsonlWriter(paths.events)
         self._artifacts = JsonlWriter(paths.artifact_manifest)
@@ -668,11 +669,17 @@ class Run:
     def _extra_telemetry(self) -> dict[str, float]:
         return self._memory_stats() if self._memory_stats is not None else {}
 
+    def _telemetry(self, record: dict[str, Any]) -> None:
+        # A sample that comes back after the run was ended is dropped: the last flush has
+        # been made, and nothing is written into a run that has been called finished.
+        if not self._telemetry_ended:
+            self._system.append(record)
+
     def _start_sampler(self, probes: list | None = None) -> None:
         if not self._capture["telemetry"]:
             return
         self._sampler = Sampler(
-            self._system.append,
+            self._telemetry,
             pid=self._owner_pid,
             interval=self._telemetry_interval,
             extra=self._extra_telemetry,
@@ -763,6 +770,7 @@ class Run:
             peaks: dict[str, float] = {}
             if self._sampler is not None:
                 self._sampler.stop()
+                self._telemetry_ended = True
                 peaks = dict(self._sampler.peaks)
             self._flush_stop.set()
             if self._flusher is not None and self._flusher.ident is not None:

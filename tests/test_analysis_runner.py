@@ -434,3 +434,60 @@ def test_results_are_not_written_into_a_run_that_took_the_place_of_the_analysed_
     with pytest.raises(SystemExit, match="removed or replaced"):
         _analyze(reader, spec, "--what", "landscape_1d,sharpness")
     assert ran == ["first"] and not root.exists()
+
+
+def test_the_run_is_known_from_before_its_checkpoint_is_read(trained, monkeypatch):
+    import os
+
+    from training_tracker.analysis import StoreBusy, run_place
+
+    reader, spec = trained
+    root = reader.paths.root
+    real = runner._load_spec
+
+    def swapped(path):
+        # While the spec builds its context, another run is put where this one was.
+        os.rename(root, root.with_name(root.name + "-moved"))
+        root.mkdir()
+        return real(path)
+
+    monkeypatch.setattr(runner, "_load_spec", swapped)
+    with pytest.raises(SystemExit, match="removed or replaced"):
+        _analyze(reader, spec, "--what", "sharpness")
+    assert list(root.iterdir()) == []
+    root.rmdir()
+    os.rename(root.with_name(root.name + "-moved"), root)
+    monkeypatch.setattr(runner, "_load_spec", real)
+
+    # A store whose lock cannot be had in time is not written to without it.
+    from training_tracker import analysis
+    from training_tracker.store import trash
+
+    monkeypatch.setattr(analysis, "WRITE_WAIT_S", 0.1)
+    with trash.store_lock(trash.run_store(root)), pytest.raises(SystemExit, match="moving runs"):
+        _analyze(reader, spec, "--what", "sharpness")
+    assert issubclass(StoreBusy, TimeoutError) and list_results(root) == []
+
+    # A filesystem that numbers nothing: on Windows the time of making stands in.
+    class Unnumbered:
+        st_dev, st_ino, st_ctime_ns = 3, 0, 77
+
+    monkeypatch.setattr(analysis.os, "stat", lambda path: Unnumbered)
+    monkeypatch.setattr(analysis.sys, "platform", "win32")
+    assert run_place(root) == (3, 0, 77)
+    monkeypatch.setattr(analysis.sys, "platform", "linux")
+    assert run_place(root) == (3,)
+
+
+def test_the_dictionary_is_written_with_the_run_held(trained, monkeypatch):
+    import inspect
+
+    from training_tracker.analysis import sae
+
+    # The name is chosen, and the file saved and put in place, inside the one guard.
+    source = inspect.getsource(sae)
+    guard = source.index("with sink.writing():")
+    body = source[guard : source.index("notes.append(", guard)]
+    for needed in ("unique_name(", "torch.save(", "durable_replace("):
+        assert needed in body
+    assert "pass  #" not in body
