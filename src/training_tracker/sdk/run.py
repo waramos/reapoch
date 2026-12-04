@@ -925,9 +925,13 @@ def _start_claim(root: Path) -> Iterator[None]:
         try:
             fd = os.open(mark, os.O_RDWR | os.O_CREAT, 0o600)
         except OSError:
-            fd = None
-            break  # a directory that takes no such file: the start goes on without it
-        taken = _try_lock(fd)
+            # Windows refuses for a moment while another start removes the file. A start
+            # that went on without the lock then would be a second writer, so it waits,
+            # and gives up when the file cannot be had at all: a directory that takes no
+            # file could not hold a run either.
+            fd, taken = None, False
+        else:
+            taken = _try_lock(fd)
         if taken is None:
             break  # a file system without locks: the file is still removed afterwards
         if taken:
@@ -941,11 +945,13 @@ def _start_claim(root: Path) -> Iterator[None]:
             if current:
                 break
             _unlock(fd)
-        os.close(fd)
-        fd = None
+        if fd is not None:
+            os.close(fd)
+            fd = None
         if time.monotonic() >= deadline:
             raise RuntimeError(
-                f"another process is starting a run in {root.name}; try again shortly"
+                f"another process is starting a run in {root.name}, or the directory "
+                "cannot be written; try again shortly"
             )
         time.sleep(0.05)
     try:

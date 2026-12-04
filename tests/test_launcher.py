@@ -516,19 +516,80 @@ def test_a_finished_job_is_not_held_by_the_process_that_supervised_it(store, tmp
 LINGERING = """
     import subprocess, sys
     # A process the script leaves behind keeps the script's output open after it has gone.
-    subprocess.Popen([sys.executable, "-c", "import time; time.sleep(4)"])
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+    open(sys.argv[1], "w").write(str(child.pid))
     print("the script itself is done")
 """
 
 
-def test_a_job_whose_output_is_still_held_open_stays_held(store, tmp_path, monkeypatch):
+def _end_left_behind(note: Path) -> None:
+    import signal
+
+    try:
+        os.kill(int(note.read_text()), signal.SIGTERM)
+    except (OSError, ValueError):
+        pass
+
+
+@pytest.mark.parametrize("breaks", [False, True])
+def test_a_job_whose_output_is_still_held_open_stays_held(store, tmp_path, monkeypatch, breaks):
     from training_tracker.launcher import supervisor
+    from training_tracker.store import list_runs
 
     monkeypatch.setattr(supervisor, "PUMP_JOIN_S", 0.3)
-    reader, result = _launch(_script(tmp_path, LINGERING))
+    note = tmp_path / "left-behind.pid"
+    if breaks:
+        # The same holds when the supervisor fails after the script has ended.
+        def broken(*args, **kwargs):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(supervisor, "_finalize_uninstrumented", broken)
+    try:
+        if breaks:
+            with pytest.raises(OSError, match="disk full"):
+                _launch(_script(tmp_path, LINGERING) + [str(note)])
+        else:
+            _launch(_script(tmp_path, LINGERING) + [str(note)])
+        (reader,) = list_runs(store)
+        assert reader.state() == ("failed" if breaks else "finished")
+        # The thread that copies the output may still write to the log: not let go of.
+        assert reader.status()["supervisor_pid"] == os.getpid()
+    finally:
+        _end_left_behind(note)
+
+
+def test_a_sampler_that_is_stuck_keeps_the_job_held(store, tmp_path, monkeypatch):
+    from training_tracker.launcher import supervisor
+
+    real = supervisor.Sampler.stop
+
+    def stop(self):
+        real(self)
+        self.lingering = True  # as when a sample had not come back when the wait ended
+
+    monkeypatch.setattr(supervisor.Sampler, "stop", stop)
+    reader, result = _launch(_script(tmp_path, 'print("plain script")'))
     assert result.state == "finished"
-    # The thread that copies the output may still write to the log: not let go of.
     assert reader.status()["supervisor_pid"] == os.getpid()
+
+
+def test_a_sampler_says_whether_its_thread_ended():
+    from training_tracker.probes import Sampler
+
+    release = threading.Event()
+    sampler = Sampler(lambda record: None, interval=0.2)
+    sampler.probes = []
+    sampler._thread = threading.Thread(target=release.wait, daemon=True)
+    sampler._thread.start()
+    monkeypatch_join = sampler._thread.join
+    sampler._thread.join = lambda timeout=None: monkeypatch_join(timeout=0.05)
+    sampler.stop()
+    assert sampler.lingering is True
+    release.set()
+    quick = Sampler(lambda record: None, interval=0.2)
+    quick.start(probes=[])
+    quick.stop()
+    assert quick.lingering is False
 
 
 def test_a_launch_that_fails_lets_go_even_when_its_record_cannot_be_completed(
@@ -547,3 +608,17 @@ def test_a_launch_that_fails_lets_go_even_when_its_record_cannot_be_completed(
     (reader,) = list_runs(store)
     assert reader.status()["supervisor_pid"] is None
     assert run_being_written(reader.status()) is False
+    # And when the failure itself cannot be written: the first error is the one raised.
+    real = supervisor.atomic_write_json
+    writes = []
+
+    def refusing(path, data):
+        writes.append(data)
+        if data.get("failure") and "supervisor_pid" in data and data["supervisor_pid"]:
+            raise OSError("no space for the failure")
+        return real(path, data)
+
+    monkeypatch.setattr(supervisor, "atomic_write_json", refusing)
+    with pytest.raises(OSError, match="no space for the failure"):
+        _launch([str(tmp_path / "does-not-exist.exe")])
+    assert writes[-1]["supervisor_pid"] is None

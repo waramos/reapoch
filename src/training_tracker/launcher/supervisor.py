@@ -433,29 +433,32 @@ def _launch_locked(
     code_at_start = None if resuming else _code_now()
 
     def could_not_start(reason: str) -> LaunchResult:
-        events.write({"t": now(), "type": "launch_failed", "error": reason})
-        atomic_write_json(
-            paths.status_json,
-            {
-                **(read_json(paths.status_json, {}) or {}),
-                "state": "failed",
-                "ended_at": now(),
-                "exit_code": None,
-                "failure": {"type": "LaunchError", "message": reason},
-            },
-        )
         try:
+            events.write({"t": now(), "type": "launch_failed", "error": reason})
+            atomic_write_json(
+                paths.status_json,
+                {
+                    **(read_json(paths.status_json, {}) or {}),
+                    "state": "failed",
+                    "ended_at": now(),
+                    "exit_code": None,
+                    "failure": {"type": "LaunchError", "message": reason},
+                },
+            )
             _finalize_uninstrumented(
                 paths, request, effective, capture_settings, strict_device, code_at_start
             )
         finally:
             # Nothing more is written for this run, whether or not its record could be
-            # completed. A queue worker launches in its own process and lives on: left
+            # written. A queue worker launches in its own process and lives on: left
             # recorded, it would hold the failed run for as long as it does.
-            atomic_write_json(
-                paths.status_json,
-                {**(read_json(paths.status_json, {}) or {}), "supervisor_pid": None},
-            )
+            try:
+                atomic_write_json(
+                    paths.status_json,
+                    {**(read_json(paths.status_json, {}) or {}), "supervisor_pid": None},
+                )
+            except OSError:
+                pass  # the error that stopped the record is the one to report
         return LaunchResult(paths.run_id, paths.root, "failed", None)
 
     try:
@@ -491,6 +494,19 @@ def _launch_locked(
         program = prov.bare_name(redact_argv(argv[:1])[0]) or "the command"
         reason = f"could not start {program}: {exc.strerror or type(exc).__name__}"
         return could_not_start(reason)
+
+    pumps: list[threading.Thread] = []
+    sampler = None
+
+    def writers_done() -> bool:
+        """Whether every thread of the supervisor's that writes into the run has ended.
+
+        A process the script left behind can hold its output open, and a sample can be
+        stuck: the thread that copies the one or takes the other may yet write.
+        """
+        return not any(pump.is_alive() for pump in pumps) and not (
+            sampler is not None and sampler.lingering
+        )
 
     try:
         # The child's process id goes into the record at once, so that a run whose script never
@@ -663,11 +679,10 @@ def _launch_locked(
         _finalize_uninstrumented(
             paths, request, effective, capture_settings, strict_device, code_at_start
         )
-        if not any(pump.is_alive() for pump in pumps):
+        if writers_done():
             # The last write: nothing more is written for this run, and the record says so.
             # A queue worker lives on to its next job, and would otherwise hold this one.
-            # Not when a process the script left behind still holds its output open: the
-            # thread that copies it may yet write to the log, and the run stays held.
+            # While something of the supervisor's may yet write, the run stays held.
             atomic_write_json(
                 paths.status_json,
                 {**(read_json(paths.status_json, {}) or {}), "supervisor_pid": None},
@@ -676,6 +691,9 @@ def _launch_locked(
     except BaseException as exc:
         kill_process_tree(proc, grace=KILL_GRACE_S)
         proc.wait()
+        for pump in pumps:
+            if pump.ident is not None:
+                pump.join(timeout=PUMP_JOIN_S)
         atomic_write_json(
             paths.status_json,
             {
@@ -684,7 +702,9 @@ def _launch_locked(
                 "ended_at": now(),
                 "exit_code": proc.returncode,
                 "failure": {"type": type(exc).__name__, "message": "supervision failed"},
-                "supervisor_pid": None,
+                # As at the end of a run that went well: let go of only when nothing of
+                # the supervisor's can still write.
+                **({"supervisor_pid": None} if writers_done() else {}),
             },
         )
         raise

@@ -126,6 +126,8 @@ class Sampler:
         self._on_tick = on_tick
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        # True after `stop()` if the thread had not ended when the wait for it did.
+        self.lingering = False
         self.probes: list[Probe] = []
         self.peaks: dict[str, float] = {}
 
@@ -186,6 +188,8 @@ class Sampler:
         self._stop.set()
         if self._thread.ident is not None:  # a thread that could not be started is not joined
             self._thread.join(timeout=self.interval + 2.0)
+            # A sample that is stuck may still be written when it comes back.
+            self.lingering = self._thread.is_alive()
         self._thread = None
         self._tick()
         for probe in self.probes:

@@ -1115,3 +1115,31 @@ def test_a_sampler_whose_thread_never_started_can_be_stopped():
     sampler._thread = threading.Thread(target=lambda: None)  # made, and never started
     sampler.stop()
     assert sampler._thread is None
+
+
+def test_a_file_that_cannot_be_opened_for_a_moment_is_waited_for(tmp_path, monkeypatch):
+    from training_tracker.sdk import run as run_module
+
+    root = tmp_path / "run-a"
+    root.mkdir()
+    real = os.open
+    refusals = [PermissionError(13, "delete pending"), PermissionError(13, "delete pending")]
+    locked = []
+
+    def opening(path, *args, **kwargs):
+        if str(path).endswith(".starting") and refusals:
+            raise refusals.pop()
+        return real(path, *args, **kwargs)
+
+    real_lock = run_module._try_lock
+    monkeypatch.setattr(run_module.os, "open", opening)
+    monkeypatch.setattr(run_module, "_try_lock", lambda fd: locked.append(fd) or real_lock(fd))
+    # Another start was removing the file: this one waits and then holds the lock itself.
+    with run_module._start_claim(root):
+        assert not refusals and len(locked) == 1
+    # A file that can never be opened ends the start: it does not go on without the lock.
+    monkeypatch.setattr(run_module, "CLAIM_WAIT_S", 0.2)
+    refusals.extend(PermissionError(13, "read-only") for _ in range(1000))
+    with pytest.raises(RuntimeError, match="cannot be written"):
+        with run_module._start_claim(root):
+            raise AssertionError("the start went on without the lock")
