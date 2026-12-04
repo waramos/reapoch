@@ -346,7 +346,11 @@ class Sink:
         """
         # Through whatever link or junction the directory was named: the store is the
         # one the directory is really in.
-        home = None if self._training() else run_store(Path(os.path.realpath(self.run_dir)))
+        # By the path as given, as the commands that move runs find it, and failing
+        # that by the real one.
+        home = None
+        if not self._training():
+            home = run_store(self.run_dir) or run_store(Path(os.path.realpath(self.run_dir)))
         with contextlib.ExitStack() as held:
             if home is not None:
                 try:

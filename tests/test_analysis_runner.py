@@ -602,3 +602,39 @@ def test_a_run_named_through_a_link_is_still_written_under_its_stores_lock(store
         patch.setattr(analysis, "WRITE_WAIT_S", 0.1)
         with pytest.raises(StoreBusy):
             Sink(alias / run.dir.name, step=1).record("note", "linked", {"x": 1})
+
+
+def test_a_store_whose_runs_directory_is_a_link_keeps_its_lock(tmp_path, monkeypatch):
+    import os
+
+    from training_tracker import analysis
+    from training_tracker.analysis import Sink, StoreBusy
+    from training_tracker.store import trash
+
+    home = tmp_path / "home"
+    (home / "trash").mkdir(parents=True)
+    payload = tmp_path / "elsewhere"
+    (payload / "r1").mkdir(parents=True)
+    try:
+        os.symlink(payload, home / "runs", target_is_directory=True)
+    except OSError:
+        _winapi = pytest.importorskip("_winapi")
+        _winapi.CreateJunction(str(payload), str(home / "runs"))
+    root = home / "runs" / "r1"
+    assert trash.run_store(root) == home
+    monkeypatch.setattr(analysis, "WRITE_WAIT_S", 0.1)
+    with trash.store_lock(home), pytest.raises(StoreBusy):
+        Sink(root, step=1).record("note", "linked", {"x": 1})
+
+
+def test_a_failed_supervision_registers_its_late_writers_as_it_records_them(
+    store, tmp_path, monkeypatch
+):
+    import inspect
+
+    from training_tracker.launcher import supervisor
+
+    # One observation decides both what the status says and what is let go of later.
+    source = inspect.getsource(supervisor._launch_locked)
+    tail = source[source.index("except BaseException as exc:") :]
+    assert tail.count("writers_done()") == 1

@@ -253,22 +253,27 @@ def _pump(  # noqa: ANN001
 _unfinished: dict[str, Callable[[], bool]] = {}
 
 
+def _run_key(root: Path) -> str:
+    """One name for a run directory, however it was spelt or linked to."""
+    return os.path.normcase(os.path.realpath(root))
+
+
 def _release_finished(only: Path | None = None) -> None:
     """Let go of the runs whose late writers have ended, if the record is still this process's."""
     for key, done in list(_unfinished.items()):
-        if only is not None and key != str(only):
+        if only is not None and key != _run_key(only):
             continue
         try:
             if not done():
                 continue
-        except Exception:  # noqa: BLE001 - a question that fails is asked again later
+            status_json = RunPaths(Path(key)).status_json
+            with run_lock_if_free(Path(key)):
+                status = read_json(status_json, {}) or {}
+                if status.get("supervisor_pid") == os.getpid():
+                    atomic_write_json(status_json, {**status, "supervisor_pid": None})
+        except Exception:  # noqa: BLE001 - asked, and written, again at the next launch
             continue
         _unfinished.pop(key, None)
-        status_json = RunPaths(Path(key)).status_json
-        with run_lock_if_free(Path(key)):
-            status = read_json(status_json, {}) or {}
-            if status.get("supervisor_pid") == os.getpid():
-                atomic_write_json(status_json, {**status, "supervisor_pid": None})
 
 
 def _held(root: Path, recorded: Any) -> bool:
@@ -284,7 +289,7 @@ def _held(root: Path, recorded: Any) -> bool:
     if recorded.get("host") not in (None, socket.gethostname()):
         return False
     if recorded.get("supervisor_pid") == os.getpid():
-        return str(root) in _unfinished
+        return _run_key(root) in _unfinished
     keys = (
         ("supervisor_pid",)
         if recorded.get("state") in TERMINAL_STATES
@@ -398,10 +403,7 @@ def _launch_locked(
     if not capture_settings["host_details"]:
         recorded_command = shareable_argv(recorded_command)
 
-    if resuming:
-        paths.stop_file.unlink(missing_ok=True)
-        events.write({"t": now(), "type": "relaunch", "command": recorded_command})
-    else:
+    if not resuming:
         launch_info = {
             "created": now(),
             "project": request.project,
@@ -454,6 +456,11 @@ def _launch_locked(
                 "session_started_at": now(),
             },
         )
+        if resuming:
+            # Only once the run is this session's: a resume that was refused above must
+            # not take away a stop request meant for the session that holds the run.
+            paths.stop_file.unlink(missing_ok=True)
+            events.write({"t": now(), "type": "relaunch", "command": recorded_command})
 
     env = dict(os.environ)
     env.update(
@@ -752,7 +759,7 @@ def _launch_locked(
             )
         else:
             # Asked again at this process's next launch, and before this run is resumed.
-            _unfinished[str(paths.root)] = writers_done
+            _unfinished[_run_key(paths.root)] = writers_done
         return LaunchResult(paths.run_id, paths.root, state, exit_code)
     except BaseException as exc:
         kill_process_tree(proc, grace=KILL_GRACE_S)
@@ -767,6 +774,10 @@ def _launch_locked(
                 sampler.stop()
             except Exception:  # noqa: BLE001 - the error being handled is the one raised
                 sampler.lingering = True
+        # Asked once: the record and the list of runs to let go of later must agree.
+        all_ended = writers_done()
+        if not all_ended:
+            _unfinished[_run_key(paths.root)] = writers_done
         atomic_write_json(
             paths.status_json,
             {
@@ -777,11 +788,9 @@ def _launch_locked(
                 "failure": {"type": type(exc).__name__, "message": "supervision failed"},
                 # As at the end of a run that went well: let go of only when nothing of
                 # the supervisor's can still write.
-                **({"supervisor_pid": None} if writers_done() else {}),
+                **({"supervisor_pid": None} if all_ended else {}),
             },
         )
-        if not writers_done():
-            _unfinished[str(paths.root)] = writers_done
         raise
     finally:
         if proc.returncode is None:

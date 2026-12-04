@@ -581,20 +581,39 @@ def test_a_sampler_that_is_stuck_keeps_the_job_held(store, tmp_path, monkeypatch
         reader, result = _launch(command)
         assert result.state == "finished"
         assert reader.status()["supervisor_pid"] == os.getpid()
-        # The process that supervised it does not resume it over its own late writer.
+        # The process that supervised it does not resume it over its own late writer,
+        # by whatever spelling of the directory, and a failed write does not lose the entry.
         with pytest.raises(RunStillRunning):
             _launch(command, resume_dir=reader.paths.root)
+        spelt = reader.paths.root.parent / "." / reader.paths.root.name.upper()
+        if os.path.normcase("A") == "a":
+            with pytest.raises(RunStillRunning):
+                _launch(command, resume_dir=spelt)
+        assert supervisor._held(
+            reader.paths.root.parent / ".." / "runs" / reader.id, reader.status()
+        )
     finally:
         hold.set()
     monkeypatch.setattr(supervisor.Sampler, "stop", real)
+    key = supervisor._run_key(reader.paths.root)
     for _ in range(100):
-        if supervisor._unfinished[str(reader.paths.root)]():
+        if supervisor._unfinished[supervisor._run_key(reader.paths.root)]():
             break
         time.sleep(0.05)
+    # A release that cannot be written is tried again, not forgotten.
+    real_write = supervisor.atomic_write_json
+
+    def full(path, value, *args, **kwargs):
+        raise OSError("no space left")
+
+    monkeypatch.setattr(supervisor, "atomic_write_json", full)
+    supervisor._release_finished()
+    assert key in supervisor._unfinished and reader.status()["supervisor_pid"] == os.getpid()
+    monkeypatch.setattr(supervisor, "atomic_write_json", real_write)
     # Once that writer has ended, the next launch of anything lets the run go.
     other, _ = _launch(command)
     assert reader.status()["supervisor_pid"] is None and other.id != reader.id
-    assert str(reader.paths.root) not in supervisor._unfinished
+    assert key not in supervisor._unfinished
     _, again = _launch(command, resume_dir=reader.paths.root)
     assert again.state == "finished"
 
@@ -861,10 +880,20 @@ def test_a_resume_asks_again_where_it_writes_its_claim(store, tmp_path, monkeypa
 
     monkeypatch.setattr(supervisor, "run_lock_if_free", another_resume_first)
     try:
+        # A stop asked of the session that holds the run, and the record of events.
+        from training_tracker.store.control import request_stop
+
+        request_stop(reader.paths.stop_file)
+        stop_before = reader.paths.stop_file.read_bytes()
+        events = reader.paths.events
+        events_before = events.read_bytes() if events.exists() else None
         with pytest.raises(RunStillRunning, match="still running"):
             _launch(command, resume_dir=reader.paths.root)
         assert not marker.exists()
         assert reader.status()["supervisor_pid"] == other.pid
+        # The resume that was refused took nothing away and recorded no launch.
+        assert reader.paths.stop_file.read_bytes() == stop_before
+        assert (events.read_bytes() if events.exists() else None) == events_before
     finally:
         other.kill()
         other.wait()
