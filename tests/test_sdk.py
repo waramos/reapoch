@@ -851,3 +851,85 @@ def test_a_directory_a_dead_process_left_is_taken_over_before_it_can_be_found(
     run = tt.init(project="p", argv=[])
     assert seen == [(os.getpid(), True)]
     run.finish()
+
+
+def _held_by_another(monkeypatch, root, **status):
+    from training_tracker.store import reader
+
+    root.mkdir(parents=True, exist_ok=True)
+    held = {"state": "running", "pid": 424242, "session_started_at": 1.0, **status}
+    (root / "status.json").write_text(json.dumps(held), encoding="utf-8")
+    monkeypatch.setattr(reader, "run_process_alive", lambda pid, status: pid == 424242)
+    monkeypatch.setenv("TT_RUN_DIR", str(root))
+    return held
+
+
+@pytest.mark.parametrize("resume", [True, False])
+def test_a_run_another_live_process_writes_is_not_started_or_resumed(store, monkeypatch, resume):
+    root = store / "runs" / "20261117-100000-held"
+    held = _held_by_another(monkeypatch, root, resumes=0)
+    if resume:
+        (root / "run.json").write_text(json.dumps({"id": root.name, "project": "p"}))
+        monkeypatch.setenv("TT_RESUME", "1")
+    with pytest.raises(RuntimeError, match="being written by another process"):
+        tt.init(project="p", argv=[])
+    assert json.loads((root / "status.json").read_text(encoding="utf-8")) == held
+    assert (root / "run.json").exists() is resume
+    # Once that process has ended the run, or is gone, the same call goes through.
+    from training_tracker.store import reader
+
+    monkeypatch.setattr(reader, "run_process_alive", lambda pid, status: False)
+    run = tt.init(project="p", argv=[])
+    assert RunReader(run.dir).status()["pid"] == os.getpid()
+    run.finish()
+
+
+def test_a_resume_that_is_interrupted_lets_go_and_keeps_its_history(store, monkeypatch):
+    from training_tracker.sdk import run as run_module
+    from training_tracker.store.reader import run_being_written
+
+    first = tt.init(project="p", argv=[])
+    first.finish()
+    started = RunReader(first.dir).status()["started_at"]
+    monkeypatch.setenv("TT_RESUME_FROM", first.id)
+
+    def interrupted():
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(run_module.prov, "environment_info", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        tt.init(project="p", argv=[])
+    status = RunReader(first.dir).status()
+    assert status["state"] == "failed" and status["failure"]["type"] == "KeyboardInterrupt"
+    assert status["started_at"] == started and status["resumes"] == 1
+    assert run_being_written(status) is False
+    assert run_module._active is None and run_module._starting is None
+    assert run_module._starting_run is None
+
+
+def test_a_start_that_fails_late_is_closed_and_not_handed_back(store, monkeypatch):
+    from training_tracker.sdk import run as run_module
+    from training_tracker.store import list_runs
+
+    def refused(self):
+        raise RuntimeError("can't start new thread")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(run_module.Run, "_start", refused)
+        with pytest.raises(RuntimeError, match="can't start new thread"):
+            tt.init(project="p", argv=[])
+    (reader,) = list_runs(store)
+    assert reader.state() == "failed"
+    assert reader.status()["failure"]["message"] == "the run did not finish starting"
+    assert run_module._active is None
+    # The next start is a run of its own, not the one that never started.
+    run = tt.init(project="p", argv=[])
+    assert run.id != reader.id
+    run.finish()
+
+
+def test_the_public_init_can_be_pickled_and_keeps_its_name():
+    import pickle
+
+    assert pickle.loads(pickle.dumps(tt.init)) is tt.init
+    assert tt.init.__name__ == "init" and tt.init.__qualname__ == "init"

@@ -58,6 +58,8 @@ _ARTIFACT_KINDS = {
 _active: Run | None = None
 # The status file of a run this process has claimed and not yet finished starting.
 _starting: Path | None = None
+# The run object of that start, once there is one: it may have threads to stop.
+_starting_run: Run | None = None
 _worker_warned = False
 
 
@@ -856,14 +858,40 @@ def _default_name(launch: dict[str, Any], run_id: str) -> str:
     return f"{entry or 'run'}-{run_id[-4:]}"
 
 
+def _refuse_if_held(status: dict[str, Any], run_id: str) -> None:
+    """Raise if another live process is recorded as writing this run.
+
+    Two writers of one run save over each other's checkpoints. The launcher refuses
+    this itself; a script started without it is refused here.
+    """
+    if status.get("pid") == os.getpid() or not run_being_written(status):
+        return
+    raise RuntimeError(
+        f"run {run_id} is being written by another process on this machine; stop it "
+        "(tt stop) or wait for it to end before starting or resuming the run here"
+    )
+
+
 def init(*args: Any, **kwargs: Any) -> Run | NullRun:
-    global _starting
+    global _active, _starting, _starting_run
     try:
         return _init(*args, **kwargs)
     except BaseException as exc:
         # Stopped half-way, by an error or by a cell being interrupted: the process may
         # live on (a notebook's does), and the run it claimed must not stay held by it.
         claimed, _starting = _starting, None
+        run, _starting_run = _starting_run, None
+        failure = {"type": type(exc).__name__, "message": "the run did not finish starting"}
+        if run is not None and claimed is not None:
+            # It may have threads running and files open. Closed as a failed run it lets go
+            # of them, and it is no longer the run a second `init` would hand back.
+            run._failure = failure
+            try:
+                run.finish()
+            except Exception:  # noqa: BLE001 - the error that stopped the start is the one raised
+                pass
+            if _active is run:
+                _active = None
         if claimed is not None:
             status = read_json(claimed, {}) or {}
             if status.get("pid") == os.getpid() and status.get("state") in ("created", "running"):
@@ -874,10 +902,7 @@ def init(*args: Any, **kwargs: Any) -> Run | NullRun:
                             **status,
                             "state": "failed",
                             "ended_at": now(),
-                            "failure": {
-                                "type": type(exc).__name__,
-                                "message": "the run did not finish starting",
-                            },
+                            "failure": failure,
                         },
                     )
                 except OSError:
@@ -905,7 +930,7 @@ def _init(
     `key=value` arguments on the command line override it; pass `argv=[]` to
     ignore the command line.
     """
-    global _active, _starting, _worker_warned
+    global _active, _starting, _starting_run, _worker_warned
     if multiprocessing.parent_process() is not None:
         if not _worker_warned:
             _worker_warned = True
@@ -935,6 +960,8 @@ def _init(
     paths.ensure()
     launch = read_json(paths.launch_json, {}) or {}
     supervised = env.get("TT_SUPERVISED") == "1"
+    if not supervised:
+        _refuse_if_held(read_json(paths.status_json, {}) or {}, paths.run_id)
 
     default_config = effective.get("run.config")
     if default_config:
@@ -1043,6 +1070,10 @@ def _init(
     # run that is resumed is either seen as running or not touched until it is.
     with run_lock_if_free(root):
         previous = read_json(paths.status_json, {}) or {}
+        if not supervised:
+            # Asked again where the claim is made: another process may have started since.
+            _refuse_if_held(previous, paths.run_id)
+            _starting, _starting_run = paths.status_json, run
         run._write_status(
             state="running",
             pid=os.getpid(),
@@ -1124,11 +1155,12 @@ def _init(
         run.event("config_unknown_keys", keys=sources["unknown_keys"])
 
     _active = run
-    _starting = None
     _install_excepthook()
     atexit.register(run._finish_at_exit)
     run._start()
     run.callbacks.emit("on_run_start", {"run": run})
+    # Only now has it started: a failure up to here closes the run as failed.
+    _starting = _starting_run = None
     return run
 
 
@@ -1189,5 +1221,6 @@ def seed_everything(seed: int) -> list[str]:
     return seeded
 
 
-# The public name keeps the signature and the words of the function that does the work.
-init = functools.wraps(_init)(init)
+# The public name keeps the signature and the words of the function that does the work,
+# and its own name: pickle finds a function by it.
+init = functools.update_wrapper(init, _init, assigned=("__module__", "__doc__", "__annotations__"))
