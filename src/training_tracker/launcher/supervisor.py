@@ -54,6 +54,8 @@ STOP_GRACE_S = 60.0
 
 # Seconds between asking a run's processes to end (SIGTERM) and killing them.
 KILL_GRACE_S = 10.0
+# How long the supervisor waits for each output stream to end after the script has.
+PUMP_JOIN_S = 5.0
 
 # A credential given on the command line is also taken out of the output the
 # run prints, because scripts commonly print their arguments. Values shorter
@@ -442,15 +444,18 @@ def _launch_locked(
                 "failure": {"type": "LaunchError", "message": reason},
             },
         )
-        _finalize_uninstrumented(
-            paths, request, effective, capture_settings, strict_device, code_at_start
-        )
-        # Nothing more is written for this run. A queue worker launches in its own process
-        # and lives on: left recorded, it would hold the failed run for as long as it does.
-        atomic_write_json(
-            paths.status_json,
-            {**(read_json(paths.status_json, {}) or {}), "supervisor_pid": None},
-        )
+        try:
+            _finalize_uninstrumented(
+                paths, request, effective, capture_settings, strict_device, code_at_start
+            )
+        finally:
+            # Nothing more is written for this run, whether or not its record could be
+            # completed. A queue worker launches in its own process and lives on: left
+            # recorded, it would hold the failed run for as long as it does.
+            atomic_write_json(
+                paths.status_json,
+                {**(read_json(paths.status_json, {}) or {}), "supervisor_pid": None},
+            )
         return LaunchResult(paths.run_id, paths.root, "failed", None)
 
     try:
@@ -607,7 +612,7 @@ def _launch_locked(
                     kill_process_tree(proc, grace=KILL_GRACE_S)
 
         for pump in pumps:
-            pump.join(timeout=5.0)
+            pump.join(timeout=PUMP_JOIN_S)
         if sampler is not None:
             sampler.stop()
         exit_code = proc.returncode
@@ -658,12 +663,15 @@ def _launch_locked(
         _finalize_uninstrumented(
             paths, request, effective, capture_settings, strict_device, code_at_start
         )
-        # The last write: nothing more is written for this run, and the record says so. A
-        # queue worker lives on to its next job, and would otherwise hold this one.
-        atomic_write_json(
-            paths.status_json,
-            {**(read_json(paths.status_json, {}) or {}), "supervisor_pid": None},
-        )
+        if not any(pump.is_alive() for pump in pumps):
+            # The last write: nothing more is written for this run, and the record says so.
+            # A queue worker lives on to its next job, and would otherwise hold this one.
+            # Not when a process the script left behind still holds its output open: the
+            # thread that copies it may yet write to the log, and the run stays held.
+            atomic_write_json(
+                paths.status_json,
+                {**(read_json(paths.status_json, {}) or {}), "supervisor_pid": None},
+            )
         return LaunchResult(paths.run_id, paths.root, state, exit_code)
     except BaseException as exc:
         kill_process_tree(proc, grace=KILL_GRACE_S)

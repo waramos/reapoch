@@ -12,7 +12,7 @@ from importlib import resources
 from typing import Any
 
 from .._util import decode_number
-from .reader import RunReader
+from .reader import RunReader, without_aborted_resumes
 
 _JOULES_PER_KWH = 3_600_000.0
 # Samples further apart than this (or 5x the run's median interval) are treated
@@ -89,7 +89,7 @@ def training_stages(reader: RunReader) -> list[tuple[float, float]]:
     """Read complete training stretches, falling back when their history is incomplete."""
     stages = []
     start = None
-    for event in reader.events():
+    for event in without_aborted_resumes(reader.events()):
         kind = event.get("type")
         if kind not in ("run_start", "resume", "run_end"):
             continue

@@ -40,7 +40,7 @@ from ..probes import provenance as prov
 from ..store.control import StopKind, read_stop
 from ..store.layout import SCHEMA_VERSION, RunPaths
 from ..store.reader import find_run, run_being_written
-from ..store.trash import StoreBusy, run_lock_if_free, store_lock
+from ..store.trash import StoreBusy, _try_lock, _unlock, run_lock_if_free, store_lock
 from ..store.writer import JsonlWriter
 from .callbacks import Callback, CallbackList
 from .checkpoints import CheckpointManager
@@ -905,10 +905,8 @@ def _refuse_if_held(status: dict[str, Any], run_id: str) -> None:
     )
 
 
-# How long a start waits for another start in the same run directory, and how old
-# the mark of a start must be before it is taken for one that was killed.
+# How long a start waits for another start in the same run directory.
 CLAIM_WAIT_S = 10.0
-CLAIM_STALE_S = 30.0
 
 
 @contextmanager
@@ -916,44 +914,53 @@ def _start_claim(root: Path) -> Iterator[None]:
     """One start at a time in a run directory, whether or not it is in a store.
 
     Two processes that both read "nobody writes this run" would both go on to write it.
-    The mark is a file only one of them can create; it is there for the few lines between
-    reading the status and writing the claim, and removed after them.
+    The few lines between reading the status and writing the claim are done holding the
+    operating system's lock on a file in the directory. The lock goes when its process
+    does, so a start that was killed leaves nothing to wait for or to judge by its age.
     """
     mark = root / ".starting"
     deadline = time.monotonic() + CLAIM_WAIT_S
-    made = False
+    fd = None
     while True:
         try:
-            os.close(os.open(mark, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
-            made = True
-            break
-        except FileExistsError:
-            try:
-                age = time.time() - mark.stat().st_mtime
-            except OSError:
-                continue  # removed just now: try again
-            if age > CLAIM_STALE_S:
-                # Left by a start that was killed inside those few lines.
-                try:
-                    mark.unlink()
-                except OSError:
-                    pass
-                continue
-            if time.monotonic() >= deadline:
-                raise RuntimeError(
-                    f"another process is starting a run in {root.name}; try again shortly"
-                ) from None
-            time.sleep(0.05)
+            fd = os.open(mark, os.O_RDWR | os.O_CREAT, 0o600)
         except OSError:
-            break  # a directory that takes no such file: the start goes on without the mark
+            fd = None
+            break  # a directory that takes no such file: the start goes on without it
+        taken = _try_lock(fd)
+        if taken is None:
+            break  # a file system without locks: the file is still removed afterwards
+        if taken:
+            # The holder before removed the file as it let go. A lock had on that removed
+            # file excludes nobody who comes later and makes a new one, so it is given up.
+            # Windows does not remove a file that is open, so there it is always the same.
+            try:
+                current = os.name == "nt" or os.path.samestat(os.fstat(fd), os.stat(mark))
+            except OSError:
+                current = False
+            if current:
+                break
+            _unlock(fd)
+        os.close(fd)
+        fd = None
+        if time.monotonic() >= deadline:
+            raise RuntimeError(
+                f"another process is starting a run in {root.name}; try again shortly"
+            )
+        time.sleep(0.05)
     try:
         yield
     finally:
-        if made:
+        if fd is not None:
+            if os.name == "nt":
+                os.close(fd)
+                fd = None
             try:
                 mark.unlink()
             except OSError:
-                pass
+                pass  # another start has it open by now, and removes it in its turn
+            if fd is not None:
+                os.close(fd)
 
 
 def init(*args: Any, **kwargs: Any) -> Run | NullRun:

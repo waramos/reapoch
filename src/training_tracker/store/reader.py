@@ -149,6 +149,32 @@ def run_process_alive(pid: Any, status: dict) -> bool:
     return began is None or began <= started + START_TOLERANCE_S
 
 
+def without_aborted_resumes(events: list[dict]) -> list[dict]:
+    """The events without those of a resume that never finished starting.
+
+    Such a session writes `resume`, then `resume_aborted`, and without the launcher a
+    `run_end` of its own. None of the three began or ended a stretch of training.
+    """
+    kept: list[dict] = []
+    closing = False
+    for event in events:
+        kind = event.get("type") if isinstance(event, dict) else None
+        if kind == "resume_aborted":
+            for index in range(len(kept) - 1, -1, -1):
+                if isinstance(kept[index], dict) and kept[index].get("type") == "resume":
+                    del kept[index]
+                    break
+            closing = True
+            continue
+        if kind == "run_end" and closing:
+            closing = False
+            continue
+        if kind in ("run_start", "resume"):
+            closing = False
+        kept.append(event)
+    return kept
+
+
 def drop_superseded(points: list[dict], events: list[dict]) -> list[dict]:
     """Remove points that a later resume has replaced.
 

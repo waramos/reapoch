@@ -511,3 +511,39 @@ def test_a_finished_job_is_not_held_by_the_process_that_supervised_it(store, tmp
     assert run_being_written(reader.status()) is False
     plain, _ = _launch(_script(tmp_path, 'print("plain script")'))
     assert plain.status()["supervisor_pid"] is None and plain.status()["exit_code"] == 0
+
+
+LINGERING = """
+    import subprocess, sys
+    # A process the script leaves behind keeps the script's output open after it has gone.
+    subprocess.Popen([sys.executable, "-c", "import time; time.sleep(4)"])
+    print("the script itself is done")
+"""
+
+
+def test_a_job_whose_output_is_still_held_open_stays_held(store, tmp_path, monkeypatch):
+    from training_tracker.launcher import supervisor
+
+    monkeypatch.setattr(supervisor, "PUMP_JOIN_S", 0.3)
+    reader, result = _launch(_script(tmp_path, LINGERING))
+    assert result.state == "finished"
+    # The thread that copies the output may still write to the log: not let go of.
+    assert reader.status()["supervisor_pid"] == os.getpid()
+
+
+def test_a_launch_that_fails_lets_go_even_when_its_record_cannot_be_completed(
+    store, tmp_path, monkeypatch
+):
+    from training_tracker.launcher import supervisor
+    from training_tracker.store import list_runs
+    from training_tracker.store.reader import run_being_written
+
+    def broken(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(supervisor, "_finalize_uninstrumented", broken)
+    with pytest.raises(OSError, match="disk full"):
+        _launch([str(tmp_path / "does-not-exist.exe")])
+    (reader,) = list_runs(store)
+    assert reader.status()["supervisor_pid"] is None
+    assert run_being_written(reader.status()) is False

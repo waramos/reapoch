@@ -981,10 +981,54 @@ def test_two_starts_in_one_directory_wait_for_each_other(tmp_path, monkeypatch):
                 raise AssertionError("two starts held the directory at once")
         assert (root / ".starting").exists()  # the one that waited did not take it away
     assert not (root / ".starting").exists()
-    # A mark left by a start that was killed is taken over once it is old.
+    # A file left by a start that was killed holds no lock: it is taken at once, however
+    # new it is, and removed afterwards.
     (root / ".starting").write_bytes(b"")
-    old = time.time() - 2 * run_module.CLAIM_STALE_S
-    os.utime(root / ".starting", (old, old))
+    with run_module._start_claim(root):
+        pass
+    assert not (root / ".starting").exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows does not remove an open file")
+def test_a_lock_had_on_a_file_that_was_removed_is_given_up(tmp_path, monkeypatch):
+    from training_tracker.sdk import run as run_module
+
+    root = tmp_path / "run-a"
+    root.mkdir()
+    real = run_module._try_lock
+    taken = []
+
+    def try_lock(fd):
+        result = real(fd)
+        if not taken:
+            # The holder before let go just now, removing the file as it did, and a
+            # third process has made the file anew.
+            (root / ".starting").unlink()
+            (root / ".starting").write_bytes(b"")
+        taken.append(os.fstat(fd).st_ino)
+        return result
+
+    monkeypatch.setattr(run_module, "_try_lock", try_lock)
+    with run_module._start_claim(root):
+        assert len(taken) == 2
+        assert taken[1] == os.stat(root / ".starting").st_ino != taken[0]
+
+
+def test_a_file_that_cannot_be_locked_or_made_does_not_wait_for_ever(tmp_path, monkeypatch):
+    from training_tracker.sdk import run as run_module
+
+    root = tmp_path / "run-a"
+    root.mkdir()
+    monkeypatch.setattr(run_module, "CLAIM_WAIT_S", 0.2)
+    # Held by another, for good: the wait ends at the deadline whatever the file's age.
+    monkeypatch.setattr(run_module, "_try_lock", lambda fd: False)
+    began = time.monotonic()
+    with pytest.raises(RuntimeError, match="another process is starting"):
+        with run_module._start_claim(root):
+            pass
+    assert time.monotonic() - began < 5
+    # A file system without locks: the start goes on.
+    monkeypatch.setattr(run_module, "_try_lock", lambda fd: None)
     with run_module._start_claim(root):
         pass
     assert not (root / ".starting").exists()
