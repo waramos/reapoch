@@ -1010,6 +1010,25 @@ def test_a_resumed_run_does_not_carry_the_old_process_id_into_its_new_session(
 ):
     from training_tracker.launcher import supervisor
 
+    class Quiet:
+        # No probe of the real machine: one that is slow to close would keep the first
+        # session's claim, and the resume would be refused for a reason this test is not about.
+        peaks: dict = {}
+        lingering = False
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            pass
+
+        def stop(self):
+            pass
+
+        def ended(self):
+            return True
+
+    monkeypatch.setattr(supervisor, "Sampler", Quiet)
     command = _script(tmp_path, "print('plain script')")
     reader, _ = _launch(command)
     old = reader.status()["pid"]
