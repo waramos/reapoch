@@ -49,7 +49,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The supervisor takes its process id out of `status.json` with its last write. A job a queue worker has finished is no longer held until the worker ends, and `tt stop --kill` returns once the supervisor has finished writing. A job whose output a process it left behind still holds open stays held, as before.
 - `tt resume` removes a stale stop request before it claims the run: a request that cannot be removed leaves the record untouched, and one made once the new session can be seen is obeyed.
 - An analysis of a run that two stores reach through one `runs` directory holds both stores' locks while it writes.
-- The dashboard's run list no longer adds a run from a live update while a search is active unless the server returns it for that search, and says under the table when it holds only the newest 500 of the matching runs.
+- The dashboard's run list no longer adds a run from a live update while a search is active unless the server returns it for that search, asks the server again when a shown run changes under a search or the list is cut, and says under the table when it holds only the newest 500 of the matching runs.
 - A live price is applied to the energy used while it held: a stretch of power that crosses a price change or UTC midnight is divided there, where before half of it was priced at each end.
 - Pre-flight does not ask again for a dataset that was already in memory when it read the free memory; `data.resident_in_account` says which was done.
 - The Trainer uses float16 mixed precision on MPS only with a gradient scaler that was seen to work, and trains in full precision (with an `amp_unavailable` event and a warning) where none does.

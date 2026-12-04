@@ -11,7 +11,7 @@ const result = await build({
       export { EnergyView, EnergyCharts, MixBar, plain, energyText, carbonText } from "./Energy";
       export { RegionMap, RegionPanel } from "./Region";
       export { SettingsProvider } from "./settings";
-      export { RunResult, defaultColumns, rowUpdate, runsFooter } from "./Runs";
+      export { RunResult, defaultColumns, rowUpdate, rowRemoved, runsFooter } from "./Runs";
       export { chartShape } from "./Chart";
       export { LoggedOnce, MetricsTab } from "./RunDetail";
       export { keysWithCurves, DiffTable } from "./Compare";
@@ -29,7 +29,7 @@ const result = await build({
   format: "esm",
   write: false,
 });
-const { SettingsProvider, chartShape, RunResult, defaultColumns, rowUpdate, runsFooter, Result, Scatter, MetricsTab, EnergyView, EnergyCharts, MixBar, RegionMap, RegionPanel, LoggedOnce, keysWithCurves, DiffTable, worldmap, ELECTRICITY_COLORS, BarsBlock, GalleryBlock, TableBlock, ReportSection, ScatterLegend, categoricalPalette, DEFAULT_OKABE_ITO, createElement, renderToStaticMarkup, plain, energyText, carbonText } = await import(
+const { SettingsProvider, chartShape, RunResult, defaultColumns, rowUpdate, rowRemoved, runsFooter, Result, Scatter, MetricsTab, EnergyView, EnergyCharts, MixBar, RegionMap, RegionPanel, LoggedOnce, keysWithCurves, DiffTable, worldmap, ELECTRICITY_COLORS, BarsBlock, GalleryBlock, TableBlock, ReportSection, ScatterLegend, categoricalPalette, DEFAULT_OKABE_ITO, createElement, renderToStaticMarkup, plain, energyText, carbonText } = await import(
   `data:text/javascript;base64,${Buffer.from(result.outputFiles[0].text).toString("base64")}`
 );
 const render = (component, props) => renderToStaticMarkup(createElement(component, props));
@@ -372,13 +372,32 @@ test("a live update under a search never adds a run the server did not return", 
   assert.equal(rowUpdate(data, row("b", { project: "q" }), filter).refetch, false);
   // One the search did return is kept up to date.
   const known = rowUpdate(data, row("a", { state: "finished", metrics: { loss: { last: 1 } } }), filter);
-  assert.deepEqual([known.data.runs[0].state, known.data.total, known.data.metric_keys, known.refetch], ["finished", 1, ["loss"], false]);
+  // And the server is asked whether it still matches: the update may have removed the word.
+  assert.deepEqual([known.data.runs[0].state, known.data.total, known.data.metric_keys, known.refetch], ["finished", 1, ["loss"], true]);
+  // A search for spaces is a search: the server applies it as it is given.
+  assert.deepEqual(rowUpdate(data, row("b"), { ...filter, query: "   " }), { data, refetch: true });
   // Without a search a new run is added and counted, and one that left the filter is dropped.
-  const open = { ...filter, query: " " };
+  const open = { ...filter, query: "" };
   const added = rowUpdate(data, row("b"), open);
-  assert.deepEqual([added.data.runs.map((r) => r.id), added.data.total], [["a", "b"], 2]);
+  assert.deepEqual([added.data.runs.map((r) => r.id), added.data.total, added.refetch], [["a", "b"], 2, false]);
   const gone = rowUpdate(data, row("a", { archived: true }), open);
-  assert.deepEqual([gone.data.runs, gone.data.total], [[], 0]);
+  assert.deepEqual([gone.data.runs, gone.data.total, gone.refetch], [[], 0, false]);
+  assert.deepEqual(rowRemoved(data, "a"), { data: { ...data, runs: [], total: 0 }, refetch: false });
+  assert.deepEqual(rowRemoved(data, "zz"), { data, refetch: false });
+});
+
+test("a list that is cut leaves its count to the server", () => {
+  const row = (id, more = {}) => ({ id, project: "p", state: "running", archived: false, metrics: {}, params: {}, ...more });
+  const data = { runs: [row("a")], total: 2, metric_keys: [], param_keys: [] };
+  const open = { project: "p", state: "", archived: false, query: "" };
+  // The run that was left out may be the one counted already: shown, not counted twice.
+  const omitted = rowUpdate(data, row("b"), open);
+  assert.deepEqual([omitted.data.runs.length, omitted.data.total, omitted.refetch], [2, 2, true]);
+  // One that leaves the filter, or the store, may have been counted or not.
+  assert.deepEqual(rowUpdate(data, row("c", { project: "q" }), open), { data, refetch: true });
+  assert.deepEqual(rowRemoved(data, "zz"), { data, refetch: true });
+  const removed = rowRemoved(data, "a");
+  assert.deepEqual([removed.data.runs, removed.data.total, removed.refetch], [[], 2, true]);
 });
 
 test("a list that holds only part of the runs says so under the table", () => {
