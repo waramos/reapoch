@@ -50,6 +50,13 @@ SPEC = """
 
     def wrong(request):
         return {"not": "a context"}
+
+    def on_cpu(request):
+        import dataclasses
+        return build(dataclasses.replace(request, device="cpu"))
+
+    def elsewhere(request):
+        return Context(model=make_model(), device="cuda:1")
 """
 
 
@@ -362,3 +369,22 @@ def test_mnist_example_exercises_interventions_and_sae(tmp_path, monkeypatch):
         )
     assert len(list_results(sink.run_dir)) == 5
     assert all(load_result(sink.run_dir, name)["kind"] == "report" for name in sink.recorded)
+
+
+def test_results_say_where_the_context_ran_not_what_was_selected(trained, monkeypatch, capsys):
+    import dataclasses
+
+    reader, spec = trained
+    real = runner.select_device
+
+    def selected(*args, **kwargs):
+        return dataclasses.replace(real(*args, **kwargs), name="directml", device="privateuseone:0")
+
+    monkeypatch.setattr(runner, "select_device", selected)
+    assert _analyze(reader, f"{spec}:on_cpu", "--what", "sharpness") == 0
+    (only,) = list_results(reader.paths.root)
+    assert load_result(reader.paths.root, only["name"])["backend"] == "cpu"
+    assert "the context runs on cpu, not on directml" in capsys.readouterr().out
+    # A context on some third device is refused: nothing says which of the two is right.
+    with pytest.raises(SystemExit, match="context is on a cuda device"):
+        _analyze(reader, f"{spec}:elsewhere", "--what", "sharpness")

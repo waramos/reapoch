@@ -782,3 +782,25 @@ def test_the_machine_a_test_run_records_is_the_invented_one(store, monkeypatch):
     run = tt.init(project="p", argv=[])
     run.finish()
     assert RunReader(run.dir).provenance()["hardware"]["cpu"] == INVENTED_CPU
+
+
+def test_a_starting_run_is_held_before_its_provenance_is_gathered(store, monkeypatch):
+    from training_tracker.sdk import run as run_module
+    from training_tracker.store import list_runs
+    from training_tracker.store.reader import run_being_written
+
+    seen = []
+    real = run_module.prov.capture
+
+    def capture(**kwargs):
+        # The run can be found by now, so it must already say that a process writes it.
+        (reader,) = list_runs(store)
+        seen.append((reader.state(), run_being_written(reader.status())))
+        return real(**kwargs)
+
+    monkeypatch.setattr(run_module.prov, "capture", capture)
+    run = tt.init(project="p", argv=[])
+    assert seen == [("created", True)]
+    status = RunReader(run.dir).status()
+    assert status["state"] == "running" and status["started_at"] >= status["session_started_at"] - 5
+    run.finish()

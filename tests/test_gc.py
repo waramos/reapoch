@@ -1196,7 +1196,8 @@ def test_a_run_becomes_running_under_the_store_lock(isolated, monkeypatch):
 
     seen = _watch_the_lock(monkeypatch, states)
     run = tt.init(project="p", name="starting", config={}, argv=[])
-    assert ([], ["running"]) in seen and seen.homes == {Path(isolated)}
+    # It is `created`, with its process named, from before it can be found.
+    assert (["created"], ["running"]) in seen and seen.homes == {Path(isolated)}
     run.finish()
 
 

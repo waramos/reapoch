@@ -274,6 +274,11 @@ def _analysis_options(options: dict[str, Any], name: str) -> dict[str, Any]:
     return shared
 
 
+def _device_kind(device: Any) -> str:
+    """The kind of a device, without its index: `cuda:1` and `cuda` are one kind."""
+    return str(device).split(":")[0].strip().lower()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run analyses against a finished run")
     parser.add_argument("--run-dir", required=True)
@@ -343,9 +348,20 @@ def main(argv: list[str] | None = None) -> int:
     if not context.trajectory and from_checkpoints & set(wanted):
         context.trajectory = _trajectory(reader)
 
-    sink = Sink(
-        reader.paths.root, request.step, request.checkpoint, backend.name, context.about or None
-    )
+    ran_on = backend.name
+    used, selected = _device_kind(context.device), _device_kind(backend.device)
+    if used != selected:
+        if used != "cpu":
+            raise SystemExit(
+                f"the spec's context is on a {used} device, but the backend in use is "
+                f"{backend.name}; build the context on request.device, or choose the backend "
+                "with TT_BACKEND"
+            )
+        # A context the spec put on the CPU runs there whatever was selected, and its
+        # results must not carry the name of a device that did none of the work.
+        ran_on = "cpu"
+        print(f"note: the context runs on cpu, not on {backend.name}; results are labelled cpu")
+    sink = Sink(reader.paths.root, request.step, request.checkpoint, ran_on, context.about or None)
     failed = 0
     for name in wanted:
         before = len(sink.recorded)

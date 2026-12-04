@@ -939,6 +939,20 @@ def init(
             "instrumented": True,
             "launcher": bool(launch),
         }
+        if not supervised and read_json(paths.status_json) is None:
+            # Written before the file that makes this directory a run: gathering the
+            # provenance takes seconds, and until the status is there nothing says that a
+            # process is writing here, so `tt rm` or a forced import could take the run.
+            # Under the launcher the supervisor has written its own.
+            atomic_write_json(
+                paths.status_json,
+                {
+                    "state": "created",
+                    "pid": os.getpid(),
+                    "session_started_at": now(),
+                    **({"host": socket.gethostname()} if capture_settings["host_details"] else {}),
+                },
+            )
         atomic_write_json(paths.run_json, meta)
         recorded_config = redact(resolved)
         if not capture_settings["host_details"]:
