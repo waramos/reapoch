@@ -477,3 +477,24 @@ def test_the_run_is_known_from_before_its_checkpoint_is_read(trained, monkeypatc
     assert run_place(root) == (3, 0, 77)
     monkeypatch.setattr(analysis.sys, "platform", "linux")
     assert run_place(root) == (3,)
+
+
+def test_the_checkpoint_is_read_with_the_run_held(trained, monkeypatch):
+    from training_tracker.store import trash
+
+    reader, spec = trained
+    home = trash.run_store(reader.paths.root)
+    held = []
+    real = runner.load_checkpoint
+
+    def watched(path):
+        try:
+            with trash.store_lock(home, 0):
+                held.append(False)
+        except trash.StoreBusy:
+            held.append(True)
+        return real(path)
+
+    monkeypatch.setattr(runner, "load_checkpoint", watched)
+    assert _analyze(reader, spec, "--what", "sharpness") == 0
+    assert held == [True]

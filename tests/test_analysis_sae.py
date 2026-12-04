@@ -570,7 +570,7 @@ def test_a_training_script_records_without_the_stores_lock(tmp_path, monkeypatch
     (home / "trash").mkdir(parents=True)
     root = home / "runs" / "r1"
     root.mkdir(parents=True)
-    live = type("Run", (), {"dir": root})()
+    live = type("Run", (), {"dir": root, "_finished": False})()
 
     def refused(*args, **kwargs):
         raise PermissionError("no lock file")
@@ -579,6 +579,13 @@ def test_a_training_script_records_without_the_stores_lock(tmp_path, monkeypatch
     # The run is held by the process that trains it; its results need no lock.
     Sink(live, step=1).record("note", "during", {"x": 1})
     assert [r["name"] for r in list_results(root)] == ["during"]
-    # The same directory, analysed after the run, is not written without it.
+    # The same directory, analysed after the run, is not written without it; nor is a
+    # sink kept from before the run finished, or one made for anything else with a `dir`.
     with pytest.raises(trash.StoreBusy):
         Sink(root, step=1).record("note", "after", {"x": 1})
+    kept = Sink(live, step=1)
+    live._finished = True
+    with pytest.raises(trash.StoreBusy):
+        kept.record("note", "kept", {"x": 1})
+    with pytest.raises(trash.StoreBusy):
+        Sink(type("Other", (), {"dir": root})(), step=1).record("note", "other", {"x": 1})

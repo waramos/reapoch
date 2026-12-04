@@ -339,3 +339,23 @@ def test_units_of_a_thinned_recording_keep_their_own_numbers(tmp_path) -> None:
     data = m_phate(Sink(tmp_path), Context(model, "cpu"), max_nodes=8)
     assert data["units"] == [["0", 5], ["0", 7]]
     assert data["widths"] == {"0": 8}
+
+
+def test_the_recorder_does_not_write_into_a_run_that_replaced_its_own(tmp_path) -> None:
+    import os
+
+    from training_tracker.analysis import RunMoved
+
+    root = tmp_path / "run"
+    root.mkdir()
+    model = torch.nn.Sequential(torch.nn.Linear(4, 3, bias=False))
+    recorder = ActivationRecorder(root, model, ["0"], torch.eye(4))
+    recorder.record(1)
+    os.rename(root, tmp_path / "moved")
+    root.mkdir()
+    with pytest.raises(RunMoved):
+        recorder.record(2)
+    assert list(root.iterdir()) == []
+    # A run that is training is written to as before.
+    live = type("Run", (), {"dir": tmp_path / "moved", "_finished": False})()
+    ActivationRecorder(live, model, ["0"], torch.eye(4)).record(2)

@@ -28,7 +28,7 @@ import torch
 from .._util import durable_replace, now, private_mkdir, read_jsonl, safe_join, warn
 from ..sdk.callbacks import Callback
 from ..store.writer import JsonlWriter
-from . import to_device
+from . import Sink, to_device
 from .hooks import capture, preserved, resolve, unit_activations
 
 __all__ = ["DIRECTORY", "ActivationRecorder", "layer_activations", "read_history", "spread"]
@@ -138,6 +138,9 @@ class ActivationRecorder(Callback):
         for name in layers:
             resolve(model, name)  # a misspelt layer should stop the script before it trains
         self.run_dir = Path(getattr(run, "dir", run))
+        # Given a directory and not a run that is training, the recorder writes as an
+        # analysis does: only into the directory it began with, and with the store held.
+        self._guard = Sink(run)
         self.model = model
         self.layers = list(layers)
         self.inputs = inputs[: int(max_samples)].detach().cpu().clone()
@@ -168,6 +171,10 @@ class ActivationRecorder(Callback):
             raise ValueError("step must not be negative")
         values = layer_activations(self.model, self.layers, self.inputs)
         widths = {name: int(value.shape[1]) for name, value in values.items()}
+        with self._guard.writing():
+            return self._publish(step, values, widths)
+
+    def _publish(self, step: int, values: dict[str, torch.Tensor], widths: dict[str, int]) -> Path:
         directory, earlier = read_history(self.run_dir)
         if earlier:
             self._same_as(earlier[-1], widths)

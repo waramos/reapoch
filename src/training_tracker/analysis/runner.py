@@ -310,29 +310,39 @@ def main(argv: list[str] | None = None) -> int:
     if began_at is None:
         raise SystemExit(f"there is no run at {reader.paths.root}")
     backend = select_device(None, probe=False)
-    entry = _pick_checkpoint(
-        reader,
-        args.checkpoint,
-        options.get("checkpoint_metric", options.get("metric", "val/loss")),
-        options.get(
-            "checkpoint_mode",
-            options.get("mode") if options.get("mode") in ("min", "max") else "min",
-        ),
-    )
-    state = None
-    if entry is not None:
-        # The file name comes from a manifest and the file may come from a
-        # bundle, so the path is checked and the file is read weights-only.
-        path = safe_join(reader.paths.checkpoints_dir, entry["file"])
-        if path is None:
-            raise SystemExit(f"checkpoint {entry['file']!r} is not inside the run directory")
-        try:
-            state = load_checkpoint(path)
-        except pickle.UnpicklingError as exc:
-            raise SystemExit(f"cannot analyse this checkpoint: {exc}") from None
+    # The checkpoint and the config are read with the run held, as results are written:
+    # a run put in this one's place for a moment and then taken away again would otherwise
+    # lend its weights to results that are filed under this run.
+    try:
+        with Sink(reader.paths.root, began_at=began_at).writing():
+            entry = _pick_checkpoint(
+                reader,
+                args.checkpoint,
+                options.get("checkpoint_metric", options.get("metric", "val/loss")),
+                options.get(
+                    "checkpoint_mode",
+                    options.get("mode") if options.get("mode") in ("min", "max") else "min",
+                ),
+            )
+            state = None
+            if entry is not None:
+                # The file name comes from a manifest and the file may come from a
+                # bundle, so the path is checked and the file is read weights-only.
+                path = safe_join(reader.paths.checkpoints_dir, entry["file"])
+                if path is None:
+                    raise SystemExit(
+                        f"checkpoint {entry['file']!r} is not inside the run directory"
+                    )
+                try:
+                    state = load_checkpoint(path)
+                except pickle.UnpicklingError as exc:
+                    raise SystemExit(f"cannot analyse this checkpoint: {exc}") from None
+            config = Config(reader.config())
+    except (RunMoved, StoreBusy) as exc:
+        raise SystemExit(str(exc)) from None
     request = Request(
         run=reader,
-        config=Config(reader.config()),
+        config=config,
         device=backend.device,
         backend=backend.name,
         state=state,

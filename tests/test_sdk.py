@@ -1190,29 +1190,39 @@ def test_no_sample_is_taken_in_after_the_gate_is_closed_or_a_start_is_aborted(st
     import threading
 
     run = tt.init(project="p", argv=[])
-    entered, release = threading.Event(), threading.Event()
+    if run._sampler is not None:
+        run._sampler.stop()  # no sample of its own crosses the ones the test sends
+    entered, release, closed = threading.Event(), threading.Event(), threading.Event()
     real = run._system.append
+    taken = []
 
     def slow(record):
         entered.set()
-        release.wait(10)
+        release.wait()
+        taken.append(record["t"])
         real(record)
 
+    def close():
+        run._end_telemetry()
+        closed.set()
+
     run._system.append = slow
-    # An append that is under way finishes before the gate closes, and none follows it.
     sampling = threading.Thread(target=run._telemetry, args=({"t": 1.0, "m": {"a": 1.0}},))
-    sampling.start()
-    assert entered.wait(5)
-    closer = threading.Thread(target=run._end_telemetry)
-    closer.start()
-    closer.join(0.3)
-    assert closer.is_alive() and run._telemetry_ended is False
-    release.set()
-    sampling.join(5)
-    closer.join(5)
-    assert run._telemetry_ended is True and len(run._system._buffer) == 1
+    closer = threading.Thread(target=close)
+    try:
+        # An append that is under way finishes before the gate closes, and none follows it.
+        sampling.start()
+        assert entered.wait(30)
+        closer.start()
+        assert not closed.wait(0.3) and run._telemetry_ended is False
+    finally:
+        release.set()
+        sampling.join(30)
+        if closer.ident is not None:
+            closer.join(30)
+    assert closed.is_set() and run._telemetry_ended is True and taken == [1.0]
     run._telemetry({"t": 2.0, "m": {"a": 2.0}})
-    assert len(run._system._buffer) == 1
+    assert taken == [1.0]
     run._system.append = real
     run.finish()
     assert [r["m"] for r in RunReader(run.dir).system() if r.get("m") == {"a": 1.0}]

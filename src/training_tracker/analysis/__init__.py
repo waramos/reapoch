@@ -291,8 +291,10 @@ class Sink:
     ) -> None:
         self.run_dir = Path(getattr(target, "dir", target))
         # A run that is being trained is held by its process: no command moves it, and a
-        # training script must not wait for, or fail on, a lock it has no need of.
-        self._live = hasattr(target, "dir")
+        # training script must not wait for, or fail on, a lock it has no need of. Asked
+        # at each write: once the run has finished it is held no longer, and a sink kept
+        # from before writes as one made for a directory does.
+        self._run = target if hasattr(target, "dir") else None
         self.step = step
         self.checkpoint = checkpoint
         self.backend = backend
@@ -318,7 +320,8 @@ class Sink:
         A run kept outside any store has no lock, and only the check; so has a run
         handed over as an active `Run`.
         """
-        home = None if self._live else run_store(self.run_dir)
+        live = self._run is not None and getattr(self._run, "_finished", None) is False
+        home = None if live else run_store(self.run_dir)
         with contextlib.ExitStack() as held:
             if home is not None:
                 try:
