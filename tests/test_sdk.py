@@ -1110,11 +1110,12 @@ def test_a_sampler_whose_thread_never_started_can_be_stopped():
 
     from training_tracker.probes import Sampler
 
+    closed = []
     sampler = Sampler(lambda record: None)
-    sampler.probes = []
+    sampler.probes = [type("Probe", (), {"close": lambda self: closed.append(1)})()]
     sampler._thread = threading.Thread(target=lambda: None)  # made, and never started
     sampler.stop()
-    assert sampler._thread is None
+    assert sampler._thread is None and closed == [1] and sampler.lingering is False
 
 
 def test_a_file_that_cannot_be_opened_for_a_moment_is_waited_for(tmp_path, monkeypatch):

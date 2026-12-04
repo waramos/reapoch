@@ -585,8 +585,7 @@ def test_a_sampler_says_whether_its_thread_ended():
     sampler.probes = [type("Probe", (), {"close": lambda self: closed.append(1)})()]
     sampler._thread = threading.Thread(target=release.wait, daemon=True)
     sampler._thread.start()
-    monkeypatch_join = sampler._thread.join
-    sampler._thread.join = lambda timeout=None: monkeypatch_join(timeout=0.05)
+    sampler.stop_wait = 0.05
     sampler.stop()
     assert sampler.lingering is True
     # No last sample is asked of a sampler that is stuck, and its probes are left alone.
@@ -669,3 +668,76 @@ def test_a_tracker_that_cannot_be_prepared_is_a_failed_run_and_not_held(
     status = reader.status()
     assert status["failure"]["type"] == "LaunchError" and "PermissionError" in str(status)
     assert status["supervisor_pid"] is None and run_being_written(status) is False
+
+
+class _SlowProbe:
+    """A probe whose sample, or whose closing, waits to be let go."""
+
+    name = "slow"
+
+    def __init__(self, hold_sample=None, hold_close=None):
+        self.hold_sample, self.hold_close = hold_sample, hold_close
+        self.asked = threading.Event()
+        self.closed = threading.Event()
+
+    def available(self):
+        return True
+
+    def sample(self, pid):
+        self.asked.set()
+        if self.hold_sample is not None:
+            self.hold_sample.wait(10)
+        return {"proc/rss_mb": 7.0}
+
+    def close(self):
+        if self.hold_close is not None:
+            self.hold_close.wait(10)
+        self.closed.set()
+
+
+def test_a_short_run_whose_only_sample_is_stuck_does_not_hold_up_the_stop():
+    from training_tracker.probes import Sampler
+
+    release = threading.Event()
+    probe = _SlowProbe(hold_sample=release)
+    emitted = []
+    sampler = Sampler(emitted.append, interval=30)
+    sampler.stop_wait = 0.2
+    sampler.start(probes=[probe])
+    began = time.monotonic()
+    sampler.stop()  # before the first interval: the only sample is the last one
+    assert time.monotonic() - began < 5 and sampler.lingering is True
+    assert probe.asked.is_set() and emitted == [] and not probe.closed.is_set()
+    # When the sample comes back it is written, and the probes are closed after all.
+    release.set()
+    assert probe.closed.wait(5)
+    assert [record["m"] for record in emitted] == [{"proc/rss_mb": 7.0}]
+    assert sampler.peaks == {"proc/rss_mb": 7.0}
+
+
+def test_a_probe_that_does_not_close_does_not_hold_up_the_stop():
+    from training_tracker.probes import Sampler
+
+    release = threading.Event()
+    probe = _SlowProbe(hold_close=release)
+    emitted = []
+    sampler = Sampler(emitted.append, interval=30)
+    sampler.stop_wait = 0.5
+    sampler.start(probes=[probe])
+    sampler.stop()
+    assert sampler.lingering is True and len(emitted) == 1
+    release.set()
+    assert probe.closed.wait(5)
+
+
+def test_an_ordinary_stop_takes_the_last_sample_and_closes_the_probes():
+    from training_tracker.probes import Sampler
+
+    probe = _SlowProbe()
+    emitted = []
+    sampler = Sampler(emitted.append, interval=30)
+    sampler.start(probes=[probe])
+    sampler.stop()
+    assert sampler.lingering is False and len(emitted) == 1 and probe.closed.is_set()
+    sampler.stop()  # a second stop asks for nothing more
+    assert len(emitted) == 1
