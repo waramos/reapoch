@@ -344,15 +344,17 @@ class Sink:
         A run kept outside any store has no lock, and only the check; so has a run
         handed over as an active `Run`.
         """
-        # Through whatever link or junction the directory was named: the store is the
-        # one the directory is really in.
-        # By the path as given, as the commands that move runs find it, and failing
-        # that by the real one.
-        home = None
+        # By the path as given, as the commands that move runs find it, and by the real
+        # one. Where a store's `runs` is a link into another store's, a command may move
+        # the run through either, so both locks are held, always in the same order.
+        homes: dict[str, Path] = {}
         if not self._training():
-            home = run_store(self.run_dir) or run_store(Path(os.path.realpath(self.run_dir)))
+            for spelt in (self.run_dir, Path(os.path.realpath(self.run_dir))):
+                home = run_store(spelt)
+                if home is not None:
+                    homes.setdefault(os.path.normcase(os.path.realpath(home)), home)
         with contextlib.ExitStack() as held:
-            if home is not None:
+            for _, home in sorted(homes.items()):
                 try:
                     held.enter_context(store_lock(home, WRITE_WAIT_S))
                 except StoreBusy:

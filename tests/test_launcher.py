@@ -906,3 +906,96 @@ def test_a_run_another_session_took_over_is_not_reported_as_a_success(store, tmp
     lost = supervisor.LaunchResult(reader.id, reader.paths.root, "superseded", 0)
     monkeypatch.setattr(cli, "launch", lambda request: lost)
     assert cli_main(["resume", reader.id]) == 1
+
+
+def test_a_failed_supervision_holds_the_run_while_its_sampler_may_write(
+    store, tmp_path, monkeypatch
+):
+    from training_tracker.launcher import supervisor
+    from training_tracker.store import list_runs
+
+    real = supervisor.Sampler.stop
+    hold = threading.Event()
+
+    def stop(self):
+        real(self)
+        # As when a sample had not come back when the wait ended.
+        self.lingering = True
+        self._worker = threading.Thread(target=hold.wait, daemon=True)
+        self._worker.start()
+
+    def broken(*args, **kwargs):
+        raise OSError("the stop file could not be read")
+
+    monkeypatch.setattr(supervisor.Sampler, "stop", stop)
+    monkeypatch.setattr(supervisor, "read_stop", broken)
+    command = _script(tmp_path, "import time; time.sleep(30)")
+    try:
+        with pytest.raises(OSError, match="could not be read"):
+            _launch(command)
+        (reader,) = list_runs(store)
+        key = supervisor._run_key(reader.paths.root)
+        # What the record says and what this process remembers agree: the run is held.
+        assert reader.state() == "failed" and reader.status()["supervisor_pid"] == os.getpid()
+        assert key in supervisor._unfinished
+        monkeypatch.undo()
+        with pytest.raises(RunStillRunning):
+            _launch(_script(tmp_path, "print('again')"), resume_dir=reader.paths.root)
+    finally:
+        hold.set()
+    for _ in range(100):
+        if supervisor._unfinished[key]():
+            break
+        time.sleep(0.05)
+    # Once the late writer has ended the run is let go, and can be resumed.
+    _, again = _launch(_script(tmp_path, "print('again')"), resume_dir=reader.paths.root)
+    assert again.state == "finished" and key not in supervisor._unfinished
+    assert reader.status()["supervisor_pid"] is None
+
+
+def test_a_stop_request_that_cannot_be_removed_leaves_the_run_unclaimed(
+    store, tmp_path, monkeypatch
+):
+    from training_tracker.store.control import request_stop
+
+    command = _script(tmp_path, "print('plain script')")
+    reader, _ = _launch(command)
+    request_stop(reader.paths.stop_file)
+    before = reader.paths.status_json.read_bytes()
+    real = Path.unlink
+
+    def unlink(self, *args, **kwargs):
+        if self.name == reader.paths.stop_file.name:
+            raise PermissionError("the stop file is read-only")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    with pytest.raises(PermissionError, match="read-only"):
+        _launch(command, resume_dir=reader.paths.root)
+    monkeypatch.undo()
+    # Nothing was claimed, so nothing holds the run, and the resume can be tried again.
+    assert reader.paths.status_json.read_bytes() == before
+    _, again = _launch(command, resume_dir=reader.paths.root)
+    assert again.state == "finished"
+
+
+def test_a_stop_asked_once_the_resume_can_be_seen_is_obeyed(store, tmp_path, monkeypatch):
+    from training_tracker.launcher import supervisor
+    from training_tracker.store.control import request_stop
+
+    command = _script(tmp_path, "print('plain script')")
+    reader, _ = _launch(command)
+    real = supervisor.atomic_write_json
+    asked = []
+
+    def write(path, value, *args, **kwargs):
+        real(path, value, *args, **kwargs)
+        if Path(path) == reader.paths.status_json and value.get("state") == "created":
+            if not asked:
+                # Someone saw the new session and asked it to stop, at once.
+                request_stop(reader.paths.stop_file)
+                asked.append(True)
+
+    monkeypatch.setattr(supervisor, "atomic_write_json", write)
+    _, result = _launch(command, resume_dir=reader.paths.root)
+    assert asked == [True] and result.state == "stopped"

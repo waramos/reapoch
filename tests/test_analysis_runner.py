@@ -627,14 +627,31 @@ def test_a_store_whose_runs_directory_is_a_link_keeps_its_lock(tmp_path, monkeyp
         Sink(root, step=1).record("note", "linked", {"x": 1})
 
 
-def test_a_failed_supervision_registers_its_late_writers_as_it_records_them(
-    store, tmp_path, monkeypatch
-):
-    import inspect
+def test_two_stores_that_share_one_runs_directory_are_both_locked(tmp_path, monkeypatch):
+    import os
 
-    from training_tracker.launcher import supervisor
+    from training_tracker import analysis
+    from training_tracker.analysis import Sink, StoreBusy
+    from training_tracker.store import trash
+    from training_tracker.store.analysis import list_results
 
-    # One observation decides both what the status says and what is let go of later.
-    source = inspect.getsource(supervisor._launch_locked)
-    tail = source[source.index("except BaseException as exc:") :]
-    assert tail.count("writers_done()") == 1
+    first, second = tmp_path / "a-store", tmp_path / "b-store"
+    (first / "trash").mkdir(parents=True)
+    (second / "trash").mkdir(parents=True)
+    (second / "runs" / "r1").mkdir(parents=True)
+    try:
+        os.symlink(second / "runs", first / "runs", target_is_directory=True)
+    except OSError:
+        _winapi = pytest.importorskip("_winapi")
+        _winapi.CreateJunction(str(second / "runs"), str(first / "runs"))
+    linked, direct = first / "runs" / "r1", second / "runs" / "r1"
+    assert trash.run_store(linked) == first and trash.run_store(direct) == second
+    monkeypatch.setattr(analysis, "WRITE_WAIT_S", 0.1)
+    # A command may move the run through either store the sink's own spelling leads to.
+    # From the real directory nothing says that another store links to it.
+    for home, spelt in ((first, linked), (second, linked), (second, direct)):
+        with trash.store_lock(home), pytest.raises(StoreBusy):
+            Sink(spelt, step=1).record("note", "shared", {"x": 1})
+    assert list_results(direct) == []
+    Sink(linked, step=1).record("note", "shared", {"x": 1})
+    assert len(list_results(direct)) == 1

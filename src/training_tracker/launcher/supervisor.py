@@ -435,6 +435,12 @@ def _launch_locked(
                 f"run {paths.root.name} is still running; stop it with "
                 f"`tt stop {paths.root.name}` first"
             )
+        if resuming:
+            # After the refusal, which must not take away a stop request meant for the
+            # session that holds the run, and before the claim: a request that cannot be
+            # removed leaves the record as it was, and one made once the claim can be
+            # seen is this session's to obey.
+            paths.stop_file.unlink(missing_ok=True)
         atomic_write_json(
             paths.status_json,
             {
@@ -457,9 +463,6 @@ def _launch_locked(
             },
         )
         if resuming:
-            # Only once the run is this session's: a resume that was refused above must
-            # not take away a stop request meant for the session that holds the run.
-            paths.stop_file.unlink(missing_ok=True)
             events.write({"t": now(), "type": "relaunch", "command": recorded_command})
 
     env = dict(os.environ)
