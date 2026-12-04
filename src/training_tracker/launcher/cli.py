@@ -496,7 +496,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         )
         if (runs_dir() / result.run_id).is_dir():
             print_hint(result.run_id)
-        if result.state == "failed":
+        if result.state in ("failed", "superseded"):
+            # `superseded`: another session took the run over, and how it ends is unknown.
             worst = result.exit_code or 1
     return worst
 
@@ -564,7 +565,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
     print(
         f"[tt] run {result.run_id} {result.state} (exit code {result.exit_code})", file=sys.stderr
     )
-    return 0 if result.state != "failed" else (result.exit_code or 1)
+    return 0 if result.state not in ("failed", "superseded") else (result.exit_code or 1)
 
 
 def cmd_stop(args: argparse.Namespace) -> int:

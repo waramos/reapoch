@@ -578,3 +578,27 @@ def test_only_the_process_that_owns_a_run_writes_without_the_lock(store, monkeyp
     if run._sampler is not None:
         run._sampler.stop()
     run._flush_stop.set()
+
+
+def test_a_run_named_through_a_link_is_still_written_under_its_stores_lock(store, tmp_path):
+    import os
+
+    from training_tracker.analysis import Sink, StoreBusy
+    from training_tracker.store import trash
+
+    run = tt.init(project="p", argv=[])
+    run.finish()
+    alias = tmp_path / "alias"
+    try:
+        os.symlink(run.dir.parent, alias, target_is_directory=True)
+    except OSError:
+        _winapi = pytest.importorskip("_winapi")
+        _winapi.CreateJunction(str(run.dir.parent), str(alias))
+    home = trash.run_store(run.dir)
+    assert trash.run_store(alias / run.dir.name) is None
+    with trash.store_lock(home), pytest.MonkeyPatch.context() as patch:
+        from training_tracker import analysis
+
+        patch.setattr(analysis, "WRITE_WAIT_S", 0.1)
+        with pytest.raises(StoreBusy):
+            Sink(alias / run.dir.name, step=1).record("note", "linked", {"x": 1})

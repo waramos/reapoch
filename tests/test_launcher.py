@@ -566,14 +566,37 @@ def test_a_sampler_that_is_stuck_keeps_the_job_held(store, tmp_path, monkeypatch
 
     real = supervisor.Sampler.stop
 
+    hold = threading.Event()
+
     def stop(self):
         real(self)
-        self.lingering = True  # as when a sample had not come back when the wait ended
+        # As when a sample had not come back when the wait ended.
+        self.lingering = True
+        self._worker = threading.Thread(target=hold.wait, daemon=True)
+        self._worker.start()
 
     monkeypatch.setattr(supervisor.Sampler, "stop", stop)
-    reader, result = _launch(_script(tmp_path, 'print("plain script")'))
-    assert result.state == "finished"
-    assert reader.status()["supervisor_pid"] == os.getpid()
+    command = _script(tmp_path, 'print("plain script")')
+    try:
+        reader, result = _launch(command)
+        assert result.state == "finished"
+        assert reader.status()["supervisor_pid"] == os.getpid()
+        # The process that supervised it does not resume it over its own late writer.
+        with pytest.raises(RunStillRunning):
+            _launch(command, resume_dir=reader.paths.root)
+    finally:
+        hold.set()
+    monkeypatch.setattr(supervisor.Sampler, "stop", real)
+    for _ in range(100):
+        if supervisor._unfinished[str(reader.paths.root)]():
+            break
+        time.sleep(0.05)
+    # Once that writer has ended, the next launch of anything lets the run go.
+    other, _ = _launch(command)
+    assert reader.status()["supervisor_pid"] is None and other.id != reader.id
+    assert str(reader.paths.root) not in supervisor._unfinished
+    _, again = _launch(command, resume_dir=reader.paths.root)
+    assert again.state == "finished"
 
 
 def test_a_sampler_says_whether_its_thread_ended():
@@ -812,3 +835,45 @@ def test_a_supervisor_does_not_end_a_session_that_took_its_run_over(store, tmp_p
     reader, result = _launch(_script(tmp_path, "print('plain script')"))
     assert result.state == "superseded"
     assert reader.paths.status_json.read_bytes() == left["bytes"]
+
+
+def test_a_resume_asks_again_where_it_writes_its_claim(store, tmp_path, monkeypatch):
+    import contextlib
+
+    from training_tracker.launcher import supervisor
+
+    marker = tmp_path / "ran.txt"
+    command = _script(tmp_path, f"open({str(marker)!r}, 'w').write('x')")
+    reader, _ = _launch(command)
+    marker.unlink()
+    other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    real = supervisor.run_lock_if_free
+
+    @contextlib.contextmanager
+    def another_resume_first(root):
+        with real(root) as held:
+            # Between this resume's first look and its claim, another one made its own.
+            status = json.loads(reader.paths.status_json.read_text(encoding="utf-8"))
+            status.update(state="created", supervisor_pid=other.pid, session_started_at=time.time())
+            status.pop("host", None)
+            reader.paths.status_json.write_text(json.dumps(status), encoding="utf-8")
+            yield held
+
+    monkeypatch.setattr(supervisor, "run_lock_if_free", another_resume_first)
+    try:
+        with pytest.raises(RunStillRunning, match="still running"):
+            _launch(command, resume_dir=reader.paths.root)
+        assert not marker.exists()
+        assert reader.status()["supervisor_pid"] == other.pid
+    finally:
+        other.kill()
+        other.wait()
+
+
+def test_a_run_another_session_took_over_is_not_reported_as_a_success(store, tmp_path, monkeypatch):
+    from training_tracker.launcher import cli, supervisor
+
+    reader, _ = _launch(_script(tmp_path, "print('first session')"))
+    lost = supervisor.LaunchResult(reader.id, reader.paths.root, "superseded", 0)
+    monkeypatch.setattr(cli, "launch", lambda request: lost)
+    assert cli_main(["resume", reader.id]) == 1

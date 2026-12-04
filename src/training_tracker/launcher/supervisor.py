@@ -248,6 +248,54 @@ def _pump(  # noqa: ANN001
     stream.close()
 
 
+# Runs this process supervised whose writers had not ended when the run did, each with
+# the question that says whether they have ended since. The run stays held until then.
+_unfinished: dict[str, Callable[[], bool]] = {}
+
+
+def _release_finished(only: Path | None = None) -> None:
+    """Let go of the runs whose late writers have ended, if the record is still this process's."""
+    for key, done in list(_unfinished.items()):
+        if only is not None and key != str(only):
+            continue
+        try:
+            if not done():
+                continue
+        except Exception:  # noqa: BLE001 - a question that fails is asked again later
+            continue
+        _unfinished.pop(key, None)
+        status_json = RunPaths(Path(key)).status_json
+        with run_lock_if_free(Path(key)):
+            status = read_json(status_json, {}) or {}
+            if status.get("supervisor_pid") == os.getpid():
+                atomic_write_json(status_json, {**status, "supervisor_pid": None})
+
+
+def _held(root: Path, recorded: Any) -> bool:
+    """Whether a run that is to be resumed is still another session's.
+
+    The script's process counts until it has ended the run. A supervisor counts for as
+    long as it lives, whatever state the script has recorded: it writes the result once
+    more when the script exits, and would write it into the new session. This process
+    counts too while a writer of a session it supervised is still at work.
+    """
+    if not isinstance(recorded, dict):
+        return False
+    if recorded.get("host") not in (None, socket.gethostname()):
+        return False
+    if recorded.get("supervisor_pid") == os.getpid():
+        return str(root) in _unfinished
+    keys = (
+        ("supervisor_pid",)
+        if recorded.get("state") in TERMINAL_STATES
+        else ("pid", "supervisor_pid")
+    )
+    return any(
+        recorded.get(key) != os.getpid() and run_process_alive(recorded.get(key), recorded)
+        for key in keys
+    )
+
+
 class RunStillRunning(RuntimeError):
     """A run was to be resumed while a process of its last session is still alive."""
 
@@ -295,6 +343,7 @@ def _launch(request: LaunchRequest, pending: list[int], kill_event=None) -> Laun
     project = request.project or effective.get("project") or Path.cwd().name
     resuming = request.resume_dir is not None
     root = Path(request.resume_dir) if resuming else runs_dir() / (request.run_id or new_run_id())
+    _release_finished()
     effective_backend = request.backend or os.environ.get("TT_BACKEND")
     # Checked before anything is written: a mistyped environment must leave no run behind,
     # and a run being resumed must keep the record of how it ended.
@@ -307,22 +356,8 @@ def _launch(request: LaunchRequest, pending: list[int], kill_event=None) -> Laun
         # `tt resume` checks this itself. A search that continues after its own process was
         # killed does not, and its candidate may still be training: a second process in the
         # same run directory would write over the first one's metrics and checkpoints.
-        recorded = read_json(RunPaths(root).status_json, {})
-        # The script's process counts until it has ended the run. A supervisor counts for
-        # as long as it lives, whatever state the script has recorded: it writes the
-        # result once more when the script exits, and would write it into this session.
-        if (
-            isinstance(recorded, dict)
-            and recorded.get("host") in (None, socket.gethostname())
-            and any(
-                recorded.get(key) != os.getpid() and run_process_alive(recorded.get(key), recorded)
-                for key in (
-                    ("supervisor_pid",)
-                    if recorded.get("state") in TERMINAL_STATES
-                    else ("pid", "supervisor_pid")
-                )
-            )
-        ):
+        _release_finished(root)
+        if _held(root, read_json(RunPaths(root).status_json, {})):
             raise RunStillRunning(
                 f"run {root.name} is still running; stop it with `tt stop {root.name}` first"
             )
@@ -391,6 +426,13 @@ def _launch_locked(
     # Under the lock a cleanup holds while it reads a run's state and deletes from it.
     with run_lock_if_free(paths.root):
         previous = read_json(paths.status_json, {}) or {}
+        if resuming and _held(paths.root, previous):
+            # Asked again where the claim is written: another resume may have made its
+            # own since the first look, and two scripts must not train into one run.
+            raise RunStillRunning(
+                f"run {paths.root.name} is still running; stop it with "
+                f"`tt stop {paths.root.name}` first"
+            )
         atomic_write_json(
             paths.status_json,
             {
@@ -518,9 +560,12 @@ def _launch_locked(
         A process the script left behind can hold its output open, and a sample can be
         stuck: the thread that copies the one or takes the other may yet write.
         """
-        return not any(pump.is_alive() for pump in pumps) and not (
-            sampler is not None and getattr(sampler, "lingering", False)
-        )
+        if any(pump.is_alive() for pump in pumps):
+            return False
+        if sampler is None:
+            return True
+        ended = getattr(sampler, "ended", None)
+        return bool(ended()) if callable(ended) else not getattr(sampler, "lingering", False)
 
     try:
         # The child's process id goes into the record at once, so that a run whose script never
@@ -705,6 +750,9 @@ def _launch_locked(
                 paths.status_json,
                 {**(read_json(paths.status_json, {}) or {}), "supervisor_pid": None},
             )
+        else:
+            # Asked again at this process's next launch, and before this run is resumed.
+            _unfinished[str(paths.root)] = writers_done
         return LaunchResult(paths.run_id, paths.root, state, exit_code)
     except BaseException as exc:
         kill_process_tree(proc, grace=KILL_GRACE_S)
@@ -732,6 +780,8 @@ def _launch_locked(
                 **({"supervisor_pid": None} if writers_done() else {}),
             },
         )
+        if not writers_done():
+            _unfinished[str(paths.root)] = writers_done
         raise
     finally:
         if proc.returncode is None:
