@@ -191,6 +191,10 @@ class Sampler:
             # A sample that is stuck may still be written when it comes back.
             self.lingering = self._thread.is_alive()
         self._thread = None
+        if self.lingering:
+            # The sample that is stuck would only be asked for again, and here nothing
+            # bounds the wait; the probes it is using are not closed under it either.
+            return
         self._tick()
         for probe in self.probes:
             try:

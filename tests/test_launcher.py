@@ -580,14 +580,17 @@ def test_a_sampler_says_whether_its_thread_ended():
     from training_tracker.probes import Sampler
 
     release = threading.Event()
-    sampler = Sampler(lambda record: None, interval=0.2)
-    sampler.probes = []
+    emitted, closed = [], []
+    sampler = Sampler(emitted.append, interval=0.2, extra=lambda: {"extra/x": 1.0})
+    sampler.probes = [type("Probe", (), {"close": lambda self: closed.append(1)})()]
     sampler._thread = threading.Thread(target=release.wait, daemon=True)
     sampler._thread.start()
     monkeypatch_join = sampler._thread.join
     sampler._thread.join = lambda timeout=None: monkeypatch_join(timeout=0.05)
     sampler.stop()
     assert sampler.lingering is True
+    # No last sample is asked of a sampler that is stuck, and its probes are left alone.
+    assert emitted == [] and closed == []
     release.set()
     quick = Sampler(lambda record: None, interval=0.2)
     quick.start(probes=[])
