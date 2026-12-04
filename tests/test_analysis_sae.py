@@ -570,7 +570,7 @@ def test_a_training_script_records_without_the_stores_lock(tmp_path, monkeypatch
     (home / "trash").mkdir(parents=True)
     root = home / "runs" / "r1"
     root.mkdir(parents=True)
-    live = type("Run", (), {"dir": root, "_finished": False})()
+    live = type("Run", (), {"dir": root, "_closed": False})()
 
     def refused(*args, **kwargs):
         raise PermissionError("no lock file")
@@ -584,7 +584,7 @@ def test_a_training_script_records_without_the_stores_lock(tmp_path, monkeypatch
     with pytest.raises(trash.StoreBusy):
         Sink(root, step=1).record("note", "after", {"x": 1})
     kept = Sink(live, step=1)
-    live._finished = True
+    live._closed = True
     with pytest.raises(trash.StoreBusy):
         kept.record("note", "kept", {"x": 1})
     with pytest.raises(trash.StoreBusy):

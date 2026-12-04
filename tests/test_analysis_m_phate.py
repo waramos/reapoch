@@ -357,5 +357,5 @@ def test_the_recorder_does_not_write_into_a_run_that_replaced_its_own(tmp_path) 
         recorder.record(2)
     assert list(root.iterdir()) == []
     # A run that is training is written to as before.
-    live = type("Run", (), {"dir": tmp_path / "moved", "_finished": False})()
+    live = type("Run", (), {"dir": tmp_path / "moved", "_closed": False})()
     ActivationRecorder(live, model, ["0"], torch.eye(4)).record(2)

@@ -310,6 +310,18 @@ class Sink:
         # directory that is not there yet (a sink of one's own making) is not watched.
         self._began_at = began_at if began_at is not None else run_place(self.run_dir)
 
+    def _training(self) -> bool:
+        """Whether this process still holds the run: it trains it, or is closing it."""
+        from ..sdk import run as sdk_run
+
+        run = self._run
+        if run is None:
+            # A script may hand over `run.dir` and not the run.
+            active = sdk_run._active
+            if active is not None and Path(active.dir) == self.run_dir:
+                run = active
+        return run is not None and getattr(run, "_closed", None) is False
+
     @contextlib.contextmanager
     def writing(self) -> Iterator[None]:
         """Hold the store's lock around a write into the run.
@@ -320,8 +332,7 @@ class Sink:
         A run kept outside any store has no lock, and only the check; so has a run
         handed over as an active `Run`.
         """
-        live = self._run is not None and getattr(self._run, "_finished", None) is False
-        home = None if live else run_store(self.run_dir)
+        home = None if self._training() else run_store(self.run_dir)
         with contextlib.ExitStack() as held:
             if home is not None:
                 try:

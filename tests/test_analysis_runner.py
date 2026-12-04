@@ -498,3 +498,39 @@ def test_the_checkpoint_is_read_with_the_run_held(trained, monkeypatch):
     monkeypatch.setattr(runner, "load_checkpoint", watched)
     assert _analyze(reader, spec, "--what", "sharpness") == 0
     assert held == [True]
+
+
+def test_a_run_that_is_training_or_closing_is_written_to_without_the_stores_lock(
+    store, monkeypatch
+):
+    from training_tracker.analysis import Sink, StoreBusy
+    from training_tracker.sdk.callbacks import Callback
+    from training_tracker.store import trash
+
+    recorded = []
+
+    class AtTheEnd(Callback):
+        def on_run_end(self, ctx):
+            # The run is closing: its status still holds it, and no lock is asked for.
+            recorded.append(Sink(ctx["run"], step=3).record("note", "last", {"x": 1})["name"])
+            recorded.append(Sink(ctx["run"].dir, step=3).record("note", "by-dir", {"x": 1})["name"])
+
+    run = tt.init(project="p", argv=[])
+    run.callbacks.add(AtTheEnd())
+    real = trash.os.open
+
+    def refused(path, *args, **kwargs):
+        if str(path).endswith(trash.LOCK_NAME):
+            raise PermissionError("no lock file")
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(trash.os, "open", refused)
+    # By its directory, while it trains, as by the run itself.
+    Sink(run.dir, step=1).record("note", "during", {"x": 1})
+    kept = Sink(run, step=2)
+    run.finish()
+    assert recorded == ["last", "by-dir"]
+    # Once it is closed, neither form writes without the lock.
+    for sink in (kept, Sink(run.dir, step=2)):
+        with pytest.raises(StoreBusy):
+            sink.record("note", "after", {"x": 1})

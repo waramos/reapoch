@@ -183,6 +183,9 @@ class Run:
 
         self._owner_pid = os.getpid()
         self._finished = False
+        # True once the last status is written. Until then the status holds the run
+        # for this process, through the callbacks that `finish()` calls.
+        self._closed = False
         self._failure: dict[str, str] | None = None
         self._interrupted = False
         # The code of a `sys.exit` the main thread asked for, if it was not zero.
@@ -742,9 +745,12 @@ class Run:
                 warn(f"a run that did not start could not be closed cleanly: {exc!r}")
         if self._resume_logged:
             self.event("resume_aborted")
-        if record:
-            self.event("run_end", status="failed", failure=failure)
-            self._write_status(state="failed", ended_at=now(), failure=failure)
+        try:
+            if record:
+                self.event("run_end", status="failed", failure=failure)
+                self._write_status(state="failed", ended_at=now(), failure=failure)
+        finally:
+            self._closed = True
 
     def _finish_at_exit(self) -> None:
         """Close a run its script left open, as the interpreter exits."""
@@ -804,6 +810,7 @@ class Run:
             self._write_status(**changes)
         except Exception as exc:  # noqa: BLE001
             warn(f"finish() could not write the final state: {exc!r}")
+        self._closed = True
         if _active is self:
             _active = None
 
