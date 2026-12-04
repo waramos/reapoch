@@ -273,6 +273,21 @@ def run_place(path: Path) -> tuple[Any, ...] | None:
     return (found.st_dev,)
 
 
+def _store_identity(home: Path) -> str:
+    """One name for a store however it is spelt, to hold its lock once and in one order.
+
+    The directory's number where the filesystem gives one: on a volume that ignores
+    case, two spellings of one store are still two strings.
+    """
+    try:
+        found = os.stat(home)
+    except OSError:
+        found = None
+    if found is not None and found.st_ino:
+        return f"{found.st_dev}:{found.st_ino}"
+    return os.path.normcase(os.path.realpath(home))
+
+
 def _same_directory(one: Any, other: Any) -> bool:
     try:
         return os.path.samefile(one, other)
@@ -352,7 +367,7 @@ class Sink:
             for spelt in (self.run_dir, Path(os.path.realpath(self.run_dir))):
                 home = run_store(spelt)
                 if home is not None:
-                    homes.setdefault(os.path.normcase(os.path.realpath(home)), home)
+                    homes.setdefault(_store_identity(home), home)
         with contextlib.ExitStack() as held:
             for _, home in sorted(homes.items()):
                 try:

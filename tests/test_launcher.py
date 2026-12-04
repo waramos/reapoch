@@ -927,18 +927,21 @@ def test_a_failed_supervision_holds_the_run_while_its_sampler_may_write(
     def broken(*args, **kwargs):
         raise OSError("the stop file could not be read")
 
-    monkeypatch.setattr(supervisor.Sampler, "stop", stop)
-    monkeypatch.setattr(supervisor, "read_stop", broken)
     command = _script(tmp_path, "import time; time.sleep(30)")
     try:
-        with pytest.raises(OSError, match="could not be read"):
-            _launch(command)
+        # Undone on their own: the fixtures that keep the test in its temporary store
+        # and settings are patches too, and must outlast these.
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(supervisor.Sampler, "stop", stop)
+            patch.setattr(supervisor, "read_stop", broken)
+            with pytest.raises(OSError, match="could not be read"):
+                _launch(command)
+        assert os.environ["TT_HOME"] == str(store)
         (reader,) = list_runs(store)
         key = supervisor._run_key(reader.paths.root)
         # What the record says and what this process remembers agree: the run is held.
         assert reader.state() == "failed" and reader.status()["supervisor_pid"] == os.getpid()
         assert key in supervisor._unfinished
-        monkeypatch.undo()
         with pytest.raises(RunStillRunning):
             _launch(_script(tmp_path, "print('again')"), resume_dir=reader.paths.root)
     finally:
@@ -969,10 +972,11 @@ def test_a_stop_request_that_cannot_be_removed_leaves_the_run_unclaimed(
             raise PermissionError("the stop file is read-only")
         return real(self, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "unlink", unlink)
-    with pytest.raises(PermissionError, match="read-only"):
-        _launch(command, resume_dir=reader.paths.root)
-    monkeypatch.undo()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(Path, "unlink", unlink)
+        with pytest.raises(PermissionError, match="read-only"):
+            _launch(command, resume_dir=reader.paths.root)
+    assert os.environ["TT_HOME"] == str(store)
     # Nothing was claimed, so nothing holds the run, and the resume can be tried again.
     assert reader.paths.status_json.read_bytes() == before
     _, again = _launch(command, resume_dir=reader.paths.root)
