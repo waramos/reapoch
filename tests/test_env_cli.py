@@ -586,7 +586,7 @@ def test_project_new_inside_a_repository_asks_git_before_the_project_is_there(wo
     assert local == {"backends": {"environments": {"cpu": {"venv": str(work / "vae" / ".venv")}}}}
     # Git was asked from the directory that was there, about the path from it.
     asked = [call for call in calls(bin_dir) if "ls-files" in call]
-    assert asked and asked[0][-1] == "vae/tt.local.toml"
+    assert asked and asked[0][-1].endswith(")vae/tt.local.toml")
 
 
 def test_project_new_registers_the_environment_in_the_new_project(work, monkeypatch, capsys):

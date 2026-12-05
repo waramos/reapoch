@@ -1180,7 +1180,7 @@ def test_a_local_file_git_cannot_be_asked_about_gets_no_machine_settings(env, mo
 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
-def test_git_is_asked_about_a_file_whose_directory_is_not_there_yet(tmp_path):
+def test_git_is_asked_about_a_file_whose_directory_is_not_there_yet(tmp_path, monkeypatch):
     """`tt project new` asks before it makes the project, and git starts in no missing directory."""
 
     def git(*arguments):
@@ -1198,6 +1198,13 @@ def test_git_is_asked_about_a_file_whose_directory_is_not_there_yet(tmp_path):
     assert settings._git_state(tmp_path / "old" / "tt.local.toml") is True
     # The path is taken letter for letter: a name with a pattern in it matches only itself.
     assert settings._git_state(tmp_path / "o*" / "tt.local.toml") is False
+    # Letter case counts where the disk tells it apart, and not where it does not.
+    monkeypatch.setattr(settings, "_CASE_BLIND", False)
+    assert settings._git_state(tmp_path / "OLD" / "tt.local.toml") is False
+    settings._TRACKED.clear()
+    monkeypatch.setattr(settings, "_CASE_BLIND", True)
+    assert settings._git_state(tmp_path / "OLD" / "tt.local.toml") is True
+    assert settings._git_state(tmp_path / "O*" / "tt.local.toml") is False
     settings._TRACKED.clear()
 
 

@@ -770,6 +770,9 @@ def untrust_project(root: Path) -> bool:
 
 _TRACKED: dict[str, bool | None] = {}
 
+# Where a disk takes `Project` and `project` for one directory, git is asked the same way.
+_CASE_BLIND = sys.platform in ("win32", "darwin")
+
 
 def _git_state(path: Path) -> bool | None:
     """Whether git tracks this file: True, False, or None when that cannot be known.
@@ -788,11 +791,13 @@ def _git_state(path: Path) -> bool | None:
         # configuration can name programs for git to run: `run_git` starts none.
         # The directory of a project that is about to be made is not there yet, and no
         # program starts in a directory that is missing: git is asked from the nearest one
-        # that is there, about the path from it, taken letter for letter.
+        # that is there, about the path from it, taken letter for letter. On a disk that
+        # does not tell letter case apart, a committed `Project/tt.local.toml` is the file
+        # a new `project` would hold, so there the case is not held against the match.
         start = next((p for p in (directory, *directory.parents) if p.is_dir()), directory)
-        name = path.relative_to(start).as_posix()
-        question = ["--literal-pathspecs", "ls-files", "--error-unmatch", "--", name]
-        result = run_git(question, start, timeout=15)
+        how = ":(literal,icase)" if _CASE_BLIND else ":(literal)"
+        name = how + path.relative_to(start).as_posix()
+        result = run_git(["ls-files", "--error-unmatch", "--", name], start, timeout=15)
         if result is None:
             tracked = None
         elif result.returncode == 0:
