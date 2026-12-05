@@ -52,7 +52,7 @@ This is pattern matching, and it errs in both directions. It cannot see inside o
 
 **Checkpoints and analysis specs run code.** A checkpoint file holds pickled data, and unpickling can run whatever the file's author put in it. `training_tracker.torch.load_checkpoint` loads weights only by default, which cannot run code, and refuses a file that needs more. Pass `weights_only=False` only for a file you created yourself. `tt analyze` loads checkpoints the same safe way, but `--spec FILE.py` is a Python file that it runs: read a spec that came from someone else before you use it.
 
-**File permissions.** On Linux and macOS, every directory the tracker creates in the store is readable by its owner only (mode 0700). Directories that already exist keep their permissions. On Windows a new directory gets the permissions of its parent folder.
+**File permissions.** On Linux and macOS, every directory the tracker creates in the store is readable by its owner only (mode 0700), and that includes the directories `tt pull` makes for a pulled run. Directories that already exist keep their permissions. The files inside get the permissions your umask gives (0644 under the usual 022): it is the directories that keep other accounts out. On Windows a new directory gets the permissions of its parent folder.
 
 **Reporting a security problem.** [SECURITY.md](../SECURITY.md) says how to report one privately. Please do not describe a vulnerability in a public issue.
 

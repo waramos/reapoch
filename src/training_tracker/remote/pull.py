@@ -37,6 +37,7 @@ from .._util import (
     atomic_write_json,
     kill_process_tree,
     own_process_group,
+    private_mkdir,
     program_on_path,
     read_json,
 )
@@ -236,14 +237,16 @@ def _apply(
 
         rel = "/".join(parts)
         run_dir = root / run
-        run_dir.mkdir(parents=True, exist_ok=True)
-        launch = run_dir / "launch.json"
+        # Links are looked for before anything is written: a run directory that is a link
+        # would otherwise get its mark, through the link, ahead of being refused.
+        target = _target(run_dir, parts)
+        launch = _target(run_dir, ["launch.json"])
+        private_mkdir(run_dir)
         if not launch.exists():
             # Marked before its first file lands: a pull that stops part of the way through
             # must not leave a run that reads as one started here.
             launch.write_bytes(_mark_launch(b"{}", remote))
-        target = _target(run_dir, parts)
-        target.parent.mkdir(parents=True, exist_ok=True)
+        private_mkdir(target.parent)
         known = state["runs"].setdefault(run, {})
         if offset:
             have = target.stat().st_size if target.is_file() else -1
@@ -258,7 +261,12 @@ def _apply(
             elif rel == "status.json":
                 data = _strip_status(data)
             temporary = target.with_name(target.name + ".tt-pull")
-            temporary.write_bytes(data)
+            # Whatever an earlier pull left under this name goes first, and the file is then
+            # made new: written in place, a link there would carry the bytes to the file it
+            # names, and a second name for another file would empty that file.
+            temporary.unlink(missing_ok=True)
+            with open(temporary, "xb") as handle:
+                handle.write(data)
             os.replace(temporary, target)
         known[rel] = [size, mtime]
         entry = changed.setdefault(run, {"files": 0, "bytes": 0})
