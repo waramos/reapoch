@@ -117,7 +117,6 @@ def run_being_written(status: dict) -> bool:
     ended = status.get("state", "created") not in ("running", "created")
     # The supervisor writes the status once more when the script exits, whatever state the
     # script itself has recorded: a script may call `finish()` and go on with its cleanup.
-    # So the run is held for as long as that process lives. Nothing in the record says
     # So the run is held until the supervisor has written all of it: the status, the
     # record of a script that never called the SDK, the logs and the telemetry, some from
     # threads of their own. Its last write takes its id out of the status, so a queue
