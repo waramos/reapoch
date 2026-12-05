@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import platform
 import shutil
+from pathlib import Path
 
 import pytest
 
@@ -31,11 +33,23 @@ def isolated_settings(tmp_path_factory):
 
     With patches of its own: a test that calls `monkeypatch.undo()` to take back what it
     patched must not take this back with it.
+
+    Where pytest keeps its temporary files may itself lie inside a repository (a
+    `--basetemp` in a checkout, a `TMPDIR` in one). The projects the tests make are in
+    none, so a `.git` is seen only where a test put it: below those temporary files.
     """
     directory = tmp_path_factory.mktemp("settings")
+    base = tmp_path_factory.getbasetemp()
+    bases = {Path(base), Path(os.path.realpath(base))}
+    exists = settings._exists
+
+    def exists_here(path):
+        return exists(path) and (path.name != ".git" or not bases.isdisjoint(path.parents))
+
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv("TT_CONFIG_DIR", str(directory))
         patch.setenv("TT_PROJECT_DIR", "")
+        patch.setattr(settings, "_exists", exists_here)
         settings._forget()
         yield
     settings._forget()

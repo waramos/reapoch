@@ -786,7 +786,13 @@ def _git_state(path: Path) -> bool | None:
     if any(_exists(parent / ".git") for parent in (directory, *directory.parents)):
         # This directory is not trusted yet, and a repository's own
         # configuration can name programs for git to run: `run_git` starts none.
-        result = run_git(["ls-files", "--error-unmatch", "--", path.name], directory, timeout=15)
+        # The directory of a project that is about to be made is not there yet, and no
+        # program starts in a directory that is missing: git is asked from the nearest one
+        # that is there, about the path from it, taken letter for letter.
+        start = next((p for p in (directory, *directory.parents) if p.is_dir()), directory)
+        name = path.relative_to(start).as_posix()
+        question = ["--literal-pathspecs", "ls-files", "--error-unmatch", "--", name]
+        result = run_git(question, start, timeout=15)
         if result is None:
             tracked = None
         elif result.returncode == 0:

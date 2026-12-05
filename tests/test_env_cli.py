@@ -14,7 +14,7 @@ import tomllib
 from pathlib import Path
 
 import pytest
-from envs_support import FAKE_UV, calls, host_platform, own_python, write_fake_tool
+from envs_support import FAKE_GIT, FAKE_UV, calls, host_platform, own_python, write_fake_tool
 
 from training_tracker import envs, settings
 from training_tracker.envs import registry
@@ -27,7 +27,7 @@ def bin_dir(tmp_path, monkeypatch, store) -> Path:
     """A `PATH` that holds a fake uv and a fake git and nothing else."""
     directory = tmp_path / "bin"
     write_fake_tool(directory, "uv", FAKE_UV, banner="uv 0.13.6")
-    write_fake_tool(directory, "git", banner="git version 2.47.0")
+    write_fake_tool(directory, "git", FAKE_GIT, banner="git version 2.47.0")
     monkeypatch.setenv("PATH", str(directory))
     return directory
 
@@ -575,6 +575,18 @@ def test_project_new_can_start_a_repository_and_an_environment(work, bin_dir, ca
 
     assert main(["project", "new", "second", "--tool", "uv", "--env-name", "chosen"]) == 0
     assert set(registry.read()) == {"my-vae", "chosen"}
+
+
+def test_project_new_inside_a_repository_asks_git_before_the_project_is_there(work, bin_dir):
+    """The new project's directory is not there yet when git is asked about its file."""
+    (work / ".git").mkdir()
+    settings._TRACKED.clear()
+    assert main(["project", "new", "vae", "--tool", "uv", "--register-as", "cpu"]) == 0
+    local = tomllib.loads((work / "vae" / "tt.local.toml").read_text(encoding="utf-8"))
+    assert local == {"backends": {"environments": {"cpu": {"venv": str(work / "vae" / ".venv")}}}}
+    # Git was asked from the directory that was there, about the path from it.
+    asked = [call for call in calls(bin_dir) if "ls-files" in call]
+    assert asked and asked[0][-1] == "vae/tt.local.toml"
 
 
 def test_project_new_registers_the_environment_in_the_new_project(work, monkeypatch, capsys):

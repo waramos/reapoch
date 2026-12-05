@@ -1179,6 +1179,28 @@ def test_a_local_file_git_cannot_be_asked_about_gets_no_machine_settings(env, mo
     settings._TRACKED.clear()
 
 
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+def test_git_is_asked_about_a_file_whose_directory_is_not_there_yet(tmp_path):
+    """`tt project new` asks before it makes the project, and git starts in no missing directory."""
+
+    def git(*arguments):
+        subprocess.run(["git", *arguments], cwd=tmp_path, check=True, capture_output=True)
+
+    git("init", "-q")
+    settings._TRACKED.clear()
+    assert settings._git_state(tmp_path / "new" / "tt.local.toml") is False
+    assert settings._git_state(tmp_path / "deep" / "er" / "tt.local.toml") is False
+    # A committed file whose directory was since deleted is still a committed file.
+    (tmp_path / "old").mkdir()
+    (tmp_path / "old" / "tt.local.toml").write_text("", encoding="utf-8")
+    git("add", "-f", "old/tt.local.toml")
+    shutil.rmtree(tmp_path / "old")
+    assert settings._git_state(tmp_path / "old" / "tt.local.toml") is True
+    # The path is taken letter for letter: a name with a pattern in it matches only itself.
+    assert settings._git_state(tmp_path / "o*" / "tt.local.toml") is False
+    settings._TRACKED.clear()
+
+
 def test_outside_a_repository_git_is_not_asked(env, monkeypatch):
     def asked(*args, **kwargs):
         raise AssertionError("git was asked outside a repository")
