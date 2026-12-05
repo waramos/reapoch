@@ -577,8 +577,20 @@ def test_project_new_can_start_a_repository_and_an_environment(work, bin_dir, ca
     assert set(registry.read()) == {"my-vae", "chosen"}
 
 
-def test_project_new_inside_a_repository_asks_git_before_the_project_is_there(work, bin_dir):
+def test_project_new_inside_a_repository_asks_git_before_the_project_is_there(
+    work, bin_dir, monkeypatch
+):
     """The new project's directory is not there yet when git is asked about its file."""
+    if sys.platform == "win32":
+        # The tracker starts only an `.exe` as git there, and the stand-in is a batch file:
+        # it is handed over as the program that was found.
+        from training_tracker import _util
+
+        found = _util.program_on_path
+        stand_in = str(bin_dir / "git.cmd")
+        monkeypatch.setattr(
+            _util, "program_on_path", lambda name: stand_in if name == "git" else found(name)
+        )
     (work / ".git").mkdir()
     settings._TRACKED.clear()
     assert main(["project", "new", "vae", "--tool", "uv", "--register-as", "cpu"]) == 0
