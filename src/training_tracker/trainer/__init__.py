@@ -175,37 +175,23 @@ class Trainer:
                 self.autocast_type = device_type
                 if device_type == "cuda":
                     self.scaler = torch.amp.GradScaler("cuda")
-                elif device_type == "xpu":
-                    fp64 = xpu_has_fp64(self.device, getattr(self.backend, "details", None))
-                    if fp64 is True:
-                        self.scaler = torch.amp.GradScaler("xpu")
-                    else:
-                        reason = (
-                            "XPU device does not support float64"
-                            if fp64 is False
-                            else "XPU float64 support is unknown"
-                        )
-                        # The scaler needs float64 here. Without one, float16 would
-                        # be stepped unscaled, so this device trains in full
-                        # precision like any other that has no working scaler.
-                        self.autocast_type = None
-                        run.event(
-                            "amp_unavailable",
-                            backend=self.backend.name,
-                            grad_scaler=False,
-                            grad_scaler_reason=reason,
-                        )
-                        warn(
-                            f"mixed precision is off on {self.backend.name}: float16 needs a "
-                            f"gradient scaler and none works here ({reason}); training in "
-                            "full precision"
-                        )
                 elif device_type != "cpu":
                     # Any other device autocasts to float16 (the CPU uses bfloat16, which
                     # has float32's range). Without a scaler a small gradient rounds to
                     # zero in float16 and the step is taken with it, so float16 is used
                     # only where a scaled step was seen to work.
-                    self.scaler, reason = _working_scaler(device_type, self.device)
+                    reason = None
+                    if device_type == "xpu":
+                        # The scaler needs float64 there, so it is not tried without it.
+                        fp64 = xpu_has_fp64(self.device, getattr(self.backend, "details", None))
+                        if fp64 is not True:
+                            reason = (
+                                "XPU device does not support float64"
+                                if fp64 is False
+                                else "XPU float64 support is unknown"
+                            )
+                    if reason is None:
+                        self.scaler, reason = _working_scaler(device_type, self.device)
                     if self.scaler is None:
                         self.autocast_type = None
                         run.event(

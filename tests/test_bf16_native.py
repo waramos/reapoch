@@ -162,3 +162,27 @@ def test_select_without_probe_and_failed_declaration(monkeypatch, raises):
     info = tt_torch.select_device(strict=True, probe=False)
     assert info.capabilities["bf16_native"] is (None if raises else True)
     assert "compute_capability" not in info.details
+
+
+def test_doctor_offers_no_speed_where_no_gradient_scaler_works(monkeypatch, tmp_path, capsys):
+    from training_tracker.launcher import cli
+
+    monkeypatch.setenv("TT_HOME", str(tmp_path))
+    monkeypatch.setattr("training_tracker.probes.hardware.system_info", lambda **kw: {})
+    monkeypatch.setattr("training_tracker.probes.probe_candidates", lambda: [])
+    monkeypatch.setattr("training_tracker.probes.sample_once", lambda *a: {})
+    monkeypatch.setattr(cli, "_doctor_packages", lambda: [])
+    monkeypatch.setattr(cli.time, "sleep", lambda t: None)
+    monkeypatch.setattr(cli, "require_yes", lambda *a: True)
+    monkeypatch.setattr(cli.envspec, "configured_backends", lambda: {})
+    amp = {"supported": True, "fp32_ms": 10.0, "amp_ms": 5.0, "speedup": 2.0}
+    unscaled = {"grad_scaler": False, "grad_scaler_reason": "XPU device does not support float64"}
+    monkeypatch.setattr(cli, "_smoke", lambda *a: {"ok": True, "amp": {**amp, **unscaled}})
+    assert cli.main(["doctor", "--smoke", "--backend", "xpu"]) == 0
+    out = capsys.readouterr().out
+    # Twice as fast without a scaler is not a speed the Trainer would ever train at.
+    assert "worth enabling" not in out and "does not support float64" in out
+    assert "trains in full precision" in " ".join(out.split())
+    monkeypatch.setattr(cli, "_smoke", lambda *a: {"ok": True, "amp": {**amp, "grad_scaler": True}})
+    assert cli.main(["doctor", "--smoke", "--backend", "xpu"]) == 0
+    assert "worth enabling" in capsys.readouterr().out

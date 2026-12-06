@@ -92,11 +92,32 @@ def comparable(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     A recorder refuses to add to a history made otherwise, but an index that was imported
     or put together by hand can hold both kinds, and their tensors do not stack.
     """
+    # A record that does not say how it was made is like no other, itself included: two
+    # with no probe named were not shown to have had the same one.
+    records = [record for record in records if _described(record)]
     if not records:
         return []
     last = records[-1]
     keys = ("probe", "layers", "widths", "max_units")
     return [record for record in records if all(record.get(k) == last.get(k) for k in keys)]
+
+
+def _described(record: dict[str, Any]) -> bool:
+    probe, limit = record.get("probe"), record.get("max_units")
+    return (
+        isinstance(probe, str)
+        and bool(probe)
+        and isinstance(record.get("layers"), list)
+        and isinstance(record.get("widths"), dict)
+        and type(limit) is int
+    )
+
+
+def model_device(model: torch.nn.Module, otherwise: Any = None) -> Any:
+    """Where a model's weights are, or its buffers where it has no weights."""
+    for tensor in (*model.parameters(), *model.buffers()):
+        return tensor.device
+    return otherwise
 
 
 @torch.no_grad()
@@ -113,7 +134,8 @@ def layer_activations(
     a layer that uses the statistics of its batch in eval mode would answer differently to
     a part of them.
     """
-    device = next(model.parameters(), inputs).device
+    # A model with no weights may still hold a buffer on a device.
+    device = model_device(model, inputs.device)
 
     def units(tensor: torch.Tensor) -> torch.Tensor:
         return unit_activations(tensor.float())

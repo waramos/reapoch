@@ -2020,7 +2020,15 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         if shown:
             print(f"             capabilities: {' '.join(shown)}")
         amp = result.get("amp") or {}
-        if amp.get("supported") and amp.get("speedup"):
+        if amp.get("supported") and amp.get("grad_scaler") is False:
+            # Timed without a scaler, which the Trainer never does: it would train in
+            # full precision here, so a speed is not offered as a reason to turn it on.
+            print(
+                "             mixed precision: not used here, float16 needs a gradient scaler "
+                f"and none works ({amp.get('grad_scaler_reason')}); the Trainer trains in "
+                "full precision"
+            )
+        elif amp.get("supported") and amp.get("speedup"):
             speedup = amp["speedup"]
             if speedup >= 1.1:
                 verdict = "worth enabling"

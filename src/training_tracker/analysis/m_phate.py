@@ -137,7 +137,7 @@ def _recorded(
     same = comparable(records)
     if len(same) < 3:
         return None
-    last = records[-1]
+    last = same[-1]
     chosen = [same[i] for i in spread(len(same), max_timepoints)]
     snapshots = [
         torch.load(directory / record["file"], map_location="cpu", weights_only=True)

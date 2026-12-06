@@ -60,6 +60,12 @@ SPEC = """
 
     def by_index(request):
         return Context(model=make_model(), device=0)
+
+    def negative(request):
+        return Context(model=make_model(), device=-1)
+
+    def unmoved(request):
+        return Context(model=make_model(), device=request.device)
 """
 
 
@@ -396,6 +402,15 @@ def test_results_say_where_the_context_ran_not_what_was_selected(trained, monkey
     with pytest.raises(SystemExit, match="context is on a cuda device"):
         _analyze(reader, f"{spec}:by_index")
     monkeypatch.setattr(runner, "_index_kind", lambda index, fallback: "privateuseone")
+    # No index is below nought, whatever PyTorch would make of it.
+    with pytest.raises(SystemExit, match="names device -1"):
+        _analyze(reader, f"{spec}:negative")
+    # The model was left on the CPU: its passes would run there under the other's name.
+    with pytest.raises(SystemExit, match="model is on a cpu device, but its context says"):
+        _analyze(reader, f"{spec}:unmoved")
+    with pytest.raises(SystemExit, match="model is on a cpu device"):
+        _analyze(reader, f"{spec}:by_index")
+    monkeypatch.setattr(runner, "_model_kind", lambda model: "privateuseone")
     assert _analyze(reader, f"{spec}:by_index") == 0
     assert runner._device_kind(True) == "true"
 

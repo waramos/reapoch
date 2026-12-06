@@ -288,6 +288,17 @@ def _device_kind(device: Any, accelerator: str = "cuda") -> str:
     return str(device).split(":")[0].strip().lower()
 
 
+def _model_kind(model: Any) -> str | None:
+    """The kind of device a model's weights or buffers are on, or None where it has none."""
+    from .activations import model_device
+
+    try:
+        device = model_device(model)
+    except (AttributeError, TypeError):
+        return None
+    return None if device is None else _device_kind(device)
+
+
 def _index_kind(index: int, fallback: str) -> str:
     try:
         return str(torch.device(index).type).lower()
@@ -382,6 +393,12 @@ def main(argv: list[str] | None = None) -> int:
 
     ran_on = backend.name
     selected = _device_kind(backend.device)
+    if isinstance(context.device, int) and not isinstance(context.device, bool):
+        if context.device < 0:
+            raise SystemExit(
+                f"the spec's context names device {context.device}, which is no device; "
+                "build the context on request.device"
+            )
     used = _device_kind(context.device, selected if selected != "cpu" else "cuda")
     if used != selected:
         if used != "cpu":
@@ -394,6 +411,13 @@ def main(argv: list[str] | None = None) -> int:
         # results must not carry the name of a device that did none of the work.
         ran_on = "cpu"
         print(f"note: the context runs on cpu, not on {backend.name}; results are labelled cpu")
+    held = _model_kind(context.model)
+    if held is not None and held != used:
+        # The forward passes follow the model, and the results are named for the context.
+        raise SystemExit(
+            f"the spec's model is on a {held} device, but its context says {used}; move the "
+            "model to the context's device, as `model.to(request.device)` does"
+        )
     sink = Sink(
         reader.paths.root,
         request.step,

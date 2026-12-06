@@ -125,10 +125,11 @@ def _amp_benchmark(info, steps: int = 20, warmup: int = 5) -> dict:  # noqa: ANN
         model = build()
         optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
         scaler = None
-        if enabled and device_type in ("cuda", "mps"):
+        if enabled and device_type != "xpu":
+            # Any float16 device, as the Trainer asks: it uses float16 only with a scaler.
             scaler, scaler_reason = _make_scaler(device_type)
             scaler_used = scaler is not None
-        elif enabled and device_type == "xpu":
+        elif enabled:
             fp64 = xpu_has_fp64(device, getattr(info, "details", None))
             if fp64 is True:
                 scaler, scaler_reason = _make_scaler("xpu")

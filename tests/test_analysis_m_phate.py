@@ -406,3 +406,46 @@ def test_the_recorder_does_not_write_into_a_run_that_replaced_its_own(tmp_path) 
         "Run", (), {"dir": tmp_path / "moved", "_closed": False, "_is_owner": lambda self: True}
     )()
     ActivationRecorder(live, model, ["0"], torch.eye(4)).record(2)
+
+
+@pytest.mark.parametrize("change", ["no probe", "null probe", "no widths"])
+def test_records_that_do_not_say_how_they_were_made_are_no_history(tmp_path, change) -> None:
+    ctx = record_rotating_groups(tmp_path)
+    index = tmp_path / "artifacts" / "activations" / "index.jsonl"
+    records = [json.loads(line) for line in index.read_text().splitlines()]
+    for record in records:
+        if change == "null probe":
+            record["probe"] = None
+        else:
+            del record["probe" if change == "no probe" else "widths"]
+    index.write_text("\n".join(json.dumps(record) for record in records) + "\n")
+    # Nothing says these were recorded from one batch, or what their columns hold.
+    with pytest.raises(Skip, match="three or more"):
+        m_phate(Sink(tmp_path, step=70), ctx, max_nodes=12, max_timepoints=4, t=2)
+
+
+def test_a_model_with_no_weights_runs_where_its_buffers_are(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from training_tracker.analysis import activations
+
+    class Held(torch.nn.Module):
+        def parameters(self, recurse=True):
+            return iter(())
+
+        def buffers(self, recurse=True):
+            return iter([SimpleNamespace(device="xpu:0")])
+
+    assert activations.model_device(Held()) == "xpu:0"
+    assert activations.model_device(torch.nn.ReLU(), "cpu") == "cpu"
+    sent = []
+
+    def to_device(batch, device):
+        sent.append(device)
+        return batch
+
+    monkeypatch.setattr(activations, "to_device", to_device)
+    monkeypatch.setattr(activations, "model_device", lambda model, otherwise=None: "xpu:0")
+    model = torch.nn.Sequential(torch.nn.ReLU())
+    activations.layer_activations(model, ["0"], torch.ones(2, 3))
+    assert sent == ["xpu:0"]
