@@ -27,7 +27,7 @@ from ..sdk.config import redact, redact_argv
 from ..store.control import request_stop as request_run_stop
 from ..store.layout import TERMINAL_STATES as RUN_TERMINAL_STATES
 from ..store.layout import RunPaths
-from ..store.reader import run_process_alive
+from ..store.reader import process_started, run_process_alive
 from ..store.shareable import shareable_argv, shareable_launch
 from ..store.trash import _try_lock, _unlock
 from .guard import LaunchLockedError
@@ -323,6 +323,14 @@ def _release_lock(lock: Path) -> None:
         pass
 
 
+def _ids(status: dict[str, Any]) -> list[int]:
+    return [
+        pid
+        for pid in (status.get("pid"), status.get("supervisor_pid"))
+        if isinstance(pid, int) and not isinstance(pid, bool)
+    ]
+
+
 def _recover_crashed() -> None:
     """Jobs still `running` belong to a worker that died; this worker holds the lock."""
     running = list_jobs({"running"})
@@ -338,6 +346,12 @@ def _recover_crashed() -> None:
         # working, or hang as it closes, on the GPU the next job would be given.
         ended = status.get("state") in RUN_TERMINAL_STATES
         if ended and status.get("exit_code") is not None:
+            continue
+        # A run that is over must not hold the queue for a program that was later given
+        # its id. So a run in a final state is held only for a process that can be told
+        # to be its own: one whose start can be read, against a start the run recorded.
+        told = isinstance(status.get("session_started_at", status.get("started_at")), (int, float))
+        if ended and not (told and any(process_started(p) is not None for p in _ids(status))):
             continue
         if status.get("host") in (None, socket.gethostname()):
             # By the process's start as well as its id: after a restart of the machine the

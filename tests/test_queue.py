@@ -557,6 +557,7 @@ def _left_running(tmp_path, status):
     return job
 
 
+@pytest.mark.skipif(not STARTS_READABLE, reason="a process's start time is not read here")
 def test_a_script_still_alive_after_it_said_finished_holds_the_queue(store, tmp_path):
     # The script called `finish()` and works on; its worker was killed before it could
     # record the exit. This test's own process stands in for the script.
