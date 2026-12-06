@@ -396,5 +396,22 @@ def test_kill_leaves_a_run_that_recorded_its_end_while_it_waited(kill_store, mon
         return next(seen, None) or real(self)
 
     monkeypatch.setattr(type(reader), "status", status)
-    cli.main(["stop", reader.id, "--kill"])
+    assert cli.main(["stop", reader.id, "--kill"]) == 0
+    assert killed == []
+    # Ended and another machine's by then: still ended, as on a first reading.
+    atomic_write_json(reader.paths.status_json, {**before, "state": "running"})
+    alive.add(111)
+    seen = iter([{**before}, {**before}])
+    monkeypatch.setattr("socket.gethostname", lambda: "local-host")
+    monkeypatch.setattr(
+        cli,
+        "request_supervisor_kill",
+        lambda pid: (
+            atomic_write_json(
+                reader.paths.status_json, {**before, "state": "finished", "host": "other-host"}
+            ),
+            alive.discard(111),
+        ),
+    )
+    assert cli.main(["stop", reader.id, "--kill"]) == 0
     assert killed == []
