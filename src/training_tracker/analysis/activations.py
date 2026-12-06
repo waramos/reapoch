@@ -86,7 +86,6 @@ def read_history(run_dir: Path | str) -> tuple[Path, list[dict[str, Any]]]:
     return directory, [by_step[step] for step in sorted(by_step)]
 
 
-@torch.no_grad()
 def comparable(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """The records that can be set beside the last: same probe, layers, widths and limit.
 
@@ -100,6 +99,7 @@ def comparable(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [record for record in records if all(record.get(k) == last.get(k) for k in keys)]
 
 
+@torch.no_grad()
 def layer_activations(
     model: torch.nn.Module, layers: list[str], inputs: torch.Tensor
 ) -> dict[str, torch.Tensor]:

@@ -172,6 +172,22 @@ def test_a_step_recorded_again_replaces_the_earlier_one_and_nothing_is_rewritten
     ]
 
 
+def test_recording_builds_no_graph_and_leaves_gradients_as_they_were(tmp_path) -> None:
+    seen = []
+
+    class Watched(torch.nn.Linear):
+        def forward(self, x):
+            seen.append(torch.is_grad_enabled())
+            return super().forward(x)
+
+    model = torch.nn.Sequential(Watched(4, 3))
+    recorder = ActivationRecorder(tmp_path, model, ["0"], torch.ones(2, 4))
+    with torch.enable_grad():
+        recorder.record(1)
+        assert torch.is_grad_enabled()
+    assert seen == [False]
+
+
 def test_a_resumed_run_must_bring_the_same_probe_layers_and_limits(tmp_path) -> None:
     model = torch.nn.Sequential(torch.nn.Linear(4, 6), torch.nn.Linear(6, 3))
     probe = torch.eye(4)
