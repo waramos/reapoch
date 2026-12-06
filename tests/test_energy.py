@@ -1292,3 +1292,46 @@ def test_one_sample_a_session_falls_back_on_the_interval_asked_for(isolated: Pat
     )
     gpu = gpu_energy(RunReader(reader.paths.root))
     assert not gpu["joules"] and not gpu["seconds_covered"]
+
+
+def test_a_slow_sampler_whose_samples_bracket_the_one_session_is_one_record(isolated: Path) -> None:
+    # No pair lies wholly inside the session, and none has a later session's start in it.
+    samples = [{"t": float(t), "m": {"gpu/power_w": 100.0}} for t in (0, 60, 120)]
+    reader = _write_run(isolated, "bracket", samples, started_at=5.0, ended_at=115.0)
+    reader.paths.events.write_text(
+        json.dumps({"type": "run_start", "t": 5})
+        + "\n"
+        + json.dumps({"type": "run_end", "t": 115})
+        + "\n",
+        encoding="utf-8",
+    )
+    reader.paths.provenance_json.write_text(
+        json.dumps({"settings": {"capture": {"telemetry_interval": 2.0}}}), encoding="utf-8"
+    )
+    gpu = gpu_energy(RunReader(reader.paths.root))
+    assert gpu["seconds_covered"] == pytest.approx(110)
+    assert gpu["joules"] == pytest.approx(11_000)
+
+
+def test_one_sample_a_session_measures_nothing_when_no_interval_was_recorded(
+    isolated: Path,
+) -> None:
+    samples = [{"t": float(t), "m": {"gpu/power_w": 100.0}} for t in (5, 3605, 7205)]
+    reader = _write_run(isolated, "sparse-unasked", samples, started_at=0.0, ended_at=7210.0)
+    reader.paths.events.write_text(
+        "".join(
+            json.dumps({"type": kind, "t": t}) + "\n"
+            for kind, t in [
+                ("run_start", 0),
+                ("run_end", 10),
+                ("resume", 3600),
+                ("run_end", 3610),
+                ("resume", 7200),
+                ("run_end", 7210),
+            ]
+        ),
+        encoding="utf-8",
+    )
+    gpu = gpu_energy(reader)
+    assert not gpu["joules"] and not gpu["seconds_covered"]
+    assert gpu["seconds_not_covered"] == pytest.approx(20)

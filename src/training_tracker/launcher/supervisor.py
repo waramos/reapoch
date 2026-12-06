@@ -269,7 +269,9 @@ def _run_key(root: Path) -> str:
     except OSError:
         found = None
     key = f"{found.st_dev}:{found.st_ino}" if found and found.st_ino else os.path.normcase(real)
-    _unfinished_at.setdefault(key, Path(real))
+    if found or key not in _unfinished_at:
+        # Where it was last seen: a directory known by its number may have been renamed.
+        _unfinished_at[key] = Path(real)
     return key
 
 
@@ -308,6 +310,10 @@ def _release_finished(only: Path | None = None) -> None:
             if not done():
                 continue
             root = _unfinished_at.get(key, Path(key))
+            if not root.is_dir():
+                # Renamed since: kept, and let go of where it is next seen. Dropping it
+                # here left the record naming this process for as long as it lived.
+                continue
             status_json = RunPaths(root).status_json
             with run_lock_if_free(root):
                 status = read_json(status_json, {}) or {}
@@ -316,6 +322,7 @@ def _release_finished(only: Path | None = None) -> None:
         except Exception:  # noqa: BLE001 - asked, and written, again at the next launch
             continue
         _unfinished.pop(key, None)
+        _unfinished_at.pop(key, None)
 
 
 def _held(root: Path, recorded: Any) -> bool:

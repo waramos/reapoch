@@ -62,6 +62,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `tt queue run` no longer takes a run its own script marked finished for a process that ended: when the worker died before it saw the exit, the script is checked for and the queue waits while it lives.
 - `tt pull` says when it stopped at the 512 MiB one pull brings, and that the run it stopped at is not whole until it is pulled again; before, it ended as if the copy were complete.
 - `tt stop --kill` reads the run's record again once its supervisor is gone, so a child that started in the meantime is ended and not left training behind a run marked stopped; on Windows a supervisor that vanishes as it is asked no longer ends the command with an error.
+- `tt price` gives the day's mean by the time each price held, as an account does.
+- A run renamed while a writer of its last session was still at work is let go by its launcher where it is next seen, and not left naming a process that no longer holds it.
 - A live price is applied to the energy used while it held: a stretch of power that crosses a price change or UTC midnight is divided there, where before half of it was priced at each end.
 - Pre-flight does not ask again for a dataset that was already in memory when it read the free memory; `data.resident_in_account` says which was done.
 - The Trainer uses float16 mixed precision on MPS only with a gradient scaler that was seen to work, and trains in full precision (with an `amp_unavailable` event and a warning) where none does.

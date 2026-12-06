@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import argparse
-import statistics
 import time
 from datetime import UTC, date, datetime
 from typing import Any
 
 from .. import settings
-from ..store.prices import PROVIDERS, get_day, mirror_base, source_parts, terms_lines
+from ..store.prices import (
+    PROVIDERS,
+    _mean_rate,
+    get_day,
+    mirror_base,
+    source_parts,
+    terms_lines,
+)
 from .read_cli import ReadError, json_document
 
 _GUIDANCE = (
@@ -58,6 +64,8 @@ def cmd_price(args: argparse.Namespace) -> int:
     except ValueError as exc:
         raise ReadError(f"tt price: {exc}.", "error", 1) from None
     values = [r[2] for r in entry["intervals"]]
+    # By the time each price held, as an account does: rows are not all one length.
+    mean = _mean_rate(entry["intervals"])
     current = next((r[2] for r in entry["intervals"] if r[0] <= time.time() < r[1]), None)
     adder = cfg.get("price_adder_per_kwh")
     provider, zone = source_parts(source)
@@ -65,13 +73,13 @@ def cmd_price(args: argparse.Namespace) -> int:
         **entry,
         "date": day.isoformat(),
         "zone": zone,
-        "mean_per_kwh": statistics.mean(values),
+        "mean_per_kwh": mean,
         "lowest_per_kwh": min(values),
         "highest_per_kwh": max(values),
         "current_per_kwh": current,
         "currency": entry["intervals"][0][3],
         "adder_per_kwh": adder,
-        "cost_price_per_kwh": statistics.mean(values) + (adder or 0),
+        "cost_price_per_kwh": mean + (adder or 0),
         "current_cost_price_per_kwh": current + (adder or 0) if current is not None else None,
     }
     spec = PROVIDERS[provider]

@@ -1114,3 +1114,34 @@ def test_a_run_is_one_run_however_its_directory_is_spelt(store, tmp_path, monkey
         assert supervisor._run_key(shouted) == supervisor._run_key(one)
     # A directory that is not there yet is still named, by its path.
     assert supervisor._run_key(tmp_path / "runs" / "later")
+
+
+def test_a_run_renamed_while_its_writers_lingered_is_let_go_where_it_is_next_seen(
+    store, tmp_path, monkeypatch
+):
+    from training_tracker._util import atomic_write_json, read_json
+    from training_tracker.launcher import supervisor
+    from training_tracker.store.layout import RunPaths
+
+    monkeypatch.setattr(supervisor, "_unfinished", {})
+    monkeypatch.setattr(supervisor, "_unfinished_at", {})
+    old, new = tmp_path / "runs" / "before", tmp_path / "runs" / "after"
+    RunPaths(old).ensure()
+    atomic_write_json(
+        RunPaths(old).status_json, {"state": "finished", "supervisor_pid": os.getpid()}
+    )
+    key = supervisor._run_key(old)
+    supervisor._unfinished[key] = lambda: True
+    old.rename(new)
+    # Its writers have ended, and the place it was is empty: nothing to write, and the
+    # run is not forgotten for that.
+    supervisor._release_finished()
+    if key == supervisor._run_key(new):
+        # Known by its number: seen again under its new name, it is let go there.
+        assert key in supervisor._unfinished
+        supervisor._release_finished()
+        assert key not in supervisor._unfinished
+        assert read_json(RunPaths(new).status_json, {})["supervisor_pid"] is None
+    else:
+        # A volume that numbers no directory knows a run by its path alone.
+        assert key in supervisor._unfinished

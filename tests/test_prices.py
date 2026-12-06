@@ -1142,3 +1142,14 @@ def test_the_days_mean_price_is_by_time_not_by_row():
         for q in range(48)
     ]
     assert prices._mean_rate(rows) == pytest.approx(0.2)
+
+
+def test_tt_price_gives_the_mean_by_time_as_an_account_does(store, monkeypatch, capsys):
+    # Twelve hours at 0.1 in twelve rows and twelve at 0.3 in forty-eight: 0.2, not 0.26.
+    stamps = [START + h * 3600 for h in range(12)]
+    stamps += [START + 12 * 3600 + q * 900 for q in range(48)]
+    network(monkeypatch, _charts_stamps(stamps, [100.0] * 12 + [300.0] * 48))
+    assert main(["price", "--source", SOURCE, "--date", str(DAY), "--json"]) == 0
+    document = json.loads(capsys.readouterr().out)
+    assert document["mean_per_kwh"] == pytest.approx(0.2)
+    assert document["cost_price_per_kwh"] == pytest.approx(0.2)

@@ -562,9 +562,12 @@ def test_a_script_still_alive_after_it_said_finished_holds_the_queue(store, tmp_
     # record the exit. This test's own process stands in for the script.
     status = {"state": "finished", "pid": os.getpid(), "started_at": time.time()}
     job = _left_running(tmp_path, status)
-    with pytest.raises(RuntimeError, match="still alive"):
+    with pytest.raises(RuntimeError, match="still alive") as raised:
         jobs._recover_crashed()
     assert jobs.get(job["id"])["state"] == "running"
+    # `tt stop` cannot end it, so the message does not send the user there.
+    assert "end it yourself" in str(raised.value) and "Stop it with" not in str(raised.value)
+    assert f"id {os.getpid()}" in str(raised.value)
 
 
 def test_a_run_whose_exit_the_launcher_saw_is_over_whatever_has_its_pid(store, tmp_path):

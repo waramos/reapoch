@@ -343,6 +343,16 @@ def _recover_crashed() -> None:
             # By the process's start as well as its id: after a restart of the machine the
             # id may belong to anything, and `tt stop` would rightly refuse to touch it.
             if any(run_process_alive(status.get(key), status) for key in ("pid", "supervisor_pid")):
+                if ended:
+                    # `tt stop` asks a script that no longer listens, and `--kill` sends
+                    # nothing to a run that reached a final state.
+                    raise RuntimeError(
+                        f"run {run_id} was started by a worker that is gone. Its script "
+                        f"recorded that it {status.get('state')}, and its process (id "
+                        f"{status.get('pid')}) is still alive. `tt stop` does not end a run "
+                        "that has recorded its end: wait for the process, or end it "
+                        "yourself, then start the worker again"
+                    )
                 raise RuntimeError(
                     f"run {run_id} was started by a worker that is gone, and its training "
                     f"process is still alive. Stop it with `tt stop {run_id}` or wait for "
