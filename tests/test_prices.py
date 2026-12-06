@@ -389,8 +389,10 @@ def test_sample_arithmetic_adder_daily_mean_and_negative_cost(store, monkeypatch
         gpu_energy(reader), price_source=SOURCE, other_watts=100, price_adder_per_kwh=0.1
     )
     # By the time it was used: 400 J at -0.1, 200 J at 0.5, and the last second, which no
-    # interval covers, 200 J at the mean + adder (0.2).
-    assert result["cost"] == pytest.approx(100 / 3_600_000)
+    # interval covers, 200 J at the mean + adder. The mean is by time: two seconds at
+    # -0.2 and one at 0.4 make 0, so 0.1 with the adder.
+    assert result["cost"] == pytest.approx(80 / 3_600_000)
+    assert live_mean(result) == pytest.approx(0.0)
     live = result["live_price"]
     assert live["interval_kwh"] == pytest.approx(600 / 3_600_000)
     assert live["daily_mean_kwh"] == pytest.approx(200 / 3_600_000)
@@ -400,6 +402,11 @@ def test_sample_arithmetic_adder_daily_mean_and_negative_cost(store, monkeypatch
     entry["intervals"] = [[START, START + 5, -0.2, "EUR"]]
     result = energy_account(gpu_energy(reader), price_source=SOURCE)
     assert result["cost"] == pytest.approx(-80 / 3_600_000)
+
+
+def live_mean(result):
+    (day,) = result["live_price"]["days"].values()
+    return day["mean_per_kwh"]
 
 
 def test_missing_day_fallback_no_price_and_mixed_currencies(store, monkeypatch):
@@ -1083,3 +1090,55 @@ def test_no_price_or_cost_is_labelled_that_is_not_there(store, monkeypatch):
     both = energy_account(gpu_energy(reader), price_source=SOURCE, other_watts=100)
     assert both["labels"]["price_per_kwh"] == "fetched"
     assert both["labels"]["cost"] == "measured + entered + fetched"
+
+
+def _charts_stamps(stamps, values):
+    return json.dumps(
+        {
+            "license_info": "CC BY 4.0 from Bundesnetzagentur | SMARD.de",
+            "unix_seconds": stamps,
+            "price": values,
+            "unit": "EUR / MWh",
+            "deprecated": False,
+        }
+    ).encode()
+
+
+def test_a_day_that_changes_from_hours_to_quarter_hours_keeps_its_hours(monkeypatch):
+    # Twelve hourly rows, then forty-eight quarter hours: the whole day has a price.
+    stamps = [START + h * 3600 for h in range(12)]
+    stamps += [START + 12 * 3600 + q * 900 for q in range(48)]
+    network(monkeypatch, _charts_stamps(stamps, [100.0] * len(stamps)))
+    result = prices.fetch_day(SOURCE, DAY)
+    spans = [tuple(row[:2]) for row in result["intervals"]]
+    assert spans[0] == (START, START + 3600) and spans[11][1] == START + 12 * 3600
+    assert spans[12] == (START + 12 * 3600, START + 12 * 3600 + 900)
+    assert sum(b - a for a, b in spans) == 86400 and result["complete"] is True
+
+
+def test_a_day_that_changes_from_quarter_hours_to_hours_keeps_its_hours(monkeypatch):
+    stamps = [START + q * 900 for q in range(48)]
+    stamps += [START + 12 * 3600 + h * 3600 for h in range(12)]
+    network(monkeypatch, _charts_stamps(stamps, [100.0] * len(stamps)))
+    result = prices.fetch_day(SOURCE, DAY)
+    spans = [tuple(row[:2]) for row in result["intervals"]]
+    assert spans[47] == (START + 47 * 900, START + 48 * 900)
+    assert spans[48] == (START + 12 * 3600, START + 13 * 3600)
+    assert sum(b - a for a, b in spans) == 86400 and result["complete"] is True
+
+
+def test_a_stamp_that_goes_back_is_refused_even_where_no_price_is_given():
+    # The row without a price hid the step back, and the row after it reached over the day.
+    stamps = [START, START + 900, START + 86400, START + 1800, START + 2700]
+    with pytest.raises(ValueError, match="out of order"):
+        prices._charts(_charts_stamps(stamps, [100.0, 100.0, None, 100.0, 100.0]))
+
+
+def test_the_days_mean_price_is_by_time_not_by_row():
+    # Twelve hours at 0.1 in one row and twelve at 0.3 in forty-eight: 0.2, not 0.296.
+    rows = [[START, START + 12 * 3600, 0.1, "EUR"]]
+    rows += [
+        [START + 12 * 3600 + q * 900, START + 12 * 3600 + (q + 1) * 900, 0.3, "EUR"]
+        for q in range(48)
+    ]
+    assert prices._mean_rate(rows) == pytest.approx(0.2)

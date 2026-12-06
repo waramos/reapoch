@@ -60,18 +60,24 @@ def _charts(body: bytes) -> tuple[list[list[Any]], str, str | None]:
         raise ValueError("Energy-Charts returned incomplete timestamp arrays")
     rows = []
     stamps = [_number(stamp) for stamp in stamps]
-    # The series has one step, the shortest there is between two stamps. A stamp the
-    # source left out leaves that time without a price, and the day incomplete.
-    steps = [b - a for a, b in zip(stamps, stamps[1:], strict=False) if b > a]
-    if not steps:
-        raise ValueError("Energy-Charts returned incomplete timestamp arrays")
-    step = min(steps)
-    for i, value in enumerate(values):
-        start = stamps[i]
-        end = min(stamps[i + 1], start + step) if i + 1 < len(stamps) else start + step
+    # A stamp that does not follow the one before it would give a row no length, or one
+    # reaching back over other rows, whether or not that row carries a price.
+    if any(b <= a for a, b in zip(stamps, stamps[1:], strict=False)):
+        raise ValueError("Energy-Charts returned timestamps out of order")
+    # A stamp the source left out leaves that time without a price, and the day
+    # incomplete; a change of step within the day keeps each row its own length.
+    for start, seconds, value in zip(stamps, _daycache.row_seconds(stamps), values, strict=True):
         if value is not None:
-            rows.append([start, end, _number(value) / 1000, "EUR"])
+            rows.append([start, start + seconds, _number(value) / 1000, "EUR"])
     return rows, str(data.get("license_info", "")), None
+
+
+def _mean_rate(intervals: list[Any]) -> float:
+    """The day's mean price by the time each price held, not by the number of rows."""
+    seconds = sum(max(0.0, r[1] - r[0]) for r in intervals)
+    if seconds <= 0:
+        return statistics.mean(r[2] for r in intervals)
+    return sum(r[2] * max(0.0, r[1] - r[0]) for r in intervals) / seconds
 
 
 def _energinet(body: bytes) -> tuple[list[list[Any]], str, str | None]:
@@ -695,7 +701,7 @@ def price_samples(
             intervals = entry["intervals"]
             fetched_currency = intervals[0][3]
             match = next((r for r in intervals if r[0] <= stamp < r[1]), None)
-            rate = match[2] if match else statistics.mean(r[2] for r in intervals)
+            rate = match[2] if match else _mean_rate(intervals)
             if match:
                 interval_kwh += kwh
             else:
@@ -732,7 +738,7 @@ def price_samples(
                 "mirror": v.get("mirror"),
                 "complete": bool(v.get("complete")),
                 "intervals": len(v["intervals"]),
-                "mean_per_kwh": statistics.mean(r[2] for r in v["intervals"]),
+                "mean_per_kwh": _mean_rate(v["intervals"]),
             }
             for k, v in days.items()
             if v

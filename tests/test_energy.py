@@ -1237,3 +1237,58 @@ def test_no_energy_per_improvement_between_different_splits_or_reductions(
         assert why in out and "Wh per " not in out
     assert main(["compare", val.id, same.id]) == 0
     assert "Wh per " in capsys.readouterr().out
+
+
+def test_a_pause_between_sessions_is_not_the_sampling_interval(isolated: Path) -> None:
+    # Four short sessions an hour apart, and only one of them has two samples. The
+    # pauses outnumber the intervals inside a session; taken as ordinary, a pair across a
+    # pause was no gap, and the seconds of a session on either side of it were counted
+    # as measured.
+    stamps = [5, 3605, 7205, 7207, 10805]
+    samples = [{"t": float(t), "m": {"gpu/power_w": 100.0}} for t in stamps]
+    reader = _write_run(isolated, "pauses", samples, started_at=0.0, ended_at=10810.0)
+    reader.paths.events.write_text(
+        "".join(
+            json.dumps({"type": kind, "t": t}) + "\n"
+            for kind, t in [
+                ("run_start", 0),
+                ("run_end", 10),
+                ("resume", 3600),
+                ("run_end", 3610),
+                ("resume", 7200),
+                ("run_end", 7210),
+                ("resume", 10800),
+                ("run_end", 10810),
+            ]
+        ),
+        encoding="utf-8",
+    )
+    gpu = gpu_energy(reader)
+    assert gpu["seconds_covered"] == pytest.approx(2)
+    assert gpu["joules"] == pytest.approx(200)
+    assert gpu["seconds_not_covered"] == pytest.approx(28)
+
+
+def test_one_sample_a_session_falls_back_on_the_interval_asked_for(isolated: Path) -> None:
+    stamps = [5, 3605, 7205]
+    samples = [{"t": float(t), "m": {"gpu/power_w": 100.0}} for t in stamps]
+    reader = _write_run(isolated, "sparse", samples, started_at=0.0, ended_at=7210.0)
+    reader.paths.events.write_text(
+        "".join(
+            json.dumps({"type": kind, "t": t}) + "\n"
+            for kind, t in [
+                ("run_start", 0),
+                ("run_end", 10),
+                ("resume", 3600),
+                ("run_end", 3610),
+                ("resume", 7200),
+                ("run_end", 7210),
+            ]
+        ),
+        encoding="utf-8",
+    )
+    reader.paths.provenance_json.write_text(
+        json.dumps({"settings": {"capture": {"telemetry_interval": 2.0}}}), encoding="utf-8"
+    )
+    gpu = gpu_energy(RunReader(reader.paths.root))
+    assert not gpu["joules"] and not gpu["seconds_covered"]

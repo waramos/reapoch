@@ -291,6 +291,9 @@ def m_phate(
                 title=f"M-PHATE of hidden units, coloured by {colour}",
                 params=params,
                 seconds=clock.seconds,
+                # A recorded history is read and embedded on the CPU: the device the
+                # command selected did none of this work, and its name is not put on it.
+                backend="cpu" if history is not None and sink.backend else None,
             )
     return results["time"]
 

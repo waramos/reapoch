@@ -33,6 +33,22 @@ RETRY_SETTLED = 24 * 3600.0
 _CACHE_ONLY = ContextVar("energy_cache_only", default=False)
 
 
+def row_seconds(stamps: list[float]) -> list[float]:
+    """How long each row of a series of rising start times lasts.
+
+    A row lasts until the next one when a neighbouring pair is as far apart: that is the
+    series' step there, and a day that changes from hours to quarter hours keeps both.
+    A distance no neighbour shares is a stamp the source left out, and the row lasts as
+    long as the shorter step beside it. The last row lasts as long as the one before it.
+    """
+    gaps = [b - a for a, b in zip(stamps, stamps[1:], strict=False)]
+    seconds = []
+    for i, gap in enumerate(gaps):
+        beside = [gaps[j] for j in (i - 1, i + 1) if 0 <= j < len(gaps)]
+        seconds.append(gap if not beside or gap in beside else min(gap, *beside))
+    return [*seconds, seconds[-1]]
+
+
 @contextmanager
 def cache_only():
     """Read electricity caches without fetching or waiting in this context."""

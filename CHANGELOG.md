@@ -54,6 +54,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A launch that raises before its script starts no longer leaves the run held by a queue worker that lives on.
 - `tt pull` refuses to write through a Windows junction in the local store, as it does a symbolic link, and the sending side leaves out what a junction leads to.
 - A `tt.local.toml` in a project reached through a link is checked against the repository the link leads to, and a repository git names and cannot open counts as not checked: neither can now apply a committed file's machine settings.
+- A day of Energy-Charts prices or generation that changes its step (hours to quarter hours) keeps every row its own length; before, every row was cut to the shortest step and most of such a day had no price or mix. Price stamps that go back are refused, as generation stamps were.
+- The day's mean price, used where no interval covers a moment and shown as `mean_per_kwh`, is weighted by how long each price held, not by the number of rows.
+- The ordinary sampling interval of GPU power is read from samples within one session: pauses between short sessions no longer pass for it and hide the gaps.
+- M-PHATE from a recorded history of activations is labelled `cpu`, where it is computed, whatever backend `tt analyze` selected.
 - A live price is applied to the energy used while it held: a stretch of power that crosses a price change or UTC midnight is divided there, where before half of it was priced at each end.
 - Pre-flight does not ask again for a dataset that was already in memory when it read the free memory; `data.resident_in_account` says which was done.
 - The Trainer uses float16 mixed precision on MPS only with a gradient scaler that was seen to work, and trains in full precision (with an `amp_unavailable` event and a warning) where none does.

@@ -382,11 +382,11 @@ def _charts(bodies: list[tuple[date, str, bytes]]) -> tuple[list, dict]:
         if len(record["data"]) != len(stamps):
             raise ValueError("incomplete generation arrays")
         series.append((source, record["data"]))
-    # The series has one step, the shortest there is between two stamps. A stamp the
-    # source left out leaves that time without a mix, and the day incomplete.
-    step = min(b - a for a, b in zip(stamps, stamps[1:], strict=False))
+    # A stamp the source left out leaves that time without a mix, and the day
+    # incomplete; a change of step within the day keeps each row its own length.
+    lengths = _daycache.row_seconds(stamps)
     for i, start in enumerate(stamps):
-        end = min(stamps[i + 1], start + step) if i + 1 < len(stamps) else start + step
+        end = start + lengths[i]
         values = {}
         for source, values_by_time in series:
             value = values_by_time[i]

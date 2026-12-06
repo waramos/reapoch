@@ -792,3 +792,23 @@ def test_nyiso_rows_off_the_five_minutes_neither_overlap_nor_cross_midnight(monk
         (START + 86400 - 600, START + 86400 - 300),
         (START + 86400 - 180, START + 86400),
     ]
+
+
+def test_a_mix_that_changes_from_hours_to_quarter_hours_keeps_its_hours(monkeypatch):
+    stamps = [START + h * 3600 for h in range(12)]
+    stamps += [START + 12 * 3600 + q * 900 for q in range(48)]
+    network(
+        monkeypatch,
+        encoded(
+            {
+                "unix_seconds": stamps,
+                "production_types": [{"name": "Solar", "data": [100] * len(stamps)}],
+                "license_info": "provider's licence",
+            }
+        ),
+    )
+    entry = grid.fetch_day("energy-charts:de", DAY)
+    spans = [tuple(row[:2]) for row in entry["intervals"]]
+    assert spans[0] == (START, START + 3600)
+    assert spans[12] == (START + 12 * 3600, START + 12 * 3600 + 900)
+    assert sum(b - a for a, b in spans) == 86400

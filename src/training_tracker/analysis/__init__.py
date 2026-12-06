@@ -403,8 +403,12 @@ class Sink:
         images: dict[str, torch.Tensor | bytes] | None = None,
         seconds: float | None = None,
         image_scale: int = 1,
+        backend: str | None = None,
     ) -> dict[str, Any]:
         """Store one result. Image tensors (H x W or H x W x 3 in [0, 1]) are encoded as PNG.
+
+        `backend` names where this one result was computed, when that is not where the
+        rest of the sink's results are.
 
         Returns the stored record; its `name` may carry a numeric suffix if
         the requested name was taken, and `images` lists the stored paths.
@@ -427,7 +431,7 @@ class Sink:
                 params=params,
                 images=encoded,
                 seconds=seconds,
-                backend=self.backend,
+                backend=backend or self.backend,
             )
         self.recorded.append(record["name"])
         return record

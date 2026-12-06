@@ -274,6 +274,13 @@ def test_the_analysis_reads_the_recorded_history_within_its_limits(tmp_path) -> 
     assert "m_phate" in ANALYSES and ORDER[-1] == "m_phate"
 
 
+def test_a_recorded_history_is_labelled_cpu_whatever_backend_was_selected(tmp_path) -> None:
+    ctx = record_rotating_groups(tmp_path)
+    m_phate(Sink(tmp_path, step=70, backend="cuda"), ctx, max_nodes=12, max_timepoints=4, t=2)
+    for colour in ("time", "layer"):
+        assert load_result(tmp_path, f"m-phate-{colour}-step70")["backend"] == "cpu"
+
+
 def test_the_most_changeable_units_are_the_ones_kept(tmp_path) -> None:
     model = torch.nn.Sequential(torch.nn.Linear(8, 5, bias=False))
     recorder = ActivationRecorder(tmp_path, model, ["0"], torch.eye(8))

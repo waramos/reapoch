@@ -190,15 +190,22 @@ def gpu_energy(reader: RunReader) -> dict[str, Any]:
         }
 
     samples.sort(key=lambda pair: pair[0])
-    dts = [t1 - t0 for (t0, _), (t1, _) in itertools.pairwise(samples) if t1 > t0]
-    # The lower of the two middle values: with few samples, the mean of an ordinary
-    # interval and a gap would make the gap itself look ordinary.
-    median_dt = statistics.median_low(dts) if dts else 0.0
+    every = [(t0, t1) for (t0, _), (t1, _) in itertools.pairwise(samples) if t1 > t0]
+    # What is ordinary is read from pairs taken within one stretch of training. A pair
+    # that spans a pause between two sessions is the pause, not the sampler: counted in,
+    # a run of short sessions had its pauses as its ordinary interval and none was a gap.
+    within = [(t0, t1) for t0, t1 in every if any(a <= t0 and t1 <= b for a, b in stretches)]
+    dts = [t1 - t0 for t0, t1 in (within if stretches else every)]
     # A single interval cannot say what is ordinary: two samples an hour apart have an
     # hour as their median. Then the interval the run asked for is used, when it was
     # recorded. With more, what was observed stands: a sampler may run slower than it was
     # asked to, and its samples are still one unbroken record.
     asked = _asked_interval(reader) if len(dts) < 2 else None
+    if not dts and asked is None:
+        dts = [t1 - t0 for t0, t1 in every]
+    # The lower of the two middle values: with few samples, the mean of an ordinary
+    # interval and a gap would make the gap itself look ordinary.
+    median_dt = statistics.median_low(dts) if dts else 0.0
     gap_limit = max(_MIN_GAP_SECONDS, _GAP_MEDIAN_FACTOR * (asked or median_dt))
 
     price_samples = []
