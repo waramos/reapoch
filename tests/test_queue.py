@@ -581,3 +581,17 @@ def test_a_run_whose_exit_the_launcher_saw_is_over_whatever_has_its_pid(store, t
     job = _left_running(tmp_path, status)
     jobs._recover_crashed()
     assert jobs.get(job["id"])["state"] == "failed"
+
+
+@pytest.mark.skipif(not STARTS_READABLE, reason="a process's start time is not read here")
+def test_the_process_named_as_alive_is_the_one_that_is(store, tmp_path):
+    # The script is gone; the supervisor that took the run over is still closing it.
+    status = {
+        "state": "finished",
+        "pid": 2**22 + 12345,
+        "supervisor_pid": os.getpid(),
+        "started_at": time.time(),
+    }
+    _left_running(tmp_path, status)
+    with pytest.raises(RuntimeError, match=f"id {os.getpid()}\\)"):
+        jobs._recover_crashed()

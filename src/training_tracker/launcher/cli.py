@@ -651,6 +651,10 @@ def _kill_run(reader: RunReader) -> int:
         # and a supervisor that died has left it running. Marking the run stopped from
         # the first reading left that child training.
         status = reader.status()
+        # What refused the first reading refuses this one: the record may be another
+        # machine's by now, on a store two machines share.
+        if status.get("host") and status["host"] != socket.gethostname():
+            raise Refusal("refusing to kill a run recorded on another host", "refused", 1)
     pid = status.get("pid")
     if pid_alive(pid) and not run_process_alive(pid, status):
         raise Refusal(

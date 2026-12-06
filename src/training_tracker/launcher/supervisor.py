@@ -296,6 +296,8 @@ def _let_go_unstarted(root: Path) -> None:
                 failure={"type": "LaunchError", "message": "the launch did not start"},
             )
         atomic_write_json(status_json, {**status, "supervisor_pid": None})
+        # Let go of here and now: where the run is need not be remembered.
+        _unfinished_at.pop(key, None)
     except Exception:  # noqa: BLE001 - the error being raised is the one to report
         # Nothing of this launch's writes: let go of at the next launch.
         _unfinished[key] = lambda: True

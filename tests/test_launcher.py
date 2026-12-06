@@ -1145,3 +1145,20 @@ def test_a_run_renamed_while_its_writers_lingered_is_let_go_where_it_is_next_see
     else:
         # A volume that numbers no directory knows a run by its path alone.
         assert key in supervisor._unfinished
+
+
+def test_a_launch_let_go_of_at_once_leaves_nothing_remembered(store, tmp_path, monkeypatch):
+    from training_tracker._util import atomic_write_json
+    from training_tracker.launcher import supervisor
+    from training_tracker.store.layout import RunPaths
+
+    monkeypatch.setattr(supervisor, "_unfinished", {})
+    monkeypatch.setattr(supervisor, "_unfinished_at", {})
+    for name in ("one", "two", "three"):
+        root = tmp_path / "runs" / name
+        RunPaths(root).ensure()
+        atomic_write_json(
+            RunPaths(root).status_json, {"state": "created", "supervisor_pid": os.getpid()}
+        )
+        supervisor._let_go_unstarted(root)
+    assert supervisor._unfinished == {} and supervisor._unfinished_at == {}

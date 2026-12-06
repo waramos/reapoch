@@ -191,8 +191,9 @@ def gpu_energy(reader: RunReader) -> dict[str, Any]:
 
     samples.sort(key=lambda pair: pair[0])
     # A later session begins with a process of its own and a sampler of its own: a pair of
-    # samples with such a beginning between them is the pause before it, never an interval
-    # the sampler kept. It says nothing of what is ordinary and is not measured time.
+    # samples with such a beginning between them may be the pause before it, and is left
+    # out of what is ordinary. It is still measured time when it is no longer than a gap:
+    # under the launcher the new sampler starts a little before the script says `resume`.
     resumes = [a for a, _ in stretches[1:]]
 
     def over_a_pause(t0: float, t1: float) -> bool:
@@ -237,7 +238,7 @@ def gpu_energy(reader: RunReader) -> dict[str, Any]:
             span = s1 - s0
             if span <= 0.0:
                 continue
-            if dt > gap_limit or over_a_pause(t0, t1):
+            if dt > gap_limit:
                 seconds_not_covered += span
                 continue
             p0 = w0 + (w1 - w0) * (s0 - t0) / dt

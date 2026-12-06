@@ -355,3 +355,22 @@ def test_kill_goes_on_when_the_supervisors_event_is_gone(kill_store, monkeypatch
     assert cli.main(["stop", reader.id, "--kill"]) == 0
     assert killed == [222]
     assert reader.status()["state"] == "stopped"
+
+
+def test_kill_refuses_a_record_that_became_another_hosts_while_it_waited(kill_store, monkeypatch):
+    reader = record(kill_store, state="running", supervisor_pid=111)
+    alive = {111}
+    killed = _fake_processes(monkeypatch, alive)
+    monkeypatch.setattr("socket.gethostname", lambda: "local-host")
+
+    def asked(pid):
+        # Another machine takes the run on a shared store; its child's id is in use here.
+        atomic_write_json(
+            reader.paths.status_json, {**reader.status(), "pid": 222, "host": "other-host"}
+        )
+        alive.discard(111)
+        alive.add(222)
+
+    monkeypatch.setattr(cli, "request_supervisor_kill", asked)
+    assert cli.main(["stop", reader.id, "--kill"]) == 1
+    assert killed == [] and reader.status()["state"] == "running"
