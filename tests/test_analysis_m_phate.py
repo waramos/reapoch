@@ -449,3 +449,12 @@ def test_a_model_with_no_weights_runs_where_its_buffers_are(monkeypatch) -> None
     model = torch.nn.Sequential(torch.nn.ReLU())
     activations.layer_activations(model, ["0"], torch.ones(2, 3))
     assert sent == ["xpu:0"]
+
+
+def test_a_record_that_describes_nothing_is_no_recording() -> None:
+    from training_tracker.analysis.activations import _described
+
+    whole = {"probe": "abc", "layers": ["0"], "widths": {"0": 4}, "max_units": 4}
+    assert _described(whole)
+    for field, empty in (("layers", []), ("widths", {}), ("max_units", 0)):
+        assert not _described({**whole, field: empty}), field

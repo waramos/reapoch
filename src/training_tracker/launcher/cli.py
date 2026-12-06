@@ -2028,6 +2028,13 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 f"and none works ({amp.get('grad_scaler_reason')}); the Trainer trains in "
                 "full precision"
             )
+        elif amp.get("supported") and caps.get("amp") is False:
+            # The same check the Trainer goes by: a speed measured where float16 did not
+            # give the right numbers is no reason to turn it on.
+            print(
+                "             mixed precision: not used here, its check did not pass on this "
+                "backend (amp=no); the Trainer trains in full precision"
+            )
         elif amp.get("supported") and amp.get("speedup"):
             speedup = amp["speedup"]
             if speedup >= 1.1:

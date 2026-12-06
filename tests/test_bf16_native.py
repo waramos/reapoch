@@ -186,3 +186,9 @@ def test_doctor_offers_no_speed_where_no_gradient_scaler_works(monkeypatch, tmp_
     monkeypatch.setattr(cli, "_smoke", lambda *a: {"ok": True, "amp": {**amp, "grad_scaler": True}})
     assert cli.main(["doctor", "--smoke", "--backend", "xpu"]) == 0
     assert "worth enabling" in capsys.readouterr().out
+    # Nor where the float16 check itself did not pass, which is what the Trainer goes by.
+    failed = {"ok": True, "capabilities": {"amp": False}, "amp": {**amp, "grad_scaler": True}}
+    monkeypatch.setattr(cli, "_smoke", lambda *a: failed)
+    assert cli.main(["doctor", "--smoke", "--backend", "xpu"]) == 0
+    out = capsys.readouterr().out
+    assert "worth enabling" not in out and "trains in full precision" in " ".join(out.split())

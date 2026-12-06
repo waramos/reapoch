@@ -149,9 +149,11 @@ def cmd_pull(args: argparse.Namespace) -> int:
                           file=sys.stderr, flush=True)  # fmt: skip
             # While following, the next pull brings the rest without being asked.
             if entry.get("more") and not args.follow:
+                # Either reason: a file that can never be read is said on every pull.
                 print(f"[tt] {stamp} {run}: there is more than the {_bytes(MAX_PULL_BYTES)} one "
-                      "pull brings, and this run and those after it are not whole yet: "
-                      "run tt pull again", file=sys.stderr, flush=True)  # fmt: skip
+                      "pull brings, or a file there could not be read this time. This run "
+                      "and those after it are not whole yet: run tt pull again",
+                      file=sys.stderr, flush=True)  # fmt: skip
         if not changed and not args.follow:
             print("[tt] nothing new")
 

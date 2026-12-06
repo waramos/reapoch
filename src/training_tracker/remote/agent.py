@@ -116,7 +116,9 @@ def main(request):
             for rel, path, offset, size, mtime in changes:
                 length = size - offset
                 if length > budget:
-                    more = run
+                    # The first run that is not whole: one before it may have had a file
+                    # that could not be read.
+                    more = more or run
                     return  # the rest comes with the next pull
                 try:
                     with open(path, "rb") as handle:

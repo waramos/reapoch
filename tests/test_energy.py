@@ -1423,6 +1423,54 @@ def test_sessions_recorded_over_the_same_time_have_no_energy_total(isolated) -> 
     assert "over the same time" in gpu["reason"] and gpu["samples"] == 6
 
 
+def test_sessions_apart_but_out_of_order_are_still_two_stretches(isolated) -> None:
+    # The clock was set back ten minutes between two sessions that share no time.
+    stamps = [*range(1000, 1101, 10), *range(500, 601, 10)]
+    samples = [{"t": float(t), "m": {"gpu/power_w": 100.0}} for t in stamps]
+    reader = _write_run(isolated, "clock-back-apart", samples, started_at=500.0, ended_at=1100.0)
+    _events(reader, [("run_start", 1000), ("run_end", 1100), ("resume", 500), ("run_end", 600)])
+    gpu = gpu_energy(reader)
+    assert gpu["measured"] is True and gpu["joules"] == pytest.approx(20000)
+    assert gpu["seconds_covered"] == pytest.approx(200)
+
+
+def test_a_sample_taken_in_the_pause_is_not_joined_to_the_session_before(isolated) -> None:
+    # The second session's sampler takes its first sample, idle, before `resume` at 18.
+    watts = [(t, 200.0) for t in (0, 2, 4, 6, 8)] + [(16.5, 20.0)]
+    watts += [(t, 200.0) for t in (18.5, 20.5, 22.5, 24.5, 26.5)]
+    samples = [{"t": float(t), "m": {"gpu/power_w": w}} for t, w in watts]
+    reader = _write_run(isolated, "idle-head", samples, started_at=0.0, ended_at=28.0)
+    _events(reader, [("run_start", 0), ("run_end", 10), ("resume", 18), ("run_end", 28)])
+    gpu = gpu_energy(reader)
+    # 0 to 8 and 18.5 to 26.5 at 200 W, and the half second the new sampler's first
+    # interval covers. A line from 8 to the idle sample used to count 8 to 10 as well.
+    assert gpu["joules"] == pytest.approx(1600 + 1600 + 0.5 * (155 + 200) * 0.5)
+    assert gpu["seconds_not_covered"] == pytest.approx(2)
+
+
+def test_pauses_do_not_pass_for_the_usual_interval(isolated) -> None:
+    # Three sessions; the later ones' samplers start a second before `resume`.
+    stamps = [0, 2, 101, 102, 104, 203, 204, 206, 260, 262]
+    samples = [{"t": float(t), "m": {"gpu/power_w": 100.0}} for t in stamps]
+    reader = _write_run(isolated, "short-sessions", samples, started_at=0.0, ended_at=262.0)
+    _events(reader, [("run_start", 0), ("run_end", 2), ("resume", 102), ("run_end", 104),
+                     ("resume", 204), ("run_end", 262)])  # fmt: skip
+    gpu = gpu_energy(reader)
+    # The 54 s without a sample is a gap beside two-second intervals. The two pauses of
+    # 99 s used to be counted among the intervals, and made it look ordinary.
+    assert gpu["seconds_not_covered"] == pytest.approx(54)
+    assert gpu["seconds_covered"] == pytest.approx(8)
+
+
+def test_a_row_before_rows_left_out_at_midnight_ends_with_its_day() -> None:
+    from training_tracker.store._daycache import row_seconds
+
+    day = 1_700_006_400  # a UTC midnight
+    # Quarter hours over two days, with 23:30 and 00:00 left out.
+    stamps = [day + s for s in (82800, 83700, 85500, 86400 + 900, 86400 + 1800)]
+    assert row_seconds(stamps) == [900, 1800, 900, 900, 900]
+
+
 def test_the_last_row_of_a_day_does_not_reach_into_the_next() -> None:
     from training_tracker.store._daycache import row_seconds
 

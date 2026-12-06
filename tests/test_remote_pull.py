@@ -462,6 +462,8 @@ def test_a_pull_that_stops_at_its_limit_says_that_more_remains(stores, monkeypat
     assert main(["pull", "lab"]) == 0
     said = capsys.readouterr()
     assert "not whole yet: run tt pull again" in said.err and "nothing new" not in said.out
+    # The same line stands for a file the remote could not read, and says so.
+    assert "could not be read" in said.err
     # With room for it, the next pull brings the run and has nothing to add.
     monkeypatch.setattr(pull_mod, "MAX_PULL_BYTES", whole)
     changed = pull_once(remote, home=here)
@@ -513,3 +515,30 @@ def test_a_file_the_remote_could_not_read_is_said_to_remain(stores, monkeypatch)
     # The rest of the run is sent, and the copy is not passed off as whole.
     assert f"{RUN}/run.json" in names and f"{RUN}/metrics/scalars.jsonl" not in names
     assert "tt-pull-more: " + json.dumps(RUN) in said.getvalue()
+
+
+def test_the_first_run_that_is_not_whole_is_the_one_named(stores, monkeypatch):
+    import sys
+    import types
+
+    from training_tracker.remote import agent
+
+    far, _, _ = stores
+    first, second = "20260101-000000-aaaa", "20260101-000001-bbbb"
+    write_run(far, first)
+    write_run(far, second, steps=200)
+    real = open
+
+    def unreadable(path, *args, **kwargs):
+        if first in str(path) and str(path).endswith("scalars.jsonl"):
+            raise PermissionError("held by its writer")
+        return real(path, *args, **kwargs)
+
+    sent, said = io.BytesIO(), io.StringIO()
+    monkeypatch.setattr(agent, "open", unreadable, raising=False)
+    monkeypatch.setattr(sys, "stdout", types.SimpleNamespace(buffer=sent))
+    monkeypatch.setattr(sys, "stderr", said)
+    size = (far / "runs" / second / "metrics" / "scalars.jsonl").stat().st_size
+    # Room for the first run's small files, and not for the second run's metrics.
+    agent.main({"store": str(far), "max_bytes": size - 1})
+    assert "tt-pull-more: " + json.dumps(first) in said.getvalue()

@@ -114,10 +114,6 @@ def _training_stages(reader: RunReader) -> list[tuple[float, float]]:
         ):
             return []
         if kind in ("run_start", "resume"):
-            # A session that begins before the last one ended is a clock set back between
-            # two processes: the stretches overlap, and nothing can be assigned to them.
-            if stages and stamp < stages[-1][1]:
-                raise SessionsOverlap
             if start is not None:
                 return []
             start = stamp
@@ -132,6 +128,12 @@ def _training_stages(reader: RunReader) -> list[tuple[float, float]]:
         import time
 
         stages.append((start, max(start, time.time())))
+    # A clock set back between two processes can put a later session before an earlier
+    # one. Apart, they are still two stretches; over the same time, nothing can be
+    # assigned to either.
+    stages.sort()
+    if any(later < ended for (_, ended), (later, _) in itertools.pairwise(stages)):
+        raise SessionsOverlap
     return stages
 
 
@@ -229,11 +231,15 @@ def gpu_energy(reader: RunReader) -> dict[str, Any]:
     # pass for an interval.
     ends = [b for _, b in stretches[:-1]]
 
-    def over_a_pause(t0: float, t1: float) -> bool:
-        return any(t0 < edge <= t1 for edge in (*resumes, *ends))
+    def out_of_a_session(t0: float, t1: float) -> bool:
+        # A pair that ends exactly at the end is the session's own last interval.
+        return any(t0 <= b < t1 for b in ends)
 
     def into_a_session(t0: float, t1: float) -> bool:
         return any(t0 < a <= t1 for a in resumes)
+
+    def over_a_pause(t0: float, t1: float) -> bool:
+        return into_a_session(t0, t1) or out_of_a_session(t0, t1)
 
     # A pair that begins in one session and ends in the next is two samplers' samples:
     # nothing was measured between them, however short the pause was beside the interval.
@@ -258,7 +264,9 @@ def gpu_energy(reader: RunReader) -> dict[str, Any]:
     gap_limit = max(_MIN_GAP_SECONDS, _GAP_MEDIAN_FACTOR * (asked or median_dt))
     # A pair that reaches into a later session is one measurement only when it is an
     # ordinary interval: the new sampler's own first one. A longer pair begins with the
-    # sampler of the session before, which went on a little after its run ended.
+    # sampler of the session before, which went on a little after its run ended. The same
+    # for a pair that reaches out of an earlier session: a longer one ends with a sample
+    # the next session's sampler took before its script said `resume`.
     join_limit = _JOIN_FACTOR * (asked or median_dt)
 
     price_samples = []
@@ -285,7 +293,7 @@ def gpu_energy(reader: RunReader) -> dict[str, Any]:
             span = s1 - s0
             if span <= 0.0:
                 continue
-            apart = two_samplers(t0, t1) or (into_a_session(t0, t1) and dt > join_limit)
+            apart = two_samplers(t0, t1) or (over_a_pause(t0, t1) and dt > join_limit)
             if dt > gap_limit or apart:
                 seconds_not_covered += span
                 continue

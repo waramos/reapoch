@@ -108,8 +108,11 @@ def _described(record: dict[str, Any]) -> bool:
         isinstance(probe, str)
         and bool(probe)
         and isinstance(record.get("layers"), list)
+        and bool(record["layers"])
         and isinstance(record.get("widths"), dict)
+        and bool(record["widths"])
         and type(limit) is int
+        and limit > 0
     )
 
 
