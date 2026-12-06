@@ -185,18 +185,26 @@ class Trainer:
                             if fp64 is False
                             else "XPU float64 support is unknown"
                         )
+                        # The scaler needs float64 here. Without one, float16 would
+                        # be stepped unscaled, so this device trains in full
+                        # precision like any other that has no working scaler.
+                        self.autocast_type = None
                         run.event(
-                            "amp_grad_scaler",
+                            "amp_unavailable",
                             backend=self.backend.name,
                             grad_scaler=False,
                             grad_scaler_reason=reason,
+                        )
+                        warn(
+                            f"mixed precision is off on {self.backend.name}: float16 needs a "
+                            f"gradient scaler and none works here ({reason}); training in "
+                            "full precision"
                         )
                 elif device_type != "cpu":
                     # Any other device autocasts to float16 (the CPU uses bfloat16, which
                     # has float32's range). Without a scaler a small gradient rounds to
                     # zero in float16 and the step is taken with it, so float16 is used
-                    # only where a scaled step was seen to work. XPU above is the one
-                    # exception: it goes on without a scaler and records that it does.
+                    # only where a scaled step was seen to work.
                     self.scaler, reason = _working_scaler(device_type, self.device)
                     if self.scaler is None:
                         self.autocast_type = None

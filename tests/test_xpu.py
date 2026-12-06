@@ -972,12 +972,14 @@ def test_trainer_amp_scaler_gated_on_xpu_float64(store, monkeypatch, has_fp64):
         amp=True,
     )
     run.finish()
-    events = [e for e in RunReader(run.dir).events() if e["type"] == "amp_grad_scaler"]
-    assert trainer.autocast_type == "xpu"
+    events = [e for e in RunReader(run.dir).events() if e["type"] == "amp_unavailable"]
     if has_fp64 is True:
+        assert trainer.autocast_type == "xpu"
         assert scaler_calls == ["xpu"] and trainer.scaler is fake_scaler
         assert events == []
     else:
+        # No scaler, so no float16: an unscaled step would round small gradients to zero.
+        assert trainer.autocast_type is None
         assert scaler_calls == [] and trainer.scaler is None
         assert len(events) == 1
         assert events[0]["grad_scaler"] is False
