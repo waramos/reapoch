@@ -225,11 +225,12 @@ class Sampler:
                 thread.start()
             except RuntimeError:
                 return  # no thread can be had: the probes end with the process
+        # Kept before the wait: if the wait itself fails, `ended` still has the thread to ask.
+        self._worker = thread
         thread.join(timeout=self.stop_wait)
         self.lingering = thread.is_alive()
-        self._worker = thread
 
     def ended(self) -> bool:
         """Whether nothing of a stopped sampler can still write: asked again after `stop()`."""
         worker = getattr(self, "_worker", None)
-        return not (self.lingering and worker is not None and worker.is_alive())
+        return worker is None or not worker.is_alive()

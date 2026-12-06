@@ -31,7 +31,14 @@ from ..store.writer import JsonlWriter
 from . import Sink, to_device
 from .hooks import capture, preserved, resolve, unit_activations
 
-__all__ = ["DIRECTORY", "ActivationRecorder", "layer_activations", "read_history", "spread"]
+__all__ = [
+    "DIRECTORY",
+    "ActivationRecorder",
+    "comparable",
+    "layer_activations",
+    "read_history",
+    "spread",
+]
 
 DIRECTORY = "artifacts/activations"
 SCHEMA = 1
@@ -80,6 +87,19 @@ def read_history(run_dir: Path | str) -> tuple[Path, list[dict[str, Any]]]:
 
 
 @torch.no_grad()
+def comparable(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The records that can be set beside the last: same probe, layers, widths and limit.
+
+    A recorder refuses to add to a history made otherwise, but an index that was imported
+    or put together by hand can hold both kinds, and their tensors do not stack.
+    """
+    if not records:
+        return []
+    last = records[-1]
+    keys = ("probe", "layers", "widths", "max_units")
+    return [record for record in records if all(record.get(k) == last.get(k) for k in keys)]
+
+
 def layer_activations(
     model: torch.nn.Module, layers: list[str], inputs: torch.Tensor
 ) -> dict[str, torch.Tensor]:

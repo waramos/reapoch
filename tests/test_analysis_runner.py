@@ -391,9 +391,29 @@ def test_results_say_where_the_context_ran_not_what_was_selected(trained, monkey
     # A context on some third device is refused: nothing says which of the two is right.
     with pytest.raises(SystemExit, match="context is on a cuda device"):
         _analyze(reader, f"{spec}:elsewhere", "--what", "sharpness")
-    # A bare index is a device of the accelerator in use, and is not refused.
+    # A bare index is the device PyTorch takes it for, which need not be the one selected.
+    monkeypatch.setattr(runner, "_index_kind", lambda index, fallback: "cuda")
+    with pytest.raises(SystemExit, match="context is on a cuda device"):
+        _analyze(reader, f"{spec}:by_index")
+    monkeypatch.setattr(runner, "_index_kind", lambda index, fallback: "privateuseone")
     assert _analyze(reader, f"{spec}:by_index") == 0
-    assert runner._device_kind(0, "xpu") == "xpu" and runner._device_kind(True) == "true"
+    assert runner._device_kind(True) == "true"
+
+
+def test_a_bare_index_is_resolved_by_pytorch_and_falls_back_to_the_selection(monkeypatch):
+    asked, real = [], torch.device
+
+    def resolves(index):
+        asked.append(index)
+        return real("cuda", index)
+
+    def refuses(index):
+        raise RuntimeError("no accelerator is available")
+
+    monkeypatch.setattr(runner.torch, "device", resolves)
+    assert runner._device_kind(1, "xpu") == "cuda" and asked == [1]
+    monkeypatch.setattr(runner.torch, "device", refuses)
+    assert runner._device_kind(0, "xpu") == "xpu"
 
 
 def test_results_are_not_written_into_a_run_that_took_the_place_of_the_analysed_one(

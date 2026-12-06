@@ -41,7 +41,7 @@ from typing import Any
 import torch
 
 from . import Context, Sink, Skip, timer
-from .activations import layer_activations, read_history, spread
+from .activations import comparable, layer_activations, read_history, spread
 
 __all__ = ["ANALYSES", "embed", "m_phate"]
 
@@ -134,20 +134,16 @@ def _recorded(
     run_dir: Any, max_timepoints: int
 ) -> tuple[list[int], list[dict], int, dict[str, Any]] | None:
     directory, records = read_history(run_dir)
-    if len(records) < 3:
+    same = comparable(records)
+    if len(same) < 3:
         return None
     last = records[-1]
-    same = [
-        record
-        for record in records
-        if all(record.get(key) == last.get(key) for key in ("probe", "layers", "widths"))
-    ]
     chosen = [same[i] for i in spread(len(same), max_timepoints)]
     snapshots = [
         torch.load(directory / record["file"], map_location="cpu", weights_only=True)
         for record in chosen
     ]
-    return [record["step"] for record in chosen], snapshots, len(records), last
+    return [record["step"] for record in chosen], snapshots, len(same), last
 
 
 def _from_checkpoints(

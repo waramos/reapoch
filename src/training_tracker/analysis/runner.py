@@ -56,7 +56,7 @@ from . import (
     timer,
     units,
 )
-from .activations import read_history
+from .activations import comparable, read_history
 
 # The order analyses run in when none are named: cheap and most informative first.
 ORDER = [
@@ -280,11 +280,19 @@ def _analysis_options(options: dict[str, Any], name: str) -> dict[str, Any]:
 def _device_kind(device: Any, accelerator: str = "cuda") -> str:
     """The kind of a device, without its index: `cuda:1` and `cuda` are one kind.
 
-    A bare index names a device of the accelerator in use, as it does for `Tensor.to`.
+    A bare index is whatever PyTorch takes it for, as `Tensor.to` would: the tracker's own
+    choice of accelerator stands in only where PyTorch gives no answer.
     """
     if isinstance(device, int) and not isinstance(device, bool):
-        return accelerator
+        return _index_kind(device, accelerator)
     return str(device).split(":")[0].strip().lower()
+
+
+def _index_kind(index: int, fallback: str) -> str:
+    try:
+        return str(torch.device(index).type).lower()
+    except (RuntimeError, TypeError, ValueError):
+        return fallback
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -361,11 +369,12 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(f"unknown analysis: {', '.join(unknown)}. Known: {', '.join(ORDER)}")
     if args.check:
         # The spec is built, which loads its model and data, and nothing is analysed.
-        plan = check(context, len(reader.checkpoints()), len(read_history(reader.paths.root)[1]))
+        recorded = len(comparable(read_history(reader.paths.root)[1]))
+        plan = check(context, len(reader.checkpoints()), recorded)
         _print_check(context, {name: plan[name] for name in wanted}, args.json)
         return 0
     from_checkpoints = {"trajectory", "interpolation", "timeline"}
-    if "m_phate" in wanted and len(read_history(reader.paths.root)[1]) < 3:
+    if "m_phate" in wanted and len(comparable(read_history(reader.paths.root)[1])) < 3:
         # Without a recorded history of activations, M-PHATE reads them from the checkpoints.
         from_checkpoints.add("m_phate")
     if not context.trajectory and from_checkpoints & set(wanted):

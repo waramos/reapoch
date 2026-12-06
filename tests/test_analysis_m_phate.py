@@ -311,6 +311,28 @@ def test_without_a_history_the_checkpoints_are_used_and_the_model_is_restored(tm
     assert all(not module._forward_hooks for module in model.modules())
 
 
+def test_records_made_with_another_limit_are_left_out_of_the_history(tmp_path) -> None:
+    ctx = record_rotating_groups(tmp_path)
+    index = tmp_path / "artifacts" / "activations" / "index.jsonl"
+    records = [json.loads(line) for line in index.read_text().splitlines()]
+
+    def rewrite(odd: int) -> None:
+        lines = [
+            json.dumps({**record, "max_units": 2} if number < odd else record)
+            for number, record in enumerate(records)
+        ]
+        index.write_text("\n".join(lines) + "\n")
+
+    # An index put together from two recordings: the first three were thinned otherwise.
+    rewrite(3)
+    data = m_phate(Sink(tmp_path, step=70), ctx, max_nodes=12, max_timepoints=4, t=2)
+    assert data["available_timepoints"] == 5 and data["steps"][0] == 30
+    # Two records that can be compared are not a history, however many the index holds.
+    rewrite(6)
+    with pytest.raises(Skip, match="three or more"):
+        m_phate(Sink(tmp_path, step=70), ctx, max_nodes=12, max_timepoints=4, t=2)
+
+
 def test_the_analysis_is_skipped_without_three_points_in_training(tmp_path) -> None:
     ctx = Context(torch.nn.Linear(2, 2), "cpu")
     with pytest.raises(Skip, match="three or more points in training"):

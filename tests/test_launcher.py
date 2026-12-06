@@ -639,6 +639,29 @@ def test_a_sampler_says_whether_its_thread_ended():
     assert quick.lingering is False
 
 
+def test_a_sampler_whose_wait_failed_has_not_ended_while_its_thread_lives():
+    from training_tracker.probes import Sampler
+
+    release = threading.Event()
+
+    class Unwaitable(threading.Thread):
+        def join(self, timeout=None):
+            if not release.is_set():
+                raise OverflowError("timeout value is too large")
+            super().join(timeout)
+
+    sampler = Sampler(lambda record: None, interval=0.2)
+    sampler.probes = []
+    sampler._thread = Unwaitable(target=release.wait, daemon=True)
+    sampler._thread.start()
+    with pytest.raises(OverflowError):
+        sampler.stop()
+    assert sampler.ended() is False
+    release.set()
+    sampler._worker.join(5)
+    assert sampler.ended() is True
+
+
 def test_a_launch_that_fails_lets_go_even_when_its_record_cannot_be_completed(
     store, tmp_path, monkeypatch
 ):

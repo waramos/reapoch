@@ -611,7 +611,21 @@ def _kill_run(reader: RunReader) -> int:
                 "refused",
                 1,
             )
-    supervisor_pid = status.get("supervisor_pid")
+    supervisor_pid = first_supervisor = status.get("supervisor_pid")
+
+    def resumed(record: dict[str, Any]) -> bool:
+        # A supervisor that was not there at the first reading is a new session's. It has
+        # taken the stop request away and may not have recorded its child yet: marking
+        # the run stopped now would leave that session training under an ended record.
+        other = record.get("supervisor_pid")
+        return bool(other) and other != first_supervisor and run_process_alive(other, record)
+
+    taken_over = Refusal(
+        f"{reader.id} was resumed while this waited; run tt stop --kill again to end "
+        "the new session",
+        "refused",
+        1,
+    )
     request_stop(reader.paths.stop_file, "step")
     if run_process_alive(supervisor_pid, status):
         try:
@@ -659,6 +673,8 @@ def _kill_run(reader: RunReader) -> int:
             return 0
         if status.get("host") and status["host"] != socket.gethostname():
             raise Refusal("refusing to kill a run recorded on another host", "refused", 1)
+        if resumed(status):
+            raise taken_over
     pid = status.get("pid")
     if pid_alive(pid) and not run_process_alive(pid, status):
         raise Refusal(
@@ -668,6 +684,8 @@ def _kill_run(reader: RunReader) -> int:
         kill_pid_tree(pid)
     current = reader.status()
     if current.get("state") not in TERMINAL_STATES:
+        if resumed(current):
+            raise taken_over
         atomic_write_json(
             reader.paths.status_json,
             {

@@ -376,6 +376,31 @@ def test_kill_refuses_a_record_that_became_another_hosts_while_it_waited(kill_st
     assert killed == [] and reader.status()["state"] == "running"
 
 
+def test_kill_does_not_mark_a_run_stopped_that_was_resumed_while_it_waited(kill_store, monkeypatch):
+    reader = record(kill_store, state="running", supervisor_pid=111, pid=222)
+    alive = {111, 222}
+    killed = _fake_processes(monkeypatch, alive)
+
+    def asked(pid):
+        # The session ends, and a resume claims the run before its child has an id.
+        alive.difference_update({111, 222})
+        alive.add(333)
+        atomic_write_json(
+            reader.paths.status_json,
+            {**reader.status(), "state": "created", "pid": None, "supervisor_pid": 333},
+        )
+
+    monkeypatch.setattr(cli, "request_supervisor_kill", asked)
+    assert cli.main(["stop", reader.id, "--kill"]) == 1
+    assert killed == []
+    status = reader.status()
+    assert status["state"] == "created" and "forced_stop" not in status
+    # Asked again, it is the new session that is ended.
+    monkeypatch.setattr(cli, "request_supervisor_kill", lambda pid: alive.discard(333))
+    assert cli.main(["stop", reader.id, "--kill"]) == 0
+    assert reader.status()["state"] == "stopped"
+
+
 def test_kill_leaves_a_run_that_recorded_its_end_while_it_waited(kill_store, monkeypatch, capsys):
     reader = record(kill_store, state="running", supervisor_pid=111, pid=222)
     alive = {111, 222}
