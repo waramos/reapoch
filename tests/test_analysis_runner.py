@@ -410,7 +410,10 @@ def test_results_say_where_the_context_ran_not_what_was_selected(trained, monkey
         _analyze(reader, f"{spec}:unmoved")
     with pytest.raises(SystemExit, match="model is on a cpu device"):
         _analyze(reader, f"{spec}:by_index")
-    monkeypatch.setattr(runner, "_model_kind", lambda model: "privateuseone")
+    # A model on two kinds of device moves its own tensors: nothing here says it is wrong.
+    monkeypatch.setattr(runner, "_model_kinds", lambda model: {"cpu", "privateuseone"})
+    assert _analyze(reader, f"{spec}:by_index") == 0
+    monkeypatch.setattr(runner, "_model_kinds", lambda model: {"privateuseone"})
     assert _analyze(reader, f"{spec}:by_index") == 0
     assert runner._device_kind(True) == "true"
 
@@ -710,3 +713,19 @@ def test_two_stores_that_share_one_runs_directory_are_both_locked(tmp_path, monk
         # A volume that ignores case, where the platform's own folding may not (macOS).
         monkeypatch.setattr(os.path, "normcase", lambda path: path)
         assert analysis._store_identity(shouted) == analysis._store_identity(first)
+
+
+def test_the_kinds_of_device_a_model_is_on_are_all_counted():
+    from types import SimpleNamespace
+
+    class Spread(torch.nn.Module):
+        def parameters(self, recurse=True):
+            return iter([SimpleNamespace(device="cpu"), SimpleNamespace(device="cuda:0")])
+
+        def buffers(self, recurse=True):
+            return iter([SimpleNamespace(device="cuda:1")])
+
+    # A frozen scalar left on the CPU beside weights on a GPU is two kinds, not the first.
+    assert runner._model_kinds(Spread()) == {"cpu", "cuda"}
+    assert runner._model_kinds(torch.nn.Linear(2, 2)) == {"cpu"}
+    assert runner._model_kinds(torch.nn.ReLU()) == set()

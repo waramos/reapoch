@@ -120,6 +120,15 @@ def model_device(model: torch.nn.Module, otherwise: Any = None) -> Any:
     return otherwise
 
 
+def model_devices(model: torch.nn.Module) -> list[Any]:
+    """Every device a model's weights and buffers are on, in the order first met."""
+    found: list[Any] = []
+    for tensor in (*model.parameters(), *model.buffers()):
+        if tensor.device not in found:
+            found.append(tensor.device)
+    return found
+
+
 @torch.no_grad()
 def layer_activations(
     model: torch.nn.Module, layers: list[str], inputs: torch.Tensor

@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Removed the duplicate electricity-price mirror builder and its tests. The public mirror at `raw.githubusercontent.com/waramos/reapoch-energy-data/main` is now the default for Energinet DK1 and DK2 only, within existing price lookup gates. Explicit mirror URLs still apply to all sources; an empty string disables the default. Mirror failures retain the existing behaviour, including no direct Energinet fallback.
 
+- A run whose sessions are recorded over the same time (a clock set back between them) has no energy total: its samples were summed as one stretch and the shared time counted once.
+- `tt analyze` lets through a model that is on more than one kind of device, and refuses only one that is wholly elsewhere than its context says.
 - On an Intel XPU device that reports float64, `Trainer(amp=True)` tries one scaled step first and trains in full precision, with `amp_unavailable` recorded, when the scaler is disabled or fails. `tt doctor --smoke` no longer calls mixed precision worth enabling where no gradient scaler works, and times it with a scaler on every float16 device.
 - Recorded activations that do not say their probe, layers, widths and limit are left out of an M-PHATE history. A model with no weights is run where its buffers are.
 - `tt analyze` refuses a negative device index, and a spec whose model is on another kind of device than its context says.

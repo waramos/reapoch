@@ -87,8 +87,19 @@ def _validate_non_negative(name: str, value: float | None) -> float | None:
     return number
 
 
+class SessionsOverlap(ValueError):
+    """Two sessions of one run are recorded over the same time."""
+
+
 def training_stages(reader: RunReader) -> list[tuple[float, float]]:
     """Read complete training stretches, falling back when their history is incomplete."""
+    try:
+        return _training_stages(reader)
+    except SessionsOverlap:
+        return []
+
+
+def _training_stages(reader: RunReader) -> list[tuple[float, float]]:
     stages = []
     start = None
     for event in without_aborted_resumes(reader.events()):
@@ -105,7 +116,9 @@ def training_stages(reader: RunReader) -> list[tuple[float, float]]:
         if kind in ("run_start", "resume"):
             # A session that begins before the last one ended is a clock set back between
             # two processes: the stretches overlap, and nothing can be assigned to them.
-            if start is not None or (stages and stamp < stages[-1][1]):
+            if stages and stamp < stages[-1][1]:
+                raise SessionsOverlap
+            if start is not None:
                 return []
             start = stamp
         else:
@@ -146,7 +159,11 @@ def gpu_energy(reader: RunReader) -> dict[str, Any]:
     samples: list[tuple[float, float]] = []
     sensors: set[str] = set()
     sample_sensors: list[tuple[float, str]] = []
-    stretches = training_stages(reader)
+    overlapping = False
+    try:
+        stretches = _training_stages(reader)
+    except SessionsOverlap:
+        stretches, overlapping = [], True
     for record in records:
         if not isinstance(record, dict):
             continue
@@ -169,13 +186,20 @@ def gpu_energy(reader: RunReader) -> dict[str, Any]:
         sensors.add(label)
         sample_sensors.append((t, label))
 
-    if len(samples) < 2:
+    if len(samples) < 2 or overlapping:
         if not records:
             reason = "no system telemetry samples were recorded"
         elif not samples:
             reason = "no gpu/power_w samples were recorded"
-        else:
+        elif len(samples) < 2:
             reason = "only one gpu/power_w sample was recorded; at least two are needed"
+        else:
+            # Without the stretches the samples would be summed as one session's, and the
+            # time the two sessions share counted once: no total is better than that one.
+            reason = (
+                "two sessions of this run are recorded over the same time (a clock set "
+                "back between them), so its samples cannot be assigned to either"
+            )
         return {
             "sensor": ", ".join(sorted(sensors)) if sensors else "none",
             "stages": [],

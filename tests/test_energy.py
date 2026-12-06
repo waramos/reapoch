@@ -1411,6 +1411,18 @@ def test_sessions_whose_times_go_backwards_are_no_stages(isolated) -> None:
     assert training_stages(reader) == []
 
 
+def test_sessions_recorded_over_the_same_time_have_no_energy_total(isolated) -> None:
+    # Two sessions of ten seconds each at 100 W, the second begun with the clock set back.
+    stamps = [100, 105, 110, 105, 110, 115]
+    samples = [{"t": float(t), "m": {"gpu/power_w": 100.0}} for t in stamps]
+    reader = _write_run(isolated, "clock-back-total", samples, started_at=100.0, ended_at=115.0)
+    _events(reader, [("run_start", 100), ("run_end", 110), ("resume", 105), ("run_end", 115)])
+    gpu = gpu_energy(reader)
+    # Summed as one stretch they came to 1,500 J over 15 s, for 2,000 J of training.
+    assert gpu["measured"] is False and gpu["joules"] is None
+    assert "over the same time" in gpu["reason"] and gpu["samples"] == 6
+
+
 def test_the_last_row_of_a_day_does_not_reach_into_the_next() -> None:
     from training_tracker.store._daycache import row_seconds
 

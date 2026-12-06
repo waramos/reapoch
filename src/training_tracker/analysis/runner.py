@@ -288,15 +288,14 @@ def _device_kind(device: Any, accelerator: str = "cuda") -> str:
     return str(device).split(":")[0].strip().lower()
 
 
-def _model_kind(model: Any) -> str | None:
-    """The kind of device a model's weights or buffers are on, or None where it has none."""
-    from .activations import model_device
+def _model_kinds(model: Any) -> set[str]:
+    """The kinds of device a model's weights and buffers are on: none where it has none."""
+    from .activations import model_devices
 
     try:
-        device = model_device(model)
+        return {_device_kind(device) for device in model_devices(model)}
     except (AttributeError, TypeError):
-        return None
-    return None if device is None else _device_kind(device)
+        return set()
 
 
 def _index_kind(index: int, fallback: str) -> str:
@@ -411,12 +410,14 @@ def main(argv: list[str] | None = None) -> int:
         # results must not carry the name of a device that did none of the work.
         ran_on = "cpu"
         print(f"note: the context runs on cpu, not on {backend.name}; results are labelled cpu")
-    held = _model_kind(context.model)
-    if held is not None and held != used:
+    held = _model_kinds(context.model)
+    if len(held) == 1 and used not in held:
         # The forward passes follow the model, and the results are named for the context.
+        # A model spread over several kinds of device is its spec's own business.
         raise SystemExit(
-            f"the spec's model is on a {held} device, but its context says {used}; move the "
-            "model to the context's device, as `model.to(request.device)` does"
+            f"the spec's model is on a {next(iter(held))} device, but its context says "
+            f"{used}; move the model to the context's device, as "
+            "`model.to(request.device)` does"
         )
     sink = Sink(
         reader.paths.root,
