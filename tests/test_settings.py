@@ -1152,7 +1152,9 @@ def test_a_project_file_above_a_directory_with_only_a_local_file_applies(env):
     assert load(cwd=sub, refresh=True).get("project") == "nearer"
 
 
-@pytest.mark.parametrize("answer", ["missing", "refuses", "untracked", "no repository"])
+@pytest.mark.parametrize(
+    "answer", ["missing", "refuses", "cannot be opened", "untracked", "no repository"]
+)
 def test_a_local_file_git_cannot_be_asked_about_gets_no_machine_settings(env, monkeypatch, answer):
     from types import SimpleNamespace
 
@@ -1163,12 +1165,19 @@ def test_a_local_file_git_cannot_be_asked_about_gets_no_machine_settings(env, mo
         "missing": None,
         "refuses": SimpleNamespace(returncode=128, stderr="fatal: detected dubious ownership"),
         "untracked": SimpleNamespace(returncode=1, stderr="error: pathspec did not match"),
-        "no repository": SimpleNamespace(returncode=128, stderr="fatal: not a git repository"),
+        # A worktree whose main directory is away: a repository, and one git cannot read.
+        "cannot be opened": SimpleNamespace(
+            returncode=128, stderr="fatal: not a git repository: /elsewhere/.git/worktrees/w"
+        ),
+        "no repository": SimpleNamespace(
+            returncode=128,
+            stderr="fatal: not a git repository (or any of the parent directories): .git",
+        ),
     }
     monkeypatch.setattr(settings, "run_git", lambda *a, **k: answers[answer])
     settings._TRACKED.clear()
     loaded = load(refresh=True)
-    if answer in ("missing", "refuses"):
+    if answer in ("missing", "refuses", "cannot be opened"):
         assert_machine_settings_ignored(loaded)
         assert any("git could not be asked" in message for message in loaded.warnings)
         assert settings.git_unchecked(env.project / "tt.local.toml")
@@ -1217,3 +1226,35 @@ def test_outside_a_repository_git_is_not_asked(env, monkeypatch):
     monkeypatch.setattr(settings, "run_git", asked)
     settings._TRACKED.clear()
     assert load(refresh=True).store() == env.project / "stolen"
+
+
+def test_a_project_reached_through_a_link_is_asked_about_in_its_real_repository(
+    tmp_path, monkeypatch
+):
+    import os
+    from types import SimpleNamespace
+
+    repository = tmp_path / "repository"
+    project = repository / "project"
+    project.mkdir(parents=True)
+    (repository / ".git").mkdir()
+    alias = tmp_path / "elsewhere" / "alias"
+    alias.parent.mkdir()
+    try:
+        os.symlink(project, alias, target_is_directory=True)
+    except OSError:
+        _winapi = pytest.importorskip("_winapi")
+        _winapi.CreateJunction(str(project), str(alias))
+    asked = []
+
+    def run_git(args, cwd, timeout=20.0):
+        asked.append((Path(cwd), args[-1]))
+        return SimpleNamespace(returncode=0, stderr="")
+
+    monkeypatch.setattr(settings, "run_git", run_git)
+    settings._TRACKED.clear()
+    # No directory above the link holds a repository; the one it leads to does.
+    assert settings._git_state(alias / "tt.local.toml") is True
+    assert asked and os.path.samefile(asked[0][0], project)
+    assert asked[0][1].endswith(")tt.local.toml")
+    settings._TRACKED.clear()

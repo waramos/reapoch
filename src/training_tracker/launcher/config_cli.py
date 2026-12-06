@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -107,7 +108,9 @@ def _display(value: Any) -> str:
 
 
 def _ignore_local(root: Path) -> None:
-    if not any((p / ".git").exists() for p in (root, *root.parents)):
+    # Through whatever link the project was named: the repository is the real directory's.
+    named, root = root, Path(os.path.realpath(root))
+    if not any((p / ".git").exists() for p in {root, *root.parents, *named.parents}):
         return
     check = run_git(["check-ignore", "-q", settings.LOCAL_FILE], root, timeout=15)
     if check is None:

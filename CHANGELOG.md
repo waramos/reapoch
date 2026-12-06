@@ -52,6 +52,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The dashboard's run list no longer adds a run from a live update while a search is active unless the server returns it for that search, asks the server again when a shown run changes under a search or the list is cut, and says under the table when it holds only the newest 500 of the matching runs.
 - A resumed run no longer keeps the host name or the supervisor an earlier session recorded: with host details off the old name hid the live session from `tt rm`, `tt resume` and `tt stop --kill`.
 - A launch that raises before its script starts no longer leaves the run held by a queue worker that lives on.
+- `tt pull` refuses to write through a Windows junction in the local store, as it does a symbolic link, and the sending side leaves out what a junction leads to.
+- A `tt.local.toml` in a project reached through a link is checked against the repository the link leads to, and a repository git names and cannot open counts as not checked: neither can now apply a committed file's machine settings.
 - A live price is applied to the energy used while it held: a stretch of power that crosses a price change or UTC midnight is divided there, where before half of it was priced at each end.
 - Pre-flight does not ask again for a dataset that was already in memory when it read the free memory; `data.resident_in_account` says which was done.
 - The Trainer uses float16 mixed precision on MPS only with a gradient scaler that was seen to work, and trains in full precision (with an `amp_unavailable` event and a warning) where none does.

@@ -410,3 +410,37 @@ def test_what_a_pull_brings_is_written_under_the_store_lock(stores, monkeypatch)
     monkeypatch.setattr(trash_store, "store_lock", lock)
     pull_once(remote, home=local)
     assert (False, True) in seen
+
+
+def test_a_pull_writes_through_no_link_or_junction_in_the_local_store(tmp_path):
+    import os
+
+    from training_tracker.remote import agent, pull
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "kept.txt").write_text("not the run's", encoding="utf-8")
+    run_dir = tmp_path / "runs" / "r1"
+    run_dir.mkdir(parents=True)
+    (run_dir / "run.json").write_text("{}", encoding="utf-8")
+
+    def link(target, place):
+        try:
+            os.symlink(target, place, target_is_directory=True)
+        except OSError:
+            _winapi = pytest.importorskip("_winapi")
+            _winapi.CreateJunction(str(target), str(place))
+
+    link(outside, run_dir / "artifacts")
+    with pytest.raises(pull.PullError, match="is a link"):
+        pull._target(run_dir, ["artifacts", "weights.bin"])
+    assert pull._target(run_dir, ["plain", "weights.bin"]) == run_dir / "plain" / "weights.bin"
+    whole = tmp_path / "runs" / "r2"
+    link(outside, whole)
+    with pytest.raises(pull.PullError, match="is a link"):
+        pull._target(whole, ["metrics.jsonl"])
+    # The sending side leaves out what a link or junction leads to.
+    assert agent._is_link(str(run_dir / "artifacts")) and agent._is_link(str(whole))
+    assert not agent._is_link(str(run_dir)) and not agent._is_link(str(tmp_path / "missing"))
+    sent = [rel for rel, *_ in agent._changes(str(run_dir), {}, True, 10**9, [])]
+    assert sent == ["run.json"]

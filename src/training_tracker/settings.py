@@ -770,6 +770,9 @@ def untrust_project(root: Path) -> bool:
 
 _TRACKED: dict[str, bool | None] = {}
 
+# What git says when no directory from here upward holds a repository.
+_NO_REPOSITORY = "not a git repository (or any"
+
 # Where a disk takes `Project` and `project` for one directory, git is asked the same way.
 _CASE_BLIND = sys.platform in ("win32", "darwin")
 
@@ -785,8 +788,12 @@ def _git_state(path: Path) -> bool | None:
     if key in _TRACKED:
         return _TRACKED[key]
     tracked: bool | None = False
-    directory = path.parent
-    if any(_exists(parent / ".git") for parent in (directory, *directory.parents)):
+    # The directory the file is really in: a project reached through a link has the
+    # repository of the place the link leads to, and none of the link's own parents.
+    directory = Path(os.path.realpath(path.parent))
+    path = directory / path.name
+    above = {directory, *directory.parents, *Path(key).parent.parents}
+    if any(_exists(parent / ".git") for parent in above):
         # This directory is not trusted yet, and a repository's own
         # configuration can name programs for git to run: `run_git` starts none.
         # The directory of a project that is about to be made is not there yet, and no
@@ -802,8 +809,11 @@ def _git_state(path: Path) -> bool | None:
             tracked = None
         elif result.returncode == 0:
             tracked = True
-        elif result.returncode == 1 or "not a git repository" in (result.stderr or ""):
-            # A `.git` that git itself does not take for a repository commits nothing.
+        elif result.returncode == 1 or _NO_REPOSITORY in (result.stderr or ""):
+            # Git looked in this directory and every one above and found no repository:
+            # a `.git` it does not take for one commits nothing. A repository it names
+            # and cannot open (a worktree whose main directory is away) is another matter,
+            # and falls to the answer below: not known.
             tracked = False
         else:
             tracked = None

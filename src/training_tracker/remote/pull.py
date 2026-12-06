@@ -35,6 +35,7 @@ from typing import Any
 
 from .._util import (
     atomic_write_json,
+    is_link,
     kill_process_tree,
     own_process_group,
     private_mkdir,
@@ -116,11 +117,14 @@ def _strip_status(data: bytes) -> bytes:
 def _target(run_dir: Path, parts: list[str]) -> Path:
     """Where a member lands, after checking that no directory on the way is a link."""
     target = run_dir.joinpath(*parts)
-    for parent in [run_dir, *list(target.parents)[: len(parts) - 1]]:
-        if parent.is_symlink():
-            raise PullError(f"refused: {parent} is a link")
-    if target.is_symlink():
-        raise PullError(f"refused: {target} is a link")
+    for place in [run_dir, *list(target.parents)[: len(parts) - 1], target]:
+        try:
+            found = os.lstat(place)
+        except OSError:
+            continue  # not there yet: made here, as a plain directory or file
+        # A junction on Windows redirects as a symbolic link does, and is not one.
+        if is_link(found):
+            raise PullError(f"refused: {place} is a link")
     return target
 
 

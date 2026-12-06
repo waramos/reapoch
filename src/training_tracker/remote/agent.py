@@ -31,6 +31,15 @@ APPEND_ONLY = (".jsonl", ".log")
 NEVER_SENT = ("control",)
 
 
+def _is_link(path):
+    """A symbolic link, or on Windows a junction or other redirection."""
+    try:
+        found = os.lstat(path)
+    except OSError:
+        return False
+    return os.path.islink(path) or bool(getattr(found, "st_file_attributes", 0) & 0x400)
+
+
 def _changes(run_dir, known, checkpoints, max_file_bytes, skipped):
     """`(relative path, path, offset, size, mtime_ns)` for each file to send.
 
@@ -42,13 +51,13 @@ def _changes(run_dir, known, checkpoints, max_file_bytes, skipped):
         dirnames[:] = sorted(
             name
             for name in dirnames
-            if not os.path.islink(os.path.join(dirpath, name))
+            if not _is_link(os.path.join(dirpath, name))
             and not (rel_dir == "." and name in NEVER_SENT)
         )
         for name in sorted(filenames):
             path = os.path.join(dirpath, name)
             rel = name if rel_dir == "." else rel_dir.replace(os.sep, "/") + "/" + name
-            if os.path.islink(path):
+            if _is_link(path):
                 continue
             if rel.startswith("checkpoints/") and not rel.endswith(".jsonl") and not checkpoints:
                 continue
@@ -89,7 +98,7 @@ def main(request):
             run_dir = os.path.join(runs_root, run)
             if (wanted and run not in wanted) or run in excluded:
                 continue
-            if os.path.islink(run_dir) or not os.path.isfile(os.path.join(run_dir, "run.json")):
+            if _is_link(run_dir) or not os.path.isfile(os.path.join(run_dir, "run.json")):
                 continue
             too_large = []
             changes = _changes(
