@@ -374,3 +374,27 @@ def test_kill_refuses_a_record_that_became_another_hosts_while_it_waited(kill_st
     monkeypatch.setattr(cli, "request_supervisor_kill", asked)
     assert cli.main(["stop", reader.id, "--kill"]) == 1
     assert killed == [] and reader.status()["state"] == "running"
+
+
+def test_kill_leaves_a_run_that_recorded_its_end_while_it_waited(kill_store, monkeypatch, capsys):
+    reader = record(kill_store, state="running", supervisor_pid=111, pid=222)
+    alive = {111, 222}
+    killed = _fake_processes(monkeypatch, alive)
+    before = reader.status()
+
+    def asked(pid):
+        # The supervisor dies; the script finishes by itself and is still closing.
+        atomic_write_json(reader.paths.status_json, {**before, "state": "finished"})
+        alive.discard(111)
+
+    monkeypatch.setattr(cli, "request_supervisor_kill", asked)
+    seen = iter([{**before}, {**before}])
+    real = type(reader).status
+
+    def status(self):
+        # The first reading and the loop's are the old one; the one after is the record.
+        return next(seen, None) or real(self)
+
+    monkeypatch.setattr(type(reader), "status", status)
+    cli.main(["stop", reader.id, "--kill"])
+    assert killed == []

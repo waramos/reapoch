@@ -595,3 +595,33 @@ def test_the_process_named_as_alive_is_the_one_that_is(store, tmp_path):
     _left_running(tmp_path, status)
     with pytest.raises(RuntimeError, match=f"id {os.getpid()}\\)"):
         jobs._recover_crashed()
+
+
+def test_an_ended_run_is_not_held_for_a_process_that_cannot_be_told_from_another(
+    store, tmp_path, monkeypatch
+):
+    from training_tracker.store import reader as reader_module
+
+    # The child's id was reused and its start says so; the supervisor's id is alive and
+    # its start cannot be read. Neither is known to be the run's own.
+    monkeypatch.setattr(jobs, "process_started", lambda pid: 9e9 if pid == 222 else None)
+    monkeypatch.setattr(reader_module, "process_started", jobs.process_started)
+    monkeypatch.setattr(reader_module, "pid_alive", lambda pid: pid in (222, 333))
+    status = {"state": "finished", "pid": 222, "supervisor_pid": 333, "session_started_at": 1.0}
+    job = _left_running(tmp_path, status)
+    jobs._recover_crashed()
+    assert jobs.get(job["id"])["state"] == "failed"
+
+
+def test_an_ended_run_resumed_before_sessions_were_stamped_does_not_hold_the_queue(
+    store, tmp_path, monkeypatch
+):
+    from training_tracker.store import reader as reader_module
+
+    monkeypatch.setattr(jobs, "process_started", lambda pid: 5.0)
+    monkeypatch.setattr(reader_module, "process_started", jobs.process_started)
+    monkeypatch.setattr(reader_module, "pid_alive", lambda pid: pid == 222)
+    status = {"state": "finished", "pid": 222, "started_at": 10.0, "resumes": 1}
+    job = _left_running(tmp_path, status)
+    jobs._recover_crashed()
+    assert jobs.get(job["id"])["state"] == "failed"

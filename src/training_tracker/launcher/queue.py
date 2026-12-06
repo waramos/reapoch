@@ -331,6 +331,26 @@ def _ids(status: dict[str, Any]) -> list[int]:
     ]
 
 
+def _still_its_own(pid: int, status: dict[str, Any], ended: bool) -> bool:
+    """Whether a live process holds the queue for the run that recorded its id.
+
+    A run that is over must not hold the queue for a program that was later given the id.
+    So for a run in a final state the process has to be told to be the run's own: its
+    start can be read, and the record has a start of this session to hold it against.
+    """
+    if not run_process_alive(pid, status):
+        return False
+    if not ended:
+        return True
+    session = status.get("session_started_at")
+    first = None if status.get("resumes") else status.get("started_at")
+    told = any(
+        isinstance(stamp, (int, float)) and not isinstance(stamp, bool)
+        for stamp in (session, first)
+    )
+    return told and process_started(pid) is not None
+
+
 def _recover_crashed() -> None:
     """Jobs still `running` belong to a worker that died; this worker holds the lock."""
     running = list_jobs({"running"})
@@ -347,16 +367,10 @@ def _recover_crashed() -> None:
         ended = status.get("state") in RUN_TERMINAL_STATES
         if ended and status.get("exit_code") is not None:
             continue
-        # A run that is over must not hold the queue for a program that was later given
-        # its id. So a run in a final state is held only for a process that can be told
-        # to be its own: one whose start can be read, against a start the run recorded.
-        told = isinstance(status.get("session_started_at", status.get("started_at")), (int, float))
-        if ended and not (told and any(process_started(p) is not None for p in _ids(status))):
-            continue
         if status.get("host") in (None, socket.gethostname()):
             # By the process's start as well as its id: after a restart of the machine the
             # id may belong to anything, and `tt stop` would rightly refuse to touch it.
-            alive = [p for p in _ids(status) if run_process_alive(p, status)]
+            alive = [p for p in _ids(status) if _still_its_own(p, status, ended)]
             if alive:
                 if ended:
                     # `tt stop` asks a script that no longer listens, and `--kill` sends

@@ -199,6 +199,13 @@ def gpu_energy(reader: RunReader) -> dict[str, Any]:
     def over_a_pause(t0: float, t1: float) -> bool:
         return any(t0 < a <= t1 for a in resumes)
 
+    # A pair that begins in one session and ends in the next is two samplers' samples:
+    # nothing was measured between them, however short the pause was beside the interval.
+    pauses = [(b, a) for (_, b), (a, _) in itertools.pairwise(stretches)]
+
+    def two_samplers(t0: float, t1: float) -> bool:
+        return any(t0 <= b and a <= t1 for b, a in pauses)
+
     dts = [
         t1 - t0
         for (t0, _), (t1, _) in itertools.pairwise(samples)
@@ -238,7 +245,7 @@ def gpu_energy(reader: RunReader) -> dict[str, Any]:
             span = s1 - s0
             if span <= 0.0:
                 continue
-            if dt > gap_limit:
+            if dt > gap_limit or two_samplers(t0, t1):
                 seconds_not_covered += span
                 continue
             p0 = w0 + (w1 - w0) * (s0 - t0) / dt

@@ -655,6 +655,10 @@ def _kill_run(reader: RunReader) -> int:
         # machine's by now, on a store two machines share.
         if status.get("host") and status["host"] != socket.gethostname():
             raise Refusal("refusing to kill a run recorded on another host", "refused", 1)
+        # And a run that has recorded its end since is left as one found ended is.
+        if status.get("state") in TERMINAL_STATES:
+            print(f"{reader.id} already ended ({status['state']})")
+            return 0
     pid = status.get("pid")
     if pid_alive(pid) and not run_process_alive(pid, status):
         raise Refusal(

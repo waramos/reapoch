@@ -1357,3 +1357,26 @@ def test_a_resumed_sessions_sampler_that_started_before_the_resume_is_measured(
     assert gpu["stages"][1]["seconds_covered"] == pytest.approx(10)
     # The pause itself, 8 to 98, is still a gap: two seconds of the first session.
     assert gpu["seconds_not_covered"] == pytest.approx(2)
+
+
+def test_a_short_pause_beside_a_slow_sampler_is_still_two_samplers(isolated: Path) -> None:
+    # The pause is under five of the sampler's intervals, so its length alone is no gap.
+    stamps = [0, 600, 1200, 3700, 4300, 4900]
+    samples = [{"t": float(t), "m": {"gpu/power_w": 100.0}} for t in stamps]
+    reader = _write_run(isolated, "slow-pause", samples, started_at=0.0, ended_at=4900.0)
+    reader.paths.events.write_text(
+        "".join(
+            json.dumps({"type": kind, "t": t}) + "\n"
+            for kind, t in [
+                ("run_start", 0),
+                ("run_end", 1300),
+                ("resume", 3600),
+                ("run_end", 4900),
+            ]
+        ),
+        encoding="utf-8",
+    )
+    gpu = gpu_energy(reader)
+    assert gpu["joules"] == pytest.approx(240_000)
+    assert gpu["seconds_covered"] == pytest.approx(2400)
+    assert gpu["seconds_not_covered"] == pytest.approx(200)
