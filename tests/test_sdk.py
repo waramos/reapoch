@@ -394,7 +394,9 @@ def test_a_stop_asked_of_a_resumed_session_under_the_launcher_is_kept(store, mon
     stop_file.write_text("step", encoding="utf-8")
     monkeypatch.setenv("TT_RUN_DIR", str(root))
     monkeypatch.setenv("TT_SUPERVISED", "1")
+    monkeypatch.setenv("TT_RESUME", "1")
     resumed = tt.init(project="p", argv=[])
+    assert resumed.resumed is True
     # The launcher cleared any old request before this process began: this one is new.
     assert stop_file.exists()
     resumed.finish()
@@ -1249,3 +1251,38 @@ def test_a_checkpoint_removed_between_two_looks_is_left_out_and_not_an_error(tmp
     # As when a cleanup removes the file after it was seen and before it is measured.
     monkeypatch.setattr(Path, "is_file", lambda self: self.name == Path(gone).name or real(self))
     assert [entry["step"] for entry in CheckpointManager(tmp_path).entries()] == [1]
+
+
+def test_a_claim_made_without_the_launcher_keeps_no_old_host_and_no_old_supervisor(
+    store, monkeypatch
+):
+    from pathlib import Path
+
+    from training_tracker import settings
+    from training_tracker.sdk import run as run_module
+
+    run = tt.init(project="p", argv=[])
+    status_json = run.paths.status_json
+    run.finish()
+    left = json.loads(status_json.read_text(encoding="utf-8"))
+    # As a run that crashed under a launcher, on a machine that has since been renamed.
+    left.update(state="failed", host="another-machine", supervisor_pid=2**22 + 777)
+    status_json.write_text(json.dumps(left), encoding="utf-8")
+    settings.global_config_path().write_text("[capture]\nhost_details = false\n", encoding="utf-8")
+    settings._forget()
+    monkeypatch.setenv("TT_RUN_DIR", str(run.paths.root))
+    monkeypatch.setenv("TT_RESUME", "1")
+    claims = []
+    real = run_module.atomic_write_json
+
+    def write(path, value, *args, **kwargs):
+        if Path(path) == status_json:
+            claims.append(dict(value))
+        return real(path, value, *args, **kwargs)
+
+    monkeypatch.setattr(run_module, "atomic_write_json", write)
+    resumed = tt.init(project="p", argv=[])
+    assert "host" not in claims[0] and claims[0]["supervisor_pid"] is None
+    assert claims[0]["pid"] == os.getpid()
+    assert "host" not in RunReader(resumed.dir).status()
+    resumed.finish()

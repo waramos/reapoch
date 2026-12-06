@@ -655,6 +655,18 @@ def test_two_stores_that_share_one_runs_directory_are_both_locked(tmp_path, monk
     assert list_results(direct) == []
     Sink(linked, step=1).record("note", "shared", {"x": 1})
     assert len(list_results(direct)) == 1
+    # Two directories that a filesystem numbers alike, with no number, are still two.
+    real_stat = os.stat
+
+    class Numberless:
+        def __init__(self, found):
+            self.st_dev, self.st_ino, self.st_ctime_ns = 7, 0, found.st_ctime_ns
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(os, "stat", lambda path, *a, **k: Numberless(real_stat(path, *a, **k)))
+        assert analysis._same_directory(first / "trash", second / "trash") is False
+        assert analysis._same_directory(direct, second / "runs" / "." / "r1") is True
+    assert analysis._same_directory(direct, linked) is True
     # A store is one store however it is spelt, and two stores are two.
     assert analysis._store_identity(first) != analysis._store_identity(second)
     assert analysis._store_identity(first / "trash" / "..") == analysis._store_identity(first)

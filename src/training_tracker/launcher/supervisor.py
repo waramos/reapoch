@@ -253,9 +253,50 @@ def _pump(  # noqa: ANN001
 _unfinished: dict[str, Callable[[], bool]] = {}
 
 
+# Where each of those runs is: a key may be the directory's number, which names no path.
+_unfinished_at: dict[str, Path] = {}
+
+
 def _run_key(root: Path) -> str:
-    """One name for a run directory, however it was spelt or linked to."""
-    return os.path.normcase(os.path.realpath(root))
+    """One name for a run directory, however it was spelt or linked to.
+
+    The directory's number where there is one: on a volume that ignores letter case two
+    spellings are one directory and still two strings, whatever the platform folds.
+    """
+    real = os.path.realpath(root)
+    try:
+        found = os.stat(real)
+    except OSError:
+        found = None
+    key = f"{found.st_dev}:{found.st_ino}" if found and found.st_ino else os.path.normcase(real)
+    _unfinished_at.setdefault(key, Path(real))
+    return key
+
+
+def _let_go_unstarted(root: Path) -> None:
+    """End the claim of a launch that raised before anything of its own could write.
+
+    A queue worker catches the error and lives on, and would otherwise hold a run that
+    no process trains. A launch whose late writers are remembered is let go of by them.
+    """
+    key = _run_key(root)
+    if key in _unfinished:
+        return
+    try:
+        status_json = RunPaths(root).status_json
+        status = read_json(status_json, {}) or {}
+        if status.get("supervisor_pid") != os.getpid():
+            return
+        if status.get("state", "created") in ("created", "running"):
+            status.update(
+                state="failed",
+                ended_at=now(),
+                failure={"type": "LaunchError", "message": "the launch did not start"},
+            )
+        atomic_write_json(status_json, {**status, "supervisor_pid": None})
+    except Exception:  # noqa: BLE001 - the error being raised is the one to report
+        # Nothing of this launch's writes: let go of at the next launch.
+        _unfinished[key] = lambda: True
 
 
 def _release_finished(only: Path | None = None) -> None:
@@ -266,8 +307,9 @@ def _release_finished(only: Path | None = None) -> None:
         try:
             if not done():
                 continue
-            status_json = RunPaths(Path(key)).status_json
-            with run_lock_if_free(Path(key)):
+            root = _unfinished_at.get(key, Path(key))
+            status_json = RunPaths(root).status_json
+            with run_lock_if_free(root):
                 status = read_json(status_json, {}) or {}
                 if status.get("supervisor_pid") == os.getpid():
                     atomic_write_json(status_json, {**status, "supervisor_pid": None})
@@ -367,17 +409,21 @@ def _launch(request: LaunchRequest, pending: list[int], kill_event=None) -> Laun
                 f"run {root.name} is still running; stop it with `tt stop {root.name}` first"
             )
     with launch_lock(root.name, effective_backend):
-        return _launch_locked(
-            request,
-            pending,
-            effective,
-            capture_settings,
-            strict_device,
-            project,
-            resuming,
-            root,
-            kill_event,
-        )
+        try:
+            return _launch_locked(
+                request,
+                pending,
+                effective,
+                capture_settings,
+                strict_device,
+                project,
+                resuming,
+                root,
+                kill_event,
+            )
+        except BaseException:
+            _let_go_unstarted(root)
+            raise
 
 
 def _launch_locked(
@@ -444,7 +490,10 @@ def _launch_locked(
         atomic_write_json(
             paths.status_json,
             {
-                **previous,
+                # Not the host an earlier session recorded: with host details off none is
+                # written below, and the old name beside this session's process ids would
+                # say that the run is another machine's, which nothing here holds.
+                **{key: value for key, value in previous.items() if key != "host"},
                 # A resumed run is a run that has not started yet. Left at `stopped` or
                 # `failed`, a script that died before it reached the SDK would be recorded as
                 # the old session ended, and `tt stop` would call the live process already over.

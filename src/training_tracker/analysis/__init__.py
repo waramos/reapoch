@@ -289,10 +289,15 @@ def _store_identity(home: Path) -> str:
 
 
 def _same_directory(one: Any, other: Any) -> bool:
+    """Whether two paths are one directory. Never yes for two that merely cannot be told apart."""
     try:
-        return os.path.samefile(one, other)
+        first, second = os.stat(one), os.stat(other)
     except OSError:
-        return os.path.normcase(os.path.abspath(one)) == os.path.normcase(os.path.abspath(other))
+        first = second = None
+    if first is not None and first.st_ino and second.st_ino:
+        return (first.st_dev, first.st_ino) == (second.st_dev, second.st_ino)
+    # A filesystem that numbers no directory gives every one the same nothing.
+    return os.path.normcase(os.path.realpath(one)) == os.path.normcase(os.path.realpath(other))
 
 
 class Sink:

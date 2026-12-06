@@ -1045,3 +1045,72 @@ def test_a_resumed_run_does_not_carry_the_old_process_id_into_its_new_session(
     _, again = _launch(command, resume_dir=reader.paths.root)
     assert seen == [None] and again.state == "finished"
     assert isinstance(reader.status()["pid"], int)
+
+
+def test_a_resume_without_host_details_drops_the_host_an_earlier_session_recorded(
+    store, tmp_path, monkeypatch
+):
+    from training_tracker import settings
+    from training_tracker.launcher import supervisor
+
+    command = _script(tmp_path, "print('plain script')")
+    reader, _ = _launch(command)
+    status = reader.status()
+    status["host"] = "another-machine"
+    reader.paths.status_json.write_text(json.dumps(status), encoding="utf-8")
+    settings.global_config_path().write_text("[capture]\nhost_details = false\n", encoding="utf-8")
+    settings._forget()
+    seen = []
+    real = supervisor.subprocess.Popen
+
+    def popen(*args, **kwargs):
+        # While the new session lives, nothing says the run is another machine's.
+        seen.append(reader.status())
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(supervisor.subprocess, "Popen", popen)
+    _, again = _launch(command, resume_dir=reader.paths.root)
+    assert again.state == "finished"
+    assert "host" not in seen[0] and supervisor._held(reader.paths.root, seen[0]) is False
+    from training_tracker.store.reader import run_being_written
+
+    assert run_being_written(seen[0]) is True
+    assert "host" not in reader.status()
+
+
+def test_a_launch_that_raises_before_its_script_starts_does_not_keep_the_run(
+    store, tmp_path, monkeypatch
+):
+    from training_tracker.launcher import supervisor
+    from training_tracker.store import list_runs
+    from training_tracker.store.reader import run_being_written
+
+    def refused(*args, **kwargs):
+        raise ValueError("embedded null byte")
+
+    monkeypatch.setattr(supervisor.subprocess, "Popen", refused)
+    with pytest.raises(ValueError, match="null byte"):
+        _launch(_script(tmp_path, "print('never runs')"))
+    (reader,) = list_runs(store)
+    status = reader.status()
+    # A queue worker lives on after such an error, and must not hold a run nobody trains.
+    assert status["supervisor_pid"] is None and status["state"] == "failed"
+    assert run_being_written(status) is False
+    assert supervisor._run_key(reader.paths.root) not in supervisor._unfinished
+
+
+def test_a_run_is_one_run_however_its_directory_is_spelt(store, tmp_path, monkeypatch):
+    from training_tracker.launcher import supervisor
+
+    one, other = tmp_path / "runs" / "first", tmp_path / "runs" / "second"
+    one.mkdir(parents=True)
+    other.mkdir()
+    assert supervisor._run_key(one) != supervisor._run_key(other)
+    assert supervisor._run_key(one / ".." / "first") == supervisor._run_key(one)
+    shouted = one.parent / "FIRST"
+    if shouted.exists():
+        # A volume that ignores letter case, where the platform's own folding may not (macOS).
+        monkeypatch.setattr(os.path, "normcase", lambda path: path)
+        assert supervisor._run_key(shouted) == supervisor._run_key(one)
+    # A directory that is not there yet is still named, by its path.
+    assert supervisor._run_key(tmp_path / "runs" / "later")

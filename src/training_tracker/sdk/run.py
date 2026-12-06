@@ -1098,9 +1098,14 @@ def _init(
             atomic_write_json(
                 paths.status_json,
                 {
-                    **left,
+                    # Not an earlier session's host: with host details off none is written
+                    # here, and the old name would say the run is another machine's.
+                    **{key: value for key, value in left.items() if key != "host"},
                     "state": "running" if resuming else "created",
                     "pid": os.getpid(),
+                    # There is no supervisor now, whatever an earlier session had. Its id
+                    # beside this session's time could pass for a program given it since.
+                    "supervisor_pid": None,
                     "session_started_at": now(),
                     **({"host": socket.gethostname()} if capture_settings["host_details"] else {}),
                 },

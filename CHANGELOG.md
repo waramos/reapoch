@@ -50,6 +50,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `tt resume` removes a stale stop request before it claims the run: a request that cannot be removed leaves the record untouched, and one made once the new session can be seen is obeyed.
 - An analysis of a run that two stores reach through one `runs` directory holds both stores' locks while it writes.
 - The dashboard's run list no longer adds a run from a live update while a search is active unless the server returns it for that search, asks the server again when a shown run changes under a search or the list is cut, and says under the table when it holds only the newest 500 of the matching runs.
+- A resumed run no longer keeps the host name or the supervisor an earlier session recorded: with host details off the old name hid the live session from `tt rm`, `tt resume` and `tt stop --kill`.
+- A launch that raises before its script starts no longer leaves the run held by a queue worker that lives on.
 - A live price is applied to the energy used while it held: a stretch of power that crosses a price change or UTC midnight is divided there, where before half of it was priced at each end.
 - Pre-flight does not ask again for a dataset that was already in memory when it read the free memory; `data.resident_in_account` says which was done.
 - The Trainer uses float16 mixed precision on MPS only with a gradient scaler that was seen to work, and trains in full precision (with an `amp_unavailable` event and a warning) where none does.
