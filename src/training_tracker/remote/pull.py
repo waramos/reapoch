@@ -178,6 +178,26 @@ def _skipped(stderr: bytes, excluded: set[str]) -> dict[str, list[list[Any]]]:
     return out
 
 
+_MORE_MARK = "tt-pull-more: "
+
+
+def _more(stderr: bytes, excluded: set[str]) -> str | None:
+    """The run at which the remote stopped because one pull brings no more, or None.
+
+    Like a skipped name it comes from the remote machine, and is only ever printed.
+    """
+    for line in stderr.decode("utf-8", "replace").splitlines():
+        if not line.startswith(_MORE_MARK):
+            continue
+        try:
+            run = json.loads(line[len(_MORE_MARK) :])
+        except ValueError:
+            continue
+        if isinstance(run, str) and valid_run_id(run) and run not in excluded:
+            return run
+    return None
+
+
 def _apply(
     archive: tarfile.TarFile,
     home: Path,
@@ -386,7 +406,9 @@ def pull_once(
     """Copy what is new on the remote. Returns `{run_id: {"files", "bytes"}}` for changed runs.
 
     A run with files the remote left out as too large also has `"skipped"`, a list of
-    `[path, size]`, whether or not anything else of it changed.
+    `[path, size]`, whether or not anything else of it changed. The run at which the
+    remote stopped, because one pull brings no more, has `"more": True`: it and the runs
+    after it are not whole until another pull.
     """
     home = ensure_store(home)
     state_path = _state_path(home, remote)
@@ -445,6 +467,8 @@ def pull_once(
             )
         for run, files in _skipped(result.stderr or b"", excluded).items():
             changed.setdefault(run, {"files": 0, "bytes": 0})["skipped"] = files
+        if (run := _more(result.stderr or b"", excluded)) is not None:
+            changed.setdefault(run, {"files": 0, "bytes": 0})["more"] = True
         return changed
     except tarfile.TarError as exc:
         raise PullError(f"{remote.label()} sent an unreadable archive: {exc}") from None

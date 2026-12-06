@@ -616,7 +616,9 @@ def _kill_run(reader: RunReader) -> int:
     if run_process_alive(supervisor_pid, status):
         try:
             request_supervisor_kill(supervisor_pid)
-        except ProcessLookupError:
+        except (ProcessLookupError, FileNotFoundError):
+            # Gone between the check and the request: on Windows its event is then not
+            # found. What it left running is seen to below.
             supervisor_pid = None
         # Separate deliveries avoid signal coalescing; recheck identity before each one.
         repeat_at = time.monotonic() + 0.5
@@ -645,6 +647,10 @@ def _kill_run(reader: RunReader) -> int:
             raise Refusal(
                 f"{reader.id}: supervisor has not finalised the run; check tt status", "refused", 1
             )
+        # Read again: a child that started while this waited has recorded its id since,
+        # and a supervisor that died has left it running. Marking the run stopped from
+        # the first reading left that child training.
+        status = reader.status()
     pid = status.get("pid")
     if pid_alive(pid) and not run_process_alive(pid, status):
         raise Refusal(

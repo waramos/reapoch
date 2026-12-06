@@ -310,3 +310,48 @@ def test_windows_direct_kill_uses_taskkill_tree(monkeypatch):
     monkeypatch.setattr(_util, "pid_alive", lambda pid: False)
     _util.kill_pid_tree(42)
     assert calls == [[_util._taskkill(), "/PID", "42", "/T", "/F"]]
+
+
+def _fake_processes(monkeypatch, alive):
+    killed = []
+    monkeypatch.setattr(cli, "pid_alive", lambda pid: pid in alive)
+    monkeypatch.setattr(cli, "run_process_alive", lambda pid, status: pid in alive)
+
+    def kill(pid):
+        killed.append(pid)
+        alive.discard(pid)
+
+    monkeypatch.setattr(cli, "kill_pid_tree", kill)
+    return killed
+
+
+def test_kill_ends_a_child_that_started_while_its_supervisor_was_dying(kill_store, monkeypatch):
+    reader = record(kill_store, state="running", supervisor_pid=111)
+    alive = {111}
+    killed = _fake_processes(monkeypatch, alive)
+
+    def asked(pid):
+        # The child records its id, and the supervisor dies without ending it.
+        atomic_write_json(reader.paths.status_json, {**reader.status(), "pid": 222})
+        alive.discard(111)
+        alive.add(222)
+
+    monkeypatch.setattr(cli, "request_supervisor_kill", asked)
+    assert cli.main(["stop", reader.id, "--kill"]) == 0
+    assert killed == [222]
+    assert reader.status()["state"] == "stopped"
+
+
+def test_kill_goes_on_when_the_supervisors_event_is_gone(kill_store, monkeypatch):
+    reader = record(kill_store, state="running", supervisor_pid=111, pid=222)
+    alive = {111, 222}
+    killed = _fake_processes(monkeypatch, alive)
+
+    def gone(pid):
+        alive.discard(111)
+        raise FileNotFoundError(2, "no such event")
+
+    monkeypatch.setattr(cli, "request_supervisor_kill", gone)
+    assert cli.main(["stop", reader.id, "--kill"]) == 0
+    assert killed == [222]
+    assert reader.status()["state"] == "stopped"

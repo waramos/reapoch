@@ -92,6 +92,7 @@ def main(request):
     budget = int(request.get("max_bytes", 1024**3))
     out = tarfile.open(fileobj=sys.stdout.buffer, mode="w|", format=tarfile.PAX_FORMAT)
     skipped = []
+    more = None
     try:
         names = sorted(os.listdir(runs_root)) if os.path.isdir(runs_root) else []
         for run in names:
@@ -108,6 +109,7 @@ def main(request):
             for rel, path, offset, size, mtime in changes:
                 length = size - offset
                 if length > budget:
+                    more = run
                     return  # the rest comes with the next pull
                 try:
                     with open(path, "rb") as handle:
@@ -132,6 +134,10 @@ def main(request):
         sys.stdout.buffer.flush()
         if skipped:
             sys.stderr.write("tt-pull-skipped: " + json.dumps(skipped[:100]) + "\n")
+            sys.stderr.flush()
+        if more is not None:
+            # Said, so that a pull that stopped at its limit is not taken for a whole copy.
+            sys.stderr.write("tt-pull-more: " + json.dumps(more) + "\n")
             sys.stderr.flush()
 
 

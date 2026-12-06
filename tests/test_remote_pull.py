@@ -444,3 +444,35 @@ def test_a_pull_writes_through_no_link_or_junction_in_the_local_store(tmp_path):
     assert not agent._is_link(str(run_dir)) and not agent._is_link(str(tmp_path / "missing"))
     sent = [rel for rel, *_ in agent._changes(str(run_dir), {}, True, 10**9, [])]
     assert sent == ["run.json"]
+
+
+def test_a_pull_that_stops_at_its_limit_says_that_more_remains(stores, monkeypatch, capsys):
+    far, here, remote = stores
+    write_run(far)
+    # No file fits: the remote stops at this run, and says so where it used to say nothing.
+    whole = pull_mod.MAX_PULL_BYTES
+    monkeypatch.setattr(pull_mod, "MAX_PULL_BYTES", 1)
+    changed = pull_once(remote, home=here)
+    assert changed == {RUN: {"files": 0, "bytes": 0, "more": True}}
+    monkeypatch.setenv("TT_HOME", str(here))
+    monkeypatch.delenv("TT_AGENT", raising=False)
+    monkeypatch.chdir(far)
+    assert main(["remote", "add", "lab", f"local://{far}"]) == 0
+    assert main(["pull", "lab"]) == 0
+    said = capsys.readouterr()
+    assert "not whole yet: run tt pull again" in said.err and "nothing new" not in said.out
+    # With room for it, the next pull brings the run and has nothing to add.
+    monkeypatch.setattr(pull_mod, "MAX_PULL_BYTES", whole)
+    changed = pull_once(remote, home=here)
+    assert changed[RUN]["files"] > 0 and "more" not in changed[RUN]
+
+
+def test_what_the_remote_says_of_more_is_checked_before_it_is_shown(stores):
+    _, here, remote = stores
+    run_file = (f"{RUN}/run.json", b'{"id": "x"}', tarfile.REGTYPE, None)
+    for said in (b'"../../etc"', b"{not json", b'["' + RUN.encode() + b'"]'):
+        stderr = b"tt-pull-more: " + said + b"\n"
+        changed = pull_once(
+            remote, home=here, run_command=answering(archive(run_file), stderr=stderr)
+        )
+        assert all("more" not in entry for entry in changed.values()), said
