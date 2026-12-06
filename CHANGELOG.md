@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Removed the duplicate electricity-price mirror builder and its tests. The public mirror at `raw.githubusercontent.com/waramos/reapoch-energy-data/main` is now the default for Energinet DK1 and DK2 only, within existing price lookup gates. Explicit mirror URLs still apply to all sources; an empty string disables the default. Mirror failures retain the existing behaviour, including no direct Energinet fallback.
 
+- `tt stop --kill` tells a supervisor by its own start time (`supervisor_started_at` in `status.json`), stops when the run is on another host or has been resumed, and after a run has reached an end it ends the run's own process instead of signalling the supervisor again.
+- A supervisor that fails while ending its process keeps hold of the run until its writers are done.
+- Energy is not integrated across sessions that overlap, the gap into a resumed session is joined only when it is no longer than one and a half sample intervals, and the last row of a day's cache stops at midnight.
+- `tt pull` says a copy is not whole when a file was appended out of step, could not be read or changed while it was read, and the remote sends only directories named as runs.
 - Stopping the telemetry sampler waits a bounded time: the last sample and the closing of the probes are done on the sampler's own thread, so a driver call that never returns no longer holds up the end of a run, and probes a slow sample was using are closed when it comes back.
 - A run is not resumed while the supervisor of its last session is alive, whatever state the script recorded: that supervisor writes the result once more and would write it into the new session. A supervisor that finds another session in the status leaves the record alone. On Linux a process that ended and was not reaped no longer holds a run.
 - CI runs for a pull request into `main` and when started by hand, no longer for every pull request: a stack of pull requests spent a free plan's minutes several times over.

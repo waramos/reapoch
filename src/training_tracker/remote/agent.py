@@ -24,8 +24,13 @@ left out and named on standard error, in one line that starts `tt-pull-skipped: 
 import io
 import json
 import os
+import re
 import sys
 import tarfile
+
+# As `store.layout.valid_run_id`: this file runs alone on the remote machine. A directory
+# named otherwise is no run, and its name would not be believed by the receiver.
+_RUN_ID = re.compile(r"[0-9]{8}-[0-9]{6}-[0-9a-z]{4}(-[0-9]+)?")
 
 APPEND_ONLY = (".jsonl", ".log")
 NEVER_SENT = ("control",)
@@ -99,6 +104,8 @@ def main(request):
             run_dir = os.path.join(runs_root, run)
             if (wanted and run not in wanted) or run in excluded:
                 continue
+            if _RUN_ID.fullmatch(run) is None:
+                continue
             if _is_link(run_dir) or not os.path.isfile(os.path.join(run_dir, "run.json")):
                 continue
             too_large = []
@@ -116,9 +123,12 @@ def main(request):
                         handle.seek(offset)
                         data = handle.read(length)
                 except OSError:
+                    more = more or run  # not read this time: said, and tried again next time
                     continue
                 if len(data) != length:
-                    continue  # changed while reading; the next pull sees it settled
+                    # Changed while reading; the next pull sees it settled.
+                    more = more or run
+                    continue
                 info = tarfile.TarInfo(run + "/" + rel)
                 info.size = length
                 info.mtime = mtime // 1_000_000_000

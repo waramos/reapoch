@@ -141,6 +141,10 @@ def run_process_alive(pid: Any, status: dict) -> bool:
     if not isinstance(pid, int) or isinstance(pid, bool) or not pid_alive(pid):
         return False
     session = _number(status.get("session_started_at"))
+    if pid == status.get("supervisor_pid") and pid != status.get("pid"):
+        # The script moves the session's start on when it reaches the SDK. The supervisor
+        # began before that, and a program given its id in between must not pass for it.
+        session = _number(status.get("supervisor_started_at")) or session
     started = _number(status.get("started_at")) if session is None else session
     if started is None or (session is None and status.get("resumes")):
         return True

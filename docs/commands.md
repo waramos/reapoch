@@ -458,7 +458,8 @@ there is no timeout by default. Stale detection uses the existing reader: a run 
 as running becomes stale immediately when recorded local PIDs are certainly gone.
 With missing PIDs or a different recorded host, the 60-second idle timeout still applies. A process id counts as alive only if the
 process that has it now started no later than the run did (read on Linux and Windows,
-against the start each session records in `session_started_at`; macOS, and a run resumed
+against the start each session records in `session_started_at`, and for the supervisor
+against its own in `supervisor_started_at`, which the script's later start does not move; macOS, and a run resumed
 before that field was recorded, check only that the process exists). A modification time in the future,
 left by a clock that stepped back, is not activity. A run still recorded as created
 is stale after 120 seconds without activity when no recorded process is alive: its

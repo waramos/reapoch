@@ -601,24 +601,37 @@ def _kill_run(reader: RunReader) -> int:
     # A remote record must never direct a signal at a local process with the same id.
     import socket
 
-    if status.get("host") and status["host"] != socket.gethostname():
+    def elsewhere(record: dict[str, Any]) -> bool:
+        return bool(record.get("host")) and record["host"] != socket.gethostname()
+
+    if elsewhere(status):
         raise Refusal("refusing to kill a run recorded on another host", "refused", 1)
-    for key in ("pid", "supervisor_pid"):
-        pid = status.get(key)
-        if pid_alive(pid) and not run_process_alive(pid, status):
+    # An id that another program has been given since is left alone, and is no reason to
+    # leave the run's own live process running: only where nothing recorded is the run's
+    # own is there nothing this can safely do.
+    own = {key: run_process_alive(status.get(key), status) for key in ("pid", "supervisor_pid")}
+    for key in own:
+        if not any(own.values()) and pid_alive(status.get(key)):
             raise Refusal(
                 f"refusing to kill {reader.id}: recorded {key} belongs to another process",
                 "refused",
                 1,
             )
-    supervisor_pid = first_supervisor = status.get("supervisor_pid")
+    first_supervisor = status.get("supervisor_pid")
+    first_session = status.get("session_started_at")
+    supervisor_pid = first_supervisor if own["supervisor_pid"] else None
 
     def resumed(record: dict[str, Any]) -> bool:
-        # A supervisor that was not there at the first reading is a new session's. It has
-        # taken the stop request away and may not have recorded its child yet: marking
-        # the run stopped now would leave that session training under an ended record.
+        # A session that was not there at the first reading: a supervisor that is not
+        # the first one, or a later session's start with no supervisor to vouch that it
+        # is the same session. It has taken the stop request away and may not have
+        # recorded its child yet; marking the run stopped would leave it training under
+        # an ended record, and its process is not this command's to end.
         other = record.get("supervisor_pid")
-        return bool(other) and other != first_supervisor and run_process_alive(other, record)
+        if other and other != first_supervisor and run_process_alive(other, record):
+            return True
+        later = record.get("session_started_at") != first_session
+        return later and (first_supervisor is None or other != first_supervisor)
 
     taken_over = Refusal(
         f"{reader.id} was resumed while this waited; run tt stop --kill again to end "
@@ -627,7 +640,7 @@ def _kill_run(reader: RunReader) -> int:
         1,
     )
     request_stop(reader.paths.stop_file, "step")
-    if run_process_alive(supervisor_pid, status):
+    if supervisor_pid is not None:
         try:
             request_supervisor_kill(supervisor_pid)
         except (ProcessLookupError, FileNotFoundError):
@@ -650,52 +663,73 @@ def _kill_run(reader: RunReader) -> int:
                     print(f"{reader.id} {current['state']}")
                     return 0
                 break
-            if sys.platform != "win32" and time.monotonic() >= repeat_at:
-                try:
-                    request_supervisor_kill(supervisor_pid)
-                except ProcessLookupError:
-                    break
+            if time.monotonic() >= repeat_at:
                 repeat_at = float("inf")
+                if elsewhere(current) or resumed(current):
+                    break
+                if done:
+                    # The script recorded its end and its process is still there. The
+                    # supervisor may be a queue worker that has gone on to its next job,
+                    # which a second signal would reach: the run's own process is ended
+                    # instead, and the supervisor then writes the result.
+                    pid = current.get("pid")
+                    if run_process_alive(pid, current):
+                        kill_pid_tree(pid)
+                elif sys.platform != "win32":
+                    try:
+                        request_supervisor_kill(supervisor_pid)
+                    except ProcessLookupError:
+                        break
             time.sleep(0.05)
         else:
             raise Refusal(
                 f"{reader.id}: supervisor has not finalised the run; check tt status", "refused", 1
             )
-        # Read again: a child that started while this waited has recorded its id since,
-        # and a supervisor that died has left it running. Marking the run stopped from
-        # the first reading left that child training.
-        status = reader.status()
+    # Read again, and after each process ended: a child that started while this waited
+    # has recorded its id since, and a supervisor that died has left it running. Marking
+    # the run stopped from the first reading left that child training.
+    ended: set[int] = set()
+    while True:
+        current = reader.status()
         # In the order of the first reading: a run that has recorded its end since is
         # left as one found ended is, and a record that is another machine's by now, on
         # a store two machines share, is refused.
-        if status.get("state") in TERMINAL_STATES:
-            print(f"{reader.id} already ended ({status['state']})")
+        if current.get("state") in TERMINAL_STATES:
+            if ended:
+                break
+            print(f"{reader.id} already ended ({current['state']})")
             return 0
-        if status.get("host") and status["host"] != socket.gethostname():
+        if elsewhere(current):
             raise Refusal("refusing to kill a run recorded on another host", "refused", 1)
-        if resumed(status):
-            raise taken_over
-    pid = status.get("pid")
-    if pid_alive(pid) and not run_process_alive(pid, status):
-        raise Refusal(
-            f"refusing to kill {reader.id}: recorded pid belongs to another process", "refused", 1
-        )
-    if run_process_alive(pid, status):
-        kill_pid_tree(pid)
-    current = reader.status()
-    if current.get("state") not in TERMINAL_STATES:
         if resumed(current):
             raise taken_over
-        atomic_write_json(
-            reader.paths.status_json,
-            {
-                **current,
-                "state": "stopped",
-                "forced_stop": True,
-                "ended_at": now(),
-                "failure": None,
-            },
-        )
+        pid = current.get("pid")
+        if pid in ended or not run_process_alive(pid, current):
+            if not ended and not own["supervisor_pid"] and pid_alive(pid):
+                raise Refusal(
+                    f"refusing to kill {reader.id}: recorded pid belongs to another process",
+                    "refused",
+                    1,
+                )
+            atomic_write_json(
+                reader.paths.status_json,
+                {
+                    **current,
+                    "state": "stopped",
+                    "forced_stop": True,
+                    "ended_at": now(),
+                    "failure": None,
+                },
+            )
+            # Once more: a child that reached the SDK between that reading and the
+            # write is training under a record that says stopped.
+            late = reader.status()
+            pid = late.get("pid")
+            if pid not in ended and not resumed(late) and run_process_alive(pid, late):
+                kill_pid_tree(pid)
+            break
+        kill_pid_tree(pid)
+        ended.add(pid)
     print(f"{reader.id} {reader.status()['state']}")
     return 0
 

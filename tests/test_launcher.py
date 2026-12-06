@@ -1185,3 +1185,30 @@ def test_a_launch_let_go_of_at_once_leaves_nothing_remembered(store, tmp_path, m
         )
         supervisor._let_go_unstarted(root)
     assert supervisor._unfinished == {} and supervisor._unfinished_at == {}
+
+
+def test_a_run_is_held_when_ending_its_process_fails_too(store, tmp_path):
+    from training_tracker.launcher import supervisor
+
+    real = supervisor.kill_process_tree
+
+    def broken(*args, **kwargs):
+        raise OSError("the stop file could not be read")
+
+    def failing(proc, **kwargs):
+        real(proc, **kwargs)
+        raise RuntimeError("the process could not be ended")
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(supervisor, "read_stop", broken)
+        patch.setattr(supervisor, "kill_process_tree", failing)
+        with pytest.raises(RuntimeError, match="could not be ended"):
+            _launch(_script(tmp_path, "import time; time.sleep(30)"))
+    (reader,) = list_runs(store)
+    key = supervisor._run_key(reader.paths.root)
+    # Nothing was recorded of the end, so this process must not let the run go.
+    try:
+        assert key in supervisor._unfinished
+    finally:
+        supervisor._unfinished.pop(key, None)
+        supervisor._unfinished_at.pop(key, None)

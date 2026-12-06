@@ -1359,6 +1359,71 @@ def test_a_resumed_sessions_sampler_that_started_before_the_resume_is_measured(
     assert gpu["seconds_not_covered"] == pytest.approx(2)
 
 
+def _events(reader, pairs) -> None:
+    reader.paths.events.write_text(
+        "".join(json.dumps({"type": kind, "t": t}) + "\n" for kind, t in pairs),
+        encoding="utf-8",
+    )
+
+
+def test_the_last_sample_after_a_session_is_not_joined_to_the_next_sessions(isolated) -> None:
+    # The first session's sampler takes one more sample after the run ended, at 11.
+    stamps = [0, 2, 4, 6, 8, 10, 11, 19, 21, 23, 25, 27, 29]
+    samples = [{"t": float(t), "m": {"gpu/power_w": 100.0}} for t in stamps]
+    reader = _write_run(isolated, "idle-tail", samples, started_at=0.0, ended_at=30.0)
+    _events(reader, [("run_start", 0), ("run_end", 10), ("resume", 13), ("run_end", 30)])
+    gpu = gpu_energy(reader)
+    assert gpu["seconds_covered"] == pytest.approx(20)
+    assert gpu["joules"] == pytest.approx(2000)
+    assert gpu["seconds_not_covered"] == pytest.approx(6)
+
+
+def test_a_sample_taken_before_the_resume_does_not_make_the_pause_an_interval(isolated) -> None:
+    # Each later session's sampler takes its first sample five seconds before `resume`.
+    stamps = [5, 3610, 3620, 7225, 7235]
+    samples = [{"t": float(t), "m": {"gpu/power_w": 200.0}} for t in stamps]
+    reader = _write_run(isolated, "early-sampler", samples, started_at=0.0, ended_at=7240.0)
+    _events(
+        reader,
+        [
+            ("run_start", 0),
+            ("run_end", 10),
+            ("resume", 3615),
+            ("run_end", 3625),
+            ("resume", 7230),
+            ("run_end", 7240),
+        ],
+    )
+    gpu = gpu_energy(reader)
+    # Thirty seconds of training and five samples: the hours between are no measurement.
+    # With no two samples of one sampler, nothing says what its interval is, so nothing
+    # is joined: the old account drew a line from 5 to 3610 and counted 5 to 10 by it.
+    assert gpu["seconds_covered"] == pytest.approx(0)
+    assert gpu["seconds_not_covered"] == pytest.approx(20)
+
+
+def test_sessions_whose_times_go_backwards_are_no_stages(isolated) -> None:
+    from training_tracker.store.energy import training_stages
+
+    samples = [{"t": float(t), "m": {"gpu/power_w": 100.0}} for t in (100, 110, 120, 130)]
+    reader = _write_run(isolated, "clock-back", samples, started_at=100.0, ended_at=130.0)
+    _events(reader, [("run_start", 110), ("run_end", 130), ("resume", 100), ("run_end", 120)])
+    assert training_stages(reader) == []
+
+
+def test_the_last_row_of_a_day_does_not_reach_into_the_next() -> None:
+    from training_tracker.store._daycache import row_seconds
+
+    day = 1_700_006_400  # a UTC midnight
+    assert day % 86400 == 0
+    stamps = [day + hour * 3600 for hour in range(24)] + [day + 23 * 3600 + 2700]
+    seconds = row_seconds(stamps)
+    assert seconds[-2:] == [2700, 900]
+    assert stamps[-1] + seconds[-1] == day + 86400
+    # A day that ends on its ordinary step is as before.
+    assert row_seconds(stamps[:-1])[-1] == 3600
+
+
 def test_a_short_pause_beside_a_slow_sampler_is_still_two_samplers(isolated: Path) -> None:
     # The pause is under five of the sampler's intervals, so its length alone is no gap.
     stamps = [0, 600, 1200, 3700, 4300, 4900]

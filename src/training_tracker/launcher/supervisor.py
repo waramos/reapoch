@@ -518,6 +518,8 @@ def _launch_locked(
                 **({"host": socket.gethostname()} if capture_settings["host_details"] else {}),
                 "started_at": previous.get("started_at") or now(),
                 "session_started_at": now(),
+                # The supervisor's own, which the script's later start does not move.
+                "supervisor_started_at": now(),
             },
         )
         if resuming:
@@ -823,6 +825,9 @@ def _launch_locked(
             _unfinished[_run_key(paths.root)] = writers_done
         return LaunchResult(paths.run_id, paths.root, state, exit_code)
     except BaseException as exc:
+        # Held from here: if ending the process or its pumps fails in its turn, the run
+        # is still not let go of while something of the supervisor's may write.
+        _unfinished[_run_key(paths.root)] = writers_done
         kill_process_tree(proc, grace=KILL_GRACE_S)
         proc.wait()
         for pump in pumps:
@@ -837,8 +842,8 @@ def _launch_locked(
                 sampler.lingering = True
         # Asked once: the record and the list of runs to let go of later must agree.
         all_ended = writers_done()
-        if not all_ended:
-            _unfinished[_run_key(paths.root)] = writers_done
+        if all_ended:
+            _unfinished.pop(_run_key(paths.root), None)
         atomic_write_json(
             paths.status_json,
             {

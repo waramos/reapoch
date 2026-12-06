@@ -248,7 +248,8 @@ def test_a_local_file_out_of_step_is_sent_whole_next_time(stores):
     local.write_text("edited here\n")
     with open(root / "metrics" / "scalars.jsonl", "a", encoding="utf-8", newline="\n") as handle:
         handle.write('{"step": 9}\n')
-    assert pull_once(remote, home=here) == {}  # the tail is refused
+    # The tail is refused, and the run is said not to be whole.
+    assert pull_once(remote, home=here) == {RUN: {"files": 0, "bytes": 0, "more": True}}
     assert local.read_text() == "edited here\n"
     pull_once(remote, home=here)
     assert local.read_text() == (root / "metrics" / "scalars.jsonl").read_text()
@@ -476,3 +477,39 @@ def test_what_the_remote_says_of_more_is_checked_before_it_is_shown(stores):
             remote, home=here, run_command=answering(archive(run_file), stderr=stderr)
         )
         assert all("more" not in entry for entry in changed.values()), said
+
+
+def test_a_directory_that_is_named_as_no_run_is_not_sent(stores):
+    far, here, remote = stores
+    write_run(far)
+    # A copy kept beside the runs has a run's files and no run's name.
+    write_run(far, run=RUN + "-bak")
+    changed = pull_once(remote, home=here)
+    assert set(changed) == {RUN}
+    assert not (here / "runs" / (RUN + "-bak")).exists()
+
+
+def test_a_file_the_remote_could_not_read_is_said_to_remain(stores, monkeypatch):
+    import sys
+    import types
+
+    from training_tracker.remote import agent
+
+    far, _, _ = stores
+    write_run(far)
+    real = open
+
+    def unreadable(path, *args, **kwargs):
+        if str(path).endswith("scalars.jsonl"):
+            raise PermissionError("held by its writer")
+        return real(path, *args, **kwargs)
+
+    sent, said = io.BytesIO(), io.StringIO()
+    monkeypatch.setattr(agent, "open", unreadable, raising=False)
+    monkeypatch.setattr(sys, "stdout", types.SimpleNamespace(buffer=sent))
+    monkeypatch.setattr(sys, "stderr", said)
+    agent.main({"store": str(far)})
+    names = tarfile.open(fileobj=io.BytesIO(sent.getvalue())).getnames()
+    # The rest of the run is sent, and the copy is not passed off as whole.
+    assert f"{RUN}/run.json" in names and f"{RUN}/metrics/scalars.jsonl" not in names
+    assert "tt-pull-more: " + json.dumps(RUN) in said.getvalue()

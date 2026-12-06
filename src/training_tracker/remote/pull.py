@@ -276,6 +276,8 @@ def _apply(
             have = target.stat().st_size if target.is_file() else -1
             if have != offset or (known.get(rel) or [None])[0] != offset:
                 known.pop(rel, None)  # out of step: the whole file comes next time
+                # Said, so that this pull is not taken for a whole copy of the run.
+                changed.setdefault(run, {"files": 0, "bytes": 0})["more"] = True
                 continue
             with open(target, "ab") as handle:
                 handle.write(data)
