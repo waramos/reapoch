@@ -1462,6 +1462,17 @@ def test_pauses_do_not_pass_for_the_usual_interval(isolated) -> None:
     assert gpu["seconds_covered"] == pytest.approx(8)
 
 
+def test_sessions_that_touch_at_one_instant_keep_the_intervals_beside_it(isolated) -> None:
+    # Each sampler takes a sample at both of its ends, so the instant is there twice.
+    stamps = [0, 2, 4, 6, 8, 10, 10, 12, 14, 16, 18, 20]
+    samples = [{"t": float(t), "m": {"gpu/power_w": 100.0}} for t in stamps]
+    reader = _write_run(isolated, "touching", samples, started_at=0.0, ended_at=20.0)
+    _events(reader, [("run_start", 0), ("run_end", 10), ("resume", 10), ("run_end", 20)])
+    gpu = gpu_energy(reader)
+    assert gpu["joules"] == pytest.approx(2000)
+    assert gpu["seconds_covered"] == pytest.approx(20)
+
+
 def test_a_row_before_rows_left_out_at_midnight_ends_with_its_day() -> None:
     from training_tracker.store._daycache import row_seconds
 

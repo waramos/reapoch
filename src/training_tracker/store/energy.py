@@ -246,7 +246,9 @@ def gpu_energy(reader: RunReader) -> dict[str, Any]:
     pauses = [(b, a) for (_, b), (a, _) in itertools.pairwise(stretches)]
 
     def two_samplers(t0: float, t1: float) -> bool:
-        return any(t0 <= b and a <= t1 for b, a in pauses)
+        # Two sessions that touch at one instant have no pause between them: a pair that
+        # ends or begins at that instant lies inside one of them.
+        return any(t0 <= b and a <= t1 and t0 < a and b < t1 for b, a in pauses)
 
     dts = [
         t1 - t0
