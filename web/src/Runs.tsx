@@ -15,6 +15,9 @@ import { BackendChip, Flags, ProjectMarker, StateBadge, Status } from "./ui";
 
 type SortKey = { column: string; descending: boolean };
 
+/** The most runs the list asks the server for, and so the most it holds. */
+const LIMIT = 500;
+
 function cell(row: RunRow, column: string): unknown {
   if (column.startsWith("m:")) return row.metrics?.[column.slice(2)]?.last ?? null;
   if (column.startsWith("p:")) return row.params?.[column.slice(2)] ?? null;
@@ -42,7 +45,12 @@ type Filter = { project: string; state: string; archived: boolean; query: string
  * The count is the server's too once the list is cut: a run that is not among the rows
  * held may or may not have been counted. Only a list that holds every match is counted here.
  */
-export function rowUpdate<T extends Listing>(data: T, row: RunRow, filter: Filter): { data: T; refetch: boolean } {
+export function rowUpdate<T extends Listing>(
+  data: T,
+  row: RunRow,
+  filter: Filter,
+  limit = LIMIT,
+): { data: T; refetch: boolean } {
   const fits =
     (!filter.project || row.project === filter.project) &&
     (!filter.state || row.state === filter.state) &&
@@ -52,6 +60,11 @@ export function rowUpdate<T extends Listing>(data: T, row: RunRow, filter: Filte
   const searching = filter.query !== "";
   const cut = data.total > data.runs.length;
   if (!known && (searching || !fits)) return { data, refetch: cut || (searching && fits) };
+  // A full list has no room for one more: which row gives way is the server's to say.
+  // The run is counted, so that the list says it is cut until the answer comes.
+  if (!known && data.runs.length >= limit) {
+    return { data: cut ? data : { ...data, total: data.total + 1 }, refetch: true };
+  }
   const metricKeys = new Set([...data.metric_keys, ...Object.keys(row.metrics ?? {})]);
   const paramKeys = new Set([...data.param_keys, ...Object.keys(row.params ?? {})]);
   return {
@@ -64,6 +77,28 @@ export function rowUpdate<T extends Listing>(data: T, row: RunRow, filter: Filte
     },
     refetch: searching || cut,
   };
+}
+
+/**
+ * One live message applied to the list a holder has, which then holds the result. Says
+ * whether the list is to be fetched again.
+ *
+ * The list is read from the holder and put back at once. Messages come in bursts, several
+ * before the page is drawn again: each one read from the page's state would start from the
+ * same list, and the last would undo the others.
+ */
+export function streamUpdate<T extends Listing>(
+  held: { current: T | null },
+  message: StreamMessage,
+  filter: Filter,
+  limit = LIMIT,
+): boolean {
+  const data = held.current;
+  if (!data || (message.type !== "removed" && message.type !== "run")) return false;
+  const update =
+    message.type === "removed" ? rowRemoved(data, message.run) : rowUpdate(data, message.row, filter, limit);
+  held.current = update.data;
+  return update.refetch;
 }
 
 /** The list after a run was removed from the store, counted as in `rowUpdate`. */
@@ -110,25 +145,21 @@ export function Runs() {
 
   const projects = useFetch(() => api.projects(), []);
   const runs = useFetch(
-    () => api.runs({ project, state, q: query, archived, limit: 500 }),
+    () => api.runs({ project, state, q: query, archived, limit: LIMIT }),
     [project, state, query, archived, refresh],
   );
   const { data, setData, loading } = runs;
+  const held = useRef(data);
+  held.current = data;
 
   const onMessage = useCallback(
     (message: StreamMessage) => {
       if (message.type !== "removed" && message.type !== "run") return;
       // An answer on its way was read before this update, and would put the old row
       // back when it lands: it is asked for again.
-      let refetch = loading;
-      if (data) {
-        const update =
-          message.type === "removed"
-            ? rowRemoved(data, message.run)
-            : rowUpdate(data, message.row, { project, state, archived, query });
-        if (update.data !== data) setData(update.data);
-        refetch = refetch || update.refetch;
-      }
+      const before = held.current;
+      const refetch = streamUpdate(held, message, { project, state, archived, query }) || loading;
+      if (held.current && held.current !== before) setData(held.current);
       // A run writes many updates: one fetch answers all that came within three seconds.
       if (refetch && again.current === null) {
         again.current = window.setTimeout(() => {
@@ -137,7 +168,7 @@ export function Runs() {
         }, 3000);
       }
     },
-    [data, setData, loading, project, state, archived, query],
+    [setData, loading, project, state, archived, query],
   );
   useStream(onMessage, charts.live);
   // A fetch asked for under other filters is not owed under these, which fetch themselves.

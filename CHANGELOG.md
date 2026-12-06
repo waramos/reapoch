@@ -58,6 +58,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The day's mean price, used where no interval covers a moment and shown as `mean_per_kwh`, is weighted by how long each price held, not by the number of rows.
 - The ordinary sampling interval of GPU power is read from samples within one session: pauses between short sessions no longer pass for it and hide the gaps.
 - M-PHATE from a recorded history of activations is labelled `cpu`, where it is computed, whatever backend `tt analyze` selected.
+- The dashboard's run list applies every live update of a burst, where the last used to undo the ones before it, and a list already at its 500 rows asks the server again and says it is cut when another run arrives.
+- `tt queue run` no longer takes a run its own script marked finished for a process that ended: when the worker died before it saw the exit, the script is checked for and the queue waits while it lives.
 - A live price is applied to the energy used while it held: a stretch of power that crosses a price change or UTC midnight is divided there, where before half of it was priced at each end.
 - Pre-flight does not ask again for a dataset that was already in memory when it read the free memory; `data.resident_in_account` says which was done.
 - The Trainer uses float16 mixed precision on MPS only with a gradient scaler that was seen to work, and trains in full precision (with an `amp_unavailable` event and a warning) where none does.

@@ -544,3 +544,36 @@ def test_cli_sweep_run_executes_the_jobs(store, tmp_path, monkeypatch):
     assert code == 0
     assert shared.read_text(encoding="utf-8").split() == ["lr=0.1", "lr=0.2"]
     assert [j["state"] for j in jobs.list_jobs()] == ["done", "done"]
+
+
+def _left_running(tmp_path, status):
+    job = jobs.add(_request([sys.executable, _script(tmp_path, APPEND_ARG), "out.txt", "a"]))
+    run_id = "20261116-090000-abcd"
+    job.update(state="running", run_id=run_id)
+    jobs._save(job)
+    run_dir = runs_dir() / run_id
+    run_dir.mkdir(parents=True)
+    (run_dir / "status.json").write_text(json.dumps(status), encoding="utf-8")
+    return job
+
+
+def test_a_script_still_alive_after_it_said_finished_holds_the_queue(store, tmp_path):
+    # The script called `finish()` and works on; its worker was killed before it could
+    # record the exit. This test's own process stands in for the script.
+    status = {"state": "finished", "pid": os.getpid(), "started_at": time.time()}
+    job = _left_running(tmp_path, status)
+    with pytest.raises(RuntimeError, match="still alive"):
+        jobs._recover_crashed()
+    assert jobs.get(job["id"])["state"] == "running"
+
+
+def test_a_run_whose_exit_the_launcher_saw_is_over_whatever_has_its_pid(store, tmp_path):
+    status = {
+        "state": "finished",
+        "pid": os.getpid(),
+        "started_at": time.time(),
+        "exit_code": 0,
+    }
+    job = _left_running(tmp_path, status)
+    jobs._recover_crashed()
+    assert jobs.get(job["id"])["state"] == "failed"

@@ -11,7 +11,7 @@ const result = await build({
       export { EnergyView, EnergyCharts, MixBar, plain, energyText, carbonText } from "./Energy";
       export { RegionMap, RegionPanel } from "./Region";
       export { SettingsProvider } from "./settings";
-      export { RunResult, defaultColumns, rowUpdate, rowRemoved, runsFooter } from "./Runs";
+      export { RunResult, defaultColumns, rowUpdate, rowRemoved, runsFooter, streamUpdate } from "./Runs";
       export { chartShape } from "./Chart";
       export { LoggedOnce, MetricsTab } from "./RunDetail";
       export { keysWithCurves, DiffTable } from "./Compare";
@@ -29,7 +29,7 @@ const result = await build({
   format: "esm",
   write: false,
 });
-const { SettingsProvider, chartShape, RunResult, defaultColumns, rowUpdate, rowRemoved, runsFooter, Result, Scatter, MetricsTab, EnergyView, EnergyCharts, MixBar, RegionMap, RegionPanel, LoggedOnce, keysWithCurves, DiffTable, worldmap, ELECTRICITY_COLORS, BarsBlock, GalleryBlock, TableBlock, ReportSection, ScatterLegend, categoricalPalette, DEFAULT_OKABE_ITO, createElement, renderToStaticMarkup, plain, energyText, carbonText } = await import(
+const { SettingsProvider, chartShape, RunResult, defaultColumns, rowUpdate, rowRemoved, runsFooter, streamUpdate, Result, Scatter, MetricsTab, EnergyView, EnergyCharts, MixBar, RegionMap, RegionPanel, LoggedOnce, keysWithCurves, DiffTable, worldmap, ELECTRICITY_COLORS, BarsBlock, GalleryBlock, TableBlock, ReportSection, ScatterLegend, categoricalPalette, DEFAULT_OKABE_ITO, createElement, renderToStaticMarkup, plain, energyText, carbonText } = await import(
   `data:text/javascript;base64,${Buffer.from(result.outputFiles[0].text).toString("base64")}`
 );
 const render = (component, props) => renderToStaticMarkup(createElement(component, props));
@@ -384,6 +384,32 @@ test("a live update under a search never adds a run the server did not return", 
   assert.deepEqual([gone.data.runs, gone.data.total, gone.refetch], [[], 0, false]);
   assert.deepEqual(rowRemoved(data, "a"), { data: { ...data, runs: [], total: 0 }, refetch: false });
   assert.deepEqual(rowRemoved(data, "zz"), { data, refetch: false });
+});
+
+test("live messages in one burst each build on the one before", () => {
+  const row = (id) => ({ id, project: "p", state: "running", archived: false, metrics: {}, params: {} });
+  const held = { current: { runs: [row("a")], total: 1, metric_keys: [], param_keys: [] } };
+  const open = { project: "p", state: "", archived: false, query: "" };
+  // Three messages before the page is drawn again: nothing outside the holder moves on.
+  assert.equal(streamUpdate(held, { type: "run", row: row("b") }, open), false);
+  assert.equal(streamUpdate(held, { type: "run", row: row("c") }, open), false);
+  assert.equal(streamUpdate(held, { type: "removed", run: "a" }, open), false);
+  assert.deepEqual([held.current.runs.map((r) => r.id), held.current.total], [["b", "c"], 2]);
+  // Other messages, and a list not yet fetched, change nothing.
+  assert.equal(streamUpdate(held, { type: "hello" }, open), false);
+  assert.equal(streamUpdate({ current: null }, { type: "run", row: row("d") }, open), false);
+});
+
+test("a full list takes no further run and asks the server", () => {
+  const row = (id) => ({ id, project: "p", state: "running", archived: false, metrics: {}, params: {} });
+  const data = { runs: [row("a"), row("b")], total: 2, metric_keys: [], param_keys: [] };
+  const open = { project: "p", state: "", archived: false, query: "" };
+  const more = rowUpdate(data, row("c"), open, 2);
+  assert.deepEqual([more.data.runs.map((r) => r.id), more.data.total, more.refetch], [["a", "b"], 3, true]);
+  assert.match(runsFooter(more.data.total, more.data.runs.length), /2 newest of 3 runs/);
+  // One the list holds is still kept up to date, and nothing is fetched for it.
+  const known = rowUpdate(data, { ...row("a"), state: "finished" }, open, 2);
+  assert.deepEqual([known.data.runs.length, known.data.total, known.refetch], [2, 2, false]);
 });
 
 test("a list that is cut leaves its count to the server", () => {

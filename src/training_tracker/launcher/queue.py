@@ -331,8 +331,13 @@ def _recover_crashed() -> None:
         if not isinstance(run_id, str) or Path(run_id).name != run_id:
             continue
         status = read_json(runs_dir() / run_id / "status.json", {})
-        # A run that reached a final state is over, whatever now has its pid.
-        if not isinstance(status, dict) or status.get("state") in RUN_TERMINAL_STATES:
+        if not isinstance(status, dict):
+            continue
+        # A final state the launcher wrote, with the exit code it saw, is a process that
+        # ended. One the script wrote itself (`finish()`) is not: the script may go on
+        # working, or hang as it closes, on the GPU the next job would be given.
+        ended = status.get("state") in RUN_TERMINAL_STATES
+        if ended and status.get("exit_code") is not None:
             continue
         if status.get("host") in (None, socket.gethostname()):
             # By the process's start as well as its id: after a restart of the machine the
