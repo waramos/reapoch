@@ -243,8 +243,15 @@ def test_a_killed_supervisor_leaves_its_pid_but_does_not_hold_the_run(sessions):
     assert run_being_written(status) is False
     other = subprocess.Popen([sys.executable, "-c", "import time\nwhile True: time.sleep(0.05)"])
     try:
-        # Substitute a later live PID; an older timestamp avoids waiting for PID reuse.
-        reused = {**status, "supervisor_pid": other.pid, "session_started_at": time.time() - 60}
+        # Substitute a later live PID; older timestamps avoid waiting for PID reuse. A
+        # supervisor is told by its own start, so that is moved back with the session's.
+        old = time.time() - 60
+        reused = {
+            **status,
+            "supervisor_pid": other.pid,
+            "session_started_at": old,
+            "supervisor_started_at": old,
+        }
         atomic_write_json(reader.paths.status_json, reused)
         assert process_started(other.pid) > reused["session_started_at"] + 5
         assert run_process_alive(other.pid, reused) is False
