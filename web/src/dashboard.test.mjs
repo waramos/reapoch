@@ -1,6 +1,7 @@
 // Run with: .pixi/envs/web/bin/node web/src/dashboard.test.mjs
 import assert from "node:assert/strict";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 
 const result = await build({
@@ -10,14 +11,16 @@ const result = await build({
       export { EnergyView, EnergyCharts, MixBar, plain, energyText, carbonText } from "./Energy";
       export { RegionMap, RegionPanel } from "./Region";
       export { SettingsProvider } from "./settings";
-      export { RunResult, defaultColumns } from "./Runs";
+      export { RunResult, defaultColumns, rowUpdate, rowRemoved, runsFooter, streamUpdate } from "./Runs";
+      export { chartShape } from "./Chart";
       export { LoggedOnce, MetricsTab } from "./RunDetail";
       export { keysWithCurves, DiffTable } from "./Compare";
       export { default as worldmap } from "./worldmap.json";
       export { categoricalPalette, DEFAULT_OKABE_ITO, ELECTRICITY_COLORS } from "./colors";
       export { createElement } from "react";
       export { renderToStaticMarkup } from "react-dom/server";`,
-    resolveDir: new URL(".", import.meta.url).pathname,
+    // As a file path: on Windows the URL's own path begins with a slash before the drive.
+    resolveDir: fileURLToPath(new URL(".", import.meta.url)),
   },
   loader: { ".css": "empty" },
   banner: { js: 'import { createRequire } from "node:module"; const require = createRequire(process.cwd() + "/web/package.json");' },
@@ -26,7 +29,7 @@ const result = await build({
   format: "esm",
   write: false,
 });
-const { SettingsProvider, RunResult, defaultColumns, Result, Scatter, MetricsTab, EnergyView, EnergyCharts, MixBar, RegionMap, RegionPanel, LoggedOnce, keysWithCurves, DiffTable, worldmap, ELECTRICITY_COLORS, BarsBlock, GalleryBlock, TableBlock, ReportSection, ScatterLegend, categoricalPalette, DEFAULT_OKABE_ITO, createElement, renderToStaticMarkup, plain, energyText, carbonText } = await import(
+const { SettingsProvider, chartShape, RunResult, defaultColumns, rowUpdate, rowRemoved, runsFooter, streamUpdate, Result, Scatter, MetricsTab, EnergyView, EnergyCharts, MixBar, RegionMap, RegionPanel, LoggedOnce, keysWithCurves, DiffTable, worldmap, ELECTRICITY_COLORS, BarsBlock, GalleryBlock, TableBlock, ReportSection, ScatterLegend, categoricalPalette, DEFAULT_OKABE_ITO, createElement, renderToStaticMarkup, plain, energyText, carbonText } = await import(
   `data:text/javascript;base64,${Buffer.from(result.outputFiles[0].text).toString("base64")}`
 );
 const render = (component, props) => renderToStaticMarkup(createElement(component, props));
@@ -305,6 +308,18 @@ test("Result defaults before metric columns and renders the declared best", () =
   assert.deepEqual(defaultColumns(["train/loss"]), ["result", "m:train/loss"]);
   assert.equal(render(RunResult, { row: { result: { metric: "val/chrf", value: 44.014 } } }), "val/chrf 44.01");
   assert.equal(render(RunResult, { row: {} }), "");
+  assert.equal(render(RunResult, { row: { result: { metric: "val/loss", value: 0.0004 } } }), "val/loss 4.000e-4");
+  assert.equal(render(RunResult, { row: { result: { metric: "val/loss", value: 0.004 } } }), "val/loss 0.004");
+});
+
+test("a chart is rebuilt when its x axis changes", () => {
+  const lines = [{ label: "loss", color: "#000", x: [0, 1], y: [1, 0.5] }];
+  const options = { logY: false, smooth: 0, themeKey: "light", height: 200 };
+  function elapsed(value) { return `${value}s`; }
+  const steps = chartShape(lines, { ...options, xLabel: "step" });
+  assert.equal(steps, chartShape(lines, { ...options, xLabel: "step" }));
+  assert.notEqual(steps, chartShape(lines, { ...options, xLabel: "elapsed", xFormat: elapsed }));
+  assert.notEqual(steps, chartShape(lines, { ...options, xLabel: "step", xFormat: elapsed }));
 });
 
 test("token attribution omits only trailing padding and reports each row's count", () => {
@@ -343,4 +358,78 @@ test("representation explains a sample-limited collapse verdict", () => {
   assert.match(html, /Insufficient examples for a collapse verdict/);
   assert.match(html, /31 attainable \(32 examples\)/);
   assert.doesNotMatch(html, /chip warn/);
+});
+
+test("a live update under a search never adds a run the server did not return", () => {
+  const row = (id, more = {}) => ({ id, project: "p", state: "running", archived: false, metrics: {}, params: {}, ...more });
+  const data = { runs: [row("a")], total: 1, metric_keys: [], param_keys: [] };
+  const filter = { project: "p", state: "", archived: false, query: "alpha" };
+  // Not in the list: left out, and the server is asked what the search matches now.
+  const unknown = rowUpdate(data, row("b"), filter);
+  assert.equal(unknown.data, data);
+  assert.equal(unknown.refetch, true);
+  // One the other filters exclude anyway needs no question.
+  assert.equal(rowUpdate(data, row("b", { project: "q" }), filter).refetch, false);
+  // One the search did return is kept up to date.
+  const known = rowUpdate(data, row("a", { state: "finished", metrics: { loss: { last: 1 } } }), filter);
+  // And the server is asked whether it still matches: the update may have removed the word.
+  assert.deepEqual([known.data.runs[0].state, known.data.total, known.data.metric_keys, known.refetch], ["finished", 1, ["loss"], true]);
+  // A search for spaces is a search: the server applies it as it is given.
+  assert.deepEqual(rowUpdate(data, row("b"), { ...filter, query: "   " }), { data, refetch: true });
+  // Without a search a new run is added and counted, and one that left the filter is dropped.
+  const open = { ...filter, query: "" };
+  const added = rowUpdate(data, row("b"), open);
+  assert.deepEqual([added.data.runs.map((r) => r.id), added.data.total, added.refetch], [["a", "b"], 2, false]);
+  const gone = rowUpdate(data, row("a", { archived: true }), open);
+  assert.deepEqual([gone.data.runs, gone.data.total, gone.refetch], [[], 0, false]);
+  assert.deepEqual(rowRemoved(data, "a"), { data: { ...data, runs: [], total: 0 }, refetch: false });
+  assert.deepEqual(rowRemoved(data, "zz"), { data, refetch: false });
+});
+
+test("live messages in one burst each build on the one before", () => {
+  const row = (id) => ({ id, project: "p", state: "running", archived: false, metrics: {}, params: {} });
+  const held = { current: { runs: [row("a")], total: 1, metric_keys: [], param_keys: [] } };
+  const open = { project: "p", state: "", archived: false, query: "" };
+  // Three messages before the page is drawn again: nothing outside the holder moves on.
+  assert.equal(streamUpdate(held, { type: "run", row: row("b") }, open), false);
+  assert.equal(streamUpdate(held, { type: "run", row: row("c") }, open), false);
+  assert.equal(streamUpdate(held, { type: "removed", run: "a" }, open), false);
+  assert.deepEqual([held.current.runs.map((r) => r.id), held.current.total], [["b", "c"], 2]);
+  // Other messages, and a list not yet fetched, change nothing.
+  assert.equal(streamUpdate(held, { type: "hello" }, open), false);
+  assert.equal(streamUpdate({ current: null }, { type: "run", row: row("d") }, open), false);
+});
+
+test("a full list takes no further run and asks the server", () => {
+  const row = (id) => ({ id, project: "p", state: "running", archived: false, metrics: {}, params: {} });
+  const data = { runs: [row("a"), row("b")], total: 2, metric_keys: [], param_keys: [] };
+  const open = { project: "p", state: "", archived: false, query: "" };
+  const more = rowUpdate(data, row("c"), open, 2);
+  assert.deepEqual([more.data.runs.map((r) => r.id), more.data.total, more.refetch], [["a", "b"], 3, true]);
+  assert.match(runsFooter(more.data.total, more.data.runs.length), /2 newest of 3 runs/);
+  // One the list holds is still kept up to date, and nothing is fetched for it.
+  const known = rowUpdate(data, { ...row("a"), state: "finished" }, open, 2);
+  assert.deepEqual([known.data.runs.length, known.data.total, known.refetch], [2, 2, false]);
+});
+
+test("a list that is cut leaves its count to the server", () => {
+  const row = (id, more = {}) => ({ id, project: "p", state: "running", archived: false, metrics: {}, params: {}, ...more });
+  const data = { runs: [row("a")], total: 2, metric_keys: [], param_keys: [] };
+  const open = { project: "p", state: "", archived: false, query: "" };
+  // The run that was left out may be the one counted already: shown, not counted twice.
+  const omitted = rowUpdate(data, row("b"), open);
+  assert.deepEqual([omitted.data.runs.length, omitted.data.total, omitted.refetch], [2, 2, true]);
+  // One that leaves the filter, or the store, may have been counted or not.
+  assert.deepEqual(rowUpdate(data, row("c", { project: "q" }), open), { data, refetch: true });
+  assert.deepEqual(rowRemoved(data, "zz"), { data, refetch: true });
+  // Under a search too: a run not shown that leaves the filter may have been counted.
+  const searched = { ...open, query: "alpha" };
+  assert.deepEqual(rowUpdate(data, row("c", { archived: true }), searched), { data, refetch: true });
+  const removed = rowRemoved(data, "a");
+  assert.deepEqual([removed.data.runs, removed.data.total, removed.refetch], [[], 2, true]);
+});
+
+test("a list that holds only part of the runs says so under the table", () => {
+  assert.equal(runsFooter(3, 3), "3 run(s)");
+  assert.match(runsFooter(501, 500), /500 newest of 501 runs.*sorting orders only these/);
 });

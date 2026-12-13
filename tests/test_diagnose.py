@@ -15,6 +15,7 @@ from training_tracker._util import atomic_write_json
 from training_tracker.launcher import cli
 from training_tracker.store import RunReader
 from training_tracker.store.diagnose import data, diagnose, last_quarter
+from training_tracker.store.reader import process_started
 
 BANNED = re.compile(r"overfit|underfit|converge|plateau|healthy|problem", re.IGNORECASE)
 SECTION_KEYS = {
@@ -462,3 +463,73 @@ def test_missing_output_explanation_for_bundle(store, imported):
     failure = _fact(report, "failure")
     assert failure["type"] == "OutOfMemoryError"
     assert failure["message"] == "out of memory"
+
+
+@pytest.mark.skipif(
+    process_started(os.getpid()) is None, reason="a process's start time is not read here"
+)
+def test_a_process_id_now_held_by_another_program_is_not_the_run(store):
+    reader = _run(values={"loss": [1.0]})
+    # This test's own process: alive, but begun long after the run says its session did.
+    _mark(reader, "running", pid=os.getpid())
+    status = reader.status()
+    status.pop("ended_at", None)
+    status.pop("host", None)
+    status["started_at"] = status["session_started_at"] = 1_000_000.0
+    atomic_write_json(reader.paths.status_json, status)
+    for path in (reader.paths.system, reader.paths.scalars, reader.paths.stdout):
+        if path.exists():
+            os.utime(path, (1, 1))
+    os.utime(reader.paths.status_json, (1, 1))
+    fact = _fact(diagnose(reader)["completion"], "process_gone")
+    assert fact["process_alive"] is False
+
+
+def test_step_time_shows_every_phase_and_what_is_left_over(store):
+    reader = _run(values={"loss": [1.0]})
+    record = {
+        "step": 1,
+        "t": 1.0,
+        "n": 10,
+        "mean_total": 1.0,
+        "total": 1.0,
+        "data": 0.1,
+        "phases": {"forward": 0.3, "backward": 0.4, "other": 0.05},
+        "other": 0.15,
+        "synced": True,
+    }
+    reader.paths.timing.parent.mkdir(exist_ok=True)
+    reader.paths.timing.write_text(json.dumps(record) + "\n", encoding="utf-8")
+    fact = _fact(diagnose(reader)["step_time"], "step_time")
+    shares = fact["shares"]
+    assert shares["forward"] == pytest.approx(0.3) and shares["backward"] == pytest.approx(0.4)
+    assert shares["other (phase)"] == pytest.approx(0.05) and shares["other"] == pytest.approx(0.15)
+    assert shares["transfer"] is None and shares["compute"] is None
+    assert sum(v for v in shares.values() if v is not None) == pytest.approx(1.0)
+    for piece in ("data 10.0%", "forward 30.0%", "backward 40.0%", "other 15.0%"):
+        assert piece in fact["text"]
+
+
+@pytest.mark.parametrize("first", ["data", "data (phase)"])
+def test_a_renamed_phase_does_not_take_the_name_of_another(store, first):
+    reader = _run(values={"loss": [1.0]})
+    seconds = {"data": 0.2, "data (phase)": 0.3}
+    second = next(name for name in seconds if name != first)
+    record = {
+        "step": 1,
+        "t": 1.0,
+        "n": 10,
+        "mean_total": 1.0,
+        "total": 1.0,
+        "data": 0.1,
+        "phases": {first: seconds[first], second: seconds[second]},
+        "other": 0.4,
+        "synced": True,
+    }
+    reader.paths.timing.parent.mkdir(exist_ok=True)
+    reader.paths.timing.write_text(json.dumps(record) + "\n", encoding="utf-8")
+    shares = _fact(diagnose(reader)["step_time"], "step_time")["shares"]
+    assert shares["data"] == pytest.approx(0.1)
+    assert shares["data (phase)"] == pytest.approx(0.3)
+    assert shares["data (phase) (phase)"] == pytest.approx(0.2)
+    assert sum(v for v in shares.values() if v is not None) == pytest.approx(1.0)

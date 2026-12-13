@@ -15,7 +15,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from .._util import atomic_write_json, now, read_json, sha256_text
+from .._util import atomic_write_json, now, read_json, sha256_text, windows_powershell
 from ..paths import cache_dir
 from .cpu import linux_limits
 
@@ -37,7 +37,9 @@ def _windows_info() -> dict[str, Any]:
     info: dict[str, Any] = {}
     try:
         result = subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-Command", _POWERSHELL_QUERY],
+            # By its full path: asked for by name, Windows looks in the working directory
+            # first, and that may be a project that arrived from elsewhere.
+            [windows_powershell(), "-NoProfile", "-NonInteractive", "-Command", _POWERSHELL_QUERY],
             capture_output=True,
             text=True,
             timeout=30,

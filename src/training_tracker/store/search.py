@@ -27,6 +27,7 @@ from .reader import RunReader
 
 __all__ = [
     "CLEAR",
+    "chance_by_seeds_alone",
     "earliest_clear",
     "evaluations",
     "fitting",
@@ -44,6 +45,38 @@ __all__ = [
 ]
 
 CLEAR = 2 * math.sqrt(2)
+
+# How often two single runs differ by more than CLEAR times the *measured* spread through
+# their seeds alone. The spread comes from a handful of runs, so the difference divided by
+# it follows Student's t with one degree of freedom fewer than the runs, not the normal
+# curve: with three runs the chance is about one in five, not one in twenty. Each value is
+# the two-sided tail of t beyond 2 for that many runs.
+_CHANCE_BEYOND_CLEAR = {
+    2: 0.295,
+    3: 0.184,
+    4: 0.139,
+    5: 0.116,
+    6: 0.102,
+    7: 0.092,
+    8: 0.086,
+    9: 0.081,
+    10: 0.077,
+}
+
+
+def chance_by_seeds_alone(runs: int) -> float | None:
+    """The chance that two equal configurations differ by more than `CLEAR` times the spread.
+
+    `runs` is how many runs the spread was measured from. None for fewer than two, which
+    give no spread at all.
+    """
+    if runs < 2:
+        return None
+    if runs in _CHANCE_BEYOND_CLEAR:
+        return _CHANCE_BEYOND_CLEAR[runs]
+    # Beyond the table the tail closes on the normal curve's 0.0455 roughly as 1 / (runs - 1).
+    return 0.0455 + 0.31 / (runs - 1)
+
 
 # With few runs the spread is itself uncertain. For n runs, the true spread lies between
 # these multiples of the measured one in 95 cases of 100, if the scores are roughly normal
@@ -472,7 +505,9 @@ def report(record: dict[str, Any], measured: dict[str, Any] | None = None) -> di
     finished = {
         c["id"]: c["final"]["value"]
         for c in candidates
-        if c.get("final") and c["final"].get("value") is not None
+        # A candidate whose last stage failed keeps the score of the stage before it;
+        # that is not a result, and it must not be named the winner.
+        if c.get("final") and c["final"].get("value") is not None and not c["final"].get("failed")
     }
     order = rank(finished, mode)
     winner = order[0] if order else None

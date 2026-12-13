@@ -33,7 +33,13 @@ from ..backends.xpu import xpu_has_fp64
 from ..paths import cache_dir
 from ..sdk.callbacks import Callback
 from ..store.control import StopKind
-from ..torch import BackendInfo, load_checkpoint, save_checkpoint, select_device
+from ..torch import (
+    BackendInfo,
+    load_checkpoint,
+    register_backend,
+    save_checkpoint,
+    select_device,
+)
 
 __all__ = ["Trainer"]
 
@@ -51,6 +57,29 @@ def _split(output: Any) -> tuple[torch.Tensor, dict[str, Any]]:
 
 def _name(prefix: str, key: str) -> str:
     return key if "/" in key else f"{prefix}/{key}"
+
+
+def _working_scaler(device_type: str, device: Any) -> tuple[Any, str | None]:
+    """A gradient scaler for this device, or None and the reason it cannot be used.
+
+    A scaler that constructs is not yet one that works: on some builds its unscaling asks
+    the device for float64. One scaled step of a single weight shows it.
+    """
+    try:
+        scaler = torch.amp.GradScaler(device_type)
+        if not scaler.is_enabled():
+            return None, "GradScaler is disabled by this torch build"
+        # A Trainer made where gradients are switched off still trains with them on.
+        with torch.inference_mode(False), torch.enable_grad():
+            weight = torch.nn.Parameter(torch.ones(1, device=device))
+            optimizer = torch.optim.SGD([weight], lr=0.0)
+            scaler.scale((weight * 1.0).sum()).backward()
+            scaler.unscale_(optimizer)
+            scaler.step(optimizer)
+            scaler.update()
+        return torch.amp.GradScaler(device_type), None
+    except Exception as exc:  # noqa: BLE001
+        return None, f"{type(exc).__name__}: {str(exc)[:200]}"
 
 
 class Trainer:
@@ -101,6 +130,14 @@ class Trainer:
             raise ValueError("mode must be 'min' or 'max'")
         self.run = run
         self.backend = backend or select_device(run)
+        if (
+            backend is not None
+            and hasattr(run, "register_backend")
+            and getattr(run, "_backend_descriptor", None) != backend.to_dict()
+        ):
+            # Selected before the run existed, or after another was: this is the one that
+            # executes, so it is the one recorded, timed and asked for its memory.
+            register_backend(run, backend)
         self.device = self.backend.device
         self.model = model.to(self.device)
         if not isinstance(optimizer, torch.optim.Optimizer):
@@ -138,27 +175,41 @@ class Trainer:
                 self.autocast_type = device_type
                 if device_type == "cuda":
                     self.scaler = torch.amp.GradScaler("cuda")
-                elif device_type == "xpu":
-                    fp64 = xpu_has_fp64(self.device, getattr(self.backend, "details", None))
-                    if fp64 is True:
-                        self.scaler = torch.amp.GradScaler("xpu")
-                    else:
-                        reason = (
-                            "XPU device does not support float64"
-                            if fp64 is False
-                            else "XPU float64 support is unknown"
-                        )
+                elif device_type != "cpu":
+                    # Any other device autocasts to float16 (the CPU uses bfloat16, which
+                    # has float32's range). Without a scaler a small gradient rounds to
+                    # zero in float16 and the step is taken with it, so float16 is used
+                    # only where a scaled step was seen to work.
+                    reason = None
+                    if device_type == "xpu":
+                        # The scaler needs float64 there, so it is not tried without it.
+                        fp64 = xpu_has_fp64(self.device, getattr(self.backend, "details", None))
+                        if fp64 is not True:
+                            reason = (
+                                "XPU device does not support float64"
+                                if fp64 is False
+                                else "XPU float64 support is unknown"
+                            )
+                    if reason is None:
+                        self.scaler, reason = _working_scaler(device_type, self.device)
+                    if self.scaler is None:
+                        self.autocast_type = None
                         run.event(
-                            "amp_grad_scaler",
+                            "amp_unavailable",
                             backend=self.backend.name,
                             grad_scaler=False,
                             grad_scaler_reason=reason,
+                        )
+                        warn(
+                            f"mixed precision is off on {self.backend.name}: float16 needs a "
+                            f"gradient scaler and none works here ({reason}); training in "
+                            "full precision"
                         )
                 # Working is not the same as helping. If `tt doctor --smoke`
                 # measured mixed precision as slower here, say so on the run.
                 measured = read_json(cache_dir() / f"smoke-{self.backend.name}.json") or {}
                 speedup = (measured.get("amp") or {}).get("speedup")
-                if speedup is not None and speedup < 0.95:
+                if self.autocast_type is not None and speedup is not None and speedup < 0.95:
                     run.event("amp_slower", backend=self.backend.name, speedup=speedup)
                     warn(
                         f"mixed precision measured {speedup:.2f}x the speed of full precision "
@@ -363,7 +414,11 @@ class Trainer:
                         self._stale_epochs += 1
             run.callbacks.emit("on_epoch_end", {**self._context(), "metrics": metrics})
             epoch_stop = epoch_stop or bool(run.should_stop(at="epoch", epoch=self.epoch))
-            if self.epoch % self.checkpoint_every == 0 or self.epoch == epochs or epoch_stop:
+            # The epoch that ends training is always saved, also when patience ends it:
+            # otherwise the last checkpoint is an older one, or none at all.
+            out_of_patience = self.patience is not None and self._stale_epochs >= self.patience
+            last = self.epoch == epochs or epoch_stop or out_of_patience
+            if self.epoch % self.checkpoint_every == 0 or last:
                 save_checkpoint(
                     run,
                     self.step,

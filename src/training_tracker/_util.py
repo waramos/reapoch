@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import math
@@ -157,8 +158,10 @@ def safe_join(base: Path, name: str) -> Path | None:
     of a manifest, a run id in a lineage record. Such files can come from
     another person's bundle, so the name is not trusted. Refused: anything that
     is not a non-empty string, NUL characters, absolute paths, drive letters
-    (any colon), `.` and `..` components, Windows device names, and any name
-    whose resolved location is not below `base`, which covers symbolic links.
+    (any colon), `.` and `..` components, components that end in a dot or a
+    space (Windows drops those, so `a.pt.` names the file `a.pt`), Windows device
+    names, and any name whose resolved location is not below `base`, which covers
+    symbolic links.
     Both `/` and `\\` count as separators on every platform.
     """
     if not isinstance(name, str) or not name or "\x00" in name or ":" in name:
@@ -167,6 +170,10 @@ def safe_join(base: Path, name: str) -> Path | None:
     # A part of only dots and spaces is empty (an absolute path or a doubled
     # slash), `.`, `..`, or something Windows reads as one of those.
     if any(not part.strip(". ") or is_windows_device(part) for part in parts):
+        return None
+    # Two spellings of one file would let a record of the second undo what was
+    # decided about the first.
+    if any(part != part.rstrip(". ") for part in parts):
         return None
     base = Path(base)
     candidate = base.joinpath(*parts)
@@ -197,6 +204,17 @@ def _resolves_inside(base: Path, candidate: Path) -> bool:
     return resolved != root and resolved.is_relative_to(root)
 
 
+def sync_not_offered(error: OSError) -> bool:
+    """Whether a failed sync means the filesystem has no such operation at all.
+
+    Some network and user-space filesystems refuse to sync a file or a directory. That is
+    how the person's disk is, every time, and holding back on its account would never end.
+    Any other failure (an input/output error, a full disk) is news about this one write.
+    """
+    codes = {errno.EINVAL, errno.ENOSYS, errno.ENOTSUP, getattr(errno, "EOPNOTSUPP", None)}
+    return error.errno in codes
+
+
 def durable_replace(tmp: Path, final: Path, replace=None) -> OSError | None:
     """Sync file data and rename, then sync the POSIX directory; return sync failures."""
     error = None
@@ -214,7 +232,10 @@ def durable_replace(tmp: Path, final: Path, replace=None) -> OSError | None:
             finally:
                 os.close(descriptor)
         except OSError as exc:
-            error = exc
+            # The file's own failure is the graver news. A directory that cannot be synced
+            # at all must not take its place.
+            if error is None or (sync_not_offered(error) and not sync_not_offered(exc)):
+                error = exc
     return error
 
 
@@ -226,7 +247,9 @@ def atomic_write_text(path: Path, text: str, retries: int = 40, delay: float = 0
     """
     path = Path(path)
     private_mkdir(path.parent)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    # Named for the thread as well as the process: two threads writing one file, as two
+    # requests to the server can, must not write over each other's unfinished copy.
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     tmp.write_text(text, encoding="utf-8", newline="\n")
     for attempt in range(retries):
         try:
@@ -354,6 +377,14 @@ def pid_alive(pid: int | None) -> bool:
         return False
     except PermissionError:
         return True
+    if sys.platform.startswith("linux"):
+        # A process that has ended and was not reaped still answers a signal. It will
+        # write nothing more, and must not hold a run for as long as its parent lives.
+        try:
+            stat = Path(f"/proc/{int(pid)}/stat").read_text(encoding="utf-8", errors="replace")
+            return stat.rsplit(")", 1)[1].split()[0] != "Z"
+        except (OSError, IndexError):
+            return True
     return True
 
 
@@ -392,6 +423,12 @@ def _taskkill() -> str:
     """
     root = os.environ.get("SystemRoot") or os.environ.get("windir") or "C:\\Windows"
     return os.path.join(root, "System32", "taskkill.exe")
+
+
+def windows_powershell() -> str:
+    """Windows PowerShell by its full path, for the same reason as `_taskkill`."""
+    root = os.environ.get("SystemRoot") or os.environ.get("windir") or "C:\\Windows"
+    return os.path.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
 
 
 @contextmanager
@@ -547,6 +584,30 @@ def kill_process_tree(proc: subprocess.Popen, grace: float = 10.0) -> None:
         proc.wait()
 
 
+def program_on_path(name: str) -> str | None:
+    """How to start a tool the tracker itself calls, such as git or ssh.
+
+    The full path of the program in an absolute directory of `PATH`, or None when there is
+    none. The bare name is never handed on: Windows would look for it in the directory `tt`
+    was started in, which may be a project that arrived from someone else, and elsewhere an
+    empty or relative entry of `PATH` means that same directory.
+    """
+    windows = sys.platform == "win32"
+    # Only a program is started this way, never a script or a batch file that happens to
+    # lie earlier on `PATH`: on Windows the name must be, or become, an `.exe`.
+    suffixes = ("",) if not windows or name.lower().endswith(".exe") else (".exe",)
+    for directory in os.environ.get("PATH", "").split(os.pathsep):
+        if windows:
+            directory = directory.strip('"')  # an entry with a space in it is often quoted
+        if not os.path.isabs(directory):
+            continue
+        for suffix in suffixes:
+            candidate = os.path.join(directory, name + suffix)
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return os.path.abspath(candidate)
+    return None
+
+
 def run_git(
     args: list[str], cwd: Path, timeout: float = 20.0
 ) -> subprocess.CompletedProcess[str] | None:
@@ -565,8 +626,14 @@ def run_git(
         GIT_ALLOW_PROTOCOL="",
         GIT_TERMINAL_PROMPT="0",
         GIT_OPTIONAL_LOCKS="0",
+        # What git says is read, so it is asked to say it in one language.
+        LC_ALL="C",
+        LANGUAGE="C",
     )
-    command = ["git", "-c", "core.fsmonitor=false", "-c", "protocol.allow=never", *args]
+    git = program_on_path("git")
+    if git is None:
+        return None
+    command = [git, "-c", "core.fsmonitor=false", "-c", "protocol.allow=never", *args]
     try:
         return subprocess.run(
             command,

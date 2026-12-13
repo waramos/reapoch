@@ -15,6 +15,7 @@ import shutil
 import socket
 import stat
 import sys
+import time
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -644,6 +645,8 @@ def test_a_stop_request_creates_the_control_directory_for_its_owner_only(client,
 # --- machine details stay out of responses -----------------------------------
 
 HOST = "tt-host-name.example"
+# The lock names this test's own process, so it must say when that process could have begun.
+WORKER_STARTED = time.time()
 USER = "tt-user-name-example"
 TRAINING_PID = 987654320
 SUPERVISOR_PID = 987654321
@@ -783,7 +786,7 @@ def private(store, tmp_path, monkeypatch):
         cwd=tmp_path,
         sweep={"id": "sweep-example", "params": {"lr": "0.1", "api_key": HIDDEN}},
     )
-    lock = {"pid": os.getpid(), "host": HOST, "started": 1.0}
+    lock = {"pid": os.getpid(), "host": HOST, "started": WORKER_STARTED}
     (store / "queue" / "worker.lock").write_text(json.dumps(lock), encoding="utf-8")
 
     with _client() as test_client:
@@ -856,7 +859,9 @@ def test_what_the_other_endpoints_show_instead(private):
     assert f"saved to <store>{os.sep}runs{os.sep}{run_id}" in logs
 
     body = private.get("/api/queue").json()
-    assert body["worker"] == {"started": 1.0}, "the worker's process id and host stay local"
+    assert body["worker"] == {"started": WORKER_STARTED}, (
+        "the worker's process id and host stay local"
+    )
     (listed,) = body["jobs"]
     assert listed["request"]["command"] == ["python", *SHOWN_COMMAND]
     assert listed["request"]["environment"] == {"kind": "venv"}
@@ -977,3 +982,128 @@ def test_free_text_loses_a_home_directory_however_a_tool_spells_it(store, tmp_pa
         "50% of users",
     ):
         assert redact(text) == text
+
+
+@pytest.mark.parametrize(
+    "host,status",
+    [
+        ("[::1]", 200),
+        ("[::1]:8000", 200),
+        ("127.0.0.1", 200),
+        ("[::2]", 403),
+        ("[::1].example", 403),
+        ("[::1]:example.invalid", 403),
+        ("[::1]:", 403),
+        ("::1:2", 403),
+        ("localhost:example.invalid", 403),
+        ("127.0.0.1:example.invalid", 403),
+        ("localhost:8000", 200),
+        ("localhost", 200),
+        ("localhost.:8765", 200),
+        ("localhost..", 403),
+        ("user@localhost", 403),
+        (":8765", 403),
+        ("[]", 403),
+        ("127.0.0.1.", 403),
+    ],
+)
+def test_the_ipv6_loopback_address_is_a_loopback_host_with_or_without_a_port(client, host, status):
+    assert client.get("/api/runs", headers={"Host": host}).status_code == status
+
+
+@pytest.mark.parametrize(
+    "origin,status",
+    [
+        ("http://127.0.0.1", 200),
+        ("http://localhost:8765", 200),
+        ("http://[::1]:8765", 200),
+        ("http://localhost:example.invalid", 403),
+        ("http://[::1]:example.invalid", 403),
+        ("file://localhost/x", 403),
+        ("http://example.invalid", 403),
+        ("http://localhost.:8765", 200),
+        ("http://localhost:8765/page#part", 403),
+        ("http://localhost:8765/", 403),
+        ("http://user@localhost:8765", 403),
+        ("http://localhost:8765?", 403),
+        ("http://localhost:8765#", 403),
+        ("http://localhost:8765?#", 403),
+        ("http://local\thost:8765", 403),
+        ("HTTP://LOCALHOST:8765", 200),
+        ("http://127.0.0.1:8765\x0c", 403),
+        ("\x0bhttp://127.0.0.1:8765", 403),
+        ("http://127.0.0.1:8765\x1f", 403),
+        (" http://127.0.0.1:8765", 200),
+    ],
+)
+def test_an_origin_is_read_as_strictly_as_a_host(client, run, origin, status):
+    response = client.post(
+        f"/api/runs/{run.id}/annotations", json={"add_tags": ["keeper"]}, headers={"Origin": origin}
+    )
+    assert (response.status_code == 403) == (status == 403), response.text
+    if status == 200:
+        # The same place as a page's address, which may have a path.
+        response = client.post(
+            f"/api/runs/{run.id}/annotations",
+            json={"add_tags": ["keeper"]},
+            headers={"Referer": origin + "/runs/x?tab=1"},
+        )
+        assert response.status_code != 403, response.text
+
+
+@pytest.mark.parametrize("host", ["LOCALHOST", "Localhost.", "127.0.0.1", "::1"])
+def test_a_loopback_name_in_any_case_keeps_the_host_check(monkeypatch, host):
+    import uvicorn
+
+    from training_tracker.server import app as server_app
+
+    made = {}
+
+    def create(**options):
+        made.update(options)
+        return object()
+
+    monkeypatch.setattr(server_app, "create_app", create)
+    monkeypatch.setattr(uvicorn, "run", lambda *a, **k: None)
+    server_app.serve(host=host, open_browser=False)
+    assert made.get("allow_any_host") is False
+
+
+@pytest.mark.parametrize(
+    "origin,refused",
+    [
+        ("http://server.example:8765", False),
+        ("file://server.example:8765", True),
+        ("javascript://server.example:8765", True),
+        ("http://other.example:8765", True),
+    ],
+)
+def test_a_server_open_to_other_names_still_wants_a_web_origin(run, origin, refused):
+    app = create_app(poll_interval=0.2, allow_any_host=True)
+    with fastapi_testclient.TestClient(app, base_url="http://server.example:8765") as client:
+        response = client.post(
+            f"/api/runs/{run.id}/annotations",
+            json={"add_tags": ["keeper"]},
+            headers={"Origin": origin},
+        )
+    assert (response.status_code == 403) == refused, response.text
+
+
+@pytest.mark.parametrize(
+    "host,name",
+    [
+        ("user@localhost", None),
+        ("user@server.example:8765", None),
+        (":8765", None),
+        ("", None),
+        ("[]", None),
+        ("[]:8765", None),
+        ("localhost:\u0668", None),
+        ("server.example:8765", "server.example"),
+        ("[::1]:8765", "[::1]"),
+    ],
+)
+def test_a_host_that_is_not_well_formed_has_no_name(host, name):
+    from training_tracker.server import app as server_app
+
+    assert server_app._host_name(host) == name

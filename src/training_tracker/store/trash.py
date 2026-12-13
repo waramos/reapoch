@@ -38,7 +38,7 @@ from typing import Any
 from .._util import is_link, json_line, now, private_mkdir, read_jsonl, safe_join, sha256_file, warn
 from ..paths import runs_dir, trash_dir, tt_home
 from .layout import valid_run_id
-from .reader import RunAmbiguous, RunNotFound, RunReader, is_run_dir
+from .reader import RunAmbiguous, RunNotFound, RunReader, is_run_dir, run_being_written
 from .writer import JsonlWriter
 
 JOURNAL_NAME = "journal.jsonl"
@@ -149,6 +149,55 @@ def store_lock(home: Path | None = None, timeout: float = LOCK_TIMEOUT_S) -> Ite
         if taken:
             _unlock(fd)
         os.close(fd)
+
+
+@contextlib.contextmanager
+def store_lock_if_free(home: Path | None = None, timeout: float = LOCK_TIMEOUT_S) -> Iterator[bool]:
+    """Hold the store's lock if it can be had in time, and go on without it if not.
+
+    For a write that a cleanup must not cross (a run becoming active again, a run
+    declaring what it starts from) and that must still happen when the lock is busy.
+    Yields whether the lock is held.
+    """
+    lock = store_lock(home, timeout)
+    try:
+        lock.__enter__()
+    except (OSError, StoreBusy):
+        lock = None
+    try:
+        yield lock is not None
+    finally:
+        if lock is not None:
+            lock.__exit__(None, None, None)
+
+
+def run_store(root: Path) -> Path | None:
+    """The store a run directory is in, or None for one that is kept somewhere else."""
+    place = Path(os.path.abspath(root))
+    if place.parent.name != "runs":
+        return None
+    home = place.parent.parent
+    # A folder named `runs` is a common place for experiments. It is a store's only when
+    # the directory above is the store in use, or already holds what a store keeps.
+    if os.path.normcase(home) == os.path.normcase(os.path.abspath(tt_home())):
+        return home
+    marks = ("journal.jsonl", "journal.lock", "index.sqlite", "trash", "cache")
+    return home if any(os.path.lexists(home / mark) for mark in marks) else None
+
+
+@contextlib.contextmanager
+def run_lock_if_free(root: Path, timeout: float = LOCK_TIMEOUT_S) -> Iterator[bool]:
+    """`store_lock_if_free` for the store this run directory is in.
+
+    A run directory given by `TT_RUN_DIR` may be anywhere. One that is in no store has no
+    cleanup to keep clear of, and no lock file is made beside it.
+    """
+    home = run_store(root)
+    if home is None:
+        yield False
+        return
+    with store_lock_if_free(home, timeout) as held:
+        yield held
 
 
 # --- the journal ---------------------------------------------------------------------------
@@ -439,6 +488,10 @@ def record_purged(home: Path | None, name: str, freed: int) -> None:
     )
 
 
+class RunInUse(RuntimeError):
+    """A run whose recorded process may still write to it is not moved."""
+
+
 def move_to_trash(root: Path, why: str = "rm", home: Path | None = None) -> Path:
     """Move a run directory to the trash, whole, and return where it went.
 
@@ -448,6 +501,12 @@ def move_to_trash(root: Path, why: str = "rm", home: Path | None = None) -> Path
     """
     root = Path(root)
     with store_lock(home):
+        # Asked again here, with the lock held: the caller's own check may be seconds old,
+        # and a run can be resumed while this waited for the lock or sealed another run.
+        if run_being_written(RunReader(root).status()):
+            raise RunInUse(
+                f"run {root.name} is still running; stop it first with `tt stop {root.name}`"
+            )
         slot = free_slot(home, root.name)
         _rename(root, slot)
         record_trashed(home, slot, root.name, why)
@@ -494,7 +553,8 @@ def restore(
                     f"run {run_id} is in the store; --force swaps the two, "
                     "and the copy in the store goes to the trash"
                 )
-            if RunReader(target).state() == "running":
+            present = RunReader(target)
+            if present.state() == "running" or run_being_written(present.status()):
                 raise RuntimeError(f"run {run_id} is still running; stop it first")
             displaced = free_slot(home, run_id)
 

@@ -380,7 +380,7 @@ def test_sample_arithmetic_adder_daily_mean_and_negative_cost(store, monkeypatch
         store, "priced", [{"t": START + t, "m": {"gpu/power_w": 100}} for t in (0, 2, 4)]
     )
     entry = {
-        "intervals": [[START, START + 2, -0.2, "EUR"], [START + 2, START + 4, 0.4, "EUR"]],
+        "intervals": [[START, START + 2, -0.2, "EUR"], [START + 2, START + 3, 0.4, "EUR"]],
         "fetched_at": START,
         "licence": "test licence",
     }
@@ -388,8 +388,11 @@ def test_sample_arithmetic_adder_daily_mean_and_negative_cost(store, monkeypatch
     result = energy_account(
         gpu_energy(reader), price_source=SOURCE, other_watts=100, price_adder_per_kwh=0.1
     )
-    # Endpoint energy: 200 J at -0.1, 400 J at 0.5, 200 J at the mean + adder (0.2).
-    assert result["cost"] == pytest.approx(220 / 3_600_000)
+    # By the time it was used: 400 J at -0.1, 200 J at 0.5, and the last second, which no
+    # interval covers, 200 J at the mean + adder. The mean is by time: two seconds at
+    # -0.2 and one at 0.4 make 0, so 0.1 with the adder.
+    assert result["cost"] == pytest.approx(80 / 3_600_000)
+    assert live_mean(result) == pytest.approx(0.0)
     live = result["live_price"]
     assert live["interval_kwh"] == pytest.approx(600 / 3_600_000)
     assert live["daily_mean_kwh"] == pytest.approx(200 / 3_600_000)
@@ -399,6 +402,11 @@ def test_sample_arithmetic_adder_daily_mean_and_negative_cost(store, monkeypatch
     entry["intervals"] = [[START, START + 5, -0.2, "EUR"]]
     result = energy_account(gpu_energy(reader), price_source=SOURCE)
     assert result["cost"] == pytest.approx(-80 / 3_600_000)
+
+
+def live_mean(result):
+    (day,) = result["live_price"]["days"].values()
+    return day["mean_per_kwh"]
 
 
 def test_missing_day_fallback_no_price_and_mixed_currencies(store, monkeypatch):
@@ -434,6 +442,12 @@ def test_missing_day_fallback_no_price_and_mixed_currencies(store, monkeypatch):
     assert "No price could be had for 2026-11-19" in text
     assert "the entered price is in GBP and the fetched one in EUR" in text
     assert "the cost is not computed" in text
+    # The same currency in other letters is the same currency.
+    for spelling in ("EUR", "eur"):
+        live = prices.price_samples(
+            [(START, 3_600_000, 1), (START + 86400, 3_600_000, 1)], SOURCE, 0.3, spelling, None
+        )
+        assert live["cost"] == pytest.approx(0.2 + 0.3)
 
 
 def record(run_id):
@@ -980,3 +994,162 @@ def test_default_mirror_obeys_cache_and_offline(store, monkeypatch, offline):
         prices.get_day("energinet:DK2", DAY, required=True)
         prices.get_day("energinet:DK2", DAY, required=True)
         assert len(calls) == 1
+
+
+def test_energy_is_priced_by_the_time_it_was_used(monkeypatch):
+    hour = 3600
+    asked = []
+    entry = {
+        "intervals": [
+            [START + n * hour, START + (n + 1) * hour, float(n), "EUR"] for n in (22, 23)
+        ],
+        "fetched_at": START,
+        "licence": "test",
+    }
+
+    def get_day(source, day):
+        asked.append(day)
+        return entry if day == DAY else None
+
+    monkeypatch.setattr(prices, "get_day", get_day)
+    kwh = 3_600_000
+
+    def cost(*stretches):
+        return prices.price_samples(list(stretches), SOURCE, None, None, None)
+
+    # Two seconds wholly inside one hour are priced at that hour, both ends of them.
+    inside = cost((START + 23 * hour - 2, START + 23 * hour, kwh, kwh))
+    assert inside["cost"] == pytest.approx(2 * 22.0)
+    # A stretch across a price change is divided by time, not half and half: one second
+    # before the change and three after.
+    across = cost((START + 23 * hour - 1, START + 23 * hour + 3, kwh, kwh))
+    assert across["cost"] == pytest.approx(1 * 22.0 + 3 * 23.0)
+    # Rising power is divided as a straight line: 0 to 4 over four seconds is 0.5 in the
+    # first second and 7.5 in the other three.
+    rising = cost((START + 23 * hour - 1, START + 23 * hour + 3, 0, 4 * kwh))
+    assert rising["cost"] == pytest.approx(0.5 * 22.0 + 7.5 * 23.0)
+    # A stretch that ends at midnight belongs to its own day and asks for no other.
+    del asked[:]
+    last = cost((START + 24 * hour - 2, START + 24 * hour, kwh, kwh))
+    assert last["cost"] == pytest.approx(2 * 23.0) and asked == [DAY]
+    assert last["missing_days"] == []
+    # One that crosses midnight is cut there: the part after it has no price.
+    del asked[:]
+    over = cost((START + 24 * hour - 1, START + 24 * hour + 1, kwh, kwh))
+    assert len(asked) == 2 and over["cost"] is None
+    assert over["missing_days"] == ["2026-11-19"]
+
+
+def _charts_without(*missing):
+    kept = [i for i in range(96) if i not in missing]
+    return json.dumps(
+        {
+            "license_info": "CC BY 4.0 from Bundesnetzagentur | SMARD.de",
+            "unix_seconds": [START + i * 900 for i in kept],
+            "price": [100.0 + i for i in kept],
+            "unit": "EUR / MWh",
+            "deprecated": False,
+        }
+    ).encode()
+
+
+def test_a_stamp_energy_charts_leaves_out_is_a_gap_not_a_longer_price(monkeypatch):
+    network(monkeypatch, _charts_without(5))
+    result = prices.fetch_day(SOURCE, DAY)
+    by_start = {row[0]: row for row in result["intervals"]}
+    assert tuple(by_start[START + 4 * 900][:3]) == (START + 4 * 900, START + 5 * 900, 0.104)
+    assert START + 5 * 900 not in by_start
+    assert result["complete"] is False and len(result["intervals"]) == 95
+
+
+def test_a_stamp_left_out_before_the_last_one_does_not_lose_the_day(monkeypatch):
+    network(monkeypatch, _charts_without(94))
+    result = prices.fetch_day(SOURCE, DAY)
+    last = result["intervals"][-1]
+    assert tuple(last[:2]) == (START + 95 * 900, START + 96 * 900)
+    assert result["complete"] is False and len(result["intervals"]) == 95
+
+
+def test_no_price_or_cost_is_labelled_that_is_not_there(store, monkeypatch):
+    reader = _write_run(
+        store, "unlabelled", [{"t": START + t, "m": {"gpu/power_w": 100}} for t in (0, 2)]
+    )
+    monkeypatch.setattr(prices, "get_day", lambda *a: None)
+    result = energy_account(gpu_energy(reader), price_source=SOURCE)
+    assert result["cost"] is None
+    assert result["labels"]["price_per_kwh"] is None and result["labels"]["cost"] is None
+
+    entry = {
+        "intervals": [[START, START + 900, 0.2, "EUR"]],
+        "fetched_at": START,
+        "licence": "test licence",
+    }
+    monkeypatch.setattr(prices, "get_day", lambda *a: entry)
+    plain = energy_account(gpu_energy(reader), price_source=SOURCE)
+    assert plain["labels"]["cost"] == "measured + fetched"
+    both = energy_account(gpu_energy(reader), price_source=SOURCE, other_watts=100)
+    assert both["labels"]["price_per_kwh"] == "fetched"
+    assert both["labels"]["cost"] == "measured + entered + fetched"
+
+
+def _charts_stamps(stamps, values):
+    return json.dumps(
+        {
+            "license_info": "CC BY 4.0 from Bundesnetzagentur | SMARD.de",
+            "unix_seconds": stamps,
+            "price": values,
+            "unit": "EUR / MWh",
+            "deprecated": False,
+        }
+    ).encode()
+
+
+def test_a_day_that_changes_from_hours_to_quarter_hours_keeps_its_hours(monkeypatch):
+    # Twelve hourly rows, then forty-eight quarter hours: the whole day has a price.
+    stamps = [START + h * 3600 for h in range(12)]
+    stamps += [START + 12 * 3600 + q * 900 for q in range(48)]
+    network(monkeypatch, _charts_stamps(stamps, [100.0] * len(stamps)))
+    result = prices.fetch_day(SOURCE, DAY)
+    spans = [tuple(row[:2]) for row in result["intervals"]]
+    assert spans[0] == (START, START + 3600) and spans[11][1] == START + 12 * 3600
+    assert spans[12] == (START + 12 * 3600, START + 12 * 3600 + 900)
+    assert sum(b - a for a, b in spans) == 86400 and result["complete"] is True
+
+
+def test_a_day_that_changes_from_quarter_hours_to_hours_keeps_its_hours(monkeypatch):
+    stamps = [START + q * 900 for q in range(48)]
+    stamps += [START + 12 * 3600 + h * 3600 for h in range(12)]
+    network(monkeypatch, _charts_stamps(stamps, [100.0] * len(stamps)))
+    result = prices.fetch_day(SOURCE, DAY)
+    spans = [tuple(row[:2]) for row in result["intervals"]]
+    assert spans[47] == (START + 47 * 900, START + 48 * 900)
+    assert spans[48] == (START + 12 * 3600, START + 13 * 3600)
+    assert sum(b - a for a, b in spans) == 86400 and result["complete"] is True
+
+
+def test_a_stamp_that_goes_back_is_refused_even_where_no_price_is_given():
+    # The row without a price hid the step back, and the row after it reached over the day.
+    stamps = [START, START + 900, START + 86400, START + 1800, START + 2700]
+    with pytest.raises(ValueError, match="out of order"):
+        prices._charts(_charts_stamps(stamps, [100.0, 100.0, None, 100.0, 100.0]))
+
+
+def test_the_days_mean_price_is_by_time_not_by_row():
+    # Twelve hours at 0.1 in one row and twelve at 0.3 in forty-eight: 0.2, not 0.296.
+    rows = [[START, START + 12 * 3600, 0.1, "EUR"]]
+    rows += [
+        [START + 12 * 3600 + q * 900, START + 12 * 3600 + (q + 1) * 900, 0.3, "EUR"]
+        for q in range(48)
+    ]
+    assert prices._mean_rate(rows) == pytest.approx(0.2)
+
+
+def test_tt_price_gives_the_mean_by_time_as_an_account_does(store, monkeypatch, capsys):
+    # Twelve hours at 0.1 in twelve rows and twelve at 0.3 in forty-eight: 0.2, not 0.26.
+    stamps = [START + h * 3600 for h in range(12)]
+    stamps += [START + 12 * 3600 + q * 900 for q in range(48)]
+    network(monkeypatch, _charts_stamps(stamps, [100.0] * 12 + [300.0] * 48))
+    assert main(["price", "--source", SOURCE, "--date", str(DAY), "--json"]) == 0
+    document = json.loads(capsys.readouterr().out)
+    assert document["mean_per_kwh"] == pytest.approx(0.2)
+    assert document["cost_price_per_kwh"] == pytest.approx(0.2)

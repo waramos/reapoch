@@ -270,6 +270,18 @@ def _timing_figures(records: list[dict[str, Any]]) -> dict[str, Any]:
     other = sum(r.get("other", 0.0) for r in records) / count if count else None
     means = {name: value / count for name, value in phases.items()}
     compute = means.get("compute")
+    if compute is not None:
+        # All of the compute phase, with the phases timed inside it: `phases` holds each
+        # one's own time, and a record without nesting has no `inclusive`.
+        compute = (
+            sum(
+                (r.get("inclusive") or {}).get(
+                    "compute", (r.get("phases") or {}).get("compute", 0.0)
+                )
+                for r in records
+            )
+            / count
+        )
     return {
         "profiled_steps": count,
         "total": total,
@@ -730,8 +742,10 @@ def _declared_comparison(
                 if entry is not None and state in _ELIGIBLE_BEST_STATES
             ]
             if candidates:
-                pick = min if direction == "min" else max
-                best_run = pick(candidates, key=lambda pair: pair[0])[1]
+                # Equal values are ordered by run id, the same rule the printed headline
+                # uses, so the two can never name different runs.
+                sign = 1 if direction == "min" else -1
+                best_run = min(candidates, key=lambda pair: (sign * pair[0], pair[1]))[1]
 
         if len(non_null_dirs) > 1:
             labels = ", ".join(
@@ -905,6 +919,17 @@ def _energy_per_improvement(
             "improvement": empty,
             "gpu_kwh_per_unit": empty,
         }
+
+    for what, declared_values in (("splits", entry["splits"]), ("reductions", entry["reductions"])):
+        if len({value for value in declared_values if value is not None}) > 1:
+            # The same refusal as naming a best run: the two numbers are not one measure.
+            return {
+                "metric": primary,
+                "direction": None,
+                "reason": f"not shown (runs declare different {what} for {primary})",
+                "improvement": empty,
+                "gpu_kwh_per_unit": empty,
+            }
 
     direction = directions[0]
     improvements: list[float | None] = []

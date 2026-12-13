@@ -69,9 +69,14 @@ class BackendInfo:
             return torch.float16
         return None
 
-    def synchronize(self) -> None:
-        """Block until queued device work completes. Needed for honest timing."""
+    def synchronize(self) -> bool:
+        """Block until queued device work completes. Needed for honest timing.
+
+        False when the backend says the wait failed: timings taken after it are not
+        marked as synchronised.
+        """
         self._backend.synchronize(self.device)
+        return not getattr(self._backend, "_sync_failed", False)
 
     def memory_stats(self) -> dict[str, float] | None:
         return self._backend.memory_stats(self.device)
@@ -245,14 +250,7 @@ def select_device(
     for _, message in hazards:
         warn(message)
     if run is not None and hasattr(run, "register_backend"):
-        memory = info.memory_stats if capabilities.get("memory_api", True) else None
-        if memory is not None and info.memory_stats() is None:
-            memory = None
-        run.register_backend(info.to_dict(), sync=info.synchronize, memory_stats=memory)
-        if chosen.name != "cpu":
-            _watch_cpu_fallback(run)
-        if fallback_from:
-            run.event("backend_fallback", requested=fallback_from, used=chosen.name)
+        register_backend(run, info)
         for kind, message in hazards:
             run.event(kind, message=message)
     return info
@@ -413,3 +411,15 @@ def load_checkpoint(
                 (algorithm, numpy.array(keys, dtype="uint32"), position, has_gauss, cached_gaussian)
             )
     return state
+
+
+def register_backend(run: Any, info: BackendInfo) -> None:
+    """Record `info` as the backend the run executes on, with its synchronise and memory calls."""
+    memory = info.memory_stats if (info.capabilities or {}).get("memory_api", True) else None
+    if memory is not None and info.memory_stats() is None:
+        memory = None
+    run.register_backend(info.to_dict(), sync=info.synchronize, memory_stats=memory)
+    if info.name != "cpu":
+        _watch_cpu_fallback(run)
+    if info.fallback_from:
+        run.event("backend_fallback", requested=info.fallback_from, used=info.name)

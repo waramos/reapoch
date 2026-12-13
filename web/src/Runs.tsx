@@ -7,13 +7,16 @@ import {
   Search,
   ViewColumns3,
 } from "iconoir-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, type RunRow, type StreamMessage, useFetch, useStream } from "./api";
 import { fmtDuration, fmtNum, loadSetting, saveSetting, shortId } from "./format";
 import { useSettings } from "./settings";
 import { BackendChip, Flags, ProjectMarker, StateBadge, Status } from "./ui";
 
 type SortKey = { column: string; descending: boolean };
+
+/** The most runs the list asks the server for, and so the most it holds. */
+const LIMIT = 500;
 
 function cell(row: RunRow, column: string): unknown {
   if (column.startsWith("m:")) return row.metrics?.[column.slice(2)]?.last ?? null;
@@ -27,6 +30,93 @@ function liveDuration(row: RunRow): number | null {
   if (row.duration_s !== null) return row.duration_s;
   if (row.state === "running" && row.started_at) return Date.now() / 1000 - row.started_at;
   return null;
+}
+
+type Listing = { runs: RunRow[]; total: number; metric_keys: string[]; param_keys: string[] };
+type Filter = { project: string; state: string; archived: boolean; query: string };
+
+/** The list after a live update of one run, and whether the server must be asked again.
+ *
+ * What a search matches is the server's to say: it reads more of a run than a row holds,
+ * and an update may add or take away the very words that matched. So under a search (any
+ * query the server would apply, spaces included) a run is never put into the list from
+ * here, one that is there is kept up to date, and the list is fetched again.
+ *
+ * The count is the server's too once the list is cut: a run that is not among the rows
+ * held may or may not have been counted. Only a list that holds every match is counted here.
+ */
+export function rowUpdate<T extends Listing>(
+  data: T,
+  row: RunRow,
+  filter: Filter,
+  limit = LIMIT,
+): { data: T; refetch: boolean } {
+  const fits =
+    (!filter.project || row.project === filter.project) &&
+    (!filter.state || row.state === filter.state) &&
+    (filter.archived || !row.archived);
+  const others = data.runs.filter((existing) => existing.id !== row.id);
+  const known = others.length !== data.runs.length;
+  const searching = filter.query !== "";
+  const cut = data.total > data.runs.length;
+  if (!known && (searching || !fits)) return { data, refetch: cut || (searching && fits) };
+  // A full list has no room for one more: which row gives way is the server's to say.
+  // The run is counted, so that the list says it is cut until the answer comes.
+  if (!known && data.runs.length >= limit) {
+    return { data: cut ? data : { ...data, total: data.total + 1 }, refetch: true };
+  }
+  const metricKeys = new Set([...data.metric_keys, ...Object.keys(row.metrics ?? {})]);
+  const paramKeys = new Set([...data.param_keys, ...Object.keys(row.params ?? {})]);
+  return {
+    data: {
+      ...data,
+      runs: fits ? [...others, row] : others,
+      total: cut ? data.total : data.total + (fits ? 1 : 0) - (known ? 1 : 0),
+      metric_keys: [...metricKeys].sort(),
+      param_keys: [...paramKeys].sort(),
+    },
+    refetch: searching || cut,
+  };
+}
+
+/**
+ * One live message applied to the list a holder has, which then holds the result. Says
+ * whether the list is to be fetched again.
+ *
+ * The list is read from the holder and put back at once. Messages come in bursts, several
+ * before the page is drawn again: each one read from the page's state would start from the
+ * same list, and the last would undo the others.
+ */
+export function streamUpdate<T extends Listing>(
+  held: { current: T | null },
+  message: StreamMessage,
+  filter: Filter,
+  limit = LIMIT,
+): boolean {
+  const data = held.current;
+  if (!data || (message.type !== "removed" && message.type !== "run")) return false;
+  const update =
+    message.type === "removed" ? rowRemoved(data, message.run) : rowUpdate(data, message.row, filter, limit);
+  held.current = update.data;
+  return update.refetch;
+}
+
+/** The list after a run was removed from the store, counted as in `rowUpdate`. */
+export function rowRemoved<T extends Listing>(data: T, id: string): { data: T; refetch: boolean } {
+  const others = data.runs.filter((existing) => existing.id !== id);
+  const known = others.length !== data.runs.length;
+  const cut = data.total > data.runs.length;
+  if (!known) return { data, refetch: cut };
+  return { data: { ...data, runs: others, total: cut ? data.total : data.total - 1 }, refetch: cut };
+}
+
+/** What stands under the table: how many runs there are, and how many of them it holds. */
+export function runsFooter(total: number, shown: number): string {
+  if (total <= shown) return `${total} run(s)`;
+  return (
+    `The ${shown} newest of ${total} runs are shown, and sorting orders only these. ` +
+    "Narrow the project, state or search to reach the others."
+  );
 }
 
 export function defaultColumns(metricKeys: string[]): string[] {
@@ -47,6 +137,7 @@ export function Runs() {
   const [choosing, setChoosing] = useState(false);
   const [refresh, setRefresh] = useState(0);
   const [, tick] = useState(0);
+  const again = useRef<number | null>(null);
 
   useEffect(() => {
     setScope(project || null);
@@ -54,30 +145,40 @@ export function Runs() {
 
   const projects = useFetch(() => api.projects(), []);
   const runs = useFetch(
-    () => api.runs({ project, state, q: query, archived, limit: 500 }),
+    () => api.runs({ project, state, q: query, archived, limit: LIMIT }),
     [project, state, query, archived, refresh],
   );
-  const { data, setData } = runs;
+  const { data, setData, loading } = runs;
+  const held = useRef(data);
+  held.current = data;
 
   const onMessage = useCallback(
     (message: StreamMessage) => {
-      if (!data) return;
-      if (message.type === "removed") {
-        setData({ ...data, runs: data.runs.filter((row) => row.id !== message.run) });
-      } else if (message.type === "run") {
-        const row = message.row;
-        const matches =
-          (!project || row.project === project) && (!state || row.state === state) && (archived || !row.archived);
-        const others = data.runs.filter((existing) => existing.id !== row.id);
-        const next = matches ? [...others, row] : others;
-        const metricKeys = new Set([...data.metric_keys, ...Object.keys(row.metrics ?? {})]);
-        const paramKeys = new Set([...data.param_keys, ...Object.keys(row.params ?? {})]);
-        setData({ ...data, runs: next, metric_keys: [...metricKeys].sort(), param_keys: [...paramKeys].sort() });
+      if (message.type !== "removed" && message.type !== "run") return;
+      // An answer on its way was read before this update, and would put the old row
+      // back when it lands: it is asked for again.
+      const before = held.current;
+      const refetch = streamUpdate(held, message, { project, state, archived, query }) || loading;
+      if (held.current && held.current !== before) setData(held.current);
+      // A run writes many updates: one fetch answers all that came within three seconds.
+      if (refetch && again.current === null) {
+        again.current = window.setTimeout(() => {
+          again.current = null;
+          setRefresh((n) => n + 1);
+        }, 3000);
       }
     },
-    [data, setData, project, state, archived],
+    [setData, loading, project, state, archived, query],
   );
   useStream(onMessage, charts.live);
+  // A fetch asked for under other filters is not owed under these, which fetch themselves.
+  useEffect(
+    () => () => {
+      if (again.current !== null) window.clearTimeout(again.current);
+      again.current = null;
+    },
+    [project, state, query, archived],
+  );
 
   // Running durations tick once a second without refetching anything.
   const anyRunning = data?.runs.some((row) => row.state === "running") ?? false;
@@ -309,11 +410,12 @@ export function Runs() {
           </table>
         </div>
       )}
-      {data && <p className="muted small">{data.total} run(s)</p>}
+      {data && <p className="muted small">{runsFooter(data.total, data.runs.length)}</p>}
     </main>
   );
 }
 
 export function RunResult({ row }: { row: RunRow }) {
-  return row.result ? <>{row.result.metric} {row.result.value.toLocaleString("en-US", { maximumFractionDigits: 2 })}</> : null;
+  // Significant digits, not decimal places: two losses of 0.0004 and 0.004 must not both read 0.
+  return row.result ? <>{row.result.metric} {fmtNum(row.result.value)}</> : null;
 }

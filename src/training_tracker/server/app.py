@@ -45,7 +45,7 @@ from fastapi.responses import (
 from fastapi.staticfiles import StaticFiles
 
 from .. import __version__, settings
-from .._util import json_line, now, pid_alive, read_json, safe_join
+from .._util import json_line, now, read_json, safe_join
 from ..envs import JobManager
 from ..launcher import queue as job_queue
 from ..paths import queue_dir, runs_dir, tt_home
@@ -74,13 +74,15 @@ from ..store.shareable import (
     shareable_name,
     shareable_provenance,
     shareable_status,
+    shareable_text,
 )
 from ..store.summary import summarize
 from . import envs_api
 from .indexer import Indexer
 
 STATIC_DIR = Path(__file__).parent / "static"
-_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "[::1]", "::1"}
+# `localhost.` is the same name written in full; a browser sends it as it was typed.
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "localhost.", "[::1]", "::1"}
 _SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
 # Sent with every response.
@@ -125,13 +127,34 @@ _FALLBACK_PAGE = """<!doctype html><meta charset="utf-8"><title>Reapoch</title>
 
 
 def _clean(value: Any, redact: Callable[[str], str] | None = None) -> Any:
-    """JSON has no NaN or infinity; send null instead. `redact` rewrites every string value."""
+    """JSON has no NaN or infinity; send null instead.
+
+    `redact` rewrites every string, a mapping's keys included: a path is as readable as
+    the name of a setting as it is as its value.
+    """
     if isinstance(value, float):
         return value if math.isfinite(value) else None
     if isinstance(value, str):
         return value if redact is None else redact(value)
     if isinstance(value, dict):
-        return {k: _clean(v, redact) for k, v in value.items()}
+        if redact is None:
+            return {k: _clean(v) for k, v in value.items()}
+        names = {k: redact(k) if isinstance(k, str) else k for k in value}
+        # Two names can redact to one. Neither is dropped: the later one is numbered, with
+        # a number that is no other entry's name before or after redaction.
+        taken = set(value) | set(names.values())
+        shown: dict[Any, Any] = {}
+        for k, v in value.items():
+            key = names[k]
+            count = 1
+            while key in shown:
+                count += 1
+                key = f"{names[k]} ({count})"
+                if key in taken:
+                    key = names[k]
+            taken.add(key)
+            shown[key] = _clean(v, redact)
+        return shown
     if isinstance(value, (list, tuple)):
         return [_clean(v, redact) for v in value]
     return value
@@ -251,19 +274,82 @@ def _public_status(status: Any) -> dict[str, Any]:
 
 
 def _public_row(row: Any) -> Any:
-    """A run row whose environment is a name, never a directory."""
-    if isinstance(row, dict) and "environment" in row:
-        return {**row, "environment": shareable_name(row["environment"])}
-    return row
+    """A run row whose environment is a name, never a directory, and whose failure
+    message has no directory in it either."""
+    if not isinstance(row, dict):
+        return row
+    shown = dict(row)
+    if "environment" in shown:
+        shown["environment"] = shareable_name(shown["environment"])
+    failure = shown.get("failure")
+    if isinstance(failure, dict) and "message" in failure:
+        shown["failure"] = {**failure, "message": shareable_text(failure["message"])}
+    return shown
+
+
+def _public_version(version: dict[str, Any]) -> dict[str, Any]:
+    """A registered model version without where it is kept or where its environment is."""
+    shown = {key: value for key, value in version.items() if key != "path"}
+    lineage_block = shown.get("lineage")
+    if isinstance(lineage_block, dict) and isinstance(lineage_block.get("environment"), dict):
+        shown["lineage"] = {
+            **lineage_block,
+            "environment": shareable_environment(lineage_block["environment"]),
+        }
+    return shown
+
+
+def _public_event(event: Any) -> Any:
+    if not isinstance(event, dict):
+        return event
+    shown = dict(event)
+    if "command" in shown:
+        shown["command"] = shareable_argv(shown["command"])
+    failure = shown.get("failure")
+    if isinstance(failure, dict):
+        shown["failure"] = {
+            key: shareable_text(text) if key in ("message", "traceback") else text
+            for key, text in failure.items()
+        }
+    # Free text an integration recorded, and where it said a file was.
+    for key in ("message", "traceback", "reason"):
+        if isinstance(shown.get(key), str):
+            shown[key] = shareable_text(shown[key])
+    if isinstance(shown.get("path"), str):
+        shown["path"] = shareable_name(shown["path"])
+    if shown.get("type") == "environment_changed":
+        # Recorded as the environment's directory when that is how it was given.
+        for key in ("previous", "current"):
+            if key in shown:
+                shown[key] = shareable_name(shown[key])
+    return shown
 
 
 def _public_events(events: list[Any]) -> list[Any]:
-    return [
-        {**event, "command": shareable_argv(event["command"])}
-        if isinstance(event, dict) and "command" in event
-        else event
-        for event in events
-    ]
+    return [_public_event(event) for event in events]
+
+
+def _host_name(host: str) -> str | None:
+    """The name in a `Host` header without its port, or None when it is not well formed.
+
+    A port is ASCII digits and nothing else. An IPv6 address is in brackets and holds
+    colons of its own, so `[::1]` has no port and `::1:2` is no name at all. What is not
+    well formed is no loopback name: `[::1]:example.invalid` is refused, not read as `[::1]`.
+    """
+
+    def port(text: str) -> bool:
+        return text.isascii() and text.isdigit()
+
+    if "@" in host:
+        return None  # a name does not come with a user
+    if host.startswith("["):
+        address, bracket, rest = host.partition("]")
+        good = bracket and len(address) > 1 and (not rest or (rest[0] == ":" and port(rest[1:])))
+        return address + bracket if good else None
+    name, colon, number = host.rpartition(":")
+    if not colon:
+        return host or None
+    return name if name and port(number) and ":" not in name else None
 
 
 def _public_job(job: dict[str, Any]) -> dict[str, Any]:
@@ -305,7 +391,7 @@ def _refusal(request: Request, loopback_only: bool) -> JSONResponse | None:
     host = (headers.get("host") or "").lower()
     # Refuse requests addressed to another host name. This stops a web page
     # on another origin from reaching the API through DNS rebinding.
-    if loopback_only and host.rsplit(":", 1)[0] not in _LOOPBACK_HOSTS:
+    if loopback_only and _host_name(host) not in _LOOPBACK_HOSTS:
         return _refuse(403, "host not allowed")
 
     changes_state = request.method not in _SAFE_METHODS
@@ -320,18 +406,33 @@ def _refusal(request: Request, loopback_only: bool) -> JSONResponse | None:
         return None
 
     source = headers.get("origin")
+    whole_page = source is None
     if source is None:
         source = headers.get("referer")
     if source is not None:
+        # Only what HTTP allows around a value is trimmed; anything else is looked at.
+        text = source.strip(" \t")
         try:
-            origin = urlsplit(source.strip())
-            origin_host, origin_netloc = (origin.hostname or "").lower(), origin.netloc.lower()
+            origin = urlsplit(text)
+            origin_netloc = origin.netloc.lower()
+            scheme = origin.scheme.lower()
+            # The parser drops tabs and line breaks and an empty `?` or `#` before it
+            # reads, so what it returns can look cleaner than what was sent. No address
+            # holds a space or a control character, and an origin is a scheme, a name
+            # and a port and nothing else (a referer is a page's address).
+            if any(ch.isspace() or ch < " " or ch == "\x7f" for ch in text):
+                scheme = ""
+            if not whole_page and text.lower() != f"{scheme}://{origin_netloc}":
+                scheme = ""
         except ValueError:
-            origin_host = origin_netloc = ""
+            origin_netloc = scheme = ""
+        # The same strict reading as the Host header: a web origin, a well-formed name
+        # and, if anything follows it, a port of digits.
+        allowed = scheme in ("http", "https") and _host_name(origin_netloc) is not None
         if loopback_only:
-            allowed = origin_host in _LOOPBACK_HOSTS
+            allowed = allowed and _host_name(origin_netloc) in _LOOPBACK_HOSTS
         else:  # reachable under any name, so the best available test is "same origin"
-            allowed = bool(origin_netloc) and origin_netloc == host
+            allowed = allowed and bool(origin_netloc) and origin_netloc == host
         if not allowed:
             return _refuse(403, "cross-origin request refused")
 
@@ -941,7 +1042,8 @@ def create_app(
     def queue_state() -> dict[str, Any]:
         lock = read_json(queue_dir(home) / "worker.lock") or {}
         worker = None
-        if lock.get("pid") and pid_alive(lock["pid"]):
+        # As the queue itself judges it: this machine's, and still the process that took it.
+        if job_queue._holder_alive(lock, socket.gethostname()):
             worker = {"started": lock.get("started")}  # its process id and host stay here
         # The working directory is a local path; it stays out of the browser.
         return {"jobs": [_public_job(job) for job in job_queue.list_jobs()], "worker": worker}
@@ -971,7 +1073,7 @@ def create_app(
             listed.append(
                 {
                     "name": model["name"],
-                    "versions": [{k: v for k, v in ver.items() if k != "path"} for ver in versions],
+                    "versions": [_public_version(ver) for ver in versions],
                 }
             )
         return listed
@@ -1039,7 +1141,9 @@ def serve(
 ) -> int:
     import uvicorn
 
-    loopback = host in _LOOPBACK_HOSTS
+    # However the name was typed: `LOCALHOST` binds the same address as `localhost`, and
+    # must not be taken for a public one, which would switch the Host check off.
+    loopback = host.lower() in _LOOPBACK_HOSTS
     if allow_actions and not loopback:
         # Without authentication, anyone who can reach the address could use them.
         print(

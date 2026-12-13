@@ -1120,3 +1120,141 @@ def test_energy_use_default_validation_and_machine_scope(env):
     assert load().get("energy.use") == "personal"
     write(env.config / "config.toml", '[energy]\nuse = "enterprise"\n')
     assert load().get("energy.use") == "enterprise"
+
+
+def test_a_project_file_above_a_directory_with_only_a_local_file_applies(env):
+    repo = env.tmp / "repo"
+    sub = repo / "exp1"
+    sub.mkdir(parents=True)
+    (repo / ".git").mkdir()
+    write(repo / "tt.toml", 'project = "above"\n[capture]\ntiming_every = 7\n')
+    write(sub / "tt.local.toml", 'store = "runs"\n')
+    write(env.tmp / "tt.toml", 'project = "planted-above-the-repository"\n')
+
+    loaded = load(cwd=sub)
+    assert settings.find_project_file(sub) == repo / "tt.toml"
+    assert loaded.get("project") == "above" and loaded.get("capture.timing_every") == 7
+    assert [layer.path for layer in loaded.layers[1:]] == [repo / "tt.toml", sub / "tt.local.toml"]
+    # What the inherited file names lies beside it, not beside the local file.
+    write(repo / "configs" / "default.toml", "lr = 0.1\n")
+    write(repo / "tt.toml", 'project = "above"\n[run]\nconfig = "configs/default.toml"\n')
+    loaded = load(cwd=sub, refresh=True)
+    assert not any("run.config" in w for w in loaded.warnings)
+    assert Path(loaded.get("run.config")) == repo / "configs" / "default.toml"
+    # One that leads out of the repository is still refused.
+    write(env.tmp / "outside.toml", "lr = 0.1\n")
+    write(repo / "tt.toml", 'project = "above"\n[run]\nconfig = "../outside.toml"\n')
+    loaded = load(cwd=sub, refresh=True)
+    assert loaded.get("run.config") == "" and any("run.config" in w for w in loaded.warnings)
+
+    # A nearer one still wins.
+    write(sub / "tt.toml", 'project = "nearer"\n')
+    assert load(cwd=sub, refresh=True).get("project") == "nearer"
+
+
+@pytest.mark.parametrize(
+    "answer", ["missing", "refuses", "cannot be opened", "untracked", "no repository"]
+)
+def test_a_local_file_git_cannot_be_asked_about_gets_no_machine_settings(env, monkeypatch, answer):
+    from types import SimpleNamespace
+
+    write(env.project / "tt.local.toml", MACHINE)
+    settings.trust_project(env.project)
+    (env.project / ".git").mkdir()
+    answers = {
+        "missing": None,
+        "refuses": SimpleNamespace(returncode=128, stderr="fatal: detected dubious ownership"),
+        "untracked": SimpleNamespace(returncode=1, stderr="error: pathspec did not match"),
+        # A worktree whose main directory is away: a repository, and one git cannot read.
+        "cannot be opened": SimpleNamespace(
+            returncode=128, stderr="fatal: not a git repository: /elsewhere/.git/worktrees/w"
+        ),
+        "no repository": SimpleNamespace(
+            returncode=128,
+            stderr="fatal: not a git repository (or any of the parent directories): .git",
+        ),
+    }
+    monkeypatch.setattr(settings, "run_git", lambda *a, **k: answers[answer])
+    settings._TRACKED.clear()
+    loaded = load(refresh=True)
+    if answer in ("missing", "refuses", "cannot be opened"):
+        assert_machine_settings_ignored(loaded)
+        assert any("git could not be asked" in message for message in loaded.warnings)
+        assert settings.git_unchecked(env.project / "tt.local.toml")
+        assert not loaded.layers[-1].tracked
+    else:
+        assert loaded.store() == env.project / "stolen"
+        assert not settings.git_unchecked(env.project / "tt.local.toml")
+    settings._TRACKED.clear()
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+def test_git_is_asked_about_a_file_whose_directory_is_not_there_yet(tmp_path, monkeypatch):
+    """`tt project new` asks before it makes the project, and git starts in no missing directory."""
+
+    def git(*arguments):
+        subprocess.run(["git", *arguments], cwd=tmp_path, check=True, capture_output=True)
+
+    git("init", "-q")
+    settings._TRACKED.clear()
+    assert settings._git_state(tmp_path / "new" / "tt.local.toml") is False
+    assert settings._git_state(tmp_path / "deep" / "er" / "tt.local.toml") is False
+    # A committed file whose directory was since deleted is still a committed file.
+    (tmp_path / "old").mkdir()
+    (tmp_path / "old" / "tt.local.toml").write_text("", encoding="utf-8")
+    git("add", "-f", "old/tt.local.toml")
+    shutil.rmtree(tmp_path / "old")
+    assert settings._git_state(tmp_path / "old" / "tt.local.toml") is True
+    # The path is taken letter for letter: a name with a pattern in it matches only itself.
+    assert settings._git_state(tmp_path / "o*" / "tt.local.toml") is False
+    # Letter case counts where the disk tells it apart, and not where it does not.
+    monkeypatch.setattr(settings, "_CASE_BLIND", False)
+    assert settings._git_state(tmp_path / "OLD" / "tt.local.toml") is False
+    settings._TRACKED.clear()
+    monkeypatch.setattr(settings, "_CASE_BLIND", True)
+    assert settings._git_state(tmp_path / "OLD" / "tt.local.toml") is True
+    assert settings._git_state(tmp_path / "O*" / "tt.local.toml") is False
+    settings._TRACKED.clear()
+
+
+def test_outside_a_repository_git_is_not_asked(env, monkeypatch):
+    def asked(*args, **kwargs):
+        raise AssertionError("git was asked outside a repository")
+
+    write(env.project / "tt.local.toml", MACHINE)
+    settings.trust_project(env.project)
+    monkeypatch.setattr(settings, "run_git", asked)
+    settings._TRACKED.clear()
+    assert load(refresh=True).store() == env.project / "stolen"
+
+
+def test_a_project_reached_through_a_link_is_asked_about_in_its_real_repository(
+    tmp_path, monkeypatch
+):
+    import os
+    from types import SimpleNamespace
+
+    repository = tmp_path / "repository"
+    project = repository / "project"
+    project.mkdir(parents=True)
+    (repository / ".git").mkdir()
+    alias = tmp_path / "elsewhere" / "alias"
+    alias.parent.mkdir()
+    try:
+        os.symlink(project, alias, target_is_directory=True)
+    except OSError:
+        _winapi = pytest.importorskip("_winapi")
+        _winapi.CreateJunction(str(project), str(alias))
+    asked = []
+
+    def run_git(args, cwd, timeout=20.0):
+        asked.append((Path(cwd), args[-1]))
+        return SimpleNamespace(returncode=0, stderr="")
+
+    monkeypatch.setattr(settings, "run_git", run_git)
+    settings._TRACKED.clear()
+    # No directory above the link holds a repository; the one it leads to does.
+    assert settings._git_state(alias / "tt.local.toml") is True
+    assert asked and os.path.samefile(asked[0][0], project)
+    assert asked[0][1].endswith(")tt.local.toml")
+    settings._TRACKED.clear()

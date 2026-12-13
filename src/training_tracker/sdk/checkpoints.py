@@ -16,7 +16,16 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from .._util import durable_replace, now, private_mkdir, read_jsonl, safe_join, sha256_file, warn
+from .._util import (
+    durable_replace,
+    now,
+    private_mkdir,
+    read_jsonl,
+    safe_join,
+    sha256_file,
+    sync_not_offered,
+    warn,
+)
 from ..store import retention
 from ..store.writer import JsonlWriter
 
@@ -67,7 +76,8 @@ class CheckpointManager:
     ) -> None:
         self.directory = Path(directory)
         self.manifest_path = self.directory / "manifest.jsonl"
-        self._manifest = JsonlWriter(self.manifest_path)
+        self._warned_unsynced = False
+        self._manifest = JsonlWriter(self.manifest_path, durable=True, mend=True)
         self._on_event = on_event
         self.keep_last = keep_last
         self.best_metric = best_metric
@@ -147,12 +157,20 @@ class CheckpointManager:
             path = safe_join(self.directory, entry["file"])
             if path is None:
                 continue
-            size = path.stat().st_size
+            try:
+                size = path.stat().st_size
+            except OSError:
+                continue  # removed since it was seen, by a cleanup for one
             if "size" in entry and size != entry["size"]:
                 self._damaged.append({**entry, "size_found": size})
             else:
                 intact.append(entry)
         return sorted(intact, key=lambda r: (r.get("step", 0), r.get("t", 0.0)))
+
+    def reload(self) -> None:
+        """Look at the directory again: a cleanup may have removed files since the first look."""
+        self._damaged = []
+        self._entries = self._load()
 
     def damaged(self) -> list[dict[str, Any]]:
         """Recorded checkpoints excluded because their sizes differ, with size_found."""
@@ -202,8 +220,12 @@ class CheckpointManager:
         default_saver, default_suffix = _default_saver()
         saver = saver or default_saver
         suffix = suffix or default_suffix
-        private_mkdir(self.directory)
         name = f"step-{int(step):09d}{suffix}"
+        if "/" in name or "\\" in name or safe_join(self.directory, name) is None:
+            # Readers refuse such a name (a path, or an ending Windows drops), so the
+            # checkpoint would be written and never found.
+            raise ValueError(f"checkpoint suffix {suffix!r} does not make a plain file name")
+        private_mkdir(self.directory)
         final = self.directory / name
         tmp = self.directory / f".{name}.{os.getpid()}.tmp"
         try:
@@ -216,11 +238,21 @@ class CheckpointManager:
             tmp.unlink(missing_ok=True)
             raise
 
-        clean = {
-            k: float(v)
-            for k, v in (metrics or {}).items()
-            if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
-        }
+        clean = {}
+        for key, value in (metrics or {}).items():
+            # A script passes the same values it logs: a 0-d tensor or a NumPy scalar is a
+            # number. Dropped, the best checkpoint could not be told and would be pruned.
+            if not isinstance(value, (int, float)) and hasattr(value, "item"):
+                try:
+                    value = value.item()
+                except (TypeError, ValueError, RuntimeError):
+                    continue
+            if (
+                isinstance(value, (int, float))
+                and not isinstance(value, bool)
+                and math.isfinite(value)
+            ):
+                clean[str(key)] = float(value)
         entry = {
             "file": name,
             "step": int(step),
@@ -229,12 +261,30 @@ class CheckpointManager:
             "sha256": sha256_file(final),
             "metrics": clean,
         }
-        self._entries = [e for e in self._entries if e["file"] != name] + [entry]
-        self._entries.sort(key=lambda r: (r["step"], r["t"]))
-        self._history.append(entry)
         self._record_policy()
         self._manifest.write(entry)
-        self._prune()
+        if self._manifest.written:
+            # Counted only once the manifest names it. Counted regardless, a checkpoint no
+            # reader can find could be the one kept as best while a real one is removed.
+            self._entries = [e for e in self._entries if e["file"] != name] + [entry]
+            self._entries.sort(key=lambda r: (r["step"], r["t"]))
+            self._history.append(entry)
+            # The new file must be known to be on the disk as well as its line: an older
+            # checkpoint removed on the strength of either alone could be the last one.
+            if self._manifest.synced and (error is None or sync_not_offered(error)):
+                self._prune()
+            elif not self._warned_unsynced:
+                # Written but not known to be on the disk: after a power cut the line could
+                # be gone while a deletion made on its strength is not.
+                self._warned_unsynced = True
+                warn(
+                    "the new checkpoint is not known to be on the disk; older checkpoints are "
+                    "kept until a save is"
+                )
+        else:
+            # The new file is on disk but the manifest does not name it, so a later reader
+            # cannot find it. Removing older checkpoints now could leave none it can use.
+            warn("the checkpoint manifest could not be written; older checkpoints are kept")
         if self._on_event is not None:
             self._on_event("checkpoint", step=int(step), file=name, size=entry["size"])
         return final
@@ -249,7 +299,8 @@ class CheckpointManager:
         policy = self._policy()
         if policy != self._recorded_policy:
             self._manifest.write({"policy": policy, "t": now()})
-            self._recorded_policy = policy
+            if self._manifest.written:
+                self._recorded_policy = policy
 
     def _policy(self) -> dict[str, Any]:
         return {

@@ -51,6 +51,7 @@ from training_tracker.envs import (
 )
 from training_tracker.envs import checker as check_module
 from training_tracker.envs import tools as tools_module
+from training_tracker.envs.tools import resolve_command
 from training_tracker.launcher import envspec
 from training_tracker.store import list_runs
 
@@ -984,3 +985,78 @@ def test_the_script_of_a_new_project_runs_without_pytorch(tmp_path, store):
     (run,) = list_runs()
     assert run.meta()["project"] == "my vae", "the name comes from the tt.toml that was written"
     assert run.config()["epochs"] == 3 and "val/loss" in run.series() and run.state() == "finished"
+
+
+def test_a_command_is_found_on_path_and_never_in_the_working_directory(tmp_path, monkeypatch):
+    suffix = ".exe" if sys.platform == "win32" else ""
+    here, tools = tmp_path / "project", tmp_path / "tools"
+    for directory in (here, tools):
+        directory.mkdir()
+        (directory / f"trainer{suffix}").write_bytes(b"")
+        (directory / f"trainer{suffix}").chmod(0o755)
+    (here / f"planted{suffix}").write_bytes(b"")
+    (here / f"planted{suffix}").chmod(0o755)
+    monkeypatch.chdir(here)
+    path = os.pathsep.join(["", ".", str(tools)])
+    assert resolve_command("trainer", path) == str(tools / f"trainer{suffix}")
+    assert resolve_command(f"trainer{suffix}", path) == str(tools / f"trainer{suffix}")
+    # Not on PATH: never turned into the file in the working directory, and never handed
+    # on as written. Windows would find that file itself, and so would any system through
+    # the empty and the relative entry of this PATH.
+    with pytest.raises(FileNotFoundError):
+        resolve_command("planted", path)
+    written = os.path.join(".", "planted")
+    assert resolve_command(written, path) == written
+
+
+def test_an_empty_path_for_the_child_is_not_replaced_by_the_launchers_own(tmp_path, monkeypatch):
+    from training_tracker.envs.tools import child_path
+
+    suffix = ".exe" if sys.platform == "win32" else ""
+    (tmp_path / f"trainer{suffix}").write_bytes(b"")
+    (tmp_path / f"trainer{suffix}").chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    assert child_path({"PATH": ""}) == ""
+    assert child_path({}) is None
+    # Only Windows spells it another way, and there any case is the same variable.
+    other = {"Path": "x"}
+    assert child_path(other) == ("x" if sys.platform == "win32" else None)
+    with pytest.raises(FileNotFoundError):
+        resolve_command("trainer", child_path({"PATH": ""}))
+
+
+def test_path_is_read_as_the_system_reads_it(tmp_path, monkeypatch):
+    from training_tracker.envs import tools
+
+    (tmp_path / "trainer.exe").write_bytes(b"")
+    (tmp_path / "trainer.exe").chmod(0o755)
+    monkeypatch.setattr(tools.sys, "platform", "linux")
+    assert tools.child_path({"Path": "x"}) is None and tools.child_path({"PATH": "y"}) == "y"
+    monkeypatch.setattr(tools.sys, "platform", "win32")
+    assert tools.child_path({"path": "x"}) == "x"
+    # An entry with a space in it is often written in quotes there.
+    assert tools.on_path("trainer", f'"{tmp_path}"') == str(tmp_path / "trainer.exe")
+
+
+def test_env_check_looks_for_its_program_on_the_childs_path(tmp_path, monkeypatch):
+    from training_tracker.envs import checker
+
+    child_bin = tmp_path / "child-bin"
+    child_bin.mkdir()
+    program = child_bin / ("starter.exe" if sys.platform == "win32" else "starter")
+    program.write_bytes(b"")
+    program.chmod(0o755)
+    child_env = {"PATH": str(child_bin)}
+    monkeypatch.setattr(checker.envspec, "from_config", lambda entry, cwd: entry)
+    monkeypatch.setattr(
+        checker.envspec, "build", lambda spec, argv, env: (["starter", "run"], dict(child_env))
+    )
+    # This process's own PATH does not have it: only the child's is asked.
+    monkeypatch.setenv("PATH", str(tmp_path / "nowhere"))
+    argv, env = checker._command({"pixi": "default"})
+    assert argv == [os.path.abspath(program), "run"] and env["PATH"] == str(child_bin)
+    # A child with an empty PATH finds nothing, even when this process would.
+    monkeypatch.setenv("PATH", str(child_bin))
+    child_env["PATH"] = ""
+    with pytest.raises(FileNotFoundError, match="starter is not installed"):
+        checker._command({"pixi": "default"})

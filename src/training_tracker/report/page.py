@@ -305,6 +305,8 @@ def _provenance(readers: list[RunReader], summaries: list[dict[str, Any]], compa
     prov = comparison["provenance"]
     wanted = [
         ("Code", prov["code"]),
+        # The headline can say that data differs; this table is where it says which.
+        ("Data", prov.get("data")),
         ("Environment", prov["environment"]),
         ("Hardware", prov["hardware"]),
         ("Backend", prov["backend"]),

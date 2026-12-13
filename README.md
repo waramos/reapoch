@@ -215,7 +215,7 @@ The dashboard shows the same comparison: what differs in a sentence, the curves 
 
 Reapoch was built and tested on one Windows 11 machine with a Radeon RX 5700 XT. The short list is below; [docs/limits.md](docs/limits.md) says what was and was not tested for each.
 
-- **Linux has run on one local machine and one rented GPU:** Ubuntu with kernel 7.0 and a Radeon RX 5700 XT (CPU training, and GPU training on AMD's TheRock nightly, in a venv made by hand and in one made by `tt env create --torch rocm --gpu-target gfx1010`; AMD's stable release fails on that card), and a Google Colab T4 under CUDA. CUDA on Windows and on other NVIDIA cards is untested.
+- **Linux has run on one local machine and three hosted NVIDIA cards:** Ubuntu with kernel 7.0 and a Radeon RX 5700 XT (CPU training, and GPU training on AMD's TheRock nightly, in a venv made by hand and in one made by `tt env create --torch rocm --gpu-target gfx1010`; AMD's stable release fails on that card), and a Google Colab T4, L4 and A100 under CUDA. CUDA on Windows and on other NVIDIA cards is untested.
 - **`tt env create` has run four real PyTorch installs (and one `--set analysis`)**, all with uv: ROCm on Windows, CPU on Ubuntu, and AMD's ROCm build on Ubuntu twice (stable and nightly). Every other build and tool is planned from its project's documentation and has not been run.
 - **GPU sensors are tested on one AMD card and one NVIDIA card.** Temperature, power, fan and clocks are read on Windows for AMD cards and on Windows and Linux for NVIDIA cards. The Windows AMD path ran on one RX 5700 XT at idle. The Linux AMD path read temperature, power, VRAM and utilisation on the same card, idle and under load. The NVIDIA probe's readings agreed with `nvidia-smi` on one Colab T4; on Windows it is tested against fake libraries only.
 - **Apple Silicon (MPS) is written and not yet run on a Mac.** The backend and the macOS probes are tested against fakes only.
@@ -225,9 +225,11 @@ Reapoch was built and tested on one Windows 11 machine with a Radeon RX 5700 XT.
 - **Transformers and Lightning callbacks are tested on Linux CPU only** (Transformers 5.23.0 and Lightning 2.6.6); GPU, Windows, macOS, multi-process runs, PEFT and `pytorch_lightning` are untested.
 - **Read commands (`tt metrics`, `tt logs`, `tt wait`, `tt status`) are tested and run by hand on Linux**, and not yet run by hand on Windows.
 - **`tt energy` measures the GPU only**, checked against five recorded Linux and Colab runs; it has not been used on Intel, Apple or Windows machines.
-- **A search with cuts has run on one model, on a CPU.** `tt sweep --cuts` trains candidates in stages and says how far its answer can be trusted; its sampling is a grid, random, or Optuna when that is installed. It has not run on a GPU.
+- **A search with cuts has run on one model, on a CPU and on a GPU.** `tt sweep --cuts` trains candidates in stages and says how far its answer can be trusted; its sampling is a grid, random, or Optuna when that is installed. In the one GPU search, the one cut it called clear dropped the candidate that was best at the end ([docs/limits.md](docs/limits.md) has the account).
 - **Model analyses are exercised on small models**, and cost scales with model and data size (`--option max_batches=N`, `--option points=N`).
 - **`tt repro` does not start the training environment** to inspect its installed packages.
+- **Not built:** importing TensorBoard or CSV logs, logging images, tables or histograms through the SDK (files can be attached with `log_artifact`), alerts, and a shared or hosted dashboard. Integrations are Transformers and Lightning only.
+- **`tt pull` skips any single file over 256 MiB without saying so**, including a checkpoint asked for with `--checkpoints`. Copy larger files by another route.
 - **One GPU, one machine to start runs from**: no multi-GPU orchestration or remote authentication. Runs on other machines can be pulled in live with `tt pull` (SSH or Colab); starting them remotely is planned.
 
 ## Stability

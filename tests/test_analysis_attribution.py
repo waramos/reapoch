@@ -516,6 +516,29 @@ def test_analyses_skip_without_context(tmp_path) -> None:
         attr.ANALYSES["token_attribution"](ctx, sink, {})
 
 
+@pytest.mark.parametrize("shape", [(4, 6), (2, 1, 4, 4, 4)])
+def test_attribution_skips_inputs_that_are_not_images(tmp_path, shape) -> None:
+    """A table or a volume used to fail the whole `tt analyze` run with a ValueError."""
+    sink = Sink(tmp_path / "run")
+    ctx = Context(
+        model=MLP(), device="cpu", forward=lambda x: x.flatten(1), inputs=torch.zeros(shape)
+    )
+    with pytest.raises(Skip, match="records images"):
+        attr.ANALYSES["attribution"](ctx, sink, {})
+
+
+def test_attribution_skips_keyword_inputs(tmp_path) -> None:
+    sink = Sink(tmp_path / "run")
+    ctx = Context(
+        model=MLP(),
+        device="cpu",
+        forward=lambda x: x,
+        inputs={"input_ids": torch.zeros(2, 4, dtype=torch.long)},
+    )
+    with pytest.raises(Skip, match="records images"):
+        attr.ANALYSES["attribution"](ctx, sink, {})
+
+
 def test_analyses_run_with_full_context(tmp_path) -> None:
     run = tmp_path / "run"
     sink = Sink(run, step=3)

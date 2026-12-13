@@ -6,6 +6,7 @@ process (`tt queue run`); there is no daemon. Standard library only.
 
 from __future__ import annotations
 
+import copy
 import itertools
 import json
 import os
@@ -20,13 +21,15 @@ from pathlib import Path
 from typing import Any
 
 from .. import settings
-from .._util import atomic_write_json, new_run_id, now, pid_alive, private_mkdir, read_json
+from .._util import atomic_write_json, new_run_id, now, private_mkdir, read_json
 from ..paths import ensure_store, queue_dir, runs_dir
 from ..sdk.config import redact, redact_argv
 from ..store.control import request_stop as request_run_stop
 from ..store.layout import TERMINAL_STATES as RUN_TERMINAL_STATES
 from ..store.layout import RunPaths
+from ..store.reader import process_started, run_process_alive
 from ..store.shareable import shareable_argv, shareable_launch
+from ..store.trash import _try_lock, _unlock
 from .guard import LaunchLockedError
 from .supervisor import LaunchRequest, launch
 
@@ -205,6 +208,40 @@ def _lock_path() -> Path:
 _UNREADABLE_LOCK_GRACE_S = 60.0
 
 
+@contextmanager
+def _lock_changes() -> Iterator[None]:
+    """Serialise taking over a stale lock and releasing one, as the launch lock does.
+
+    Without it two workers that both find a stale lock can each remove what they take for
+    it: the second removes the first one's new lock, and both run.
+    """
+    path = _lock_path().with_suffix(".mutex")
+    private_mkdir(path.parent)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        deadline = time.monotonic() + 5.0
+        taken = _try_lock(fd)
+        while taken is False and time.monotonic() < deadline:
+            time.sleep(0.01)
+            taken = _try_lock(fd)
+        if taken is False:
+            raise RuntimeError("the worker lock is being changed by another worker; try again")
+        try:
+            yield
+        finally:
+            if taken:
+                _unlock(fd)
+    finally:
+        os.close(fd)
+
+
+def _holder_alive(info: Any, host: str) -> bool:
+    """Whether the worker a lock file names is still that process, not a later one with its id."""
+    if not isinstance(info, dict) or info.get("host") != host:
+        return False
+    return run_process_alive(info.get("pid"), {"started_at": info.get("started")})
+
+
 def _acquire_lock() -> Path:
     path = _lock_path()
     private_mkdir(path.parent)
@@ -228,26 +265,30 @@ def _acquire_lock() -> Path:
                         handle.write(payload)
                 return path
             except FileExistsError:
-                info = read_json(path, {}) or {}
-                pid = info.get("pid") if isinstance(info, dict) else None
-                if isinstance(info, dict) and info.get("host") == host and pid_alive(pid):
-                    raise RuntimeError(f"a queue worker is already running (pid {pid})") from None
-                try:
-                    readable = isinstance(info, dict) and isinstance(pid, int)
-                    if not readable and now() - path.stat().st_mtime < _UNREADABLE_LOCK_GRACE_S:
-                        # Its owner may be between creating the file and writing
-                        # it. Empty is not the same as abandoned.
+                with _lock_changes():
+                    info = read_json(path, {}) or {}
+                    pid = info.get("pid") if isinstance(info, dict) else None
+                    if _holder_alive(info, host):
                         raise RuntimeError(
-                            f"the worker lock {path} is new and cannot be read yet; "
-                            "another worker may be starting. Try again in a minute"
+                            f"a queue worker is already running (pid {pid})"
                         ) from None
-                    path.unlink()  # stale: its worker is gone
-                except FileNotFoundError:
-                    pass
-                except OSError as exc:
-                    raise RuntimeError(
-                        f"cannot take over the stale worker lock {path}: {exc}"
-                    ) from exc
+                    try:
+                        readable = isinstance(info, dict) and isinstance(pid, int)
+                        age = now() - path.stat().st_mtime
+                        if not readable and age < _UNREADABLE_LOCK_GRACE_S:
+                            # Its owner may be between creating the file and writing
+                            # it. Empty is not the same as abandoned.
+                            raise RuntimeError(
+                                f"the worker lock {path} is new and cannot be read yet; "
+                                "another worker may be starting. Try again in a minute"
+                            ) from None
+                        path.unlink()  # stale: its worker is gone
+                    except FileNotFoundError:
+                        pass
+                    except OSError as exc:
+                        raise RuntimeError(
+                            f"cannot take over the stale worker lock {path}: {exc}"
+                        ) from exc
         raise RuntimeError(f"could not acquire the worker lock {path}")
     finally:
         temporary.unlink(missing_ok=True)
@@ -264,7 +305,50 @@ def worker_lock() -> Iterator[None]:
     try:
         yield
     finally:
-        lock.unlink(missing_ok=True)
+        _release_lock(lock)
+
+
+def _release_lock(lock: Path) -> None:
+    """Remove the worker lock if it is still this process's own.
+
+    If this worker's lock was taken over, the file is another worker's now.
+    """
+    try:
+        with _lock_changes():
+            info = read_json(lock, {})
+            mine = isinstance(info, dict) and info.get("pid") == os.getpid()
+            if mine and info.get("host") == socket.gethostname():
+                lock.unlink(missing_ok=True)
+    except (RuntimeError, OSError):
+        pass
+
+
+def _ids(status: dict[str, Any]) -> list[int]:
+    return [
+        pid
+        for pid in (status.get("pid"), status.get("supervisor_pid"))
+        if isinstance(pid, int) and not isinstance(pid, bool)
+    ]
+
+
+def _still_its_own(pid: int, status: dict[str, Any], ended: bool) -> bool:
+    """Whether a live process holds the queue for the run that recorded its id.
+
+    A run that is over must not hold the queue for a program that was later given the id.
+    So for a run in a final state the process has to be told to be the run's own: its
+    start can be read, and the record has a start of this session to hold it against.
+    """
+    if not run_process_alive(pid, status):
+        return False
+    if not ended:
+        return True
+    session = status.get("session_started_at")
+    first = None if status.get("resumes") else status.get("started_at")
+    told = any(
+        isinstance(stamp, (int, float)) and not isinstance(stamp, bool)
+        for stamp in (session, first)
+    )
+    return told and process_started(pid) is not None
 
 
 def _recover_crashed() -> None:
@@ -275,11 +359,29 @@ def _recover_crashed() -> None:
         if not isinstance(run_id, str) or Path(run_id).name != run_id:
             continue
         status = read_json(runs_dir() / run_id / "status.json", {})
-        # A run that reached a final state is over, whatever now has its pid.
-        if not isinstance(status, dict) or status.get("state") in RUN_TERMINAL_STATES:
+        if not isinstance(status, dict):
+            continue
+        # A final state the launcher wrote, with the exit code it saw, is a process that
+        # ended. One the script wrote itself (`finish()`) is not: the script may go on
+        # working, or hang as it closes, on the GPU the next job would be given.
+        ended = status.get("state") in RUN_TERMINAL_STATES
+        if ended and status.get("exit_code") is not None:
             continue
         if status.get("host") in (None, socket.gethostname()):
-            if any(pid_alive(status.get(key)) for key in ("pid", "supervisor_pid")):
+            # By the process's start as well as its id: after a restart of the machine the
+            # id may belong to anything, and `tt stop` would rightly refuse to touch it.
+            alive = [p for p in _ids(status) if _still_its_own(p, status, ended)]
+            if alive:
+                if ended:
+                    # `tt stop` asks a script that no longer listens, and `--kill` sends
+                    # nothing to a run that reached a final state.
+                    raise RuntimeError(
+                        f"run {run_id} was started by a worker that is gone. Its script "
+                        f"recorded that it {status.get('state')}, and its process (id "
+                        f"{alive[0]}) is still alive. `tt stop` does not end a run "
+                        "that has recorded its end: wait for the process, or end it "
+                        "yourself, then start the worker again"
+                    )
                 raise RuntimeError(
                     f"run {run_id} was started by a worker that is gone, and its training "
                     f"process is still alive. Stop it with `tt stop {run_id}` or wait for "
@@ -304,6 +406,9 @@ def _run_job(
     # command in it with the redacted form, and this is the one to execute.
     recorded_request = job.get("request")
     cwd = job["cwd"]
+    # Saving a running job also drops its directory and local paths when host details are
+    # not kept. A job that has to wait again needs all of it back.
+    waiting = copy.deepcopy(job)
     job["state"] = "running"
     job["started_at"] = now()
     job["run_id"] = run_id
@@ -338,9 +443,8 @@ def _run_job(
         job["exit_code"] = result.exit_code
         job["state"] = _JOB_STATE.get(result.state, "failed")
     except LaunchLockedError:
-        job["state"] = "queued"
-        job["started_at"] = None
-        job["run_id"] = None
+        job.clear()
+        job.update(waiting, state="queued", started_at=None, run_id=None)
         _save(job)
         raise
     except Exception as exc:  # one bad job must not stop the queue
@@ -423,7 +527,7 @@ def run_worker(
             if job.get("run_state") == "stopped":
                 break  # a human stopped it; do not start the next one
     finally:
-        lock.unlink(missing_ok=True)
+        _release_lock(lock)
     return ran
 
 

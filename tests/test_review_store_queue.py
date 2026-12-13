@@ -70,7 +70,7 @@ def test_recovery_refuses_surviving_process(home, key, monkeypatch):
     with pytest.raises(RuntimeError, match=f"tt stop {run_id}"):
         queue.run_worker()
     assert queue.get(job["id"])["state"] == "running"
-    monkeypatch.setattr(queue, "pid_alive", lambda pid: False)
+    monkeypatch.setattr(queue, "run_process_alive", lambda pid, status: False)
     assert queue.run_worker() == []
     assert queue.get(job["id"])["state"] == "failed"
 
@@ -125,6 +125,41 @@ def test_index_rereads_shorter_file(home):
     index.close()
 
 
+def test_index_skips_records_that_are_not_points(home):
+    """An imported or pulled run can hold any JSON; one bad line must not stop the server."""
+    reader = make_run(home)
+    bad = ["null", "5", '{"step":1e999}', '{"step":1e30,"m":{"loss":1}}', '{"m":[1]}']
+    bad.append('{"step":"x","t":1,"m":{"loss":1}}')
+    good = '{"step":5,"t":6,"m":{"loss":0.5}}'
+    with open(reader.paths.scalars, "a", encoding="utf-8", newline="\n") as handle:
+        handle.write("\n".join([*bad, good]) + "\n")
+    with open(reader.paths.events, "a", encoding="utf-8", newline="\n") as handle:
+        handle.write('null\n7\n{"type":"note","t":1}\n')
+    reader.paths.system.parent.mkdir(parents=True, exist_ok=True)
+    lines = ["null", '{"t":"soon"}', '{"t":1,"m":{"gpu/util":50}}']
+    reader.paths.system.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    index = Indexer(home)
+    messages = index.poll(True)
+    assert not [m for m in messages if m["type"] == "error"]
+    assert index.series(reader.id)["loss"]["step"] == [0, 1, 2, 3, 4, 5]
+    index.rebuild()
+    assert index.series(reader.id)["loss"]["step"] == [0, 1, 2, 3, 4, 5]
+    index.close()
+
+
+def test_a_run_that_fails_to_index_keeps_no_half_read_offsets(home, monkeypatch):
+    reader = make_run(home)
+    index = Indexer(home)
+    build = Indexer._build_row
+    monkeypatch.setattr(Indexer, "_build_row", lambda *a, **k: (_ for _ in ()).throw(TypeError()))
+    assert [m["type"] for m in index.poll(True)] == ["error"]
+    # The points were read and then the run failed: the next poll must read them again.
+    monkeypatch.setattr(Indexer, "_build_row", build)
+    index.poll(True)
+    assert index.series(reader.id)["loss"]["step"] == [0, 1, 2, 3, 4]
+    index.close()
+
+
 def bundle(path, run_id):
     with zipfile.ZipFile(path, "w", zipfile.ZIP_STORED) as archive:
         archive.writestr("run/run.json", json.dumps({"id": run_id}))
@@ -156,6 +191,56 @@ def test_bad_crc_preserves_existing_run(home, tmp_path):
     }
     assert after == before
     assert sorted(p.name for p in runs_dir(home).iterdir()) == [reader.id]
+
+
+def test_a_live_supervisor_holds_its_run_whatever_else_the_status_says():
+    from training_tracker.store.reader import run_being_written
+
+    # The supervisor writes after the exit code: the record of a script that never called
+    # the SDK, the logs, the telemetry. Nothing in the status ends the wait but its ending.
+    status = {"state": "finished", "supervisor_pid": os.getpid(), "exit_code": 0}
+    assert run_being_written(status)
+    assert run_being_written({**status, "state": "failed", "exit_code": None})
+    assert not run_being_written({**status, "supervisor_pid": 2**30})
+
+
+def test_a_run_recorded_on_another_machine_is_not_judged_by_this_machines_processes(home):
+    from training_tracker.store.reader import run_being_written
+
+    status = {"state": "running", "pid": os.getpid()}
+    assert run_being_written(status)
+    assert not run_being_written({**status, "host": "another-machine.example"})
+
+
+def test_forced_import_replaces_a_run_its_live_process_has_finished(home, tmp_path):
+    reader = make_run(home)
+    # A notebook that has finished a run stays alive and writes nothing more to it.
+    atomic_write_json(reader.paths.status_json, {"state": "finished", "pid": os.getpid()})
+    import_run(bundle(tmp_path / "good.zip", reader.id), home, force=True)
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        {"state": "running", "pid": os.getpid()},
+        # Before the script calls tt.init(): the supervisor has recorded itself and the child.
+        {"state": "created", "supervisor_pid": os.getpid()},
+        # The supervisor is gone and the training process is not.
+        {"state": "running", "supervisor_pid": 2**30, "pid": os.getpid()},
+        # The script has called finish() and is still cleaning up: its supervisor will
+        # write the status once more when it exits.
+        {"state": "finished", "supervisor_pid": os.getpid()},
+    ],
+)
+def test_forced_import_refuses_a_run_that_is_still_running(home, tmp_path, status):
+    reader = make_run(home)
+    # This test's own process stands in for a training process that is alive.
+    atomic_write_json(reader.paths.status_json, status)
+    before = sorted(p.name for p in reader.paths.root.rglob("*"))
+    with pytest.raises(FileExistsError, match="still running"):
+        import_run(bundle(tmp_path / "good.zip", reader.id), home, force=True)
+    assert sorted(p.name for p in reader.paths.root.rglob("*")) == before
+    assert not _imported_events(RunReader(reader.paths.root))
 
 
 def test_forced_import_does_not_follow_existing_symlink(home, tmp_path):

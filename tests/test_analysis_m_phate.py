@@ -172,6 +172,22 @@ def test_a_step_recorded_again_replaces_the_earlier_one_and_nothing_is_rewritten
     ]
 
 
+def test_recording_builds_no_graph_and_leaves_gradients_as_they_were(tmp_path) -> None:
+    seen = []
+
+    class Watched(torch.nn.Linear):
+        def forward(self, x):
+            seen.append(torch.is_grad_enabled())
+            return super().forward(x)
+
+    model = torch.nn.Sequential(Watched(4, 3))
+    recorder = ActivationRecorder(tmp_path, model, ["0"], torch.ones(2, 4))
+    with torch.enable_grad():
+        recorder.record(1)
+        assert torch.is_grad_enabled()
+    assert seen == [False]
+
+
 def test_a_resumed_run_must_bring_the_same_probe_layers_and_limits(tmp_path) -> None:
     model = torch.nn.Sequential(torch.nn.Linear(4, 6), torch.nn.Linear(6, 3))
     probe = torch.eye(4)
@@ -274,6 +290,13 @@ def test_the_analysis_reads_the_recorded_history_within_its_limits(tmp_path) -> 
     assert "m_phate" in ANALYSES and ORDER[-1] == "m_phate"
 
 
+def test_a_recorded_history_is_labelled_cpu_whatever_backend_was_selected(tmp_path) -> None:
+    ctx = record_rotating_groups(tmp_path)
+    m_phate(Sink(tmp_path, step=70, backend="cuda"), ctx, max_nodes=12, max_timepoints=4, t=2)
+    for colour in ("time", "layer"):
+        assert load_result(tmp_path, f"m-phate-{colour}-step70")["backend"] == "cpu"
+
+
 def test_the_most_changeable_units_are_the_ones_kept(tmp_path) -> None:
     model = torch.nn.Sequential(torch.nn.Linear(8, 5, bias=False))
     recorder = ActivationRecorder(tmp_path, model, ["0"], torch.eye(8))
@@ -304,6 +327,28 @@ def test_without_a_history_the_checkpoints_are_used_and_the_model_is_restored(tm
     assert all(not module._forward_hooks for module in model.modules())
 
 
+def test_records_made_with_another_limit_are_left_out_of_the_history(tmp_path) -> None:
+    ctx = record_rotating_groups(tmp_path)
+    index = tmp_path / "artifacts" / "activations" / "index.jsonl"
+    records = [json.loads(line) for line in index.read_text().splitlines()]
+
+    def rewrite(odd: int) -> None:
+        lines = [
+            json.dumps({**record, "max_units": 2} if number < odd else record)
+            for number, record in enumerate(records)
+        ]
+        index.write_text("\n".join(lines) + "\n")
+
+    # An index put together from two recordings: the first three were thinned otherwise.
+    rewrite(3)
+    data = m_phate(Sink(tmp_path, step=70), ctx, max_nodes=12, max_timepoints=4, t=2)
+    assert data["available_timepoints"] == 5 and data["steps"][0] == 30
+    # Two records that can be compared are not a history, however many the index holds.
+    rewrite(6)
+    with pytest.raises(Skip, match="three or more"):
+        m_phate(Sink(tmp_path, step=70), ctx, max_nodes=12, max_timepoints=4, t=2)
+
+
 def test_the_analysis_is_skipped_without_three_points_in_training(tmp_path) -> None:
     ctx = Context(torch.nn.Linear(2, 2), "cpu")
     with pytest.raises(Skip, match="three or more points in training"):
@@ -319,3 +364,97 @@ def test_the_analysis_is_skipped_without_three_points_in_training(tmp_path) -> N
     for option in ({"max_nodes": 2}, {"max_timepoints": 2}):
         with pytest.raises(ValueError, match="at least"):
             m_phate(Sink(tmp_path), ctx, **option)
+
+
+def test_units_of_a_thinned_recording_keep_their_own_numbers(tmp_path) -> None:
+    model = torch.nn.Sequential(torch.nn.Linear(8, 8, bias=False))
+    recorder = ActivationRecorder(tmp_path, model, ["0"], torch.eye(8), max_units=4)
+    generator = torch.Generator().manual_seed(0)
+    start = torch.randn(8, 8, generator=generator)
+    for time in range(4):
+        with torch.no_grad():
+            weight = start.clone()
+            weight[5] += time * torch.randn(8, generator=generator)
+            weight[7] += 3 * time * torch.randn(8, generator=generator)
+            model[0].weight.copy_(weight)
+        recorder.record(time)
+    # Units 0, 2, 5 and 7 were stored, as columns 0 to 3.
+    stored = torch.load(tmp_path / "artifacts" / "activations" / "step-000000000.pt")
+    assert stored["0"].shape[1] == 4
+    data = m_phate(Sink(tmp_path), Context(model, "cpu"), max_nodes=8)
+    assert data["units"] == [["0", 5], ["0", 7]]
+    assert data["widths"] == {"0": 8}
+
+
+def test_the_recorder_does_not_write_into_a_run_that_replaced_its_own(tmp_path) -> None:
+    import os
+
+    from training_tracker.analysis import RunMoved
+
+    root = tmp_path / "run"
+    root.mkdir()
+    model = torch.nn.Sequential(torch.nn.Linear(4, 3, bias=False))
+    recorder = ActivationRecorder(root, model, ["0"], torch.eye(4))
+    recorder.record(1)
+    os.rename(root, tmp_path / "moved")
+    root.mkdir()
+    with pytest.raises(RunMoved):
+        recorder.record(2)
+    assert list(root.iterdir()) == []
+    # A run that is training is written to as before.
+    live = type(
+        "Run", (), {"dir": tmp_path / "moved", "_closed": False, "_is_owner": lambda self: True}
+    )()
+    ActivationRecorder(live, model, ["0"], torch.eye(4)).record(2)
+
+
+@pytest.mark.parametrize("change", ["no probe", "null probe", "no widths"])
+def test_records_that_do_not_say_how_they_were_made_are_no_history(tmp_path, change) -> None:
+    ctx = record_rotating_groups(tmp_path)
+    index = tmp_path / "artifacts" / "activations" / "index.jsonl"
+    records = [json.loads(line) for line in index.read_text().splitlines()]
+    for record in records:
+        if change == "null probe":
+            record["probe"] = None
+        else:
+            del record["probe" if change == "no probe" else "widths"]
+    index.write_text("\n".join(json.dumps(record) for record in records) + "\n")
+    # Nothing says these were recorded from one batch, or what their columns hold.
+    with pytest.raises(Skip, match="three or more"):
+        m_phate(Sink(tmp_path, step=70), ctx, max_nodes=12, max_timepoints=4, t=2)
+
+
+def test_a_model_with_no_weights_runs_where_its_buffers_are(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from training_tracker.analysis import activations
+
+    class Held(torch.nn.Module):
+        def parameters(self, recurse=True):
+            return iter(())
+
+        def buffers(self, recurse=True):
+            return iter([SimpleNamespace(device="xpu:0")])
+
+    assert activations.model_device(Held()) == "xpu:0"
+    assert activations.model_device(torch.nn.ReLU(), "cpu") == "cpu"
+    sent = []
+
+    def to_device(batch, device):
+        sent.append(device)
+        return batch
+
+    monkeypatch.setattr(activations, "to_device", to_device)
+    monkeypatch.setattr(activations, "model_device", lambda model, otherwise=None: "xpu:0")
+    model = torch.nn.Sequential(torch.nn.ReLU())
+    activations.layer_activations(model, ["0"], torch.ones(2, 3))
+    assert sent == ["xpu:0"]
+
+
+def test_a_record_that_describes_nothing_is_no_recording() -> None:
+    from training_tracker.analysis.activations import _described
+
+    whole = {"probe": "abc", "layers": ["0"], "widths": {"0": 4}, "max_units": 4}
+    assert _described(whole)
+    for field, empty in (("layers", []), ("widths", {}), ("max_units", 0)):
+        assert not _described({**whole, field: empty}), field

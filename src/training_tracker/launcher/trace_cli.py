@@ -5,7 +5,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import shutil
+import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -155,6 +156,29 @@ def cmd_verify(args: argparse.Namespace) -> int:
     return 0 if result["ok"] else 1
 
 
+# No comma and no `@`: PowerShell reads `32,64` as two values and `@name` as splatting.
+_PLAIN_ARGUMENT = re.compile(r"[\w+=:./\\-]+", re.ASCII)
+
+
+def _for_pasting(command: list[str]) -> str:
+    """The command as one line that a shell reads back as the same arguments.
+
+    The line is printed to be pasted, and for an imported run its arguments were written by
+    someone else. Joined with bare spaces, an argument such as `; other-command` would run.
+    """
+    words = [str(word) for word in command]
+    if sys.platform != "win32":
+        return shlex.join(words)
+    if all(_PLAIN_ARGUMENT.fullmatch(word) for word in words):
+        return " ".join(words)
+    # PowerShell and cmd read quotes, `$(...)`, `%NAME%` and backticks by different rules, and
+    # no one spelling is safe in both. The arguments are shown as data instead of as a line.
+    return (
+        "(not shown as one line: an argument holds characters a Windows shell would act on)\n"
+        "  arguments: " + json.dumps(words)
+    )
+
+
 def cmd_repro(args: argparse.Namespace) -> int:
     from .cli import _resolve, _table
 
@@ -176,7 +200,7 @@ def cmd_repro(args: argparse.Namespace) -> int:
             print(f"  {check['name']}: {check['note']}")
     print(f"\nseed: {result['seed'] if result['seed'] is not None else 'not recorded'}")
     print("to run it again:")
-    print("  " + " ".join(result["command"]))
+    print("  " + _for_pasting(result["command"]))
     if result.get("command_note"):
         print(result["command_note"])
     differing = [c["name"] for c in result["checks"] if c["status"] == "differs"]
@@ -280,9 +304,14 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     except (FileNotFoundError, ValueError) as exc:
         raise SystemExit(f"tt analyze: {exc}") from None
     env["PYTHONPATH"] = os.pathsep.join(p for p in (_sdk_path(), env.get("PYTHONPATH", "")) if p)
-    executable = shutil.which(argv[0], path=env.get("PATH") or env.get("Path"))
-    if executable:
-        argv[0] = executable
+    # Imported here: `envs` reads the launcher.
+    from ..envs.tools import child_path, resolve_command
+
+    # `PATH` only: `shutil.which` looks in the working directory first on Windows.
+    try:
+        argv[0] = resolve_command(argv[0], child_path(env))
+    except FileNotFoundError:
+        raise SystemExit(f"tt analyze: could not start {argv[0]}: not found on PATH") from None
     before = {entry["name"] for entry in list_results(reader.paths.root)}
     print(f"[tt] {'checking the spec for' if args.check else 'analysing'} {reader.id} in "
           f"{_tilde(spec.label())}" + (f" backend={backend}" if backend else ""),

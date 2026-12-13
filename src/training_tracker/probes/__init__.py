@@ -126,6 +126,11 @@ class Sampler:
         self._on_tick = on_tick
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        # True after `stop()` if the thread had not ended when the wait for it did.
+        self.lingering = False
+        # How long `stop()` waits for the thread: for a sample under way, the last one and
+        # the closing of the probes together.
+        self.stop_wait = self.interval + 2.0
         self.probes: list[Probe] = []
         self.peaks: dict[str, float] = {}
 
@@ -140,6 +145,7 @@ class Sampler:
                 reading.update(self._extra())
             except Exception:  # noqa: BLE001
                 self._extra = None
+        peaks = dict(self.peaks)
         for key in (
             "proc/vram_mb",
             "gpu/vram_used_mb",
@@ -151,12 +157,27 @@ class Sampler:
             "gpu/power_w",
         ):
             if key in reading:
-                self.peaks[key] = max(self.peaks.get(key, reading[key]), reading[key])
+                peaks[key] = max(peaks.get(key, reading[key]), reading[key])
+        # Replaced whole, never changed in place: a caller whose wait for a stuck sample
+        # ran out may be reading the peaks when that sample comes back.
+        self.peaks = peaks
         return reading
 
     def _loop(self) -> None:
         while not self._stop.wait(self.interval):
             self._tick()
+        # The last sample and the closing are done here and not by whoever stops the
+        # sampler: a driver call that never returns then holds up this thread alone, and
+        # probes a slow sample was using are still closed once it comes back.
+        self._tick()
+        self._close()
+
+    def _close(self) -> None:
+        for probe in self.probes:
+            try:
+                probe.close()
+            except Exception:  # noqa: BLE001
+                pass
 
     def _tick(self) -> None:
         try:
@@ -172,23 +193,44 @@ class Sampler:
             warn(f"telemetry sample failed: {exc!r}")
 
     def start(self, probes: list[Probe] | None = None) -> None:
-        """Start sampling. Pass `probes=[]` to emit only the `extra` readings."""
+        """Start sampling. Pass `probes=[]` to emit only the `extra` readings.
+
+        A sampler is started once: after `stop()` its thread may still be at work with
+        its probes, and a second thread would share them.
+        """
         if self._thread is not None:
             return
+        if self._stop.is_set():
+            raise RuntimeError("a sampler that was stopped is not started again; make a new one")
         self.probes = default_probes() if probes is None else probes
         self._thread = threading.Thread(target=self._loop, name="tt-sampler", daemon=True)
         self._thread.start()
 
     def stop(self) -> None:
-        """Stop the thread after one final sample, so short runs still record something."""
+        """Stop the thread after one final sample, so short runs still record something.
+
+        The wait is bounded. `lingering` says afterwards whether the thread was still at
+        work: it may yet write a sample, and it closes the probes itself when it is done.
+        """
         if self._thread is None:
             return
         self._stop.set()
-        self._thread.join(timeout=self.interval + 2.0)
-        self._thread = None
-        self._tick()
-        for probe in self.probes:
+        thread, self._thread = self._thread, None
+        if thread.ident is None:
+            # A thread that could not be started took no sample and will close nothing.
+            # The closing gets a thread of its own, so that a probe that does not close
+            # is waited for no longer than a sample would be.
+            thread = threading.Thread(target=self._close, name="tt-sampler-close", daemon=True)
             try:
-                probe.close()
-            except Exception:  # noqa: BLE001
-                pass
+                thread.start()
+            except RuntimeError:
+                return  # no thread can be had: the probes end with the process
+        # Kept before the wait: if the wait itself fails, `ended` still has the thread to ask.
+        self._worker = thread
+        thread.join(timeout=self.stop_wait)
+        self.lingering = thread.is_alive()
+
+    def ended(self) -> bool:
+        """Whether nothing of a stopped sampler can still write: asked again after `stop()`."""
+        worker = getattr(self, "_worker", None)
+        return worker is None or not worker.is_alive()

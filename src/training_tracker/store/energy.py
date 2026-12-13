@@ -12,13 +12,15 @@ from importlib import resources
 from typing import Any
 
 from .._util import decode_number
-from .reader import RunReader
+from .reader import RunReader, without_aborted_resumes
 
 _JOULES_PER_KWH = 3_600_000.0
 # Samples further apart than this (or 5x the run's median interval) are treated
 # as a gap in telemetry rather than integrated across.
 _MIN_GAP_SECONDS = 10.0
 _GAP_MEDIAN_FACTOR = 5.0
+# Up to this many ordinary intervals is still one sampler's interval, taken a little late.
+_JOIN_FACTOR = 1.5
 
 CARBON_SOURCE = "Ember, Yearly Electricity Data"
 CARBON_LICENCE = "CC BY 4.0"
@@ -85,11 +87,22 @@ def _validate_non_negative(name: str, value: float | None) -> float | None:
     return number
 
 
+class SessionsOverlap(ValueError):
+    """Two sessions of one run are recorded over the same time."""
+
+
 def training_stages(reader: RunReader) -> list[tuple[float, float]]:
     """Read complete training stretches, falling back when their history is incomplete."""
+    try:
+        return _training_stages(reader)
+    except SessionsOverlap:
+        return []
+
+
+def _training_stages(reader: RunReader) -> list[tuple[float, float]]:
     stages = []
     start = None
-    for event in reader.events():
+    for event in without_aborted_resumes(reader.events()):
         kind = event.get("type")
         if kind not in ("run_start", "resume", "run_end"):
             continue
@@ -115,6 +128,12 @@ def training_stages(reader: RunReader) -> list[tuple[float, float]]:
         import time
 
         stages.append((start, max(start, time.time())))
+    # A clock set back between two processes can put a later session before an earlier
+    # one. Apart, they are still two stretches; over the same time, nothing can be
+    # assigned to either.
+    stages.sort()
+    if any(later < ended for (_, ended), (later, _) in itertools.pairwise(stages)):
+        raise SessionsOverlap
     return stages
 
 
@@ -125,13 +144,28 @@ _SENSOR_NAMES = {
 }
 
 
+def _asked_interval(reader: RunReader) -> float | None:
+    """The sampling interval the run recorded in its provenance, or None."""
+    try:
+        value = reader.provenance()["settings"]["capture"]["telemetry_interval"]
+    except (KeyError, TypeError):
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value) if math.isfinite(value) and value > 0 else None
+
+
 def gpu_energy(reader: RunReader) -> dict[str, Any]:
     """Integrate `gpu/power_w` in `metrics/system.jsonl` using the trapezoid rule."""
     records = reader.system()
     samples: list[tuple[float, float]] = []
     sensors: set[str] = set()
     sample_sensors: list[tuple[float, str]] = []
-    stretches = training_stages(reader)
+    overlapping = False
+    try:
+        stretches = _training_stages(reader)
+    except SessionsOverlap:
+        stretches, overlapping = [], True
     for record in records:
         if not isinstance(record, dict):
             continue
@@ -154,13 +188,20 @@ def gpu_energy(reader: RunReader) -> dict[str, Any]:
         sensors.add(label)
         sample_sensors.append((t, label))
 
-    if len(samples) < 2:
+    if len(samples) < 2 or overlapping:
         if not records:
             reason = "no system telemetry samples were recorded"
         elif not samples:
             reason = "no gpu/power_w samples were recorded"
-        else:
+        elif len(samples) < 2:
             reason = "only one gpu/power_w sample was recorded; at least two are needed"
+        else:
+            # Without the stretches the samples would be summed as one session's, and the
+            # time the two sessions share counted once: no total is better than that one.
+            reason = (
+                "two sessions of this run are recorded over the same time (a clock set "
+                "back between them), so its samples cannot be assigned to either"
+            )
         return {
             "sensor": ", ".join(sorted(sensors)) if sensors else "none",
             "stages": [],
@@ -179,9 +220,56 @@ def gpu_energy(reader: RunReader) -> dict[str, Any]:
         }
 
     samples.sort(key=lambda pair: pair[0])
-    dts = [t1 - t0 for (t0, _), (t1, _) in itertools.pairwise(samples) if t1 > t0]
-    median_dt = statistics.median(dts) if dts else 0.0
-    gap_limit = max(_MIN_GAP_SECONDS, _GAP_MEDIAN_FACTOR * median_dt)
+    # A later session begins with a process of its own and a sampler of its own: a pair of
+    # samples with such a beginning between them may be the pause before it, and is left
+    # out of what is ordinary. It is still measured time when it is no longer than a gap:
+    # under the launcher the new sampler starts a little before the script says `resume`.
+    resumes = [a for a, _ in stretches[1:]]
+
+    # So is a pair with an earlier session's end between them: the next session's sampler
+    # may take its first sample before the script says `resume`, and the pause would then
+    # pass for an interval.
+    ends = [b for _, b in stretches[:-1]]
+
+    def out_of_a_session(t0: float, t1: float) -> bool:
+        # A pair that ends exactly at the end is the session's own last interval.
+        return any(t0 <= b < t1 for b in ends)
+
+    def into_a_session(t0: float, t1: float) -> bool:
+        return any(t0 < a <= t1 for a in resumes)
+
+    def over_a_pause(t0: float, t1: float) -> bool:
+        return into_a_session(t0, t1) or out_of_a_session(t0, t1)
+
+    # A pair that begins in one session and ends in the next is two samplers' samples:
+    # nothing was measured between them, however short the pause was beside the interval.
+    pauses = [(b, a) for (_, b), (a, _) in itertools.pairwise(stretches)]
+
+    def two_samplers(t0: float, t1: float) -> bool:
+        # Two sessions that touch at one instant have no pause between them: a pair that
+        # ends or begins at that instant lies inside one of them.
+        return any(t0 <= b and a <= t1 and t0 < a and b < t1 for b, a in pauses)
+
+    dts = [
+        t1 - t0
+        for (t0, _), (t1, _) in itertools.pairwise(samples)
+        if t1 > t0 and not over_a_pause(t0, t1)
+    ]
+    # The lower of the two middle values: with few samples, the mean of an ordinary
+    # interval and a gap would make the gap itself look ordinary.
+    median_dt = statistics.median_low(dts) if dts else 0.0
+    # A single interval cannot say what is ordinary: two samples an hour apart have an
+    # hour as their median. Then the interval the run asked for is used, when it was
+    # recorded. With more, what was observed stands: a sampler may run slower than it was
+    # asked to, and its samples are still one unbroken record.
+    asked = _asked_interval(reader) if len(dts) < 2 else None
+    gap_limit = max(_MIN_GAP_SECONDS, _GAP_MEDIAN_FACTOR * (asked or median_dt))
+    # A pair that reaches into a later session is one measurement only when it is an
+    # ordinary interval: the new sampler's own first one. A longer pair begins with the
+    # sampler of the session before, which went on a little after its run ended. The same
+    # for a pair that reaches out of an earlier session: a longer one ends with a sample
+    # the next session's sampler took before its script said `resume`.
+    join_limit = _JOIN_FACTOR * (asked or median_dt)
 
     price_samples = []
     grid_samples = []
@@ -207,7 +295,8 @@ def gpu_energy(reader: RunReader) -> dict[str, Any]:
             span = s1 - s0
             if span <= 0.0:
                 continue
-            if dt > gap_limit:
+            apart = two_samplers(t0, t1) or (over_a_pause(t0, t1) and dt > join_limit)
+            if dt > gap_limit or apart:
                 seconds_not_covered += span
                 continue
             p0 = w0 + (w1 - w0) * (s0 - t0) / dt
@@ -216,7 +305,9 @@ def gpu_energy(reader: RunReader) -> dict[str, Any]:
             seconds_covered += span
             joules += amount
             grid_samples.append((s0, s1, p0, p1))
-            price_samples.extend(((s0, p0 * span / 2, span / 2), (s1, p1 * span / 2, span / 2)))
+            # The same stretches as the grid account: a price is applied to the time
+            # it covers, so the energy is divided where the price changes.
+            price_samples.append((s0, s1, p0, p1))
             if stage is not None:
                 stage_joules[stage] += amount
                 stage_seconds[stage] += span
@@ -355,8 +446,8 @@ def energy_account(
         from .prices import price_samples
 
         samples = [
-            (t, j + (other_w or 0) * seconds, seconds)
-            for t, j, seconds in gpu.get("_price_samples", [])
+            (a, b, p0 + (other_w or 0), p1 + (other_w or 0))
+            for a, b, p0, p1 in gpu.get("_price_samples", [])
         ]
         live_price = price_samples(samples, price_source, price, currency_text or None, adder)
         if from_region:
@@ -442,14 +533,18 @@ def energy_account(
     }
 
     if live_price:
-        labels["price_per_kwh"] = (
+        price_label = (
             ("fetched + entered" if adder is not None else "fetched")
             if live_price["days"]
             else "entered fallback"
         )
         if live_price["days"] and live_price["fallback_kwh"]:
-            labels["price_per_kwh"] += " + entered fallback"
-        labels["cost"] = "measured + " + labels["price_per_kwh"]
+            price_label += " + entered fallback"
+        # Nothing is labelled that is not there, and energy that was entered stays named.
+        labels["price_per_kwh"] = price_label if price is not None else None
+        labels["cost"] = (
+            _combine_labels(*energy_parts, *price_label.split(" + ")) if cost is not None else None
+        )
 
     statements = {
         "measured": (
@@ -565,7 +660,14 @@ def coverage(reader: RunReader, gpu: dict[str, Any]) -> tuple[float | None, floa
 
     covered = float(gpu["seconds_covered"])
     span = covered + float(gpu["seconds_not_covered"])
-    denom = max(duration_s, span) if (duration_s is not None and duration_s > 0.0) else span
+    stages = gpu.get("stages") or []
+    if stages:
+        # Energy is counted inside the training stretches only, so the time they lasted is
+        # what it covers: a night between two sessions is not time the samples missed.
+        trained = sum(max(0.0, float(s["ended_at"]) - float(s["started_at"])) for s in stages)
+        denom = max(trained, span)
+    else:
+        denom = max(duration_s, span) if (duration_s is not None and duration_s > 0.0) else span
     ratio = (covered / denom) if denom > 0.0 else 0.0
     return duration_s, ratio
 

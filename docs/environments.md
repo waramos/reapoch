@@ -429,8 +429,9 @@ uses its generator directly so PyTorch does not dispatch to XPU implicitly.
 
 Autocast exposes the `xpu` device type for float16 and bfloat16. Gradient
 scaling (`GradScaler("xpu")`) is enabled in `Trainer` and `torch.smoke` only
-when float64 support (`has_fp64`) is reported true; when float64 support is
-absent or unknown, no scaler is created and that choice and its reason are
-recorded. Loss-landscape memory estimation resets and reads XPU peak memory
+when float64 support (`has_fp64`) is reported true. When float64 support is
+absent or unknown no scaler is created, and `Trainer` then turns mixed
+precision off and trains in full precision, as on any device without a working
+scaler: an `amp_unavailable` event records the reason. Loss-landscape memory estimation resets and reads XPU peak memory
 alongside CUDA. XPU supports `torch.compile` on Linux and Windows according to
 PyTorch; it has not been verified here.

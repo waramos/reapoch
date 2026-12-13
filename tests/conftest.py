@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import os
+import platform
 import shutil
+from pathlib import Path
 
 import pytest
 
 import training_tracker.sdk.run as run_module
 from training_tracker import settings
-from training_tracker.probes.hardware import system_info
+from training_tracker._util import atomic_write_json, now
+from training_tracker.probes.hardware import hardware_fingerprint
+
+INVENTED_CPU = "Invented CPU (tests)"
 
 _TT_VARS = (
     "TT_RUN_DIR",
@@ -23,49 +28,72 @@ _TT_VARS = (
 
 
 @pytest.fixture(autouse=True)
-def isolated_settings(monkeypatch, tmp_path_factory):
-    """Keep every test and its child processes away from real user settings."""
+def isolated_settings(tmp_path_factory):
+    """Keep every test and its child processes away from real user settings.
+
+    With patches of its own: a test that calls `monkeypatch.undo()` to take back what it
+    patched must not take this back with it.
+
+    Where pytest keeps its temporary files may itself lie inside a repository (a
+    `--basetemp` in a checkout, a `TMPDIR` in one). The projects the tests make are in
+    none, so a `.git` is seen only where a test put it: below those temporary files.
+    """
     directory = tmp_path_factory.mktemp("settings")
-    monkeypatch.setenv("TT_CONFIG_DIR", str(directory))
-    monkeypatch.setenv("TT_PROJECT_DIR", "")
-    settings._forget()
-    yield
+    base = tmp_path_factory.getbasetemp()
+    bases = {Path(base), Path(os.path.realpath(base))}
+    exists = settings._exists
+
+    def exists_here(path):
+        return exists(path) and (path.name != ".git" or not bases.isdisjoint(path.parents))
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("TT_CONFIG_DIR", str(directory))
+        patch.setenv("TT_PROJECT_DIR", "")
+        patch.setattr(settings, "_exists", exists_here)
+        settings._forget()
+        yield
     settings._forget()
 
 
 @pytest.fixture(scope="session")
 def hardware_cache(tmp_path_factory):
-    """Describe the machine once per session.
+    """An invented machine, described once per session.
 
-    The description costs a second or two on Windows and is cached per store.
-    Every test has its own store, so without this each test, and each training
-    script a test launches, would pay that cost again.
+    The description is cached per store, and every test has its own store. With this
+    copied into each, no test and no training script a test launches asks the real
+    machine what it is: the tests read no hardware, and they save the second or two
+    that asking costs on Windows.
     """
-    home = tmp_path_factory.mktemp("hardware")
-    previous = os.environ.get("TT_HOME")
-    os.environ["TT_HOME"] = str(home)
-    try:
-        system_info()
-    finally:
-        if previous is None:
-            os.environ.pop("TT_HOME", None)
-        else:
-            os.environ["TT_HOME"] = previous
-    return home / "cache" / "hardware.json"
+    info = {
+        "os": f"{platform.system()} (invented)",
+        "os_family": platform.system(),
+        "machine": "x86_64",
+        "cpu": INVENTED_CPU,
+        "cpu_cores": 4,
+        "cpu_threads": 8,
+        "ram_gb": 16,
+    }
+    info["fingerprint"] = hardware_fingerprint(info)
+    path = tmp_path_factory.mktemp("hardware") / "cache" / "hardware.json"
+    path.parent.mkdir(parents=True)
+    atomic_write_json(path, {**info, "_cached_at": now()})
+    return path
 
 
 @pytest.fixture
-def store(monkeypatch, tmp_path, hardware_cache):
+def store(tmp_path, hardware_cache):
     """Point the tracker at a temporary store and clear launcher variables."""
     home = tmp_path / "home"
-    monkeypatch.setenv("TT_HOME", str(home))
-    for var in _TT_VARS:
-        monkeypatch.delenv(var, raising=False)
-    if hardware_cache.is_file():
-        (home / "cache").mkdir(parents=True)
-        shutil.copy(hardware_cache, home / "cache" / "hardware.json")
-    yield home
-    # The SDK keeps one active run per process; do not leak it into the next test.
-    active = run_module.active_run()
-    if active is not None:
-        active.finish()
+    # Patches of its own, as for the settings: they outlast a test's `monkeypatch.undo()`.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("TT_HOME", str(home))
+        for var in _TT_VARS:
+            patch.delenv(var, raising=False)
+        if hardware_cache.is_file():
+            (home / "cache").mkdir(parents=True)
+            shutil.copy(hardware_cache, home / "cache" / "hardware.json")
+        yield home
+        # The SDK keeps one active run per process; do not leak it into the next test.
+        active = run_module.active_run()
+        if active is not None:
+            active.finish()

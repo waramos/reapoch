@@ -1334,3 +1334,37 @@ def test_float16_ignores_bfloat16_warning(tmp_path, hardware):
         "compute_capability": "7.5",
     }
     assert report["precision"] == "fp32"
+
+
+def test_data_already_in_memory_is_not_asked_for_twice(hardware, monkeypatch):
+    model, batch = linear(), torch.ones(4, 3)
+    data = torch.ones(4096, 3)
+    held = data.numel() * data.element_size()
+    alone = pf.estimate(model, batch, batch_size=2, target="cpu", hardware=hardware)
+    need = alone["resources"]["system"]["needed_high_bytes"]
+    # Free memory as the process reads it once the data is loaded: room for training, and
+    # less than the data's own size.
+    after_loading = dict(hardware, system_available_bytes=math.ceil(need / pf.FITS_SHARE) + 1)
+    assert after_loading["system_available_bytes"] < need + held
+    monkeypatch.setattr(pf, "scan_hardware", lambda **kwargs: after_loading)
+    events = []
+    run = SimpleNamespace(
+        backend_name="cpu",
+        event=lambda *a, **k: events.append((a, k)),
+        checkpoints=SimpleNamespace(
+            keep_last=1, keep_every=0, keep_improved=False, best_metric=None
+        ),
+    )
+    loader = torch.utils.data.DataLoader(torch.utils.data.TensorDataset(data), batch_size=2)
+    report = pf.check(run, model, batch, batch_size=2, loader=loader)
+    assert report["resources"]["system"]["status"] == "fits"
+    assert report["data"]["resident_bytes"] == held
+    assert report["data"]["resident_in_account"] is False
+    assert "already out of the free reading" in report["sources"]["system"]
+    assert "plus resident data" not in pf.format_report(report)
+    # A reading taken before the data was loaded still has to make room for it.
+    supplied = pf.estimate(model, batch, batch_size=2, target="cpu", hardware=after_loading)
+    pf.include_data(supplied, loader, batch)
+    assert supplied["data"]["resident_in_account"] is True
+    assert "plus resident data" in supplied["sources"]["system"]
+    assert supplied["resources"]["system"]["status"] != "fits"

@@ -114,6 +114,15 @@ if ARGS == ["--version"]:
     sys.exit(0)
 """
 
+# A fake git that has nothing committed: asked whether it tracks a file, it says no, as git
+# does, with exit code 1. A fake that agreed to everything would call every file committed
+# whenever the test's temporary directory lies inside a repository.
+FAKE_GIT = """\
+if "ls-files" in ARGS:
+    sys.stderr.write("error: pathspec did not match any file(s) known to git\\n")
+    sys.exit(1)
+"""
+
 # A fake uv: `uv venv DIR` leaves a directory that looks like a virtual
 # environment, `uv pip install` only says that it installed something. The
 # exit code of an install can be set from outside, to try a failure.

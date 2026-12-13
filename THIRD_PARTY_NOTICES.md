@@ -379,15 +379,27 @@ that header is in the source.
 
 ### Ember Yearly Electricity Data
 
-`src/training_tracker/store/data/carbon_intensity.csv` holds each country's
-latest available annual electricity generation emissions intensity
-(`g_co2e_per_kwh`), plus `WLD` for the world, compiled on 2026-11-17 from
-`release_generation_yearly_global.csv` in Ember's "Yearly Electricity Data".
+Two tables come from `release_generation_yearly_global.csv` in Ember's "Yearly
+Electricity Data", compiled on 2026-11-17 by `scripts/build_grid_tables.py`:
+
+- `src/training_tracker/store/data/carbon_intensity.csv` holds each country's
+  latest available annual electricity generation emissions intensity
+  (`g_co2e_per_kwh`), plus `WLD` for the world.
+- `src/training_tracker/store/data/generation_mix.csv` holds, for the same
+  country and year, each kind of generation with its share of generation and
+  its own emissions intensity.
 
 Source: <https://ember-energy.org>
 
 Licence: Creative Commons Attribution 4.0 International (CC BY 4.0),
 <https://creativecommons.org/licenses/by/4.0/>.
+
+### Region index
+
+`src/training_tracker/store/data/regions.json` is this project's own index of
+country and zone codes, zone names and the name of the live source each one
+uses. It holds no figures from those sources: live figures are fetched only
+when the user turns them on, and are never redistributed with the package.
 
 ## Keeping this file current
 

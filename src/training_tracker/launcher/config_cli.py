@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -52,6 +53,11 @@ def approval_needed(kind: str, path: Path, key: str) -> bool:
         raise ValueError("machine settings belong in --local or --global, never tt.toml")
     if kind == "local" and machine and settings._git_tracks(path):
         raise ValueError("tt.local.toml is tracked; untrack it before writing machine settings")
+    if kind == "local" and machine and settings.git_unchecked(path):
+        raise ValueError(
+            "tt.local.toml is inside a git repository and git could not be asked whether the "
+            "file is committed; install git or repair the repository, or use --global"
+        )
     # Writing the first machine setting creates the local file, and a file this
     # command created is one the user wrote. A local file that was already here
     # may have arrived with the project: approving it is a decision of its own,
@@ -102,7 +108,9 @@ def _display(value: Any) -> str:
 
 
 def _ignore_local(root: Path) -> None:
-    if not any((p / ".git").exists() for p in (root, *root.parents)):
+    # Through whatever link the project was named: the repository is the real directory's.
+    named, root = root, Path(os.path.realpath(root))
+    if not any((p / ".git").exists() for p in {root, *root.parents, *named.parents}):
         return
     check = run_git(["check-ignore", "-q", settings.LOCAL_FILE], root, timeout=15)
     if check is None:
@@ -257,6 +265,12 @@ def cmd_config(args: argparse.Namespace) -> int:
             else:
                 if kind == "local" and settings._git_tracks(path):
                     raise ValueError("tt.local.toml is tracked; untrack it before initializing")
+                if kind == "local" and settings.git_unchecked(path):
+                    raise ValueError(
+                        "tt.local.toml is inside a git repository and git could not be asked "
+                        "whether the file is committed; install git or repair the repository, "
+                        "or use --global"
+                    )
                 created = not path.exists()
                 if (
                     kind == "local"

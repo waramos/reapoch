@@ -206,6 +206,18 @@ def test_exports_leave_the_traceback_out_of_status():
     assert shareable_status(status, keep_log_excerpt=True)["failure"]["traceback"] == "T"
 
 
+def test_compare_calls_a_tie_a_tie_and_names_one_run_in_either_order(store, capsys):
+    one = _run("one", [("val/loss", "min", "val", True)], {"val/loss": [0.5]})
+    two = _run("two", [("val/loss", "min", "val", True)], {"val/loss": [0.5]})
+    first = min(one.id, two.id)
+    for order in ([one.id, two.id], [two.id, one.id]):
+        assert cli.main(["compare", *order, "--json"]) == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["declared"]["metrics"]["val/loss"]["best_run"] == first
+        assert cli.main(["compare", *order]) == 0
+        assert "a tie at 0.5" in capsys.readouterr().out
+
+
 def test_compare_excludes_failed_and_stale_runs_from_best(store, capsys, monkeypatch):
     from training_tracker._util import atomic_write_json
 

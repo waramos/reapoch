@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 import time
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any
@@ -316,32 +317,43 @@ def sparse_autoencoder(
         name = _name("sparse-autoencoder", layer, sink)
         artifact = None
         if sink is not None:
-            name = unique_name(sink.run_dir, name)
-            artifact = f"artifacts/analysis/{name}/dictionary.pt"
-            target = safe_join(sink.run_dir, artifact)
-            if target is None:
-                raise ValueError("the dictionary artifact must stay inside the run")
-            private_mkdir(target.parent)
-            temporary = target.with_suffix(".tmp")
-            try:
-                torch.save(
-                    {
-                        "state_dict": dictionary.state_dict(),
-                        "mode": mode,
-                        "k": k,
-                        "layer": layer,
-                        "unit_axis": axis,
-                        "features": feature_count,
-                        "width": width,
-                    },
-                    temporary,
-                )
-                error = durable_replace(temporary, target)
-                if error is not None and not getattr(sink, "_sync_warned", False):
-                    sink._sync_warned = True
-                    warn(f"artifact sync failed; may not survive a power cut: {error}")
-            finally:
-                temporary.unlink(missing_ok=True)
+            # From choosing the name to putting the file in place, so that the dictionary
+            # is never written into a run that replaced this one.
+            with sink.writing():
+                # A name is taken by its result or by its folder of artifacts: another
+                # analysis may have saved a dictionary whose report it has yet to record,
+                # and making the folder here keeps the name from the next one.
+                base, index = name, 1
+                while True:
+                    name = unique_name(sink.run_dir, base if index == 1 else f"{base}-{index}")
+                    artifact = f"artifacts/analysis/{name}/dictionary.pt"
+                    target = safe_join(sink.run_dir, artifact)
+                    if target is None:
+                        raise ValueError("the dictionary artifact must stay inside the run")
+                    if not os.path.lexists(target.parent):
+                        break
+                    index += 1
+                private_mkdir(target.parent)
+                temporary = target.with_suffix(".tmp")
+                try:
+                    torch.save(
+                        {
+                            "state_dict": dictionary.state_dict(),
+                            "mode": mode,
+                            "k": k,
+                            "layer": layer,
+                            "unit_axis": axis,
+                            "features": feature_count,
+                            "width": width,
+                        },
+                        temporary,
+                    )
+                    error = durable_replace(temporary, target)
+                    if error is not None and not getattr(sink, "_sync_warned", False):
+                        sink._sync_warned = True
+                        warn(f"artifact sync failed; may not survive a power cut: {error}")
+                finally:
+                    temporary.unlink(missing_ok=True)
         notes.append(
             f"Dictionary saved at {artifact}."
             if artifact is not None
