@@ -28,9 +28,9 @@ from itertools import combinations, product
 from pathlib import Path
 from types import SimpleNamespace
 
-import numpy as np
 import pytest
 
+np = pytest.importorskip("numpy")
 torch = pytest.importorskip("torch")
 
 from training_tracker.launcher import cli  # noqa: E402

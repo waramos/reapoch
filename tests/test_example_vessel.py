@@ -8,9 +8,9 @@ import struct
 import sys
 from pathlib import Path
 
-import numpy as np
 import pytest
 
+np = pytest.importorskip("numpy")
 torch = pytest.importorskip("torch")
 
 from training_tracker.store import RunReader, list_runs  # noqa: E402
