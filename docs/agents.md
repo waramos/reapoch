@@ -37,7 +37,7 @@ or log entry, or launch/control a training run do not require `--yes`.
 | `tt project new` | Conditional | With `--tool` (creates an environment) or `--git` (runs `git init`), unless `--dry-run` |
 | `tt import` | Conditional | Only with `--force` (replaces an existing run in the store) |
 | `tt export` | Conditional | Only when the target bundle file already exists (would overwrite) |
-| `tt config set` | Conditional | When setting a machine key (`store`, `backends.*`, `datasets.*`, `gc.*`, `env_creation.*`, etc.) |
+| `tt config set` | Conditional | When setting a machine key (`store`, `remotes.*`, `backends.environments.*`, `datasets.*`, `projects.roots`, `gc.*`, `energy.*`; see [configuration.md](configuration.md#machine-settings-and-approval)) |
 | `tt config unset` | Conditional | When unsetting a machine key |
 | `tt config init` | Conditional | Only with `--local` when creating and trusting a new `tt.local.toml` |
 | `tt config trust` | Yes | Approves a project directory's local machine configuration |

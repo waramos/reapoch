@@ -245,7 +245,7 @@ reports that entered total and says it is not the sum of the sources;
 `grid.by_source` keeps the separate yearly allocation and attribution.
 
 At first `init`, a configured region or country creates optional `grid.json`:
-schema version 1, Unix creation time, region path, independent source plans and
+schema version 2 (version 1 is still read), Unix creation time, region path, independent source plans and
 provenance, and the five relevant energy settings. Nothing is fetched. A failure
 prints one warning without preventing training. Resume and continuation keep the
 first record. Accounts use its region and country after settings change; explicit
@@ -330,8 +330,8 @@ when source factors or source emissions are available.
 A run started with `tt run` records `mix.at_start` in optional `grid.json` only if
 live is enabled and the current interval is already cached. `init` never opens a
 connection. The account does not depend on this snapshot: it reads the hours of
-the run from the cache, or fetches them when asked. These are optional additions
-to schema version 1; older documents remain readable.
+the run from the cache, or fetches them when asked. These are optional additions;
+older documents remain readable.
 
 ## Settings
 

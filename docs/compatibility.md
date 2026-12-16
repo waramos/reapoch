@@ -10,7 +10,7 @@ One row for each card and build that Reapoch has been run on, from evidence that
 | NVIDIA L4, 24 GB (hosted) | Linux | 2.14.1+cu130 | remote check, 10 of 10 steps | 1.88 times faster | 6.4 | 2026-11-18 |
 | NVIDIA A100, 40 GB (hosted) | Linux | 2.14.1+cu130 | remote check, 10 of 10 steps | no gain on this small model (0.93) | 2.2 | 2026-11-18 |
 | AMD Radeon RX 5700 XT, 8 GB | Linux (Ubuntu, kernel 7.0) | 2.15.0+rocm10.3.0a20261116, AMD's nightly channel | `tt doctor --smoke` passed; trained | slower than float32 on an earlier nightly (0.29) | 18.5 | 2026-11-16 and 17 |
-| AMD Radeon RX 5700 XT, 8 GB | Windows | AMD's stable ROCm build for Windows; DirectML | `tt doctor --smoke` passed on the ROCm build; the MNIST VAE and its analyses ran under ROCm and under DirectML | not recorded here | not this benchmark | the machine the tool was first built on; see [limits.md](limits.md) |
+| AMD Radeon RX 5700 XT, 8 GB | Windows | AMD's stable ROCm build for Windows; DirectML | `tt doctor --smoke` passed on the ROCm build, as the test was before it trained a convolutional model; the MNIST VAE and its analyses ran under ROCm and under DirectML | not recorded here | not this benchmark | the machine the tool was first built on; see [limits.md](limits.md) |
 | No GPU | Linux, Windows | CPU builds 2.14 and 2.15 | the test suites on both systems; trainings on Linux | not applicable | about 60 (8 cores, narrower model) | throughout |
 
 The U-Net figure is the remote check's benchmark: base width 32, batch 16, float32, 256 by 256 images, validation included, mean of three seeds on the hosted cards; the Dice of each seed on each card is in [the example's results](../examples/nuclei_unet/README.md#results). The Radeon's figure is one run of 30 epochs with a different schedule. The CPU figure is a model of half the width, so it flatters the CPU.
@@ -21,6 +21,7 @@ The U-Net figure is the remote check's benchmark: base width 32, batch 16, float
 |---|---|---|---|
 | AMD Radeon RX 5700 XT (gfx1010), Linux | PyTorch's own ROCm wheels | every operation fails: the build has no code for this card | `tt env create --torch rocm --gpu-target gfx1010`, which takes AMD's nightly channel |
 | AMD Radeon RX 5700 XT (gfx1010), Linux | AMD's stable ROCm 10.1.0 build | batch normalisation fails on images of 64 by 64 or more, with a clean error | the same |
+| AMD Radeon RX 5700 XT (gfx1010), Windows | AMD's stable ROCm 10.1.0 build, the release `tt env create --torch rocm` installs on Windows | batch normalisation fails on the nuclei U-Net's 256 by 256 images (`miopenStatusUnknownError`); the current smoke test, at 64 by 64, has not been run there | PyTorch's own batch normalisation, as [`train_native_bn.py`](../examples/nuclei_unet/README.md#when-batch-normalisation-fails-on-the-gpu) computes it; it trained there for seven epochs, not a full run |
 
 ## Things to know before a long run on a desktop card
 

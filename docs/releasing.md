@@ -13,7 +13,7 @@ These need the repository to be public, so they wait for that day.
 
 ## Each release
 
-1. Finish [CHANGELOG.md](../CHANGELOG.md): move what is under "Unreleased" into the new version's entry, give it its date, and add the link to the release at the bottom.
+1. Finish [CHANGELOG.md](../CHANGELOG.md): replace `unreleased` in the version's heading with its date (for a later version, first move the entries under `Unreleased` to a new heading), and add the link to the release at the bottom.
 2. Set the version in `src/training_tracker/__init__.py`. It is the only place; the package metadata and `tt --version` read it from there.
 3. For the first release only, in the same commit: change every place that says the package is not on a package index. Until the name is yours on PyPI these stay as they are on purpose, because installing by name would fetch whatever a stranger had published under it.
    - `README.md`, "Install": give `pip install reapoch` and `pip install "reapoch[server]"` first, and the checkout route second.

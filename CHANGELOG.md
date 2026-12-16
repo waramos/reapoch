@@ -6,7 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [0.1.0] - unreleased
 
-- `examples/lausanne_mra/` trains a small 3D U-Net to find intracranial aneurysms in TOF-MRA (OpenNeuro ds003949), split by subject, with detection metrics per lesion and per subject on whole held-out scans, and a driver that runs it on a Colab GPU and follows it with `tt pull`. Tested offline on synthetic scans, and trained twice on a Colab T4 (seed 0) and scored once more; neither model is a usable detector. `examples/vessel_3d/` gained a test.
+- `examples/lausanne_mra/` trains a small 3D U-Net to find intracranial aneurysms in TOF-MRA (OpenNeuro ds003949), split by subject, with detection metrics per lesion and per subject on whole held-out scans, and a driver that runs it on a Colab GPU and follows it with `tt pull`. Tested offline on synthetic scans, and trained twice on a Colab T4 (seed 0) and scored once more; neither model is a usable detector.
 
 - `examples/lausanne_mra/cases.py` reads one or two runs' per-subject results and prints proportions with Wilson intervals, tied scores and, between two runs, what flipped with an exact sign test. `examples/vessel_3d/` asks whether a 3D classifier gains from a 2D ImageNet checkpoint (one seed per arm so far: it did not). `examples/nuclei_unet/train_native_bn.py` and `examples/mnist_vae/train_conv.py` are variants of their examples, with PyTorch's own batch normalisation and a convolutional VAE.
 - `tt show` of a running run with a whole number of `epochs` in its config and a logged `epoch` metric prints an `estimate` line, such as `about 39 min left (1 of 40 epochs took 1m03s; a rough guess)`.
@@ -35,6 +35,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The analysis spec factories take `background=` as a batch of inputs, or `None`, as well as a count; take `extra=None` and `about=None` as nothing to add; read `layers="enc1"` as one layer, not four one-letter ones; and refuse a name in `layers` or `cam_layer` that the model does not have, saying which.
 - `tt analyses RUN NAME` skips a block or tile of a result that is not an object, as an imported run's can be, instead of stopping with an error.
 - `tt pull` refuses a `status.json` or `launch.json` nested too deeply to rewrite, and ignores such a line or count from the remote, where it used to stop with a RecursionError.
+- `docs/api.md` shows every dashboard API endpoint in its table: the 22 rows from `POST /api/runs/{id}/annotations` on had run into a paragraph.
 - Energy is not integrated across sessions that overlap, the gap into a resumed session is joined only when it is no longer than one and a half sample intervals, and the last row of a day's cache stops at midnight.
 - `tt pull` says a copy is not whole when a file was appended out of step, could not be read or changed while it was read, and the remote sends only directories named as runs.
 - Stopping the telemetry sampler waits a bounded time: the last sample and the closing of the probes are done on the sampler's own thread, so a driver call that never returns no longer holds up the end of a run, and probes a slow sample was using are closed when it comes back.

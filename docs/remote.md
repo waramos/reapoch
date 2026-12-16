@@ -34,8 +34,9 @@ Command usage and remote URL options are in [commands.md](commands.md#follow-run
 - The agent walks the remote store and returns a tar stream of changes: append-only files from the byte offset already copied, other files whole when size or modification time changed. `control/`, links, and checkpoints (unless `--checkpoints` is passed) are never sent. One pull brings at most 256 MiB of one file. A log that has grown past that still sends its new lines, since only they are sent. A file with more than that to send, such as a large checkpoint, is not copied: `tt pull` names it and its size on standard error, once, and it has to be copied by another route. The local side checks what arrives against what it asked for, and refuses a run or a checkpoint it did not ask for and anything past 512 MiB in one pull. When the remote has more than that to send it stops, `tt pull` says that the run it stopped at is not whole yet, and the next pull goes on from there. Without `--checkpoints`, `tt pull` ends with one line saying how many checkpoint files, and how many bytes, stayed on the remote, and another for any too large for a pull to bring; with `--follow` the line is repeated only when the count changes, and once at the end.
 - Per-remote copy state lives in `remotes/<name>.json` in the local store. Nothing is appended locally to a pulled run's files, because the remote copies keep growing.
 - A pulled run records its remote name and is treated like an imported run (untrusted, never executed locally, validated on arrival).
+- A run whose working directory is not inside a git checkout, as on a machine that was sent only the script, has no commit to read. A launcher that sets `REAPOCH_LAUNCH_GIT_COMMIT` (the full 40- or 64-digit lowercase hex hash) and `REAPOCH_LAUNCH_GIT_DIRTY` (`true` or `false`) for the training process has them recorded as the run's code, with `source: "launcher"` ([json.md](json.md#show)). A checkout around the run's working directory comes first. Only the hash and the flag are recorded; neither variable is copied into the recorded environment. The Lausanne example's Colab job sets them (`examples/lausanne_mra/job.py`).
 - `--since` and `--project` filters are not built yet; `--run` selects single runs.
-- `remote-check/colab.sh` follows the session while its job runs ([remote-check.md](remote-check.md)).
+- `scripts/remote_check/colab.sh` ([remote-check.md](remote-check.md)) and `examples/lausanne_mra/colab.sh` follow the session with `tt pull --follow` while its job runs.
 
 ### Step 3: start a run on a remote machine
 
@@ -60,7 +61,7 @@ tt stop RUN --cancel             # withdraw a request before the script acts
 
 ### Virtual machines and cloud instances
 
-A VM is a remote machine with a lifecycle. Once it is reachable by SSH, steps 2 to 4 apply unchanged. What a VM adds is creating and destroying the machine, which belongs to the cloud provider's own tools. The plan is to stay out of that: document the two or three commands that put a fresh instance into a state where `tt remote add` and `tt remote bootstrap` work, and treat hosted notebooks, which offer no SSH, through bundles.
+A VM is a remote machine with a lifecycle. Once it is reachable by SSH, steps 2 to 4 apply unchanged. What a VM adds is creating and destroying the machine, which belongs to the cloud provider's own tools. The plan is to stay out of that: document the two or three commands that put a fresh instance into a state where `tt remote add` and `tt remote bootstrap` work, and treat hosted notebooks that offer no SSH, such as Kaggle, through bundles; Colab is reached through `colab ssh` (step 2).
 
 ## Security rules this design must keep
 

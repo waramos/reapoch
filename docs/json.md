@@ -7,7 +7,7 @@ Diagnostics belong to stderr. `--help` and `--version` retain argparse's text ou
 `logs --follow` cannot be combined with JSON. Interrupted waits may have no document.
 
 Keys are not renamed or removed within a minor version; new keys may appear. Consumers
-must accept unknown keys. Existing `ls`, `show` and `compare` keys retain their names.
+must accept unknown keys.
 All keys below are present unless their absence is explicitly described. `null` denotes
 unknown or unavailable data unless a non-finite marker says otherwise. Numbers have no
 unit unless listed below. Timestamps are Unix seconds, durations are seconds, steps
@@ -154,11 +154,11 @@ the settings layer, such as `environment`, `default`, `global`, `project` or `lo
 
 ## Shared run object: ls, show.run, compare.runs[]
 
-`tt ls --json` remains an array for compatibility. A run that cannot be read is left out
-of it, with one line on stderr, as in the text form. Each run additionally carries
+`tt ls --json` is an array. A run that cannot be read is left out
+of it, with one line on stderr, as in the text form. Each run also carries
 `listing: {total, limit, truncated}`: the matching count after project/archive
 filters, the limit in force, and whether runs were omitted. This metadata repeats
-on each row so existing array readers still work. An empty array means no matches
+on each row. An empty array means no matches
 with a positive limit; it has no metadata. A non-positive `-n` also returns an
 empty array: use a positive limit when checking completeness from JSON alone. When the limit omits runs, stderr says
 `showing N of M runs (-n N to show more)`; `--all` includes archived runs and
@@ -324,12 +324,11 @@ recorded strings. `oom` reports the run's OOM flag, sourced from `events.jsonl`.
 For stale pulled runs, `pulled_copy` has `pulled_from` (remote name) and
 `last_write_at` (Unix seconds or null); its text gives the last change in UTC and
 suggests pulling again. The checkpoint fact's text distinguishes records not copied
-by a pull, sourced from `checkpoints/manifest.jsonl; launch.json`, without changing
-its keys. No stored run format or schema version changes.
+by a pull, sourced from `checkpoints/manifest.jsonl; launch.json`.
 
 ## verify
 
-`tt verify RUN --json` retains `ok`, `files_checked` and `problems`. For pulled runs,
+`tt verify RUN --json` has `run_id`, `ok`, `files_checked` and `problems`. For pulled runs,
 `pulled_from` names the remote and `not_pulled` lists recorded checkpoint files absent
 from this copy. This does not establish whether the source machine still exists;
 the text output qualifies that claim and suggests `tt pull --checkpoints`.
@@ -372,7 +371,7 @@ preferred when present, otherwise `proc/vram_mb`). These estimates include conte
 whole-card samples can include other processes. `source` describes the allocator
 comparison. Optional `note` is a sentence, present only when the allocator ratio is above
 the report's `high_factor` (1.3): training used more than the high estimate allows for,
-most often because the sample was smaller than the largest batch. No new run file.
+most often because the sample was smaller than the largest batch.
 
 When a script's `check` is given `autocast_dtype`, its report gains `autocast`: an
 object with `autocast_dtype` (`bfloat16` or `float16`), `native` (boolean or null),
@@ -416,17 +415,16 @@ estimate fits the target budget (including known resident data for CPU targets).
 
 
 A `diagnose` completion fact may have `id: "machine_stop"`, with the usual `text`
-and `source` fields, when an unreadable record tail includes NUL bytes. No new
-top-level fields are added. Checkpoint events may include `checkpoint_damaged`
+and `source` fields, when an unreadable record tail includes NUL bytes. Checkpoint events may include `checkpoint_damaged`
 with `file`, `step`, `recorded_size` and `size_found`.
 
-Search records optionally hold `cut_window` (default 1 when absent) and a `score` on each candidate cut, the mean used for ranking; `value` remains the last metric value. Noise records optionally hold `config`, the redacted configuration measured. Search report JSON retains its existing numeric keys and includes the seed-noise qualification and audit coverage in `sentences`. Run listing JSON retains wall-clock `duration_s`; the text TIME column uses training stretches when available.
+Search records optionally hold `cut_window` (default 1 when absent) and a `score` on each candidate cut, the mean used for ranking; `value` remains the last metric value. Noise records optionally hold `config`, the redacted configuration measured. Search report JSON includes the seed-noise qualification and audit coverage in `sentences`. In run listing JSON, `duration_s` is wall-clock time; the text TIME column uses training stretches when available.
 
 Stale runs optionally include `last_write_at` (Unix seconds, or null when no
 activity file exists) in ls/show summaries, status run rows and diagnose completion.
 It uses the same most recent file modification time as the staleness check
-(system metrics, scalar metrics, status.json and stdout.log). Existing `duration_s`
-and status `elapsed_s` keep their wall-clock meanings; text estimates the duration
+(system metrics, scalar metrics, status.json and stdout.log). `duration_s`
+and status `elapsed_s` stay wall-clock; text estimates the duration
 from start to last write, clamped to zero, and gives the age of that write.
 
 Pre-flight reports optionally include `cpu_pass_bytes` (largest measured CPU
@@ -446,9 +444,9 @@ pre-flight arguments return usage exit 2 and the standard error document with `-
 
 ### Optional energy additions
 
-Run energy objects in `tt energy`, `tt show` and `tt compare` add `sensor` (a display name, `not recorded` for old samples, `none` for no samples) and `stages`. Each stage has `started_at`, `ended_at` (Unix seconds), `joules`, `kwh`, `seconds_covered` and `sensor`; an empty list means no complete stage history. Existing fields are retained. System sample records optionally add `sensor`, the probe name that supplied `gpu/power_w`.
+Run energy objects in `tt energy`, `tt show` and `tt compare` add `sensor` (a display name, `not recorded` for old samples, `none` for no samples) and `stages`. Each stage has `started_at`, `ended_at` (Unix seconds), `joules`, `kwh`, `seconds_covered` and `sensor`; an empty list means no complete stage history. System sample records optionally add `sensor`, the probe name that supplied `gpu/power_w`.
 
-`tt sweep report --json` adds `report.energy`: `candidates` (candidate ID and GPU integration account), `training`, `audit`, `confirmation`, `noise`, `total`, `candidates_measured`, `candidates_count`, `audit_split_complete` (false when an audit split lacks events or metric timestamps), `account` (the usual energy/cost/carbon calculation and caveats), and `saved_estimate` (`kwh`, contributing `candidates`, `sensor`). Group accounts contain `measured`, `runs_measured`, `runs`, `sensor`, `joules`, `kwh`, `seconds_covered`. Unmeasured energy is null. Noise is excluded from total. No existing search-record fields change; energy is derived on reading.
+`tt sweep report --json` adds `report.energy`: `candidates` (candidate ID and GPU integration account), `training`, `audit`, `confirmation`, `noise`, `total`, `candidates_measured`, `candidates_count`, `audit_split_complete` (false when an audit split lacks events or metric timestamps), `account` (the usual energy/cost/carbon calculation and caveats), and `saved_estimate` (`kwh`, contributing `candidates`, `sensor`). Group accounts contain `measured`, `runs_measured`, `runs`, `sensor`, `joules`, `kwh`, `seconds_covered`. Unmeasured energy is null. Noise is excluded from total. Energy is derived on reading.
 
 ## `price`
 
@@ -456,7 +454,7 @@ Run energy objects in `tt energy`, `tt show` and `tt compare` add `sensor` (a di
 
 A successful object contains `date` (UTC YYYY-MM-DD), `source` (provider:zone), `provider`, `zone`, `kind`, `currency`, `licence`, `fetched_at` and `attempted_at` (UTC Unix seconds), `complete`, and `intervals` (arrays of UTC Unix start, end, price per kWh, currency). Prices can be negative. `mean_per_kwh`, `lowest_per_kwh`, `highest_per_kwh` and nullable `current_per_kwh` exclude the adder. Nullable `adder_per_kwh` is the entered amount; `cost_price_per_kwh` is the daily mean plus adder and nullable `current_cost_price_per_kwh` is the current price plus adder. A retained cache entry may also have `error` from its last failed refresh.
 
-Energy accounts in `energy`, `show`, `compare` and `sweep report` gain optional `live_price` (null without a source). It contains `source`, `kind`, `days` (UTC date to `fetched_at`, `provider`, `licence`, `complete`, `intervals` (how many, not the intervals themselves, which stay in the cache) and `mean_per_kwh`), `missing_days`, nullable `adder_per_kwh`, `fallback_price_per_kwh` and `fallback_currency`, `interval_kwh`, `daily_mean_kwh`, `fallback_kwh`, `unpriced_kwh`, `interval_fraction` (0–1), nullable `mean_price_per_kwh` (energy-weighted, including adder), `cost` and `currency`. Missing prices or incompatible currencies leave cost and mean null. A source in the settings that is not `provider:zone` gives `problem` (a sentence) in place of the figures, with cost null. The ordinary account `price_per_kwh` becomes this weighted mean and `currency` comes from fetched prices; `labels` identify fetched prices and entered fallback. All other existing energy keys keep their meaning. No run-file schema changes are made.
+Energy accounts in `energy`, `show`, `compare` and `sweep report` have an optional `live_price` (null without a source). It contains `source`, `kind`, `days` (UTC date to `fetched_at`, `provider`, `licence`, `complete`, `intervals` (how many, not the intervals themselves, which stay in the cache) and `mean_per_kwh`), `missing_days`, nullable `adder_per_kwh`, `fallback_price_per_kwh` and `fallback_currency`, `interval_kwh`, `daily_mean_kwh`, `fallback_kwh`, `unpriced_kwh`, `interval_fraction` (0–1), nullable `mean_price_per_kwh` (energy-weighted, including adder), `cost` and `currency`. Missing prices or incompatible currencies leave cost and mean null. A source in the settings that is not `provider:zone` gives `problem` (a sentence) in place of the figures, with cost null. The ordinary account `price_per_kwh` becomes this weighted mean and `currency` comes from fetched prices; `labels` identify fetched prices and entered fallback. The account's other keys are as they are without a live price.
 
 Every price provider has `terms`: `licence`, `commercial_reuse` (`yes`, `no`,
 `some`, `not confirmed`), `personal_only` (boolean or `not confirmed`),
@@ -500,7 +498,7 @@ total null with a reason. Unmeasured energy and emissions remain null.
 total carbon fields also allow the live precedence described below. Region-inferred prices add optional
 `live_price.from_region: true`.
 
-Optional run file `grid.json` has `schema_version: 1`, `created_at` (Unix seconds),
+Optional run file `grid.json` has `schema_version` (2; files at 1 are still read), `created_at` (Unix seconds),
 the plan, provenance beside each non-null quantity, and `settings` with
 creation-time energy `region`, `country`, `price_source`, `live`, and
 `g_co2e_per_kwh`. Endpoint entries label planned sources as not fetched and their
@@ -545,7 +543,7 @@ other_names, note, error and answered. Retry state has the same meaning as price
 Optional `grid.json` addition `mix.at_start` contains `interval`, `shares`,
 `intensity` (value, method, scope, basis, kind, and nullable by_source factors),
 and `provenance`. It is written only from the cache when settings.live is true,
-without fetching. Schema version 1 and older optional-key readers are retained.
+without fetching.
 
 
 Representation and SSL analysis records use schema 2 (schema 1 remains readable).

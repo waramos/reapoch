@@ -204,7 +204,7 @@ A store may sit inside a project directory, for example `store = ".tt"` in `tt.l
 
 | Setting | Type | Default | Limits | What it does |
 |---|---|---|---|---|
-| `preference` | list of names | `[]` | At most 64 names | The order in which backends are tried when a run does not ask for one. The built-in order `rocm`, `cuda`, `directml`, `mps`, `cpu` is used when the list is empty, and for backends the list leaves out. A request for one backend (`tt run --backend`, the `TT_BACKEND` variable, or `backend` in the run's config) comes before this list. |
+| `preference` | list of names | `[]` | At most 64 names | The order in which backends are tried when a run does not ask for one. The built-in order `rocm`, `cuda`, `xpu`, `directml`, `mps`, `cpu` is used when the list is empty, and for backends the list leaves out. A request for one backend (`tt run --backend`, the `TT_BACKEND` variable, or `backend` in the run's config) comes before this list. |
 
 ### `[backends.environments]`
 
@@ -282,7 +282,7 @@ What a run records. All of these are portable, so they can be set per user or pe
 | `env_vars` | true or false | `true` | | The environment variables on the [allow-list](privacy.md) are recorded. | No environment variable is recorded anywhere in the run. |
 | `host_details` | true or false | `true` | | What identifies the machine and the user is recorded, in places that `tt export` leaves out. | No `local` block in `provenance.json`: no host name, user name, working directory, git root, interpreter or environment path, and no paths of the settings files. No host name in `status.json`. `launch.json` has no working directory, and only the kind and name of the environment. In the recorded command line (`shareable_argv`), any standalone argument that is an absolute path (such as a script path or the argument after a space-separated flag like `--config /abs/path.toml`) is cut to its last component, and any `name=value` or `--flag=value` argument whose value after `=` is an absolute path has that value cut to its last component while keeping `name=`. Process ids are still recorded. |
 
-Three things to know before turning switches off:
+Four things to know before turning switches off:
 
 - **A file that came with a project can turn a switch off, never back on.** A `tt.toml` you cloned, or a `tt.local.toml` that is committed or not approved, may switch recording off. It cannot switch on what your own settings turned off: that line is ignored, with a warning. Your global file and an approved `tt.local.toml` are your own and can set a switch either way.
 - **`host_details = false` takes away what `tt resume` needs.** The record then has no working directory and no environment path, and paths in the command are cut to their last part, so `tt resume` refuses such a run and says why. Continue it by starting the script yourself, in the same directory and environment, with `TT_RESUME_FROM=<run>` set. `tt analyze` runs in the current environment, or in the one given with `--env` or `--backend`.
@@ -352,8 +352,8 @@ Machine settings. Defaults for [`tt energy`](energy.md). The flags below overrid
 
 | Setting | Type | Default | Limits | Flag | What it does |
 |---|---|---|---|---|---|
-| `region` | text | `""` | catalogue code | `--region` | Choose once with `tt region set CODE`. |
-| `live` | boolean | `false` | | `tt energy --live / --no-live`, `tt grid --live` | Use the region’s opt-in live generation mix and intensity, with yearly fallback and comparison. |
+| `region` | text | `""` | catalogue code | `--region` | Choose once with `tt region set CODE`. Supplies the country's carbon factor, and the zone's price source unless `price_source` is set; wins over `country`, and `g_co2e_per_kwh` wins over it. An unknown code is reported and does not stop an energy account. [energy.md](energy.md#a-region) |
+| `live` | boolean | `false` | | `tt energy --live / --no-live`, `tt grid --live` | Use the region’s opt-in live generation mix and intensity; yearly figures fill missing intervals and are shown beside it. |
 | `other_watts` | number | not set | 0 to 1,000,000 | `--other-watts` | Your own constant estimate in watts for the rest of the machine (CPU, memory, fans, disks, losses). Multiplied by the covered time and labelled as entered, not measured. |
 | `price_per_kwh` | number | not set | 0 to 1,000,000 | `--price` | Entered electricity tariff per kWh; fallback when a configured source has no day price. `--price` overrides the source for this call. |
 | `use` | text | `"personal"` | `personal`, `enterprise` | | Enterprise installations cannot use services recorded as personal-only; Energinet instead requires an effective mirror for enterprise use (supplied by default for DK1 and DK2). Never read from shared `tt.toml`. |
@@ -363,15 +363,6 @@ Machine settings. Defaults for [`tt energy`](energy.md). The flags below overrid
 | `currency` | text | `""` | | `--currency` | Currency label for entered prices, such as `GBP`, `EUR` or `USD`; fetched prices supply their own currency. |
 | `country` | text | `""` | | `--country` | ISO 3166 alpha-3 country code (any case) or exact English area name from the bundled carbon table, or `WLD` for the world average. |
 | `g_co2e_per_kwh` | number | not set | 0 to 10,000 | `--intensity` | Hand-entered grid carbon intensity in g CO2e/kWh. Wins over `country` when both are set in configuration. |
-
-
-`energy.region` is a machine text setting, default empty: choose a catalogue code
-with `tt region set CODE`. It supplies the country's carbon factor and the zone's
-price source unless an explicit source is set. Entered intensity wins; region
-wins over `energy.country`. Unknown configured regions are reported without
-stopping energy accounts. `energy.live` is a machine boolean, default false,
-using the region’s live mix only when enabled; yearly figures fill missing intervals.
-See [energy.md](energy.md#a-region).
 
 ### `[ui]`
 
@@ -536,7 +527,7 @@ Registered models are copies outside the run and are never touched.
 ```
 
 - `capture` holds the values the run used, including a `timing_every` or `telemetry_interval` given to `tt.init()`.
-- `checkpoints` in `provenance.json` holds what the settings files said when the run started; a later `run.checkpoints.configure(...)` in the script is not written back to `provenance.json`, but is written as a `policy` record in `checkpoints/manifest.jsonl` when a checkpoint is saved. `tt gc` reads the latest `policy` record in `checkpoints/manifest.jsonl` first, then falls back to this `settings.checkpoints` table in `provenance.json`, and then to `val/loss` (`min`) if any checkpoint carries it.
+- `checkpoints` in `provenance.json` holds what the settings files said when the run started; a later `run.checkpoints.configure(...)` in the script is not written back to `provenance.json`, but is written as a `policy` record in `checkpoints/manifest.jsonl` when a checkpoint is saved, which [`tt gc`](#tt-gc) reads before this table.
 - `run.config` is the name of the file, without its directory.
 - `layers` names the files that contributed at least one setting. It never holds a path.
 

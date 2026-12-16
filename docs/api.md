@@ -138,10 +138,10 @@ Returned by the run list and embedded in run detail and live `run` messages.
 | `exit_code` | number or null | |
 | `failure` | object or null | `{type, message, stderr?, traceback?}` |
 | `last_step` | number or null | |
-| `peaks` | object | Maxima of observed `proc/vram_mb`, `gpu/vram_used_mb`, `proc/rss_mb`, `gpu/torch_peak_mb`, `gpu/temp_c`, `gpu/temp_hotspot_c`, `gpu/power_w`; absent keys were not read. A run that used the CPU only has no `gpu/` key here: those readings are the machine's, such as a desktop drawing on the card, and stay in the system series |
+| `peaks` | object | Maxima of observed `proc/vram_mb`, `gpu/vram_used_mb`, `proc/rss_mb`, `gpu/torch_peak_mb`, `gpu/temp_c`, `gpu/temp_hotspot_c`, `gpu/temp_mem_c`, `gpu/power_w`; absent keys were not read. A run that used the CPU only has no `gpu/` key here: those readings are the machine's, such as a desktop drawing on the card, and stay in the system series |
 | `question`, `prediction`, `baseline` | string or null | |
 | `instrumented` | boolean | false if the script never called `tt.init()` |
-| `backend` | string or null | `rocm`, `directml`, `cuda`, `mps`, `cpu` |
+| `backend` | string or null | `rocm`, `cuda`, `xpu`, `directml`, `mps`, `cpu` |
 | `backend_requested` | string or null | Registered request, current session request, or launch request, even if uninstrumented |
 | `backend_status` | string | `confirmed`, `reported`, `failed`, `fallback`, `mixed`, or `unverified`; see below |
 | `fallback_from` | string or null | Set when the requested backend was unavailable |
@@ -186,11 +186,6 @@ Arrays in one series have equal length. A `null` value is a gap; break the line 
 | `GET /api/runs/{id}/artifacts/{path}` | | The file, shown inline or sent as a download: see [Artifacts](#artifacts). 404 for a path that is not inside the run's `artifacts/` directory: see [Names in URLs](#names-in-urls). |
 | `GET /api/compare` | `runs` (comma-separated ids, at least two) | Comparison, below |
 | `POST /api/runs/{id}/stop` | Optional `{kind: "step" \| "epoch"}` or `{cancel: true}` | Empty body or `{}` requests `step`. Returns `{ok: true, stop_requested: "step" \| "epoch"}`. Cancel returns `{ok: true, stop_requested: null, cancelled: boolean}`; `cancelled` says whether a control file was removed, not whether the script had already acted. Kind and cancel are mutually exclusive. |
-
-Stop requests replace the previous kind. Unknown kinds, non-boolean `cancel`,
-unknown fields, and `kind` combined with `cancel: true` return 400. The existing
-host, origin and JSON content-type checks apply to all three forms. The run row's
-`stop_requested` reflects the control file, not an acknowledgement from the script.
 | `POST /api/runs/{id}/annotations` | JSON body: any of `{tags, add_tags, remove_tags, note, archived}`: each tag field a list of strings, `note` a string, `archived` a boolean | `{tags, note, archived}`. 400 if a field has another type, and nothing is written then. 415 if the body is not sent as `application/json`. |
 | `GET /api/runs/{id}/analysis` | | `[{name, kind, title, step, created}]`, oldest first. Entries of the run's analysis manifest whose `name` is not a result name are left out. |
 | `GET /api/runs/{id}/analysis/{name}` | | The full analysis record. Its images are artifacts at `analysis/{name}/{key}.png`; entries of `images` that would lead outside `artifacts/` are left out. 404 if `name` is not a result name. |
@@ -213,6 +208,8 @@ host, origin and JSON content-type checks apply to all three forms. The run row'
 | `GET /api/envs/jobs/{id}/log` | `after` (a line number, default 0) | `{lines: string[], next, done}`, or 404 |
 | `POST /api/envs/jobs/{id}/cancel` | | `{job: EnvJob}`. Needs actions: 403 without. 404 if unknown. |
 | `POST /api/envs/check` | JSON body: `{name}` | What the environment's interpreter reports. Needs actions: 403 without. 404 if nothing has that name. |
+
+A stop request (`POST /api/runs/{id}/stop`) replaces the previous kind. Unknown kinds, a non-boolean `cancel`, unknown fields, and `kind` with `cancel: true` return 400. The host, origin and JSON content-type checks apply to all three forms of the body. The run row's `stop_requested` reflects the control file, not an acknowledgement from the script.
 
 The state-changing endpoints (`POST` and `PUT`) return 403 to a request from another site: see [Security](#security). `POST /api/envs/plan` changes nothing, but it is a `POST` and is checked like one.
 
@@ -423,18 +420,18 @@ The five tools are always listed, found or not. They are looked for on `PATH` on
 | `tool` | `uv`, `pixi`, `venv`, `conda` or `mamba`, and only one that was found at start-up |
 | `python` | `3.9` to `3.19`, written like that. venv needs an interpreter of that version: the server's own, or a `pythonX.Y` that was on `PATH` at start-up |
 | `torch` | The name of a preset that is available here, or `none` |
-| `gpu_target` | Optional string or null. For Windows `rocm`, an AMD-listed concrete Windows target such as `gfx1010`; null or omitted recognises the cached GPU name. Refused for other builds or platforms. Windows ROCm supports uv and venv. |
+| `gpu_target` | Optional string or null, with `torch: "rocm"` on Windows or Linux: a concrete target that AMD lists for that system, such as `gfx1010`, which selects AMD's own build. Null or omitted: on Windows the cached GPU name is recognised; on Linux PyTorch's own ROCm build is planned, with a warning when the card looks unsupported. Refused for other builds and platforms. AMD's build supports uv and venv only. |
 | `packages` | At most 40 plain requirements: a name, optional extras in brackets, optional version specifiers. No address, path, option, space or environment marker, and no name that ends like an archive or a wheel (`.zip`, `.whl`, `.tar.gz` and the like), which pip and uv would read as a file |
 | `root` | A root id from `/api/envs/tools` |
 | `path` | With `root: "store"` it must be empty, and the environment goes to `envs/<name>` in the store. With a workspace root it is a relative path below that root, written with `/` |
-| `register_as` | `rocm`, `cuda`, `directml`, `mps`, `cpu` or null |
+| `register_as` | `rocm`, `cuda`, `xpu`, `directml`, `mps`, `cpu` or null |
 | `project` | null, or `{"name": ...}` to start a project in the directory `path` names, with the environment at its default place inside it. Needs a workspace root |
 
 Any other key is refused, so a request cannot bring its own steps, a path to a tool, an interpreter or a package index: the index of a PyTorch build comes from the preset table. A `path` is refused if it is absolute, has a drive letter or any other `:`, a backslash, an empty, `.` or `..` part, a part that Windows reads as a device or would rename, or if it passes through a symbolic link or a junction below the root. The directory must not exist yet, except for pixi, which may be given a directory that holds no environment, no `pixi.toml` and no `pixi.lock`, and in which `.gitignore` and `.gitattributes` are not links: pixi writes all four, and a manifest or lock file that is already there would decide what is installed and from where.
 
 A request that is not acceptable gets 400 with `{"detail": string[]}`: every problem at once, each a sentence.
 
-Preset objects from `GET /api/envs/tools` include `needs_gpu_target`, true for Windows ROCm. A plan or job's `request` includes the resolved `gpu_target` (null for other builds), and its copied command includes `--gpu-target` when applicable. The plan's `warnings` include the recognised GPU and selected target, the build's driver requirement, and AMD's warning for targets not marked Sanity Tested. Unknown GPU names are refused with the lookup URL and instructions to supply a target. The form should allow an explicit target or automatic recognition and display these notes.
+Preset objects from `GET /api/envs/tools` include `needs_gpu_target`, true for Windows ROCm. A plan or job's `request` includes the resolved `gpu_target` (null for other builds), and its copied command includes `--gpu-target` when applicable. The plan's `warnings` include the recognised GPU and selected target, the build's driver requirement, and AMD's warning for targets not marked Sanity Tested. On Windows, an unknown GPU name is refused with the lookup URL and instructions to supply a target. The dashboard's form has no target field yet, and shows these warnings ([environments.md](environments.md#from-the-dashboard)).
 
 `POST /api/envs/plan` answers with what would happen, and does none of it:
 
@@ -534,9 +531,9 @@ Comment lines (starting with `:`) are sent every 15 seconds to keep the connecti
 | `gpu/clock_mhz`, `gpu/mem_clock_mhz` | Graphics and memory clocks, MHz (ADL or NVML) |
 | `gpu/gfx_voltage_mv`, `gpu/mem_voltage_mv`, `gpu/soc_voltage_mv` | Graphics, memory and SoC voltage, mV (Windows AMD ADL) |
 
-Memory keys use bytes / 1024², retaining the existing MB display label. NVML also supplies `gpu/util`, VRAM used/total, and `proc/vram_mb` when reported for that PID. It does not provide fan RPM or hotspot temperature here. All sensor keys are conditional on successful calls and support; missing values are omitted, never estimated.
+Memory keys use bytes / 1024², labelled MB. NVML also supplies `gpu/util`, VRAM used/total, and `proc/vram_mb` when reported for that PID. It does not provide fan RPM or hotspot temperature here. All sensor keys are conditional on successful calls and support; missing values are omitted, never estimated.
 
-`GET /api/runs/{id}/system` returns `{series, metadata}`, where `metadata` maps each series key to `{label, unit}`. Run detail provides the same metadata for its `system_keys`. Unknown keys retain their key as label and an empty unit. The existing series layout is unchanged. The current frontend still uses fixed chart groups and suffix-based peak units rather than reading `system_metadata`, and omits less common keys such as voltages, fan RPM and regulator temperatures.
+`GET /api/runs/{id}/system` returns `{series, metadata}`, where `metadata` maps each series key to `{label, unit}`. Run detail provides the same metadata for its `system_keys`. Unknown keys retain their key as label and an empty unit. The current frontend still uses fixed chart groups and suffix-based peak units rather than reading `system_metadata`, and omits less common keys such as voltages, fan RPM and regulator temperatures.
 
 Source precedence, selection limits and CUDA mask handling are described in [architecture section 9](../ARCHITECTURE.md#9-telemetry-and-step-time-breakdown).
 
@@ -580,7 +577,7 @@ Metric and task declarations are merged with the current `declarations.json` und
 the store's file lock. Independent processes declaring different metrics or a
 task preserve each other's declarations; a later declaration of the same field
 takes precedence. The single-writer rule for scalar logs and other run files
-still applies. No run-file keys or schema versions change.
+still applies.
 
 ## Dashboard electricity accounts and region settings
 
@@ -670,8 +667,7 @@ is the refreshed `/api/regions` document, showing the settings actually in force
 This machine-setting write requires `tt serve --allow-actions`; otherwise it
 returns 403 with `tt region set CODE` and `tt config set energy.live true` as
 terminal alternatives. It uses the same loopback host, origin, fetch-site and
-JSON content-type checks as the other writes. Actions cannot be enabled with
-`--allow-any-host`. Choosing a region or enabling live data never fetches data
+JSON content-type checks as the other writes. Choosing a region or enabling live data never fetches data
 in the server; it changes what subsequent terminal commands may fetch.
 
 Run rows include `result`: `{metric, value, step, kind: "best"}` for the declared primary metric, or `null` without a primary metric with a best value. This uses the same declared direction and best-value lookup as `tt ls`; it does not fall back to loss. Cached summaries are refreshed automatically.

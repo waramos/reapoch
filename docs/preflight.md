@@ -100,7 +100,7 @@ When a resource is `tight` or `does not fit`, **Why** explains the shortfall and
 - **Weights and gradients**: weights count parameters and buffers; gradients count only trainable parameters.
 - **Optimiser state**: plain SGD needs 0 state copies, momentum SGD needs 1, and Adam, AdamW, and RMSprop need 2. An optimiser instance uses its existing tensor state and falls back to this table for uninitialised parameters, recognising `momentum` and `amsgrad` options.
 - **Activations kept for backward**: storage (the memory shared by a tensor and its views) kept to compute gradients is counted once per unique storage, excluding parameters, buffers, and the batch.
-- **Backward working space**: 2 copies of the largest tensor seen during the forward and backward passes, including frozen layers. Unsupported storage kinds, such as sparse tensors, are skipped.
+- **Backward working space**: 2 copies of the largest tensor among the forward pass's module inputs and outputs and the tensors kept for backward, including frozen layers. Unsupported storage kinds, such as sparse tensors, are skipped.
 - **The batch itself**: counted per example from the sample batch tensors.
 - **Small CPU samples**: the check runs copies at batch sizes 1 and 2, or 2 and up to 4 for batch normalisation. It fits a fixed part plus a per-example part and extends the line to the requested batch. With only one size, all measured memory is treated as per-example.
 - **Mixed precision**: wide floating-point storage (above 2 bytes per element) uses 2 bytes per element for batches and activations; integer inputs, weights, and gradients keep their sizes. `torch.autocast` is not executed.

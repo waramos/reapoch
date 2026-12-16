@@ -238,7 +238,7 @@ Reapoch was built on one Windows 11 machine with a Radeon RX 5700 XT. The short 
 - **Model analyses are exercised on small models**, and cost scales with model and data size (`--option max_batches=N`, `--option points=N`).
 - **`tt repro` does not start the training environment** to inspect its installed packages.
 - **Not built:** importing TensorBoard or CSV logs, an image, table or histogram type in the SDK (an image is logged as a file with `run.log_artifact(path, step=N)`, and the dashboard previews it), alerts, and a shared or hosted dashboard. Integrations are Transformers and Lightning only.
-- **`tt pull` skips any single file over 256 MiB**, including a checkpoint asked for with `--checkpoints`, and names each file it skips. Copy larger files by another route.
+- **`tt pull` brings at most 256 MiB of one file in one pull.** A file with more than that to send, such as a large checkpoint asked for with `--checkpoints`, is named with its size on standard error and stays on the remote: copy it by another route. A log that grows past that size still sends its new lines.
 - **One GPU, one machine to start runs from**: no multi-GPU orchestration or remote authentication. Runs on other machines can be pulled in live with `tt pull` (SSH or Colab); starting them remotely is planned.
 
 ## Stability
