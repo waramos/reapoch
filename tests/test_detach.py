@@ -487,6 +487,14 @@ def test_what_a_killed_supervisor_leaves_behind(store, tmp_path, capsys):
     reader = find_run(run_id)
     try:
         _until(lambda: reader.state() == "running", "the run to start")
+
+        # The script prints once, just after `tt.init`. A kill before that print would leave
+        # the print a pipe with no reader: it would raise BrokenPipeError and fail the run.
+        def printed() -> bool:
+            out = reader.paths.stdout
+            return out.is_file() and "hello from the detached run" in out.read_text("utf-8")
+
+        _until(printed, "the script's line")
         supervisor = reader.status()["supervisor_pid"]
         training = reader.status()["pid"]
         os.kill(supervisor, 9)
