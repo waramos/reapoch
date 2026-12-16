@@ -1,28 +1,28 @@
 # The first ten minutes
 
-This path takes you from an install to a recorded, compared run and a dashboard, and then to your own script. It needs Python 3.11 or later and nothing else: no GPU, no download, no account. Run the steps in order. The output below is what a run on Linux printed; ids, times and the small differences in the last digits will be yours.
+Walk from install to a recorded run, comparison, dashboard, and your own script. Needs Python 3.11 or later only: no GPU, download, or account. Run the steps in order. Outputs below are from Linux; ids, times, and trailing digits will vary.
 
 ## 1. Install
 
-Reapoch is not on a package index yet, so install it from a checkout of this repository, in its top directory:
+Reapoch is not on a package index yet, so install from a checkout in its top directory:
 
 ```bash
 pixi install                 # then put `pixi run` in front of every tt below
 ```
 
-or, in a Python 3.11 or later environment of your own:
+or in your own Python 3.11 or later environment:
 
 ```bash
 pip install -e ".[server]"   # the server extra is what `tt serve` needs
 ```
 
-Check that the command is there:
+Verify the command:
 
 ```bash
 tt
 ```
 
-You should see the overview of the commands, starting with `tt records, compares and explains training runs, on this machine only.` and the group `Start here`. Everything below is also listed there.
+This prints the command overview starting with `tt records, compares and explains training runs, on this machine only.` and `Start here`. Everything below is listed there.
 
 ## 2. Run the demo
 
@@ -37,7 +37,7 @@ tt demo
   next: tt show 20261117-113431-ia98, tt metrics 20261117-113431-ia98, tt serve
 ```
 
-That trained a tiny model, a logistic regression on generated points, written in plain Python (`src/training_tracker/demo.py`), in about two seconds. `tt` ran it as a supervised run in a project called `demo`: it watched the process, kept its output and recorded the result in plain files under `~/.training-tracker`. The last line names what to try next, with the run's id filled in.
+That trained a plain-Python logistic regression on generated points (`src/training_tracker/demo.py`) in about two seconds inside project `demo`. `tt` supervised the process, kept its output, recorded the result in plain files under `~/.training-tracker`, and suggested next commands with the run id.
 
 ## 3. List your runs
 
@@ -51,7 +51,7 @@ ID                    NAME       PROJECT  STATE     BACKEND                     
 20261117-113431-ia98  demo-ia98  demo     finished  cpu (reported, not checked)  160    best val/accuracy=0.9  ...
 ```
 
-The table is wider than most terminals and ends with the time and some flags; the part shown here is the part to read. There is one run, `finished`, with 160 steps. `cpu (reported, not checked)` under `BACKEND` is expected: the demo explicitly reports `cpu` with no device check, and `METRIC` shows the best value of its declared primary metric, `val/accuracy`.
+The full table is wider than most terminals and ends with the time and some flags; the leading columns shown here are the part to read. `BACKEND` says `cpu (reported, not checked)`, as expected, because the demo explicitly reports `cpu` without a device check, and `METRIC` shows the best value of its declared primary metric, `val/accuracy`.
 
 ## 4. Look at the run
 
@@ -59,7 +59,7 @@ The table is wider than most terminals and ends with the time and some flags; th
 tt show latest
 ```
 
-`latest` means the newest run. An id, a unique start of one, or the run's name work as well. The output is long; its main parts, shortened:
+`latest` picks the newest run; an id, unique prefix, or run name also works. Main parts of the output (shortened):
 
 ```
 20261117-113431-ia98  demo-ia98  [finished]
@@ -98,7 +98,7 @@ step time (mean of 3 profiled steps)
   total          10.18 ms   (not synchronised: no backend registered)
 ```
 
-Read it from the top. The `config` is what the script ran with, and `code` and `environment` are what it ran on, so that the run can be repeated. The training loss fell from about 1 to 0.18 and the validation accuracy rose from 0.68 to 0.9. The `step time` block says where each step went: here almost all of it was `compute`, because the demo has no data loading to wait for. A `peaks` block that follows lists the highest GPU and memory readings taken from outside the process; on a machine without a supported GPU it is shorter.
+From the top: `config`, `code`, and `environment` record how to repeat the run. Training loss fell from about 1 to 0.18 and validation accuracy rose from 0.68 to 0.9. `step time` breaks down each step (mostly `compute`, with no data loading). A `peaks` block follows with GPU and memory maxima read from outside the process (shorter without a supported GPU).
 
 ## 5. Read one metric
 
@@ -118,7 +118,7 @@ val/accuracy: 8 of 8 points (8 in run)
   159  0.9
 ```
 
-Each line is a step and a value: the demo checks the validation set after each of its 8 epochs, every 20 steps. `tt metrics latest` with no name gives the summary of all of them.
+Each line is a step and value: the demo evaluates after each of its 8 epochs (every 20 steps). `tt metrics latest` alone summarises all metrics.
 
 ## 6. Run it again with another setting, and compare
 
@@ -133,7 +133,7 @@ tt demo lr=0.5
   next: tt show 20261117-113436-ewug, tt metrics 20261117-113436-ewug, tt serve
 ```
 
-`lr=0.5` is a `key=value` override of the script's configuration, the same as `tt run -- python train.py lr=0.5` would give. Now compare the two runs by their ids, which `tt ls` shows:
+`lr=0.5` overrides the script's configuration, just like `tt run -- python train.py lr=0.5`. Compare both runs by their ids from `tt ls`:
 
 ```bash
 tt compare 20261117-113436-ewug 20261117-113431-ia98
@@ -159,7 +159,7 @@ key  3436-ewug  3431-ia98
 lr   0.5        0.05
 ```
 
-The first lines name the best run on the shared primary metric (`val/accuracy`) and its margin, then say what differs between the runs: only the configuration. `cautions` follows the headline and change summary; what it prints depends on the recorded differences and state, and here it notes that each side is a single run (so a difference may be within seed noise). Next come the summary table (with `state`, `backend` as `cpu (reported, not checked)`, `time`, and GPU energy when measured) and `config differences` showing `lr`. Tables for `metrics (last value)`, `declared metrics (best value and step)` and step time follow.
+The header names the best run on the shared primary metric (`val/accuracy`), its margin, and what differs (only `config`). `cautions` depends on recorded differences and state; here it notes that each side is a single run (so a difference may be within seed noise). Summary (`state`, `backend` as `cpu (reported, not checked)`, `time`, and GPU energy when measured) and `config differences` (`lr`) follow, then `metrics (last value)`, `declared metrics (best value and step)`, and step time.
 
 ## 7. See it in the dashboard
 
@@ -171,11 +171,11 @@ tt serve
 [tt] dashboard at http://127.0.0.1:8765  (store: ~/.training-tracker)
 ```
 
-Open that address in your browser. The dashboard reads the same files: the list of runs, each run's curves and step time, and a comparison view. It is served from your machine only. Stop it with Ctrl+C. (`tt serve` needs the server dependencies of step 1; if they are missing it says how to install them. `--no-browser` stops it opening a tab, and `--port` changes the port.)
+Open that URL in a browser to view the run list, curves, step time, and comparison view from the same local files. It is served from your machine only. Stop with Ctrl+C. (`tt serve` needs the `server` extra from step 1 and says how to install it if missing; `--no-browser` skips opening a tab, and `--port` changes the port.)
 
 ## 8. Your own script
 
-The demo is a template. This is the smallest script that records a run, taken from it:
+The minimal tracked script, adapted from the demo:
 
 ```python
 import training_tracker as tt
@@ -196,21 +196,21 @@ for epoch in range(1, cfg.epochs + 1):
 run.finish()
 ```
 
-`my_batches`, `train_step` and `evaluate` are yours. Save it as `train.py` and run it under supervision:
+Provide `my_batches`, `train_step`, and `evaluate`, save as `train.py`, and run under supervision:
 
 ```bash
 tt run -- python train.py lr=0.1
 ```
 
-`tt run` prints the launching and finished lines (plus the `next:` hint on a terminal) when it ends, with the new run's id, so you can go straight to `tt show latest`. Without `tt`, `python train.py` records the run all the same, only without the supervision. [`demo.py`](../src/training_tracker/demo.py) is the same idea in full, with `declare_task`, a validation pass each epoch and an epoch-level stop check; [api.md](api.md) lists everything the SDK does. For PyTorch, with the backend check and the step-time breakdown on a GPU, see the example in the [README](../README.md#one-script-two-environments).
+`tt run` prints the launch and finish lines (plus `next:` on a terminal) with the new run id for `tt show latest`. Running `python train.py` directly still records the run, without supervision. See [`demo.py`](../src/training_tracker/demo.py) for `declare_task`, epoch validation, and epoch-level stop checks, [api.md](api.md) for the full SDK, and the [README](../README.md#one-script-two-environments) for a PyTorch example with the backend check and GPU step-time breakdown.
 
 ## Where next
 
-- [Commands and features](commands.md): every command, `tt run --detach`, queues and sweeps, searches with cuts, remote runs.
-- [The SDK and the local API](api.md): what a script can log and declare, and what the dashboard serves.
-- [Environments](environments.md): run each training in the Python environment it needs.
-- [Configuration](configuration.md): settings, per project and per machine.
-- [Training library callbacks](integrations.md): Transformers and Lightning without changing their loops.
+- [Commands and features](commands.md): CLI commands, `tt run --detach`, queues, sweeps, staged search, remote runs.
+- [The SDK and the local API](api.md): script logging, declarations, and dashboard API.
+- [Environments](environments.md): per-training Python environments.
+- [Configuration](configuration.md): per-project and per-machine settings.
+- [Training library callbacks](integrations.md): Transformers and Lightning callbacks, without changing their loops.
 - [JSON output](json.md): `--json` for scripts and agents.
 - [What has been tested](limits.md): what ran on real hardware and what ran against fakes.
-- [Privacy](privacy.md): what is recorded and what is never sent anywhere.
+- [Privacy](privacy.md): what is recorded and what is never sent.
