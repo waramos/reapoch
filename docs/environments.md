@@ -58,9 +58,9 @@ A tool is looked for in the directories of `PATH` and nowhere else. It is asked 
 
 ```
 tt env create NAME --tool {uv,pixi,venv,conda,mamba} [--path DIR | --in-store] [--python VERSION]
-              [--torch {none,cpu,cuda,rocm,directml}] [--gpu-target gfxNNNN] [--with PACKAGE ...]
+              [--torch {none,cpu,cuda,rocm,xpu,directml}] [--gpu-target gfxNNNN] [--with PACKAGE ...]
               [--set {analysis}] [--index-url URL] [--register-as BACKEND] [--global | --local]
-              [--dry-run]
+              [--dry-run] [--yes]
 ```
 
 | Option | What it does |
@@ -283,7 +283,7 @@ Run the smoke test before you trust the environment: an install that succeeds sa
 - Run `tt doctor --smoke --backend rocm -e amd-env` before training. It trains a small convolutional model with batch normalisation for this reason, and fails on a build with the fault.
 - A nightly build changes from day to day. When one passes, keep that environment and do not recreate it without need. If one fails the smoke test, try again a day or two later, or keep using the environment that passed.
 - To try the stable release, for example after AMD publishes a new one, name it: `--index-url https://stable.repo.amd.com/rocm/whl-next/`. If its smoke test passes on your card, the entry for gfx1010 in `envs/gpu_targets.py` can go: please report it.
-- On Windows the stable release stays the default for these cards: whether it has the same fault there is not known ([windows-check.md](windows-check.md)).
+- On Windows the stable release stays the default for these cards, although it has the same fault there: on an RX 5700 XT the nuclei example's `train.py` failed with `miopenStatusUnknownError`, and `train_native_bn.py`, which uses PyTorch's own batch normalisation, trained ([the example](../examples/nuclei_unet/README.md)). Whether the nightly channel trains on Windows is not known ([windows-check.md](windows-check.md)): until it has, run the smoke test, and train models with batch normalisation the way `train_native_bn.py` does.
 
 Never set `HSA_OVERRIDE_GFX_VERSION` to make a build accept a card it has no code for: on a card that also drives the screen, that can freeze the desktop.
 

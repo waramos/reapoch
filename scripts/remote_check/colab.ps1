@@ -3,9 +3,9 @@
 Run remote GPU verification on Google Colab via google-colab-cli.
 
 .NOTES
-Unsupported on native Windows by Google's Colab CLI (which supports Linux
-and macOS only; see _agent/colab-docs/README.md). On Windows, prefer running
-scripts/remote_check/colab.sh inside WSL unless you have a supported setup.
+Unsupported on native Windows by Google's Colab CLI, which supports Linux
+and macOS only. On Windows, prefer running scripts/remote_check/colab.sh
+inside WSL unless you have a supported setup.
 #>
 
 param(

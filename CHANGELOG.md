@@ -6,7 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [0.1.0] - unreleased
 
-- `examples/lausanne_mra/` trains a small 3D U-Net to find intracranial aneurysms in TOF-MRA (OpenNeuro ds003949), split by subject, with detection metrics per lesion and per subject on whole held-out scans, and a driver that runs it on a Colab GPU and follows it with `tt pull`. Tested offline on synthetic scans, and run once on a Colab T4 (one seed), where what it trains is not yet a usable detector. `examples/vessel_3d/` gained a test.
+- `examples/lausanne_mra/` trains a small 3D U-Net to find intracranial aneurysms in TOF-MRA (OpenNeuro ds003949), split by subject, with detection metrics per lesion and per subject on whole held-out scans, and a driver that runs it on a Colab GPU and follows it with `tt pull`. Tested offline on synthetic scans, and trained twice on a Colab T4 (seed 0) and scored once more; neither model is a usable detector. `examples/vessel_3d/` gained a test.
 
 - `examples/lausanne_mra/cases.py` reads one or two runs' per-subject results and prints proportions with Wilson intervals, tied scores and, between two runs, what flipped with an exact sign test. `examples/vessel_3d/` asks whether a 3D classifier gains from a 2D ImageNet checkpoint (one seed per arm so far: it did not). `examples/nuclei_unet/train_native_bn.py` and `examples/mnist_vae/train_conv.py` are variants of their examples, with PyTorch's own batch normalisation and a convolutional VAE.
 - `tt show` of a running run with a whole number of `epochs` in its config and a logged `epoch` metric prints an `estimate` line, such as `about 39 min left (1 of 40 epochs took 1m03s; a rough guess)`.

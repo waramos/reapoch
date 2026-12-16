@@ -1,6 +1,6 @@
 # Checking Reapoch on another machine
 
-Reapoch was built on one Windows machine with one AMD card. Its tests cover NVIDIA cards, Linux and the CUDA backend with stand-ins only. `scripts/remote_check/` is a kit that runs the real thing on another machine in one go and brings the evidence back as one zip file.
+Reapoch was built on one Windows machine with one AMD card. Its automated tests cover NVIDIA cards and the CUDA backend with stand-ins; this kit has since run the real thing on hosted Tesla T4, L4 and A100 cards ([limits.md](limits.md)). `scripts/remote_check/` is a kit that runs the real thing on another machine in one go and brings the evidence back as one zip file.
 
 It has two parts:
 
