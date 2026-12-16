@@ -327,6 +327,27 @@ def test_without_a_history_the_checkpoints_are_used_and_the_model_is_restored(tm
     assert all(not module._forward_hooks for module in model.modules())
 
 
+def test_a_checkpoint_that_is_the_model_s_own_state_dict_is_read_as_it_was() -> None:
+    # `model.state_dict()` hands out the model's live tensors, which loading the checkpoints
+    # before it overwrites.
+    history = rotating_groups()
+    model = torch.nn.Sequential(torch.nn.Linear(32, 6, bias=False))
+    with torch.no_grad():
+        model[0].weight.copy_(history[-1])
+    earlier = [(step, {"0.weight": values}) for step, values in enumerate(history[:-1])]
+
+    def picture(last: dict) -> dict:
+        trajectory = [*earlier, (7, last)]
+        ctx = Context(model, "cpu", inputs=torch.eye(32), layers=["0"], trajectory=trajectory)
+        return m_phate(None, ctx, max_timepoints=3)
+
+    copied = picture({"0.weight": history[-1].clone()})
+    live = picture(model.state_dict())
+    assert live["steps"] == copied["steps"] == [0, 4, 7]
+    assert live["points"] == copied["points"]
+    assert torch.equal(model[0].weight, history[-1])
+
+
 def test_records_made_with_another_limit_are_left_out_of_the_history(tmp_path) -> None:
     ctx = record_rotating_groups(tmp_path)
     index = tmp_path / "artifacts" / "activations" / "index.jsonl"

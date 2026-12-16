@@ -76,9 +76,8 @@ def _chosen(
     dead = int((activity == 0).sum())
     where = f" on these {samples} examples" if samples else " on the analysis inputs"
     if units is None:
-        values = [
-            i for i in activity.argsort(descending=True, stable=True).tolist() if activity[i] > 0
-        ]
+        order = activity.argsort(descending=True, stable=True)
+        values = order[activity[order] > 0].tolist()
         count = min(len(values), max_units)
         picked = "the most active unit" if count == 1 else f"the {count} most active units"
         note = f" Chose {picked}" + (
@@ -301,9 +300,9 @@ def dead_units(
         frequencies = counts.float() / samples
         dead = int((counts == 0).sum())
         count = len(counts)
-        selected = [i for i in frequencies.argsort(stable=True).tolist() if 0 < frequencies[i] < 1][
-            :display_limit
-        ]
+        order = frequencies.argsort(stable=True)
+        ranked = frequencies[order]
+        selected = order[(ranked > 0) & (ranked < 1)][:display_limit].tolist()
         dead_indices = (counts == 0).nonzero().flatten().tolist()
     return b.report(
         sink,

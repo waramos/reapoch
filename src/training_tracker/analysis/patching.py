@@ -25,6 +25,7 @@ from . import (
     to_device,
 )
 from .hooks import capture, first_tensor, intervene, preserved, unit_axis
+from .units import _images
 
 Metric = Callable[..., torch.Tensor]
 
@@ -489,18 +490,6 @@ def attribution_patching(
     )
 
 
-def _images(output: Any, render: Callable | None) -> torch.Tensor | None:
-    value = render(output) if render else first_tensor(output)
-    if not isinstance(value, torch.Tensor):
-        return None
-    value = value.detach().float().cpu()
-    if render is None and value.dim() == 4 and value.shape[1] in (1, 3):
-        value = value[:, 0] if value.shape[1] == 1 else value.permute(0, 2, 3, 1)
-    if value.dim() == 3 or value.dim() == 4 and value.shape[-1] == 3:
-        return value.clamp(0, 1)
-    return None
-
-
 def steering(
     sink: Sink | None,
     model: torch.nn.Module,
@@ -574,7 +563,7 @@ def steering(
             with intervene(model, {layer: edit}):
                 output = call(inputs)
             values.append(float(_score(output, metric, notes, (inputs, targets))))
-            shown = _images(output, render)
+            shown = _images(output if render is not None else first_tensor(output), render)
             if shown is not None:
                 items = []
                 for image_index, image in enumerate(shown[:max_images]):

@@ -301,6 +301,22 @@ def test_interpolation_handles_batchnorm_buffers():
     assert model[1].num_batches_tracked.dtype == torch.long
 
 
+@pytest.mark.parametrize("live", ["state_a", "state_b"])
+def test_interpolation_from_the_model_s_own_state_dict(live):
+    # `model.state_dict()` hands out the tensors each point is written into: they must be
+    # read as they were, not as the points before left them.
+    model = make_mlp(False)
+    other = mlp_trajectory(model, 2)[0][1]
+    copied = {key: value.clone() for key, value in model.state_dict().items()}
+    states = (copied, other) if live == "state_a" else (other, copied)
+    expected = ls.interpolate(None, model, mse, LOADER, DEVICE, *states, points=5, extend=0.0)
+    states = (model.state_dict(), other) if live == "state_a" else (other, model.state_dict())
+    before = snapshot(model)
+    data = ls.interpolate(None, model, mse, LOADER, DEVICE, *states, points=5, extend=0.0)
+    assert data["loss"] == expected["loss"]
+    assert_unchanged(model, before)
+
+
 # --- state preservation ------
 
 
@@ -326,6 +342,28 @@ def test_model_unchanged_when_loss_fn_raises(tmp_path, name, training):
         RUNNERS[name](model, plain_sink(tmp_path), failing(after=2))
     assert_unchanged(model, before)
     assert list_results(tmp_path / "run") == []
+
+
+@pytest.mark.parametrize(
+    "measure",
+    [
+        lambda m, f: sh.top_eigenvalue(m, f, LOADER, DEVICE, iterations=2, max_batches=1),
+        lambda m, f: sh.hessian_trace(m, f, LOADER, DEVICE, samples=2, max_batches=1),
+        lambda m, f: sh.sam_sharpness(m, f, LOADER, DEVICE, max_batches=1),
+    ],
+    ids=["top_eigenvalue", "hessian_trace", "sam_sharpness"],
+)
+def test_sharpness_clears_gradients_a_loss_fn_leaves(measure):
+    def loss_fn(model, batch):
+        loss = mse(model, batch)
+        if torch.is_grad_enabled():
+            loss.backward(retain_graph=True)  # as a training step's loss function might
+        return loss
+
+    model = make_mlp(True)
+    before = snapshot(model)
+    measure(model, loss_fn)
+    assert_unchanged(model, before)
 
 
 # --- random_direction ------

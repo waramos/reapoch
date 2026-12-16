@@ -75,6 +75,34 @@ def test_dead_units_are_counted_before_an_in_place_relu():
     assert torch.equal(activations[:, 0], torch.tensor([-1.0, -3.0, -2.0]))
 
 
+def test_only_the_entries_that_share_the_model_s_memory_are_copied():
+    class Odd(torch.nn.Module):
+        """A sparse buffer and extra state, which have no dense storage to compare."""
+
+        def __init__(self):
+            super().__init__()
+            self.linear = torch.nn.Linear(2, 2)
+            self.register_buffer("mask", torch.eye(2).to_sparse())
+
+        def get_extra_state(self):
+            return {"any": "object"}
+
+        def set_extra_state(self, state):
+            pass
+
+    model = Odd()
+    live = model.state_dict()
+    state = hooks._unshared(model, live)
+    for key in ("linear.weight", "linear.bias"):
+        assert torch.equal(state[key], live[key])
+        assert state[key].untyped_storage().data_ptr() != live[key].untyped_storage().data_ptr()
+    assert state["mask"] is live["mask"] and state["_extra_state"] is live["_extra_state"]
+    # The module versions load_state_dict reads are kept beside the tensors.
+    assert state._metadata is live._metadata
+    separate = dict(state)
+    assert hooks._unshared(model, separate) is separate
+
+
 @pytest.mark.parametrize("shift", [-7, -1, 0, 1, 3, 5, 12])
 @pytest.mark.parametrize("axis", [-2, -1])
 def test_the_slice_built_roll_matches_torch_roll(shift, axis):

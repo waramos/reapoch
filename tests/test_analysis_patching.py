@@ -236,6 +236,32 @@ def test_steering_has_computable_linear_effect_and_gallery(tmp_path):
     _unchanged(model, before)
 
 
+def test_steering_shows_the_first_tensor_of_an_output_without_a_render_function():
+    class Pictures(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.signal = torch.nn.Identity()
+
+        def forward(self, x):
+            x = self.signal(x)
+            return torch.sigmoid(x).reshape(-1, 1, 2, 2), x.sum(dim=1)
+
+    data = patching.steering(
+        None,
+        Pictures(),
+        torch.zeros(3, 4),
+        torch.ones(1, 4),
+        torch.zeros(1, 4),
+        "signal",
+        lambda output: output[1],
+        strengths=[0, 1],
+        max_images=2,
+    )
+    # One channel of an `(N, 1, H, W)` tensor is a grey picture.
+    (gallery,) = [item for item in data["blocks"] if item["type"] == "gallery"]
+    assert [len(group["items"]) for group in gallery["groups"]] == [2, 2]
+
+
 def test_steering_without_image_output_and_failure_cleanup():
     model = Branches()
     before = _snapshot(model)

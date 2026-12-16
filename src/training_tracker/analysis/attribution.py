@@ -564,20 +564,30 @@ def _background(x: torch.Tensor, background: torch.Tensor, limit: int) -> torch.
     return chosen.detach().to(device=x.device, dtype=x.dtype)
 
 
+@torch.no_grad()
+def _expected(
+    forward: Forward, base: torch.Tensor, tg: torch.Tensor | None, count: int, batch: int
+) -> torch.Tensor:
+    """Each example's mean background score for its target, from one pass over the background."""
+    parts: list[list[torch.Tensor]] = [[] for _ in range(count)]
+    for s in _chunks(len(base), batch):
+        chunk = base[s : s + batch]
+        output = forward(chunk)
+        # Read before the next call: a forward may reuse its output's memory.
+        for i, part in enumerate(parts):
+            target = None if tg is None else tg[i].expand(len(chunk))
+            part.append(_select(output, target).detach().float().cpu())
+    return torch.stack([torch.cat(part).mean() for part in parts])
+
+
 def _shap_result(
     forward: Forward,
     x: torch.Tensor,
-    base: torch.Tensor,
+    expected: torch.Tensor,
     tg: torch.Tensor | None,
     values: list[torch.Tensor],
     batch: int,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    expected = torch.stack(
-        [
-            _scores(forward, base, None if tg is None else tg[i].expand(len(base)), batch).mean()
-            for i in range(len(x))
-        ]
-    )
     stacked = torch.stack([value.detach().float().cpu() for value in values])
     delta = stacked.flatten(1).sum(dim=1) - (_scores(forward, x, tg, batch) - expected)
     return stacked, delta, expected
@@ -632,7 +642,8 @@ def gradient_shap(
                 chunk_targets = None if tg is None else tg[i].expand(len(b))
                 total = total + (diff * _input_grad(forward, points, chunk_targets)).sum(dim=0)
             values.append(total / samples)
-        return _shap_result(forward, x, base, tg, values, batch)
+        expected = _expected(forward, base, tg, len(x), batch)
+        return _shap_result(forward, x, expected, tg, values, batch)
 
 
 def _regions(x: torch.Tensor, grid: int | tuple[int, int]) -> tuple[torch.Tensor, int]:
@@ -725,11 +736,11 @@ def kernel_shap(
     values = []
     with _eval_mode(forward, model), torch.no_grad():
         tg = _resolve_targets(forward, x, targets, batch)
+        background = _expected(forward, base, tg, len(x), batch)
         for i in range(len(x)):
             xi = x[i]
             ti = None if tg is None else tg[i]
-            target = None if ti is None else ti.expand(len(base))
-            expected = _scores(forward, base, target, batch).mean()
+            expected = background[i]
             gap = _scores(forward, xi[None], _slice(tg, i, i + 1), 1)[0] - expected
             if masks is None:
                 phi = gap.reshape(1)
@@ -752,7 +763,7 @@ def kernel_shap(
                 rest = solved.solution[:, 0].float()
                 phi = torch.cat((rest, (gap - rest.sum()).reshape(1)))
             values.append((phi / counts)[cells].reshape(xi.shape))
-        return _shap_result(forward, x, base, tg, values, batch)
+        return _shap_result(forward, x, background, tg, values, batch)
 
 
 def deep_shap(
@@ -806,7 +817,8 @@ def deep_shap(
             for i in range(len(x)):
                 explainer = DeepLiftShap(_Score(None if tg is None else tg[i]))
                 values.append(explainer.attribute(x[i : i + 1].clone(), baselines=base)[0].detach())
-        return _shap_result(forward, x, base, tg, values, batch)
+        expected = _expected(forward, base, tg, len(x), batch)
+        return _shap_result(forward, x, expected, tg, values, batch)
 
 
 def _region_sums(values: torch.Tensor, cells: int = 8) -> list[list[list[float]]]:

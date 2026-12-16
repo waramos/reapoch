@@ -28,7 +28,7 @@ from . import (
     timer,
     to_device,
 )
-from .hooks import capture, intervene, preserved, unit_axis
+from .hooks import _unshared, capture, intervene, preserved, unit_axis
 from .patching import _limit, _score
 
 _CHEAP = ("metric", "loss", "dead_units", "ablation")
@@ -235,6 +235,8 @@ def timeline(
             ]
         )
         checkpoints = [checkpoints[index] for index in indexes]
+    # A checkpoint that is the model's own state would be overwritten by those loaded before it.
+    checkpoints = [(step, _unshared(ctx.model, state)) for step, state in checkpoints]
     rows, notes = [], []
     with timer() as clock:
         batches = _batches(ctx, max_batches, max_samples)

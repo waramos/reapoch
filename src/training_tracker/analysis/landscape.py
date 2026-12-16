@@ -39,6 +39,7 @@ from typing import Any
 import torch
 
 from . import Context, LossFn, Sink, Skip, batch_size, evaluate_loss, require, timer, to_device
+from .hooks import _unshared
 
 __all__ = [
     "ANALYSES",
@@ -361,6 +362,8 @@ def _evaluate_points(
     """
     if chunk < 0:
         raise ValueError("chunk must be 0 (chosen from free memory) or more")
+    # An anchor that is the model's own state would change as each point is written.
+    anchors = [_unshared(model, anchor) for anchor in anchors]
     if max_batches is not None:
         # The same batches at every point. A loader that shuffles would give each point
         # other examples, and the curve would show the sampling as well as the weights.

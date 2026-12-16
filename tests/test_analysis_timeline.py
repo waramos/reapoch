@@ -235,3 +235,13 @@ def test_dead_units_capture_precedes_inplace_relu():
     )
     data = timelines.timeline(None, ctx)
     assert _series(data)["dead units in layer 0"]["y"] == [0]
+
+
+def test_a_checkpoint_that_is_the_model_s_own_state_dict_is_measured_as_it_was():
+    # `model.state_dict()` hands out the model's live tensors, which loading the checkpoints
+    # before it overwrites.
+    ctx = _context()
+    ctx.trajectory[-1] = (20, ctx.model.state_dict())
+    data = timelines.timeline(None, ctx, ["metric"])
+    assert _series(data)["metric"]["y"] == [0, 1, 9]
+    assert torch.equal(ctx.model[0].weight, torch.eye(2) * 9)
