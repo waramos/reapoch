@@ -77,17 +77,31 @@ tt compare RUN1 RUN2 ...
 4. Require `summarize.py` and `tt compare` to show no cautions unless explicitly named and accepted.
 5. State the GPU card, driver version, framework build, and OS beside any reported number.
 6. When environments differ in PyTorch version, state that the comparison covers two whole setups, not two backends alone.
+7. Publish no result until it has been reproduced on a second machine.
 
 ## Results
 
-Card: `...` | Driver: `...` | Framework build: `...` | OS: `...`
+Nine runs on three hosted NVIDIA cards on 2026-11-18, through the remote check ([docs/remote-check.md](../../docs/remote-check.md)), which passed all ten of its steps on each card: 32 base channels, batch 16, 20 epochs, float32, seeds 0, 1 and 2, one wheel, and one data file (the same content fingerprint in all nine runs). `summarize.py` and `tt compare` reported no cautions. The rows are `summarize.py`'s output.
+
+Card: Tesla T4, NVIDIA L4, NVIDIA A100-SXM4-40GB (Google Colab) | Driver: `580.82.07` (CUDA 13.0) | Framework build: `torch 2.14.1+cu130` | OS: Linux 6.6, Python 3.13
 
 | Run | Backend | Framework | Device | Epochs | Final val/dice | Best val/dice | Median train/images_per_s | Profiled step (ms) | Compute share | Wall step (ms) | Peak GPU memory | Flags |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| | | | | | | | | | | | | |
-| | | | | | | | | | | | | |
+| cuda-seed0 | cuda | torch 2.14.1+cu130 | Tesla T4 | 20 | 0.9003 | 0.9072 | 53.9 | 298.48 | 99.0% | 282.56 | 3252 MB (torch), 4292 MB (proc) | - |
+| cuda-seed1 | cuda | torch 2.14.1+cu130 | Tesla T4 | 20 | 0.9029 | 0.9063 | 53.7 | 301.01 | 98.9% | 284.66 | 3252 MB (torch), 4292 MB (proc) | - |
+| cuda-seed2 | cuda | torch 2.14.1+cu130 | Tesla T4 | 20 | 0.8990 | 0.9105 | 53.4 | 302.16 | 98.9% | 285.60 | 3252 MB (torch), 4292 MB (proc) | - |
+| cuda-seed0 | cuda | torch 2.14.1+cu130 | NVIDIA L4 | 20 | 0.9035 | 0.9050 | 97.7 | 164.46 | 98.5% | 155.60 | 2771 MB (torch), 4680 MB (proc) | - |
+| cuda-seed1 | cuda | torch 2.14.1+cu130 | NVIDIA L4 | 20 | 0.9039 | 0.9054 | 95.5 | 168.62 | 98.5% | 159.86 | 2771 MB (torch), 4680 MB (proc) | - |
+| cuda-seed2 | cuda | torch 2.14.1+cu130 | NVIDIA L4 | 20 | 0.9086 | 0.9086 | 95.4 | 169.32 | 98.5% | 159.96 | 2771 MB (torch), 4680 MB (proc) | - |
+| cuda-seed0 | cuda | torch 2.14.1+cu130 | NVIDIA A100-SXM4-40GB | 20 | 0.8962 | 0.9052 | 322.8 | 50.66 | 95.7% | 47.66 | 2774 MB (torch), 5608 MB (proc) | - |
+| cuda-seed1 | cuda | torch 2.14.1+cu130 | NVIDIA A100-SXM4-40GB | 20 | 0.9030 | 0.9048 | 323.4 | 50.54 | 95.8% | 47.50 | 2774 MB (torch), 5608 MB (proc) | - |
+| cuda-seed2 | cuda | torch 2.14.1+cu130 | NVIDIA A100-SXM4-40GB | 20 | 0.9082 | 0.9082 | 323.3 | 50.75 | 95.6% | 47.51 | 2774 MB (torch), 5608 MB (proc) | - |
 
-No result is published until it has been reproduced on a second machine.
+- The cards agree within seed noise. The mean final Dice is 0.9007 on the T4, 0.9053 on the L4 and 0.9025 on the A100, a spread of 0.0046; the three seeds on the A100 alone span 0.012.
+- The mean hides the weaker kind of image. On every card, images with a bright background (`val/dice_stained`) ended at 0.81 to 0.85, and those with a dark one (`val/dice_fluorescence`) at 0.91 to 0.92. The kind is decided by mean intensity (`train.py`), not read from the data set.
+- Step 1 holds for the data and is not shown for the code: the runs ran from a wheel on machines with no checkout, so none records a commit.
+
+Figures from one machine, such as the runs at 16 base channels on a Radeon RX 5700 XT and on a CPU, are in [docs/limits.md](../../docs/limits.md).
 
 ## What this does not show
 

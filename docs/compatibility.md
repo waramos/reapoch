@@ -13,7 +13,7 @@ One row for each card and build that Reapoch has been run on, from evidence that
 | AMD Radeon RX 5700 XT, 8 GB | Windows | AMD's stable ROCm build for Windows; DirectML | `tt doctor --smoke` passed on the ROCm build; the MNIST VAE and its analyses ran under ROCm and under DirectML | not recorded here | not this benchmark | the machine the tool was first built on; see [limits.md](limits.md) |
 | No GPU | Linux, Windows | CPU builds 2.14 and 2.15 | the test suites on both systems; trainings on Linux | not applicable | about 60 (8 cores, narrower model) | throughout |
 
-The U-Net figure is the remote check's benchmark: base width 32, batch 16, float32, 256 by 256 images, validation included, mean of three seeds on the hosted cards. The Radeon's figure is one run of 30 epochs with a different schedule. The CPU figure is a model of half the width, so it flatters the CPU.
+The U-Net figure is the remote check's benchmark: base width 32, batch 16, float32, 256 by 256 images, validation included, mean of three seeds on the hosted cards; the Dice of each seed on each card is in [the example's results](../examples/nuclei_unet/README.md#results). The Radeon's figure is one run of 30 epochs with a different schedule. The CPU figure is a model of half the width, so it flatters the CPU.
 
 ## Builds that do not work, and what to use instead
 
