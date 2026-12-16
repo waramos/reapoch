@@ -318,6 +318,9 @@ processes preserve each other's declarations; scalar logs still require one writ
         metrics/scalars.jsonl, status.json, or stdout.log has been modified
         within STALE_AFTER_S (60 seconds), and either status.json names a
         different host or neither pid nor supervisor_pid is alive on this host.
+
+ unknown: derived when status.json holds a state that is not text, which only a
+          crafted file does.
 ```
 
 `queued` is a state of a queue entry, not of a run. A run directory is created only when a job starts.

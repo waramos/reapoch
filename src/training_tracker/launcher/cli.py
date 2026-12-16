@@ -38,6 +38,7 @@ from ..store.compare import (
     backend_label,
     compare,
     current_backend,
+    provenance_section,
     runs_sharing,
     timing_breakdown,
 )
@@ -785,23 +786,58 @@ def _headline_metric(reader: RunReader) -> str:
     return f"best {text}" if headline["kind"] == "best" else text
 
 
+# What reading one run's files can raise: a bundle or a pull can bring any JSON. The
+# index leaves out a run that raises one of these, and so does `tt ls`.
+_UNREADABLE_RUN = (
+    OSError,
+    ValueError,
+    TypeError,
+    AttributeError,
+    OverflowError,
+    LookupError,
+    RecursionError,
+)
+
+
+def _ls_row(reader: RunReader, info: dict[str, Any]) -> list[Any]:
+    return [
+        info["id"],
+        (info["name"] or "-") + (f" @{info['remote']}" if info.get("remote") else ""),
+        info["project"] or "-",
+        info["state"],
+        backend_label(info, short=True),
+        info["last_step"] if info["last_step"] is not None else "-",
+        _headline_metric(reader),
+        stale_duration_text(info, _fmt_duration, short=True)
+        or _fmt_duration(training_duration(reader, info["duration_s"])),
+        ",".join(f.replace("_", "-") for f in info["flags"]),
+    ]
+
+
 def cmd_ls(args: argparse.Namespace) -> int:
     shown = []
     total = 0
     for reader in reversed(list_runs(project=args.project)):
-        if not args.all and reader.annotations()["archived"]:
+        # Everything the listing reads of a run is read inside this, so a run that cannot
+        # be read is named and left out, and the rest are still listed.
+        try:
+            if not args.all and reader.annotations()["archived"]:
+                continue
+            if len(shown) < args.limit:
+                info = summarize(reader)
+                shown.append((info, _headline(reader) if args.json else _ls_row(reader, info)))
+        except _UNREADABLE_RUN as exc:
+            detail = " ".join(str(exc).splitlines()).strip()
+            reason = f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
+            message = f"tt ls: left out {reader.id}, which cannot be read ({reason})"
+            print(safe_text(message), file=sys.stderr)
             continue
         total += 1
-        if len(shown) < args.limit:
-            shown.append((reader, summarize(reader)))
     if args.json:
         listing = {"total": total, "limit": args.limit, "truncated": len(shown) < total}
         print(
             json_document(
-                [
-                    {**info, "headline": _headline(reader), "listing": listing}
-                    for reader, info in shown
-                ]
+                [{**info, "headline": headline, "listing": listing} for info, headline in shown]
             )
         )
         if len(shown) < total:
@@ -814,23 +850,8 @@ def cmd_ls(args: argparse.Namespace) -> int:
         else:
             print(f"showing 0 of {total} runs (-n N to show more)")
         return 0
-    rows = [
-        [
-            info["id"],
-            (info["name"] or "-") + (f" @{info['remote']}" if info.get("remote") else ""),
-            info["project"] or "-",
-            info["state"],
-            backend_label(info, short=True),
-            info["last_step"] if info["last_step"] is not None else "-",
-            _headline_metric(reader),
-            stale_duration_text(info, _fmt_duration, short=True)
-            or _fmt_duration(training_duration(reader, info["duration_s"])),
-            ",".join(f.replace("_", "-") for f in info["flags"]),
-        ]
-        for reader, info in shown
-    ]
     headers = ["ID", "NAME", "PROJECT", "STATE", "BACKEND", "STEPS", "METRIC", "TIME", "FLAGS"]
-    print(_table(headers, rows))
+    print(_table(headers, [row for _, row in shown]))
     if len(shown) < total:
         print(f"showing {len(shown)} of {total} runs (-n N to show more)")
     return 0
@@ -932,9 +953,9 @@ def _show_text(
 ) -> None:
     provenance = reader.provenance()
     backend = current_backend(provenance)
-    environment = provenance.get("environment") or {}
-    hardware = provenance.get("hardware") or {}
-    code = provenance.get("code") or {}
+    environment = provenance_section(provenance, "environment")
+    hardware = provenance_section(provenance, "hardware")
+    code = provenance_section(provenance, "code")
     print(f"{info['id']}  {info['name']}  [{info['state']}]")
     if note := pending_stop_note(reader):
         print(f"  {note}")

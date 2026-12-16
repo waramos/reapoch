@@ -87,7 +87,8 @@ def read_json(path: Path, default: Any = None) -> Any:
     """Read a JSON file, returning `default` if it is missing or unreadable."""
     try:
         return json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
+        # RecursionError: nested deeper than the parser's stack, as a crafted file can be.
         return default
 
 

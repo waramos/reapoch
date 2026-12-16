@@ -381,11 +381,14 @@ class Indexer:
                         TypeError,
                         AttributeError,
                         OverflowError,
+                        LookupError,
+                        RecursionError,
                         sqlite3.Error,
                     ) as exc:
                         # One run's files were not written by this program alone: a bundle or
-                        # a pull can bring any JSON. A run that cannot be read is reported and
-                        # the rest are still indexed, so the server always starts.
+                        # a pull can bring any JSON, nested as deep as it likes. A run that
+                        # cannot be read is reported and the rest are still indexed, so the
+                        # server always starts.
                         self._db.execute("ROLLBACK TO one_run")
                         self._db.execute("RELEASE one_run")
                         messages.append({"type": "error", "run": entry.name, "error": repr(exc)})

@@ -12,7 +12,7 @@ from .declarations import best as best_declared
 from .declarations import load as load_declarations
 from .declarations import primary_result
 from .energy import configured_energy_settings, run_energy
-from .reader import RunReader
+from .reader import RunReader, _number
 from .shareable import shareable_name
 
 _MISSING = None
@@ -26,14 +26,33 @@ _MISSING = None
 SUMMARY_VERSION = 6
 
 
+def _latest_session(provenance: dict[str, Any]) -> dict[str, Any] | None:
+    """The last backend session a run recorded, or None if it recorded none.
+
+    A bundle can hold anything here: a value that is not a list counts as no
+    sessions, and a last session that is not an object as one that registered nothing.
+    """
+    sessions = provenance.get("backend_sessions")
+    if not isinstance(sessions, list) or not sessions:
+        return None
+    return sessions[-1] if isinstance(sessions[-1], dict) else {}
+
+
+def provenance_section(provenance: dict[str, Any], name: str) -> dict[str, Any]:
+    """One part of a run's provenance, or `{}` if it is missing or not an object."""
+    value = provenance.get(name)
+    return value if isinstance(value, dict) else {}
+
+
 def current_backend(provenance: dict[str, Any]) -> dict[str, Any]:
     """The backend the run's latest session registered, or `{}` if it registered none.
 
     A run that was resumed by a script which never reported a device has no
     current backend, whatever an earlier session recorded.
     """
-    sessions = provenance.get("backend_sessions") or []
-    return (sessions[-1].get("backend") if sessions else provenance.get("backend")) or {}
+    session = _latest_session(provenance)
+    backend = provenance.get("backend") if session is None else session.get("backend")
+    return (backend if isinstance(backend, dict) else None) or {}
 
 
 def _backend_status(provenance: dict[str, Any], backend: dict[str, Any]) -> str:
@@ -113,13 +132,14 @@ def summarize(reader: RunReader) -> dict[str, Any]:
     status = reader.status()
     provenance = reader.provenance()
     backend = current_backend(provenance)
-    sessions = provenance.get("backend_sessions") or []
-    requested = sessions[-1].get("requested") if sessions else None
-    hardware = provenance.get("hardware") or {}
-    environment = provenance.get("environment") or {}
-    code = provenance.get("code") or {}
+    session = _latest_session(provenance)
+    requested = session.get("requested") if session else None
+    hardware = provenance_section(provenance, "hardware")
+    environment = provenance_section(provenance, "environment")
+    code = provenance_section(provenance, "code")
     annotations = reader.annotations()
-    started, ended = status.get("started_at"), status.get("ended_at")
+    # A time that is not a finite number cannot be shown or subtracted: it counts as not recorded.
+    started, ended = _number(status.get("started_at")), _number(status.get("ended_at"))
     events = reader.events()
     peaks = status.get("peaks") or {}
     if backend.get("backend") == "cpu" and not provenance.get("backend_history"):

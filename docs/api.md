@@ -133,7 +133,7 @@ Returned by the run list and embedded in run detail and live `run` messages.
 | `archived` | boolean | |
 | `created`, `started_at`, `ended_at` | number or null | |
 | `duration_s` | number or null | Elapsed seconds while running (when `started_at` is set), or final duration once ended |
-| `state` | string | `created`, `running`, `finished`, `failed`, `stopped`, `stale` |
+| `state` | string | `created`, `running`, `finished`, `failed`, `stopped`, `stale`; `unknown` when `status.json` holds a state that is not text |
 | `stop_requested` | string or null | Pending control-file request: `step`, `epoch`, or null. Updated when a request is replaced or cancelled. |
 | `exit_code` | number or null | |
 | `failure` | object or null | `{type, message, stderr?, traceback?}` |

@@ -407,7 +407,7 @@ must match. Repeated matches are returned once. `--points N`, `--all` and `--tai
 are mutually exclusive; N must be positive. Thinning preserves first, last and finite
 extrema, then fills the largest index gaps evenly. A limit too small for the distinct
 anchors is a usage error. A bound matching no points returns an empty history.
-Without names, selection options do not change the whole-run summaries in JSON; in text, when a run has more than 50 metrics, the summary table shows the first 50 and states how many were left out (`--all` shows all of them). `tt ls` shows the 20 newest non-archived runs by default (`-n` / `--limit` changes the limit, `--all` includes archived runs, and text output ends with how many are shown of the total when runs are left out).
+Without names, selection options do not change the whole-run summaries in JSON; in text, when a run has more than 50 metrics, the summary table shows the first 50 and states how many were left out (`--all` shows all of them). `tt ls` shows the 20 newest non-archived runs by default (`-n` / `--limit` changes the limit, `--all` includes archived runs, and text output ends with how many are shown of the total when runs are left out). A run whose files cannot be read, as a crafted bundle's can be, is left out with one line on stderr naming it and the error, is not counted in that total, and the other runs are still listed.
 
 Logs default to 65,536 UTF-8 bytes of text across the selected streams, divided between them with unused space passed forward, and 4,096 bytes per logical line. Labels and JSON syntax are outside that budget.
 `--max-bytes` changes the total, not the per-line limit. Truncation is marked with

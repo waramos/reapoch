@@ -39,7 +39,8 @@ def listed_checkpoints(records: list[Any], directory: Path) -> list[dict]:
     """The checkpoints a manifest's records leave standing, oldest first.
 
     An entry whose `file` would lead outside the checkpoint directory is
-    left out: a manifest can come from someone else's bundle.
+    left out: a manifest can come from someone else's bundle. So is one
+    whose step or time is not a number, which has no place in the order.
     """
     entries: dict[str, dict] = {}
     for record in records:
@@ -50,7 +51,13 @@ def listed_checkpoints(records: list[Any], directory: Path) -> list[dict]:
                 entries.pop(record["deleted"], None)
         elif isinstance(record.get("file"), str):
             entries[record["file"]] = record
-    safe = [r for r in entries.values() if safe_join(directory, r["file"]) is not None]
+    safe = [
+        r
+        for r in entries.values()
+        if safe_join(directory, r["file"]) is not None
+        and _number(r.get("step", 0)) is not None
+        and _number(r.get("t", 0.0)) is not None
+    ]
     return sorted(safe, key=lambda r: (r.get("step", 0), r.get("t", 0.0)))
 
 
@@ -343,9 +350,15 @@ class RunReader:
         return latest
 
     def state(self) -> str:
-        """The stored state, or `stale` if a running run has clearly died."""
+        """The stored state, or `stale` if a running run has clearly died.
+
+        A state that is not text, which only a crafted file holds, is `unknown`.
+        """
         status = self.status()
         state = status.get("state", "created")
+        if not isinstance(state, str):
+            # The index stores the state as text, and every listing shows it as a word.
+            return "unknown"
         if state not in ("running", "created"):
             return state
         host = status.get("host")
@@ -465,7 +478,8 @@ class RunReader:
     def annotations(self) -> dict[str, Any]:
         """Tags, note and archive flag after applying every later edit in order."""
         meta = self.meta()
-        tags = list(meta.get("tags") or [])
+        # The same rule as for the edits below: tags that are not a list are not read.
+        tags = list(meta["tags"]) if isinstance(meta.get("tags"), list) else []
         note, archived = "", False
         for record in _records(self.paths.annotations):
             if isinstance(record.get("tags"), list):

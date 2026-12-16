@@ -154,7 +154,8 @@ the settings layer, such as `environment`, `default`, `global`, `project` or `lo
 
 ## Shared run object: ls, show.run, compare.runs[]
 
-`tt ls --json` remains an array for compatibility. Each run additionally carries
+`tt ls --json` remains an array for compatibility. A run that cannot be read is left out
+of it, with one line on stderr, as in the text form. Each run additionally carries
 `listing: {total, limit, truncated}`: the matching count after project/archive
 filters, the limit in force, and whether runs were omitted. This metadata repeats
 on each row so existing array readers still work. An empty array means no matches
