@@ -231,7 +231,7 @@ Reapoch was built on one Windows 11 machine with a Radeon RX 5700 XT. The short 
 - **Intel XPU (`xpu`) is tested against fakes only** and has never run on an Intel GPU. A check kit for someone who owns one is in `scripts/remote_check/`.
 - **Agent mode (`TT_AGENT=1`), its launch lock and its budgets are tested with stand-in commands on Linux**, never with a real GPU job, and not on Windows.
 - **ONNX export and Trainer mixed precision are tested on CPU only.**
-- **Transformers and Lightning callbacks are tested on Linux CPU only** (Transformers 5.23.0 and Lightning 2.6.6); GPU, Windows, macOS, multi-process runs, PEFT and `pytorch_lightning` are untested.
+- **Transformers and Lightning callbacks have run on Linux only**, by hand on the CPU (Transformers 5.23.0 and Lightning 2.6.6) and on hosted NVIDIA cards; Windows, macOS, multi-process runs, PEFT and `pytorch_lightning` are untested.
 - **Read commands (`tt metrics`, `tt logs`, `tt wait`, `tt status`) are tested and run by hand on Linux**, and not yet run by hand on Windows.
 - **`tt energy` measures the GPU only**, checked against five recorded Linux and Colab runs; it has not been used on Intel, Apple or Windows machines.
 - **A search with cuts has run on one model, on a CPU and on a GPU.** `tt sweep --cuts` trains candidates in stages and says how far its answer can be trusted; its sampling is a grid, random, or Optuna when that is installed. In the one GPU search, the one cut it called clear dropped the candidate that was best at the end ([docs/limits.md](docs/limits.md) has the account).

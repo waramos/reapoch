@@ -161,6 +161,8 @@ Transformers 5.23.0 with a one-layer GPT-2 built from a configuration (no weight
 downloaded), and Lightning 2.6.6 with a small fully connected model, on PyTorch
 2.15.0. Checked: a run started by the callback and a run under `tt run`, the
 metric names and steps, evaluation and validation on the right steps, the
-checkpoint events, a failure during training, and a stop request. Not run: a GPU,
-Windows, macOS, several processes, PEFT, and the older `pytorch_lightning`
-package.
+checkpoint events, a failure during training, and a stop request. On hosted
+NVIDIA cards (Linux), the Transformers callback recorded ESM-2 fine-tunings on a
+T4, an L4 and an A100, and the Lightning callback a ResNet-18 on CIFAR-10 on a T4.
+Not run: Windows, macOS, several processes, PEFT, and the older
+`pytorch_lightning` package.
