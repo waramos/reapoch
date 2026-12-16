@@ -12,8 +12,8 @@ readme = "docs/pypi.md"
 requires-python = ">=3.11"
 authors = [{ name = "waramos" }]
 keywords = ["pytorch", "training", "experiment-tracking", "rocm", "amd", "mps", "cuda", "local-first"]
-# Only what CI runs: Python 3.11 to 3.13 on Linux and Windows. macOS is tested
-# against fakes only (docs/limits.md), so it is not claimed here.
+# What CI runs: the main suite on Python 3.14 and the SDK tests on 3.11 to 3.13, on Linux
+# and Windows. macOS is tested against fakes only (docs/limits.md), so it is not claimed here.
 classifiers = [
   "Development Status :: 3 - Alpha",
   "Intended Audience :: Developers",
@@ -24,6 +24,7 @@ classifiers = [
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
   "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 # The project's own code is under the Apache License 2.0 (LICENSE). NOTICE
@@ -82,6 +83,10 @@ include = [
   "/ARCHITECTURE.md",
   "/pixi.toml",
   "/pixi.lock",
+  # Tests that ship in the archive read these by path.
+  "/CHANGELOG.md",
+  "/.githooks",
+  "/.secrets.baseline",
 ]
 
 [tool.ruff]
