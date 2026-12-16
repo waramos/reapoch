@@ -9,28 +9,21 @@ what can be read, or left out with one message, and the other run is always ther
 from __future__ import annotations
 
 import json
-import zipfile
 from pathlib import Path
 from typing import Any
 
 import pytest
+from crafted_support import CRAFTED, DEEP, GOOD, HUGE, lines, two_runs
 
-from training_tracker._util import atomic_write_json, read_json, read_jsonl, unreadable_jsonl_tail
+from training_tracker._util import read_json, read_jsonl, unreadable_jsonl_tail
 from training_tracker.launcher import cli
 from training_tracker.paths import runs_dir
 from training_tracker.server import indexer as indexer_module
 from training_tracker.server.indexer import Indexer
 from training_tracker.store.analysis import list_results
-from training_tracker.store.bundle import import_run
 from training_tracker.store.compare import compare, timing_breakdown
 from training_tracker.store.lineage import lineage
 from training_tracker.store.reader import RunReader
-
-GOOD = "20260102-000000-good"
-CRAFTED = "20260101-000000-bad0"
-
-# Nested deeper than the JSON parser's stack allows.
-DEEP = "[" * 100_000 + "]" * 100_000
 
 # One profiled step of session 0, as the SDK records it.
 STEP = {
@@ -43,15 +36,6 @@ STEP = {
     "synced": True,
     "session": 0,
 }
-
-# A whole number too large for a float: JSON holds it, and `float()` of it raises.
-HUGE = 10**400
-
-
-def _lines(*records: Any) -> str:
-    """A JSON lines file of these records; a record given as text is written as it is."""
-    return "".join((r if isinstance(r, str) else json.dumps(r)) + "\n" for r in records)
-
 
 CASES: dict[str, dict[str, Any]] = {
     "backend_sessions_object": {"provenance.json": {"backend_sessions": {"x": {}}}},
@@ -100,7 +84,7 @@ CASES: dict[str, dict[str, Any]] = {
     "selection_text": {"provenance.json": {"data_selection": "x"}},
     "selection_number": {"provenance.json": {"data_selection": 5}},
     "resume_events_of_other_types": {
-        "events.jsonl": _lines(
+        "events.jsonl": lines(
             {"type": "config_changed_on_resume", "changes": 5},
             {"type": "config_changed_on_resume", "changes": [1]},
             {"type": "nonfinite_metric", "key": [1], "step": 1},
@@ -112,18 +96,18 @@ CASES: dict[str, dict[str, Any]] = {
         "grid.json": {"schema_version": 2, "settings": {"region": "ARG", "country": [7]}}
     },
     "metric_too_large": {
-        "metrics/scalars.jsonl": _lines({"step": 1, "t": 1.0, "m": {"loss": HUGE}})
+        "metrics/scalars.jsonl": lines({"step": 1, "t": 1.0, "m": {"loss": HUGE}})
     },
     "session_end_too_large": {
-        "events.jsonl": _lines({"type": "run_start", "t": 1.0}, {"type": "run_end", "t": HUGE})
+        "events.jsonl": lines({"type": "run_start", "t": 1.0}, {"type": "run_end", "t": HUGE})
     },
     "session_end_infinite": {
-        "events.jsonl": _lines({"type": "run_start", "t": 1.0}, '{"type": "run_end", "t": 1e309}')
+        "events.jsonl": lines({"type": "run_start", "t": 1.0}, '{"type": "run_end", "t": 1e309}')
     },
     "sample_time_too_large": {
-        "metrics/system.jsonl": _lines({"t": HUGE, "m": {"gpu/power_w": 100.0}})
+        "metrics/system.jsonl": lines({"t": HUGE, "m": {"gpu/power_w": 100.0}})
     },
-    "power_too_large": {"metrics/system.jsonl": _lines({"t": 1.0, "m": {"gpu/power_w": HUGE}})},
+    "power_too_large": {"metrics/system.jsonl": lines({"t": 1.0, "m": {"gpu/power_w": HUGE}})},
     "started_at_too_large": {
         "status.json": {"state": "finished", "started_at": HUGE, "ended_at": 5.0}
     },
@@ -135,7 +119,7 @@ CASES: dict[str, dict[str, Any]] = {
     "commit_number": {"provenance.json": {"code": {"commit": 7}}},
     "peaks_too_large": {"status.json": {"peaks": {"cpu/util": HUGE, "gpu/power_w": HUGE}}},
     "preflight_of_other_types": {
-        "events.jsonl": _lines(
+        "events.jsonl": lines(
             {"type": ["preflight"]},
             {"type": "preflight", "report": "x"},
             {"type": "preflight", "report": {"resources": {"gpu": "x"}}},
@@ -150,39 +134,15 @@ CASES: dict[str, dict[str, Any]] = {
         )
     },
     "artifact_kinds_of_other_types": {
-        "artifacts/manifest.jsonl": _lines({"file": "a.txt", "kind": [1]}, {"file": "b.txt"})
+        "artifacts/manifest.jsonl": lines({"file": "a.txt", "kind": [1]}, {"file": "b.txt"})
     },
     "checkpoint_size_too_large": {
-        "checkpoints/manifest.jsonl": _lines(
+        "checkpoints/manifest.jsonl": lines(
             {"file": "step-1.pt", "step": 1, "t": 1.0, "size": HUGE}
         )
     },
     "peaks_of_other_types": {"status.json": {"peaks": {"cpu/util": "x", "proc/rss_mb": HUGE}}},
 }
-
-
-def _bundle(path: Path, files: dict[str, Any]) -> Path:
-    meta = {"id": CRAFTED, "name": "crafted", "project": "survey", "created": 1.0}
-    meta.update(files.get("run.json", {}))
-    with zipfile.ZipFile(path, "w") as archive:
-        archive.writestr("run/run.json", json.dumps(meta))
-        for name, content in files.items():
-            if name != "run.json":
-                text = content if isinstance(content, str) else json.dumps(content)
-                archive.writestr(f"run/{name}", text)
-    return path
-
-
-def _two_runs(store: Path, tmp_path: Path, files: dict[str, Any]) -> None:
-    """This machine's run, and one imported from a bundle that holds `files`."""
-    root = runs_dir(store) / GOOD
-    atomic_write_json(
-        root / "run.json", {"id": GOOD, "name": "good", "project": "survey", "created": 2.0}
-    )
-    atomic_write_json(
-        root / "status.json", {"state": "finished", "started_at": 10.0, "ended_at": 70.0}
-    )
-    import_run(_bundle(tmp_path / "crafted.zip", files), store)
 
 
 def _poll(store: Path) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
@@ -198,7 +158,7 @@ def _poll(store: Path) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]
 
 @pytest.mark.parametrize("case", [c for c in CASES if c != "checkpoint_step_text"])
 def test_the_index_holds_both_runs(store, tmp_path, case):
-    _two_runs(store, tmp_path, CASES[case])
+    two_runs(store, tmp_path, CASES[case])
     messages, rows = _poll(store)
     assert [m for m in messages if m["type"] == "error"] == []
     assert sorted(rows) == [CRAFTED, GOOD]
@@ -229,7 +189,7 @@ def test_the_index_holds_both_runs(store, tmp_path, case):
 )
 @pytest.mark.parametrize("as_json", [False, True])
 def test_ls_lists_both_runs(store, tmp_path, capsys, case, as_json):
-    _two_runs(store, tmp_path, CASES[case])
+    two_runs(store, tmp_path, CASES[case])
     assert cli.main(["ls", "--json"] if as_json else ["ls"]) == 0
     out, err = capsys.readouterr()
     assert err == ""
@@ -279,7 +239,7 @@ def test_ls_lists_both_runs(store, tmp_path, capsys, case, as_json):
 )
 @pytest.mark.parametrize("as_json", [False, True])
 def test_show_reads_what_it_can(store, tmp_path, capsys, case, as_json):
-    _two_runs(store, tmp_path, CASES[case])
+    two_runs(store, tmp_path, CASES[case])
     assert cli.main(["show", CRAFTED, *(["--json"] if as_json else [])]) == 0
     out, err = capsys.readouterr()
     assert CRAFTED in out
@@ -311,7 +271,7 @@ def test_show_reads_what_it_can(store, tmp_path, capsys, case, as_json):
 )
 @pytest.mark.parametrize("as_json", [False, True])
 def test_compare_reads_what_it_can(store, tmp_path, capsys, case, as_json):
-    _two_runs(store, tmp_path, CASES[case])
+    two_runs(store, tmp_path, CASES[case])
     assert cli.main(["compare", GOOD, CRAFTED, *(["--json"] if as_json else [])]) == 0
     out, err = capsys.readouterr()
     assert CRAFTED[-9:] in out  # the text shows the end of each id
@@ -321,7 +281,7 @@ def test_compare_reads_what_it_can(store, tmp_path, capsys, case, as_json):
 
 def test_section_values_that_are_not_objects_are_compared_as_not_recorded(store, tmp_path):
     files = {"provenance.json": {"code": "x", "datasets": {"digits": "x"}, "hardware": [1]}}
-    _two_runs(store, tmp_path, files)
+    two_runs(store, tmp_path, files)
     result = compare([RunReader(runs_dir(store) / name) for name in (GOOD, CRAFTED)])
     rows = {row["key"]: row["values"] for row in result["provenance"]["code"]}
     assert rows["commit"] == [None, None]
@@ -334,7 +294,7 @@ def test_section_values_that_are_not_objects_are_compared_as_not_recorded(store,
 
 @pytest.mark.parametrize("case", ["capabilities_text", "peaks_of_other_types"])
 def test_report_reads_what_it_can(store, tmp_path, capsys, case):
-    _two_runs(store, tmp_path, CASES[case])
+    two_runs(store, tmp_path, CASES[case])
     assert cli.main(["report", GOOD, CRAFTED, "-o", str(tmp_path / "report")]) == 0
     _, err = capsys.readouterr()
     assert "unexpected error" not in err
@@ -342,7 +302,7 @@ def test_report_reads_what_it_can(store, tmp_path, capsys, case):
 
 
 def test_a_peak_that_is_not_a_number_is_reported_as_not_recorded(store, tmp_path, capsys):
-    _two_runs(store, tmp_path, CASES["peaks_of_other_types"])
+    two_runs(store, tmp_path, CASES["peaks_of_other_types"])
     assert cli.main(["report", CRAFTED, "-o", str(tmp_path / "report")]) == 0
     _, md_path = capsys.readouterr().out.split()
     lines = Path(md_path).read_text(encoding="utf-8").splitlines()
@@ -353,7 +313,7 @@ def test_a_peak_that_is_not_a_number_is_reported_as_not_recorded(store, tmp_path
 def test_what_cannot_be_read_is_shown_as_not_recorded(store, tmp_path):
     status = {"state": "finished", "started_at": "a", "ended_at": 5.0, "peaks": [1]}
     provenance = {"hardware": "x", "backend_sessions": [{"backend": {"backend": "cpu"}}, 1]}
-    _two_runs(store, tmp_path, {"status.json": status, "provenance.json": provenance})
+    two_runs(store, tmp_path, {"status.json": status, "provenance.json": provenance})
     _, rows = _poll(store)
     row = rows[CRAFTED]
     assert (row["started_at"], row["ended_at"], row["duration_s"]) == (None, 5.0, None)
@@ -366,7 +326,7 @@ def test_what_cannot_be_read_is_shown_as_not_recorded(store, tmp_path):
 
 
 def test_a_state_that_is_not_text_is_unknown(store, tmp_path, capsys):
-    _two_runs(store, tmp_path, CASES["state_list"])
+    two_runs(store, tmp_path, CASES["state_list"])
     assert RunReader(runs_dir(store) / CRAFTED).state() == "unknown"
     _, rows = _poll(store)
     assert rows[CRAFTED]["state"] == "unknown"
@@ -384,7 +344,7 @@ def test_checkpoints_whose_step_or_time_is_not_a_number_are_left_out(store, tmp_
         {"file": "later.pt", "step": 1, "t": "later"},
     ]
     manifest = "".join(json.dumps(entry) + "\n" for entry in entries)
-    _two_runs(store, tmp_path, {"checkpoints/manifest.jsonl": manifest})
+    two_runs(store, tmp_path, {"checkpoints/manifest.jsonl": manifest})
     reader = RunReader(runs_dir(store) / CRAFTED)
     assert [entry["file"] for entry in reader.checkpoints()] == ["step-1.pt", "step-2.pt"]
 
@@ -399,7 +359,7 @@ def test_json_nested_too_deep_to_parse_is_unreadable(tmp_path):
     "error", [KeyError(-1), IndexError("list index out of range")], ids=["KeyError", "IndexError"]
 )
 def test_the_index_reports_a_run_that_raises_a_lookup_error(store, tmp_path, monkeypatch, error):
-    _two_runs(store, tmp_path, {})
+    two_runs(store, tmp_path, {})
     summarize = indexer_module.summarize
 
     def failing(reader):
@@ -416,7 +376,7 @@ def test_the_index_reports_a_run_that_raises_a_lookup_error(store, tmp_path, mon
 
 def test_a_record_nested_too_deep_is_skipped_as_any_line_that_does_not_parse(store, tmp_path):
     """The run's other records are read: by the index, the run page and `tt metrics` alike."""
-    _two_runs(store, tmp_path, CASES["records_deep"])
+    two_runs(store, tmp_path, CASES["records_deep"])
     messages, rows = _poll(store)
     assert [m for m in messages if m["type"] == "error"] == []
     assert rows[CRAFTED]["metrics"]["loss"]["last"] == 0.5
@@ -436,7 +396,7 @@ def test_a_last_line_nested_too_deep_is_a_tail_that_cannot_be_read(tmp_path):
 
 def test_a_run_that_still_cannot_be_read_is_left_out(store, tmp_path, capsys, monkeypatch):
     """A run whose files raise while they are read stops that run alone."""
-    _two_runs(store, tmp_path, {})
+    two_runs(store, tmp_path, {})
     summarize = cli.summarize
 
     def failing(reader):
@@ -480,7 +440,7 @@ def test_a_run_that_still_cannot_be_read_is_left_out(store, tmp_path, capsys, mo
 def test_timing_reads_its_records_beside_sessions_of_the_wrong_shape(store, tmp_path, provenance):
     """No session it can read claims the step, so it counts as a step from before sessions."""
     files = {"provenance.json": provenance, "metrics/timing.jsonl": json.dumps(STEP) + "\n"}
-    _two_runs(store, tmp_path, files)
+    two_runs(store, tmp_path, files)
     timing = timing_breakdown(RunReader(runs_dir(store) / CRAFTED))
     assert (timing["profiled_steps"], timing["total"]) == (1, 0.2)
     assert [segment["sessions"] for segment in timing["segments"]] == [[0]]
@@ -492,7 +452,7 @@ def test_timing_figures_of_the_wrong_type_are_not_recorded(store, tmp_path):
     partly = {**STEP, "phases": {"compute": "x", "loss": 0.1}, "inclusive": {"compute": [1]}}
     partly.update(n=10**400, mean_total=1.0, session=[0])
     records = "".join(json.dumps(record) + "\n" for record in (good, bad, partly))
-    _two_runs(store, tmp_path, {"metrics/timing.jsonl": records})
+    two_runs(store, tmp_path, {"metrics/timing.jsonl": records})
     timing = timing_breakdown(RunReader(runs_dir(store) / CRAFTED))
     assert timing["profiled_steps"] == 3
     assert timing["total"] == pytest.approx((0.4 + 0.2) / 3)
@@ -514,7 +474,7 @@ def test_annotations_read_only_what_tt_tag_and_the_server_write(store, tmp_path)
         {"archived": 1},
     ]
     annotations = "".join(json.dumps(edit) + "\n" for edit in edits)
-    _two_runs(store, tmp_path, {"annotations.jsonl": annotations})
+    two_runs(store, tmp_path, {"annotations.jsonl": annotations})
     found = RunReader(runs_dir(store) / CRAFTED).annotations()
     # `imported` is the tag `tt import` adds.
     assert found == {"tags": ["kept", "added", "imported"], "note": "", "archived": False}
@@ -522,7 +482,7 @@ def test_annotations_read_only_what_tt_tag_and_the_server_write(store, tmp_path)
 
 def _analyses(*entries: dict[str, Any]) -> dict[str, Any]:
     """An analysis manifest of these entries, and a result file for each name."""
-    files: dict[str, Any] = {"analysis/manifest.jsonl": _lines(*entries)}
+    files: dict[str, Any] = {"analysis/manifest.jsonl": lines(*entries)}
     for entry in entries:
         files[f"analysis/{entry['name']}.json"] = {"schema": 1, "kind": "units", "data": {}}
     return files
@@ -533,7 +493,7 @@ def test_an_analysis_created_at_a_time_too_large_for_a_float_sorts_first(store, 
         {"name": "units-1", "kind": "units", "created": 5.0},
         {"name": "units-2", "kind": "units", "created": HUGE},
     )
-    _two_runs(store, tmp_path, _analyses(*entries))
+    two_runs(store, tmp_path, _analyses(*entries))
     names = [entry["name"] for entry in list_results(runs_dir(store) / CRAFTED)]
     assert names == ["units-2", "units-1"]
     assert cli.main(["analyses", CRAFTED]) == 0
@@ -549,7 +509,7 @@ def test_an_analysis_whose_kind_is_not_text_is_left_out(store, tmp_path, capsys)
         {"name": "units-2", "created": 2.0},
         {"name": "units-3", "kind": [1], "created": 3.0},
     )
-    _two_runs(store, tmp_path, _analyses(*entries))
+    two_runs(store, tmp_path, _analyses(*entries))
     assert [entry["name"] for entry in list_results(runs_dir(store) / CRAFTED)] == ["units-1"]
     assert cli.main(["analyses", CRAFTED]) == 0
     out, err = capsys.readouterr()
@@ -563,10 +523,10 @@ def test_lineage_reads_what_it_can_of_records_and_sections_of_other_types(
 ):
     """The run page asks for the lineage of the run, which also looks through every other run."""
     provenance = {"backend": "x", "code": "x", "environment": "x", "datasets": datasets}
-    declared = _lines(
+    declared = lines(
         "5", {"type": "model", "name": ["m"]}, {"type": "model", "name": "m", "version": [1]}
     )
-    _two_runs(store, tmp_path, {"provenance.json": provenance, "lineage.jsonl": declared})
+    two_runs(store, tmp_path, {"provenance.json": provenance, "lineage.jsonl": declared})
     found = lineage(RunReader(runs_dir(store) / CRAFTED), store)
     assert (found["run"]["backend"], found["run"]["commit"]) == (None, None)
     assert found["inputs"]["datasets"] == ([{"alias": "digits"}] if datasets != "x" else [])
