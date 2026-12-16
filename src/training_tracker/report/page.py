@@ -17,6 +17,7 @@ from .common import (
     event_label,
     fmt_duration,
     fmt_num,
+    fmt_peak,
     has_differences,
     metric_order,
     notable_events,
@@ -369,7 +370,7 @@ def _peaks(summaries: list[dict[str, Any]]) -> str:
         [
             key,
             metric_unit(key),
-            *[fmt_num(s["peaks"][key]) if key in s["peaks"] else DASH for s in summaries],
+            *[fmt_peak(s["peaks"].get(key)) for s in summaries],
         ]
         for key in keys
     ]

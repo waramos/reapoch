@@ -281,6 +281,16 @@ def test_run_detail_says_whether_the_run_holds_its_dirty_patch(client):
     assert client.get(url).json()["patch_saved"] is True
 
 
+def test_run_detail_reads_telemetry_whose_metrics_are_not_an_object(client):
+    """A bundle's telemetry can hold anything where a sample's metrics belong."""
+    records = ['{"t": 1.0, "m": 5}', '{"t": 2.0, "m": [1]}', '{"t": 3.0, "m": {"cpu/util": 5.0}}']
+    with client.first.paths.system.open("a", encoding="utf-8", newline="\n") as handle:
+        handle.write("".join(record + "\n" for record in records))
+    response = client.get(f"/api/runs/{client.first.id}")
+    assert response.status_code == 200
+    assert "cpu/util" in response.json()["system_keys"]
+
+
 def test_metrics_never_contain_nonfinite_json(client):
     response = client.get(f"/api/runs/{client.second.id}/metrics")
     assert "Infinity" not in response.text and "NaN" not in response.text

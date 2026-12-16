@@ -20,6 +20,7 @@ from .common import (
     event_label,
     fmt_duration,
     fmt_num,
+    fmt_peak,
     last_values,
     metric_order,
     run_label,
@@ -129,7 +130,7 @@ def build_markdown(
                 [
                     key,
                     metric_unit(key),
-                    *[fmt_num(s["peaks"][key]) if key in s["peaks"] else DASH for s in summaries],
+                    *[fmt_peak(s["peaks"].get(key)) for s in summaries],
                 ]
                 for key in peak_keys
             ],

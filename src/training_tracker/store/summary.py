@@ -7,7 +7,7 @@ from typing import Any
 
 from .compare import summarize as stored_summary
 from .layout import TERMINAL_STATES
-from .reader import RunReader, without_aborted_resumes
+from .reader import RunReader, _number, without_aborted_resumes
 
 
 def summarize(reader: RunReader) -> dict[str, Any]:
@@ -33,7 +33,7 @@ def training_duration(reader: RunReader, wall_seconds: float | None) -> float | 
         stamp = event.get("t")
         if event.get("type") not in ("run_start", "resume", "run_end"):
             continue
-        if not isinstance(stamp, (int, float)):
+        if _number(stamp) is None:
             return wall_seconds
         if event["type"] in ("run_start", "resume"):
             if start is not None:

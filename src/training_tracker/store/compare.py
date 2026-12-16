@@ -72,7 +72,7 @@ def _backend_status(provenance: dict[str, Any], backend: dict[str, Any]) -> str:
         return "unverified"
     if backend.get("fallback_from"):
         return "fallback"
-    caps = backend.get("capabilities") or {}
+    caps = _object(backend.get("capabilities"))
     # The probe ran and its FP32 check did not pass: the operation raised, or
     # its result did not match the CPU. A missing flag means no probe ran.
     if caps.get("fp32") is False:
@@ -432,7 +432,7 @@ def _code_identity(code: dict[str, Any]) -> dict[str, Any]:
 def _provenance_cautions(readers: list[RunReader], provenances: list[dict]) -> list[dict]:
     cautions = []
     for reader, provenance in zip(readers, provenances, strict=True):
-        code = provenance.get("code") or {}
+        code = provenance_section(provenance, "code")
         found = []
         if code.get("available") is False:
             # Every field of the code is empty for such a run, and two runs with nothing
@@ -464,8 +464,8 @@ def _provenance_cautions(readers: list[RunReader], provenances: list[dict]) -> l
                     "so it cannot be shown to have run the same code as another run.",
                 )
             )
-        datasets = provenance.get("datasets") or {}
-        if any((record or {}).get("method", "stat") == "stat" for record in datasets.values()):
+        datasets = provenance_section(provenance, "datasets")
+        if any(_object(record).get("method", "stat") == "stat" for record in datasets.values()):
             found.append(
                 (
                     "data",
@@ -490,10 +490,10 @@ def _history_cautions(readers: list[RunReader]) -> list[dict[str, str]]:
         for event in reader.events():
             if event.get("type") == "config_changed_on_resume":
                 config_changed = True
-                changed.update(event.get("changes") or {})
+                changed.update(_object(event.get("changes")))
             elif event.get("type") == "nonfinite_metric":
-                key = event.get("key", "unknown")
-                nonfinite.setdefault(key, event.get("step"))
+                key = event.get("key")
+                nonfinite.setdefault(key if isinstance(key, str) else "unknown", event.get("step"))
         if config_changed:
             keys = ", ".join(sorted(changed)) or "keys not recorded"
             cautions.append(
@@ -537,31 +537,31 @@ def _difference_rows(
         values = [c.get(key, _MISSING) for c in configs]
         config_rows.append({"key": key, "values": values, "differs": _differing(values)})
 
-    datasets = [p.get("datasets") or {} for p in provenances]
+    datasets = [provenance_section(p, "datasets") for p in provenances]
     aliases = sorted({alias for records in datasets for alias in records})
     data_fields = {}
     for alias in aliases:
         data_fields[f"{alias}.present"] = [alias in records for records in datasets]
         data_fields[f"{alias}.sha256"] = [
-            (records.get(alias) or {}).get("sha256") for records in datasets
+            _object(records.get(alias)).get("sha256") for records in datasets
         ]
         data_fields[f"{alias}.method"] = [
-            (records.get(alias) or {}).get("method", "stat") if alias in records else None
+            _object(records.get(alias)).get("method", "stat") if alias in records else None
             for records in datasets
         ]
 
     # A run that trained on a part of its data recorded which (`Run.data_selection`). The
     # dataset's own fingerprint cannot tell: it is the same for a tenth as for the whole.
-    selections = [p.get("data_selection") or {} for p in provenances]
+    selections = [provenance_section(p, "data_selection") for p in provenances]
     for name in sorted({name for records in selections for name in records}):
         data_fields[f"{name}.selection"] = [
             _selection_text(records[name]) if name in records else None for records in selections
         ]
 
     def field(section: str, name: str) -> list[Any]:
-        return [(p.get(section) or {}).get(name) for p in provenances]
+        return [provenance_section(p, section).get(name) for p in provenances]
 
-    identities = [_code_identity(p.get("code") or {}) for p in provenances]
+    identities = [_code_identity(provenance_section(p, "code")) for p in provenances]
     backends = [current_backend(p) for p in provenances]
     sections = {
         "code": {
@@ -593,7 +593,7 @@ def _difference_rows(
     # is decided by what the hardware fingerprint hashes: on Linux the PCI ID
     # and kernel release, which older records stored in `gpu` and
     # `gpu_driver` themselves. A readable name alone is not a new GPU.
-    hardwares = [p.get("hardware") or {} for p in provenances]
+    hardwares = [provenance_section(p, "hardware") for p in provenances]
     hardware_identity = {
         "gpu": [h.get("gpu_pci_id") or h.get("gpu") for h in hardwares],
         "gpu_driver": [h.get("gpu_driver_fingerprint") or h.get("gpu_driver") for h in hardwares],

@@ -414,8 +414,13 @@ class RunReader:
                 if wanted is not None and key not in wanted:
                     continue
                 value = decode_number(raw)
-                if isinstance(value, (int, float)) and not isinstance(value, bool):
-                    out.setdefault(key, []).append((step, t, float(value)))
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    continue
+                try:
+                    value = float(value)
+                except OverflowError:  # a whole number too large to be a float
+                    continue
+                out.setdefault(key, []).append((step, t, value))
         return out
 
     def summary(self) -> dict[str, dict[str, float]]:

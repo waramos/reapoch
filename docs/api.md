@@ -176,7 +176,7 @@ Arrays in one series have equal length. A `null` value is a gap; break the line 
 | Method and path | Query | Response |
 |---|---|---|
 | `GET /api/meta` | | `{version, store_name, now, hardware}`. `store_name` is the name of the store directory, not its path. |
-| `GET /api/projects` | | `[{project, runs, running, last_created}]` |
+| `GET /api/projects` | | `[{project, runs, running, last_created}]`. A run whose `project` is not text, as an imported run's can be, counts under `null`. |
 | `GET /api/runs` | `project`, `state`, `q` (substring search), `archived` (bool, default false), `limit` (default 200), `offset` | `{runs: RunRow[], total, metric_keys: string[], param_keys: string[]}`, newest first: ordered by `created`, and by `id` only between runs with the same `created`. A run with no `created` comes last. |
 | `GET /api/runs/{id}` | | Run detail, below |
 | `GET /api/runs/{id}/metrics` | `keys` (comma-separated; default all), `max_points` (default 2000) | `{series: {key: Series}}` |
@@ -187,7 +187,7 @@ Arrays in one series have equal length. A `null` value is a gap; break the line 
 | `GET /api/compare` | `runs` (comma-separated ids, at least two) | Comparison, below |
 | `POST /api/runs/{id}/stop` | Optional `{kind: "step" \| "epoch"}` or `{cancel: true}` | Empty body or `{}` requests `step`. Returns `{ok: true, stop_requested: "step" \| "epoch"}`. Cancel returns `{ok: true, stop_requested: null, cancelled: boolean}`; `cancelled` says whether a control file was removed, not whether the script had already acted. Kind and cancel are mutually exclusive. |
 | `POST /api/runs/{id}/annotations` | JSON body: any of `{tags, add_tags, remove_tags, note, archived}`: each tag field a list of strings, `note` a string, `archived` a boolean | `{tags, note, archived}`. 400 if a field has another type, and nothing is written then. 415 if the body is not sent as `application/json`. |
-| `GET /api/runs/{id}/analysis` | | `[{name, kind, title, step, created}]`, oldest first. Entries of the run's analysis manifest whose `name` is not a result name are left out. |
+| `GET /api/runs/{id}/analysis` | | `[{name, kind, title, step, created}]`, oldest first. Entries of the run's analysis manifest whose `name` is not a result name, or whose `kind` is not text, are left out. |
 | `GET /api/runs/{id}/analysis/{name}` | | The full analysis record. Its images are artifacts at `analysis/{name}/{key}.png`; entries of `images` that would lead outside `artifacts/` are left out. 404 if `name` is not a result name. |
 | `GET /api/runs/{id}/lineage` | | `{run, inputs, parents, outputs, children, ancestry}` |
 | `GET /api/runs/{id}/verify` | | `{run_id, files_checked, problems: string[], ok}`. Hashes every file, so it can take a while. |

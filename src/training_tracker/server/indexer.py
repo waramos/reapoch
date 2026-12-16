@@ -304,6 +304,12 @@ class Indexer:
             messages.append({"type": "system", "run": run_id, "records": clean})
 
         row = self._build_row(reader, state)
+        # SQLite cannot hold a list or a whole number of 400 digits, and a bundle's run.json can
+        # put either where the project or the name belongs: the index keeps text or nothing.
+        project, name = (
+            value if isinstance(value, str) else None
+            for value in (row.get("project"), row.get("name"))
+        )
         self._db.execute(
             "INSERT INTO runs(id, project, name, state, created, archived, signature, row_json) "
             "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET project=excluded.project, "
@@ -311,8 +317,8 @@ class Indexer:
             "archived=excluded.archived, signature=excluded.signature, row_json=excluded.row_json",
             (
                 run_id,
-                row.get("project"),
-                row.get("name"),
+                project,
+                name,
                 state,
                 # Runs are listed in this order; anything but a finite number sorts last.
                 _json_safe(_number(row.get("created"))),

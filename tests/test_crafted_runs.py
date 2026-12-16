@@ -2,8 +2,8 @@
 
 Each case is a run brought in by `tt import` from a bundle the test writes, in a store that
 also holds a run of this machine's own. The index (which the dashboard builds when it
-starts), `tt ls` and `tt show` must go on working: the bad run is shown with what can be
-read, or left out with one message, and the other run is always there.
+starts), `tt ls`, `tt show` and `tt compare` must go on working: the bad run is shown with
+what can be read, or left out with one message, and the other run is always there.
 """
 
 from __future__ import annotations
@@ -20,8 +20,10 @@ from training_tracker.launcher import cli
 from training_tracker.paths import runs_dir
 from training_tracker.server import indexer as indexer_module
 from training_tracker.server.indexer import Indexer
+from training_tracker.store.analysis import list_results
 from training_tracker.store.bundle import import_run
-from training_tracker.store.compare import timing_breakdown
+from training_tracker.store.compare import compare, timing_breakdown
+from training_tracker.store.lineage import lineage
 from training_tracker.store.reader import RunReader
 
 GOOD = "20260102-000000-good"
@@ -41,6 +43,15 @@ STEP = {
     "synced": True,
     "session": 0,
 }
+
+# A whole number too large for a float: JSON holds it, and `float()` of it raises.
+HUGE = 10**400
+
+
+def _lines(*records: Any) -> str:
+    """A JSON lines file of these records; a record given as text is written as it is."""
+    return "".join((r if isinstance(r, str) else json.dumps(r)) + "\n" for r in records)
+
 
 CASES: dict[str, dict[str, Any]] = {
     "backend_sessions_object": {"provenance.json": {"backend_sessions": {"x": {}}}},
@@ -81,6 +92,72 @@ CASES: dict[str, dict[str, Any]] = {
             '{"file":"step-x.pt","step":"x","t":1.0}\n{"file":"step-1.pt","step":1,"t":2.0}\n'
         )
     },
+    "capabilities_text": {"provenance.json": {"backend": {"backend": "cuda", "capabilities": "x"}}},
+    "project_list": {"run.json": {"project": ["survey"]}},
+    "name_too_large": {"run.json": {"name": HUGE}},
+    "datasets_text": {"provenance.json": {"datasets": "x"}},
+    "dataset_text": {"provenance.json": {"datasets": {"digits": "x"}}},
+    "selection_text": {"provenance.json": {"data_selection": "x"}},
+    "selection_number": {"provenance.json": {"data_selection": 5}},
+    "resume_events_of_other_types": {
+        "events.jsonl": _lines(
+            {"type": "config_changed_on_resume", "changes": 5},
+            {"type": "config_changed_on_resume", "changes": [1]},
+            {"type": "nonfinite_metric", "key": [1], "step": 1},
+        )
+    },
+    "grid_region_number": {"grid.json": {"schema_version": 2, "settings": {"region": 7}}},
+    "grid_country_number": {"grid.json": {"schema_version": 2, "settings": {"country": 7}}},
+    "grid_country_list_beside_region": {
+        "grid.json": {"schema_version": 2, "settings": {"region": "ARG", "country": [7]}}
+    },
+    "metric_too_large": {
+        "metrics/scalars.jsonl": _lines({"step": 1, "t": 1.0, "m": {"loss": HUGE}})
+    },
+    "session_end_too_large": {
+        "events.jsonl": _lines({"type": "run_start", "t": 1.0}, {"type": "run_end", "t": HUGE})
+    },
+    "session_end_infinite": {
+        "events.jsonl": _lines({"type": "run_start", "t": 1.0}, '{"type": "run_end", "t": 1e309}')
+    },
+    "sample_time_too_large": {
+        "metrics/system.jsonl": _lines({"t": HUGE, "m": {"gpu/power_w": 100.0}})
+    },
+    "power_too_large": {"metrics/system.jsonl": _lines({"t": 1.0, "m": {"gpu/power_w": HUGE}})},
+    "started_at_too_large": {
+        "status.json": {"state": "finished", "started_at": HUGE, "ended_at": 5.0}
+    },
+    "failure_text": {"status.json": {"state": "failed", "failure": "x"}},
+    # Each time is a float; the time between them is not.
+    "duration_infinite": {
+        "status.json": {"state": "finished", "started_at": -1e308, "ended_at": 1e308}
+    },
+    "commit_number": {"provenance.json": {"code": {"commit": 7}}},
+    "peaks_too_large": {"status.json": {"peaks": {"cpu/util": HUGE, "gpu/power_w": HUGE}}},
+    "preflight_of_other_types": {
+        "events.jsonl": _lines(
+            {"type": ["preflight"]},
+            {"type": "preflight", "report": "x"},
+            {"type": "preflight", "report": {"resources": {"gpu": "x"}}},
+            {"type": "preflight_refused", "resources": 5},
+            {
+                "type": "preflight_comparison",
+                "estimated_allocator_bytes": "x",
+                "measured_peak_bytes": HUGE,
+                "allocator_measured_to_estimated_ratio": [1],
+                "card": "x",
+            },
+        )
+    },
+    "artifact_kinds_of_other_types": {
+        "artifacts/manifest.jsonl": _lines({"file": "a.txt", "kind": [1]}, {"file": "b.txt"})
+    },
+    "checkpoint_size_too_large": {
+        "checkpoints/manifest.jsonl": _lines(
+            {"file": "step-1.pt", "step": 1, "t": 1.0, "size": HUGE}
+        )
+    },
+    "peaks_of_other_types": {"status.json": {"peaks": {"cpu/util": "x", "proc/rss_mb": HUGE}}},
 }
 
 
@@ -143,6 +220,11 @@ def test_the_index_holds_both_runs(store, tmp_path, case):
         "cpu_peaks_list",
         "annotations_of_other_types",
         "records_deep",
+        "capabilities_text",
+        "metric_too_large",
+        "session_end_too_large",
+        "session_end_infinite",
+        "duration_infinite",
     ],
 )
 @pytest.mark.parametrize("as_json", [False, True])
@@ -177,6 +259,22 @@ def test_ls_lists_both_runs(store, tmp_path, capsys, case, as_json):
         "timed_sessions_object",
         "timing_of_other_types",
         "checkpoint_step_text",
+        "capabilities_text",
+        "grid_region_number",
+        "grid_country_number",
+        "grid_country_list_beside_region",
+        "metric_too_large",
+        "session_end_too_large",
+        "sample_time_too_large",
+        "power_too_large",
+        "started_at_too_large",
+        "failure_text",
+        "duration_infinite",
+        "commit_number",
+        "peaks_too_large",
+        "preflight_of_other_types",
+        "artifact_kinds_of_other_types",
+        "checkpoint_size_too_large",
     ],
 )
 @pytest.mark.parametrize("as_json", [False, True])
@@ -187,6 +285,69 @@ def test_show_reads_what_it_can(store, tmp_path, capsys, case, as_json):
     assert CRAFTED in out
     assert "unexpected error" not in err
     assert not (store / "crashes").exists()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "capabilities_text",
+        "code_text",
+        "hardware_text",
+        "environment_text",
+        "datasets_text",
+        "dataset_text",
+        "selection_text",
+        "selection_number",
+        "resume_events_of_other_types",
+        "grid_region_number",
+        "grid_country_number",
+        "grid_country_list_beside_region",
+        "metric_too_large",
+        "session_end_too_large",
+        "sample_time_too_large",
+        "power_too_large",
+        "started_at_too_large",
+    ],
+)
+@pytest.mark.parametrize("as_json", [False, True])
+def test_compare_reads_what_it_can(store, tmp_path, capsys, case, as_json):
+    _two_runs(store, tmp_path, CASES[case])
+    assert cli.main(["compare", GOOD, CRAFTED, *(["--json"] if as_json else [])]) == 0
+    out, err = capsys.readouterr()
+    assert CRAFTED[-9:] in out  # the text shows the end of each id
+    assert "unexpected error" not in err
+    assert not (store / "crashes").exists()
+
+
+def test_section_values_that_are_not_objects_are_compared_as_not_recorded(store, tmp_path):
+    files = {"provenance.json": {"code": "x", "datasets": {"digits": "x"}, "hardware": [1]}}
+    _two_runs(store, tmp_path, files)
+    result = compare([RunReader(runs_dir(store) / name) for name in (GOOD, CRAFTED)])
+    rows = {row["key"]: row["values"] for row in result["provenance"]["code"]}
+    assert rows["commit"] == [None, None]
+    data = {row["key"]: row["values"] for row in result["provenance"]["data"]}
+    assert data["digits.present"] == [False, True]
+    assert data["digits.sha256"] == [None, None]
+    hardware = {row["key"]: row["values"] for row in result["provenance"]["hardware"]}
+    assert hardware["gpu"] == [None, None]
+
+
+@pytest.mark.parametrize("case", ["capabilities_text", "peaks_of_other_types"])
+def test_report_reads_what_it_can(store, tmp_path, capsys, case):
+    _two_runs(store, tmp_path, CASES[case])
+    assert cli.main(["report", GOOD, CRAFTED, "-o", str(tmp_path / "report")]) == 0
+    _, err = capsys.readouterr()
+    assert "unexpected error" not in err
+    assert not (store / "crashes").exists()
+
+
+def test_a_peak_that_is_not_a_number_is_reported_as_not_recorded(store, tmp_path, capsys):
+    _two_runs(store, tmp_path, CASES["peaks_of_other_types"])
+    assert cli.main(["report", CRAFTED, "-o", str(tmp_path / "report")]) == 0
+    _, md_path = capsys.readouterr().out.split()
+    lines = Path(md_path).read_text(encoding="utf-8").splitlines()
+    assert "| cpu/util | % | — |" in lines
+    assert "| proc/rss_mb | MB | — |" in lines
 
 
 def test_what_cannot_be_read_is_shown_as_not_recorded(store, tmp_path):
@@ -357,3 +518,58 @@ def test_annotations_read_only_what_tt_tag_and_the_server_write(store, tmp_path)
     found = RunReader(runs_dir(store) / CRAFTED).annotations()
     # `imported` is the tag `tt import` adds.
     assert found == {"tags": ["kept", "added", "imported"], "note": "", "archived": False}
+
+
+def _analyses(*entries: dict[str, Any]) -> dict[str, Any]:
+    """An analysis manifest of these entries, and a result file for each name."""
+    files: dict[str, Any] = {"analysis/manifest.jsonl": _lines(*entries)}
+    for entry in entries:
+        files[f"analysis/{entry['name']}.json"] = {"schema": 1, "kind": "units", "data": {}}
+    return files
+
+
+def test_an_analysis_created_at_a_time_too_large_for_a_float_sorts_first(store, tmp_path, capsys):
+    entries = (
+        {"name": "units-1", "kind": "units", "created": 5.0},
+        {"name": "units-2", "kind": "units", "created": HUGE},
+    )
+    _two_runs(store, tmp_path, _analyses(*entries))
+    names = [entry["name"] for entry in list_results(runs_dir(store) / CRAFTED)]
+    assert names == ["units-2", "units-1"]
+    assert cli.main(["analyses", CRAFTED]) == 0
+    out, err = capsys.readouterr()
+    assert "units-1" in out and "units-2" in out
+    assert "unexpected error" not in err
+
+
+def test_an_analysis_whose_kind_is_not_text_is_left_out(store, tmp_path, capsys):
+    """Every reader selects and shows a result by its kind: `tt analyses`, `tt trace`, the page."""
+    entries = (
+        {"name": "units-1", "kind": "units", "created": 1.0},
+        {"name": "units-2", "created": 2.0},
+        {"name": "units-3", "kind": [1], "created": 3.0},
+    )
+    _two_runs(store, tmp_path, _analyses(*entries))
+    assert [entry["name"] for entry in list_results(runs_dir(store) / CRAFTED)] == ["units-1"]
+    assert cli.main(["analyses", CRAFTED]) == 0
+    out, err = capsys.readouterr()
+    assert "units-1" in out and "units-2" not in out and "units-3" not in out
+    assert "unexpected error" not in err
+
+
+@pytest.mark.parametrize("datasets", [{"digits": "x"}, "x"], ids=["entry_text", "section_text"])
+def test_lineage_reads_what_it_can_of_records_and_sections_of_other_types(
+    store, tmp_path, datasets
+):
+    """The run page asks for the lineage of the run, which also looks through every other run."""
+    provenance = {"backend": "x", "code": "x", "environment": "x", "datasets": datasets}
+    declared = _lines(
+        "5", {"type": "model", "name": ["m"]}, {"type": "model", "name": "m", "version": [1]}
+    )
+    _two_runs(store, tmp_path, {"provenance.json": provenance, "lineage.jsonl": declared})
+    found = lineage(RunReader(runs_dir(store) / CRAFTED), store)
+    assert (found["run"]["backend"], found["run"]["commit"]) == (None, None)
+    assert found["inputs"]["datasets"] == ([{"alias": "digits"}] if datasets != "x" else [])
+    assert (found["inputs"]["code"], found["inputs"]["environment"]) == ({}, {})
+    assert [(p["name"], p["version"]) for p in found["parents"]] == [(["m"], None), ("m", [1])]
+    assert lineage(RunReader(runs_dir(store) / GOOD), store)["children"] == []

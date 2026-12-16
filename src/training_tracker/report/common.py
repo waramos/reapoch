@@ -7,13 +7,14 @@ import math
 from typing import Any
 
 from ..store.compare import (
+    _object,
     backend_label,
     compare,
     current_backend,
     summarize,
     timing_breakdown,
 )
-from ..store.reader import RunReader
+from ..store.reader import RunReader, _number
 
 # Events that the notable-events section leaves out.
 QUIET_EVENTS = ("run_start", "run_end", "checkpoint")
@@ -78,6 +79,11 @@ def fmt_num(value: float) -> str:
     if "e" in text:
         text = f"{value:.0f}"
     return text
+
+
+def fmt_peak(value: Any) -> str:
+    """A recorded peak as `fmt_num` shows it, or a dash for one that is not a number."""
+    return fmt_num(value) if isinstance(value, float) or _number(value) is not None else DASH
 
 
 def fmt_value(value: Any) -> str:
@@ -148,7 +154,7 @@ def event_fields(event: dict) -> str:
 
 
 def capability_rows(readers: list[RunReader]) -> list[dict[str, Any]]:
-    caps = [current_backend(r.provenance()).get("capabilities") or {} for r in readers]
+    caps = [_object(current_backend(r.provenance()).get("capabilities")) for r in readers]
     names = sorted({k for c in caps for k in c if k != "errors"})
     rows = []
     for name in names:

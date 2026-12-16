@@ -34,6 +34,7 @@ from ..paths import cache_dir, ensure_store, runs_dir, tt_home
 from ..sdk.config import REDACTED, redact_argv
 from ..store import RunReader, find_run, list_runs, validate_run_dir
 from ..store.compare import (
+    _object,
     backend_label,
     compare,
     current_backend,
@@ -45,7 +46,7 @@ from ..store.control import cancel_stop, request_stop
 from ..store.energy import configured_energy_settings, run_energy
 from ..store.layout import TERMINAL_STATES
 from ..store.read_output import SafeStream, safe_text
-from ..store.reader import run_being_written, run_process_alive
+from ..store.reader import _number, run_being_written, run_process_alive
 from ..store.summary import (
     remaining_estimate,
     stale_duration_text,
@@ -93,7 +94,7 @@ def _fmt_time(value: float | None, pattern: str = "%Y-%m-%d %H:%M") -> str:
 
 
 def _fmt_duration(seconds: float | None) -> str:
-    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or seconds != seconds:
+    if _number(seconds) is None:
         return "-"
     seconds = int(seconds)
     if seconds < 60:
@@ -995,8 +996,9 @@ def _show_text(
         print(f"  question     {info['question']}")
     if info["prediction"]:
         print(f"  prediction   {info['prediction']}")
-    if info["failure"]:
-        failure = info["failure"]
+    failure = info["failure"]
+    # A bundle can hold anything here; what is not an object says nothing that can be shown.
+    if failure and isinstance(failure, dict):
         message = str(failure.get("message"))
         if len(message) > 300:
             message = message[:297].rpartition(" ")[0] + "..."
@@ -1015,7 +1017,7 @@ def _show_text(
         if backend.get("device_name"):
             print(f"  device       {backend['device_name']}")
         print(f"  framework    {backend.get('framework')}")
-        caps = backend.get("capabilities") or {}
+        caps = _object(backend.get("capabilities"))
         shown = [
             f"{k}{' (emulated)' if k == 'bf16' and v and caps.get('bf16_native') is False else ''}="
             f"{'yes' if v else 'no'}"
@@ -1028,7 +1030,7 @@ def _show_text(
         print("  no device registration in this session")
 
     print("\nprovenance")
-    commit = (code.get("commit") or "no commits")[:12]
+    commit = str(code.get("commit") or "no commits")[:12]
     print(f"  code         {commit}{' +uncommitted changes' if code.get('dirty') else ''}")
     print(f"  environment  {environment.get('kind')}:{environment.get('name')} "
           f"python {environment.get('python')} [{environment.get('fingerprint')}]")  # fmt: skip
@@ -1058,10 +1060,11 @@ def _show_text(
     if info["peaks"]:
         from ..probes.metrics import metric_unit
 
+        # A whole number too large for a float cannot be shown as one.
         numeric_peaks = [
             (key, value)
             for key, value in info["peaks"].items()
-            if isinstance(value, (int, float)) and not isinstance(value, bool)
+            if isinstance(value, float) or _number(value) is not None
         ]
         non_gpu = [(k, v) for k, v in numeric_peaks if not k.startswith("gpu/")]
         gpu = [(k, v) for k, v in numeric_peaks if k.startswith("gpu/")]
@@ -1089,7 +1092,8 @@ def _show_text(
         print("\nevents")
         from itertools import groupby
 
-        preflight_events = {"preflight", "preflight_refused", "preflight_comparison"}
+        # A tuple, not a set: an event's type can be a list in someone else's bundle.
+        preflight_events = ("preflight", "preflight_refused", "preflight_comparison")
         groups = []
         for kind, group in groupby(notable, key=lambda e: e.get("type")):
             events = list(group)
@@ -1099,18 +1103,19 @@ def _show_text(
             kind = event.get("type")
             if kind in preflight_events:
                 if kind == "preflight":
-                    report = event.get("report", {})
+                    report = _object(event.get("report"))
                     summary = "; ".join(
-                        f"{key}: {value.get('status')}"
-                        for key, value in report.get("resources", {}).items()
+                        f"{key}: {_object(value).get('status')}"
+                        for key, value in _object(report.get("resources")).items()
                     )
                 elif kind == "preflight_refused":
                     summary = "stopped before moving the model to the GPU; " + "; ".join(
-                        event.get("resources", {})
+                        _object(event.get("resources"))
                     )
                 else:
 
                     def size(value):
+                        value = _number(value)
                         if value is None:
                             return "unknown"
                         for unit, scale in (("GiB", 1024**3), ("MiB", 1024**2), ("KiB", 1024)):
@@ -1129,14 +1134,15 @@ def _show_text(
                             f"low estimate predicted {size(predicted)}; "
                             f"measured {size(event.get('measured_peak_bytes'))}"
                         )
-                    ratio = event.get(
-                        "allocator_measured_to_estimated_ratio",
-                        event.get("measured_to_estimated_ratio"),
+                    ratio = _number(
+                        event.get(
+                            "allocator_measured_to_estimated_ratio",
+                            event.get("measured_to_estimated_ratio"),
+                        )
                     )
                     if ratio is not None:
                         summary += f" ({ratio:.2f} times)"
-                    if event.get("card"):
-                        card = event["card"]
+                    if card := _object(event.get("card")):
                         summary += (
                             f"; the card showed {size(card.get('measured_peak_bytes'))} "
                             f"against {size(card.get('estimated_low_bytes'))} to "
@@ -1158,8 +1164,8 @@ def _show_text(
     if checkpoints:
         print("\ncheckpoints")
         for entry in checkpoints:
-            size = entry.get("size")
-            size = f"{size / 1e6:.1f}" if isinstance(size, (int, float)) else "-"
+            size = _number(entry.get("size"))
+            size = f"{size / 1e6:.1f}" if size is not None else "-"
             print(f"  step {entry.get('step')!s:<8} {entry['file']}  {size} MB")
     usage = run_usage(reader)
     parts = ", ".join(f"{part} {usage[part] / 1e6:.1f}" for part in PARTS if usage[part] >= 5e4)
@@ -1169,7 +1175,8 @@ def _show_text(
         print("\nartifacts")
         by_kind: dict[str, list[str]] = {}
         for entry in artifacts:
-            by_kind.setdefault(entry.get("kind", "file"), []).append(entry["file"])
+            kind = entry.get("kind")
+            by_kind.setdefault(kind if isinstance(kind, str) else "file", []).append(entry["file"])
         for kind, names in by_kind.items():
             print(f"  {kind:<7} {len(names)} files, latest {names[-1]}")
             for name in names[-5:]:

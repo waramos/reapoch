@@ -27,6 +27,7 @@ from .._util import read_jsonl, safe_join, sha256_file, unreadable_jsonl_tail
 from ..paths import models_dir, runs_dir
 from . import registry
 from .analysis import list_results
+from .compare import _object, provenance_section
 from .reader import RunReader, find_run, is_run_dir, list_runs
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -39,8 +40,8 @@ _MODEL_REF = re.compile(r"model:([a-z0-9][a-z0-9._-]*)(?::v?(\d+))?")
 def run_node(reader: RunReader) -> dict[str, Any]:
     meta = reader.meta()
     provenance = reader.provenance()
-    backend = provenance.get("backend") or {}
-    code = provenance.get("code") or {}
+    backend = provenance_section(provenance, "backend")
+    code = provenance_section(provenance, "code")
     return {
         "type": "run",
         "id": reader.id,
@@ -93,21 +94,20 @@ def _run_root(run_id: Any, home: Path | None) -> Path | None:
 
 def declared_inputs(reader: RunReader) -> list[dict[str, Any]]:
     """Inputs the run declared through `use_checkpoint`, `use_model` and `use_run`."""
-    return [r for r in read_jsonl(reader.paths.lineage) if r.get("type")]
+    return [r for r in read_jsonl(reader.paths.lineage) if isinstance(r, dict) and r.get("type")]
 
 
 def inputs(reader: RunReader) -> dict[str, Any]:
     provenance = reader.provenance()
+    environment = provenance_section(provenance, "environment")
     return {
         "datasets": [
-            {"alias": alias, **fingerprint}
-            for alias, fingerprint in (provenance.get("datasets") or {}).items()
+            {"alias": alias, **_object(fingerprint)}
+            for alias, fingerprint in provenance_section(provenance, "datasets").items()
         ],
         "declared": declared_inputs(reader),
-        "code": provenance.get("code") or {},
-        "environment": {
-            k: v for k, v in (provenance.get("environment") or {}).items() if k != "packages"
-        },
+        "code": provenance_section(provenance, "code"),
+        "environment": {k: v for k, v in environment.items() if k != "packages"},
     }
 
 
@@ -124,12 +124,13 @@ def outputs(reader: RunReader, home: Path | None = None) -> dict[str, Any]:
 def parents(reader: RunReader, home: Path | None = None) -> list[dict[str, Any]]:
     """Runs and models this run was built from, resolved to nodes where they still exist."""
     found: list[dict[str, Any]] = []
-    seen: set[tuple[Any, ...]] = set()
+    # A list, not a set: a record from someone else's bundle can name a model with a list.
+    seen: list[tuple[Any, ...]] = []
 
     def add(node: dict[str, Any], via: str) -> None:
         key = (node["type"], node.get("id") or (node.get("name"), node.get("version")))
         if key not in seen:
-            seen.add(key)
+            seen.append(key)
             found.append({**node, "via": via})
 
     for record in declared_inputs(reader):
@@ -156,9 +157,10 @@ def parents(reader: RunReader, home: Path | None = None) -> list[dict[str, Any]]
 
 def children(reader: RunReader, home: Path | None = None) -> list[dict[str, Any]]:
     """Runs that declared this run, one of its checkpoints, or one of its models as an input."""
-    my_models = {
+    # A list, not a set: another run's record, from someone else's bundle, can name a list.
+    my_models = [
         (v["name"], v["version"]) for v in _all_model_versions(home) if v.get("run_id") == reader.id
-    }
+    ]
     found = []
     for other in list_runs(home):
         if other.id == reader.id:

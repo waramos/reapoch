@@ -54,7 +54,7 @@ from ..probes.metrics import metric_metadata
 from ..store import analysis as analysis_store
 from ..store import grid, lineage, prices, regions, registry
 from ..store._daycache import cache_only
-from ..store.compare import SUMMARY_VERSION, compare, timing_breakdown
+from ..store.compare import SUMMARY_VERSION, _object, compare, timing_breakdown
 from ..store.control import cancel_stop, request_stop
 from ..store.energy import (
     account_payload,
@@ -886,7 +886,7 @@ def create_app(
     @app.get("/api/runs/{run_id}")
     def run_detail(run_id: str) -> dict[str, Any]:
         reader = reader_for(run_id)
-        system_keys = sorted({k for r in reader.system()[-50:] for k in (r.get("m") or {})})
+        system_keys = sorted({k for r in reader.system()[-50:] for k in _object(r.get("m"))})
         return {
             "run": _public_row({**(indexer.row(run_id) or {}), **summarize(reader)}),
             "config": reader.config(),
