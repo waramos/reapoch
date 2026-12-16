@@ -199,6 +199,7 @@ export interface Provenance {
     patch_sha256?: string | null;
     untracked_count?: number | null;
     untracked_sha256?: string | null;
+    source?: string;
   };
   command?: { argv?: string[]; entry?: string | null };
   environment?: Record<string, unknown>;
@@ -218,6 +219,7 @@ export interface RunDetail {
   timing: Breakdown;
   checkpoints: { file: string; step: number; size: number; metrics: Record<string, number> }[];
   artifacts: { file: string; kind: string; step: number | null; size: number }[];
+  patch_saved?: boolean;
   events: RunEvent[];
   metric_keys: string[];
   system_keys: string[];

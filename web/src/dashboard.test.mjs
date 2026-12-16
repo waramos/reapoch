@@ -13,7 +13,7 @@ const result = await build({
       export { SettingsProvider } from "./settings";
       export { RunResult, defaultColumns, rowUpdate, rowRemoved, runsFooter, streamUpdate } from "./Runs";
       export { Chart, chartShape } from "./Chart";
-      export { LoggedOnce, MetricsTab, appendScalars, appendSystem } from "./RunDetail";
+      export { LoggedOnce, MetricsTab, ProvenanceTab, appendScalars, appendSystem } from "./RunDetail";
       export { keysWithCurves, DiffTable } from "./Compare";
       export { default as worldmap } from "./worldmap.json";
       export { categoricalPalette, DEFAULT_OKABE_ITO, ELECTRICITY_COLORS } from "./colors";
@@ -30,7 +30,7 @@ const result = await build({
   format: "esm",
   write: false,
 });
-const { Chart, reactInternals, SettingsProvider, chartShape, RunResult, defaultColumns, rowUpdate, rowRemoved, runsFooter, streamUpdate, Result, Scatter, MetricsTab, EnergyView, EnergyCharts, MixBar, RegionMap, RegionPanel, LoggedOnce, appendScalars, appendSystem, fmtWhen, keysWithCurves, DiffTable, worldmap, ELECTRICITY_COLORS, BarsBlock, GalleryBlock, TableBlock, ReportSection, ScatterLegend, categoricalPalette, DEFAULT_OKABE_ITO, createElement, renderToStaticMarkup, plain, energyText, carbonText } = await import(
+const { Chart, reactInternals, SettingsProvider, chartShape, RunResult, defaultColumns, rowUpdate, rowRemoved, runsFooter, streamUpdate, Result, Scatter, MetricsTab, ProvenanceTab, EnergyView, EnergyCharts, MixBar, RegionMap, RegionPanel, LoggedOnce, appendScalars, appendSystem, fmtWhen, keysWithCurves, DiffTable, worldmap, ELECTRICITY_COLORS, BarsBlock, GalleryBlock, TableBlock, ReportSection, ScatterLegend, categoricalPalette, DEFAULT_OKABE_ITO, createElement, renderToStaticMarkup, plain, energyText, carbonText } = await import(
   `data:text/javascript;base64,${Buffer.from(result.outputFiles[0].text).toString("base64")}`
 );
 const render = (component, props) => renderToStaticMarkup(createElement(component, props));
@@ -540,4 +540,16 @@ test("a run's start is shown as the time today, the day this year, and the date 
   assert.equal(fmtWhen(at(2026, 0, 2, 23, 0), now), "01-02 23:00");
   assert.equal(fmtWhen(at(2025, 11, 31, 23, 59), now), "2025-12-31");
   assert.equal(fmtWhen(null, now), "–");
+});
+
+test("a run's Code section names artifacts/dirty.patch only where the server found it", () => {
+  const changes = (code, patch_saved) => {
+    const html = render(ProvenanceTab, { detail: { run: null, provenance: { code }, patch_saved } });
+    return html.match(/uncommitted changes<\/th><td>([^<]*)</)[1];
+  };
+  assert.equal(changes({ dirty: true }, true), "yes (saved as artifacts/dirty.patch)");
+  // Untracked files only, a patch over 5 MB, capture.git_patch off, or imported without it.
+  assert.equal(changes({ dirty: true }, false), "yes (no patch saved)");
+  assert.equal(changes({ dirty: true, source: "launcher" }, false), "yes, as the launching machine reported (no patch saved)");
+  assert.equal(changes({ dirty: false }, false), "no");
 });

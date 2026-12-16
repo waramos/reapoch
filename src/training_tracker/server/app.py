@@ -896,6 +896,8 @@ def create_app(
             "timing": timing_breakdown(reader),
             "checkpoints": reader.checkpoints(),
             "artifacts": reader.artifacts(),
+            # The artifact manifest never lists the patch, and a dirty run need not have one.
+            "patch_saved": lineage.patch_saved(reader),
             "events": _public_events(reader.events()[-500:]),
             "metric_keys": indexer.metric_keys(run_id),
             "system_keys": system_keys,

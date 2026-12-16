@@ -379,6 +379,17 @@ def verify(reader: RunReader, home: Path | None = None) -> dict[str, Any]:
 # --- reproduction -----------------------------------------------------------
 
 
+def patch_saved(reader: RunReader) -> bool:
+    """Whether the run holds `artifacts/dirty.patch`, which a dirty run need not.
+
+    There is none when the only changes were untracked files, the patch was over 5 MB,
+    `capture.git_patch` was off, the run was imported without `--include-patch`, or the
+    launcher reported the changes.
+    """
+    path = safe_join(reader.paths.artifacts_dir, "dirty.patch")
+    return path is not None and path.is_file()
+
+
 def reproduce(reader: RunReader, cwd: Path | None = None) -> dict[str, Any]:
     """Compare what a run recorded with the present state of code, hardware and data.
 
@@ -412,11 +423,12 @@ def reproduce(reader: RunReader, cwd: Path | None = None) -> dict[str, Any]:
     now_code, _ = git_info(cwd or (Path(recorded_cwd) if recorded_cwd else None))
     check("commit", code.get("commit"), now_code.get("commit"))
     if code.get("dirty"):
-        note = (
-            "the launching machine reported a dirty working tree"
-            if code.get("source") == "launcher"
-            else "the run had uncommitted changes; they are saved as artifacts/dirty.patch"
-        )
+        if patch_saved(reader):
+            note = "the run had uncommitted changes; they are saved as artifacts/dirty.patch"
+        elif code.get("source") == "launcher":
+            note = "the launching machine reported uncommitted changes; no patch of them was saved"
+        else:
+            note = "the run had uncommitted changes; no patch of them was saved"
         checks.append({
             "name": "uncommitted changes", "recorded": True, "current": now_code.get("dirty"),
             "status": "differs" if not now_code.get("dirty") else "unknown",

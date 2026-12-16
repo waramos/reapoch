@@ -235,7 +235,7 @@ The same checks apply to names read from files in a run directory, which may hav
   "run": RunRow,
   "config": { ...nested config... },
   "provenance": {
-    "code": {available, commit, branch, dirty, changed_files},
+    "code": {available, commit, branch, dirty, changed_files, source?},
     "command": {argv, entry, cwd_in_repo},
     "environment": {kind, name, python, fingerprint, freeze_sha256, lock_sha256?, package_count, launched_as?: {kind, name?}},
     "hardware": {gpu, gpu_driver, gpu_vram_mb, cpu, cpu_cores, cpu_threads, ram_gb, os, os_name, fingerprint, ...},
@@ -250,6 +250,7 @@ The same checks apply to names read from files in a run directory, which may hav
   "timing": Breakdown,
   "checkpoints": [{file, step, t, size, sha256, metrics}],
   "artifacts": [{file, kind, step, size, sha256, t}],
+  "patch_saved": boolean,
   "events": [{t, type, ...}],
   "metric_keys": string[],
   "system_keys": string[],
@@ -260,6 +261,8 @@ The same checks apply to names read from files in a run directory, which may hav
 `provenance` has no `local` block and `status` has no `host`, `pid` or `supervisor_pid`. `env_vars` has no variable that names a local path, `environment.launched_as` has only `kind` and `name`, and paths in `command.argv`, `environment.name` and `config_sources.config_file` are cut down to their final component: see [Privacy](#privacy). `environment.package_count` stands in for the recorded package list.
 
 Artifact `kind` is one of `image`, `audio`, `model`, `report`, `data`, `patch`, `file`. Fetch an artifact at `/api/runs/{id}/artifacts/{file}`. Only PNG, JPEG, GIF and WebP images and WAV, FLAC, MP3 and Ogg audio can be shown in the page; every other file, including an SVG image and an HTML report, is a download.
+
+`patch_saved` says whether the run holds `artifacts/dirty.patch`, which `artifacts` never lists. A run with uncommitted changes has none when its only changes were untracked files, its patch was over 5 MB, `capture.git_patch` was off, it was imported without `--include-patch`, or the launching machine reported its code (`code.source` is `"launcher"`).
 
 ### Timing
 

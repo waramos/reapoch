@@ -916,7 +916,18 @@ function ConfigTab({ detail }: { detail: Detail }) {
   );
 }
 
-function ProvenanceTab({ detail }: { detail: Detail }) {
+// The patch is named only where the server found it: a dirty run has none when its only
+// changes were untracked files, its patch was over 5 MB, capture.git_patch was off, it was
+// imported without --include-patch, or the launcher reported its changes.
+function uncommittedChanges(detail: Detail): string {
+  const code = detail.provenance.code;
+  if (!code?.dirty) return "no";
+  if (detail.patch_saved) return "yes (saved as artifacts/dirty.patch)";
+  if (code.source === "launcher") return "yes, as the launching machine reported (no patch saved)";
+  return "yes (no patch saved)";
+}
+
+export function ProvenanceTab({ detail }: { detail: Detail }) {
   const { code, environment, hardware, backend, datasets, seed, command } = detail.provenance;
   const capabilities = (backend?.capabilities ?? {}) as Record<string, unknown>;
   const errors = (capabilities.errors ?? {}) as Record<string, string>;
@@ -968,7 +979,7 @@ function ProvenanceTab({ detail }: { detail: Detail }) {
           rows={[
             ["commit", <span className="mono">{code?.commit ? show(code.commit) : "no commits"}</span>],
             ["branch", show(code?.branch)],
-            ["uncommitted changes", code?.dirty ? "yes (saved as artifacts/dirty.patch)" : "no"],
+            ["uncommitted changes", uncommittedChanges(detail)],
             ["command", <span className="mono">{(command?.argv ?? []).join(" ")}</span>],
             ["seed", seed ? `${seed.value} (${seed.generators.join(", ")})` : "not recorded"],
           ]}

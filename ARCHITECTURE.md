@@ -626,7 +626,7 @@ Written once to `provenance.json` at init:
 
 | Group | Fields |
 |---|---|
-| Code | Git commit, branch, dirty flag, the SHA-256 of the uncommitted diff, the number of untracked files with a hash over their names and sizes (never the names or the contents), and the diff itself saved as `artifacts/dirty.patch`; on a machine with no checkout, the commit and dirty flag a launcher passes in `REAPOCH_LAUNCH_GIT_COMMIT` and `REAPOCH_LAUNCH_GIT_DIRTY`, recorded with `source: "launcher"` and with no branch, diff or patch |
+| Code | Git commit, branch, dirty flag, the SHA-256 of the uncommitted diff, the number of untracked files with a hash over their names and sizes (never the names or the contents), and the diff itself saved as `artifacts/dirty.patch` when it is not empty, it is at most 5 MB and `capture.git_patch` is on; on a machine with no checkout, the commit and dirty flag a launcher passes in `REAPOCH_LAUNCH_GIT_COMMIT` and `REAPOCH_LAUNCH_GIT_DIRTY`, recorded with `source: "launcher"` and with no branch, diff or patch |
 | Command | Argument vector with credential values replaced (section 19), working directory relative to the repo root, entry script |
 | Environment | Environment kind (`pixi`, `venv`, `python`), its name without a directory, SHA-256 of `pixi.lock` or of the installed-package list, Python version, installed package list with versions |
 | Hardware | CPU model and core counts, RAM size and speed, GPU name, driver version, VRAM, OS build |

@@ -271,6 +271,16 @@ def test_run_detail_hides_local_details(client):
     assert f'"user": "{getpass.getuser()}"' not in raw
 
 
+def test_run_detail_says_whether_the_run_holds_its_dirty_patch(client):
+    # The artifact manifest never lists the patch, and a dirty run need not have one.
+    url = f"/api/runs/{client.first.id}"
+    patch = client.first.paths.artifacts_dir / "dirty.patch"
+    patch.unlink(missing_ok=True)
+    assert client.get(url).json()["patch_saved"] is False
+    patch.write_text("diff\n", encoding="utf-8")
+    assert client.get(url).json()["patch_saved"] is True
+
+
 def test_metrics_never_contain_nonfinite_json(client):
     response = client.get(f"/api/runs/{client.second.id}/metrics")
     assert "Infinity" not in response.text and "NaN" not in response.text
