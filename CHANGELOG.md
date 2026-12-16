@@ -8,6 +8,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - `examples/lausanne_mra/` trains a small 3D U-Net to find intracranial aneurysms in TOF-MRA (OpenNeuro ds003949), split by subject, with detection metrics per lesion and per subject on whole held-out scans, and a driver that runs it on a Colab GPU and follows it with `tt pull`. Tested offline on synthetic scans, and run once on a Colab T4 (one seed), where what it trains is not yet a usable detector. `examples/vessel_3d/` gained a test.
 
+- `tt show` of a running run with a whole number of `epochs` in its config and a logged `epoch` metric prints an `estimate` line, such as `about 39 min left (1 of 40 epochs took 1m03s; a rough guess)`.
+- `tt pull` says how many checkpoint files, and how many bytes, stayed on the remote because `--checkpoints` was not given, and which are too large for any pull to bring. A Colab session that ended took a run's weights with it before this.
+- `tt diagnose` reports a declared metric's longest stretch at one exact value (`constant` among the curve facts), as when a model answers one probability everywhere.
+- A run launched on a machine without a checkout records the commit and dirty flag the launcher reports (`provenance.code.source` is `launcher`), so a run on a rented GPU still names its code.
+
 - Removed the duplicate electricity-price mirror builder and its tests. The public mirror at `raw.githubusercontent.com/waramos/reapoch-energy-data/main` is now the default for Energinet DK1 and DK2 only, within existing price lookup gates. Explicit mirror URLs still apply to all sources; an empty string disables the default. Mirror failures retain the existing behaviour, including no direct Energinet fallback.
 
 - A run whose sessions are recorded over the same time (a clock set back between them) has no energy total: its samples were summed as one stretch and the shared time counted once.
