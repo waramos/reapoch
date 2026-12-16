@@ -1021,15 +1021,22 @@ def create_app(
     def annotate(run_id: str, change: dict[str, Any] = Body(...)) -> dict[str, Any]:  # noqa: B008
         reader = reader_for(run_id)
         record: dict[str, Any] = {"t": now()}
+        # Each type is checked, never converted: bool("false") is True, and str() of
+        # anything else writes its Python text as a tag or a note.
         for key in ("tags", "add_tags", "remove_tags"):
             if key in change:
-                if not isinstance(change[key], list):
-                    raise HTTPException(400, f"{key} must be a list")
-                record[key] = [str(tag)[:64] for tag in change[key]]
+                tags = change[key]
+                if not isinstance(tags, list) or not all(isinstance(tag, str) for tag in tags):
+                    raise HTTPException(400, f"{key} must be a list of strings")
+                record[key] = [tag[:64] for tag in tags]
         if "note" in change:
-            record["note"] = str(change["note"])[:20000]
+            if not isinstance(change["note"], str):
+                raise HTTPException(400, "note must be a string")
+            record["note"] = change["note"][:20000]
         if "archived" in change:
-            record["archived"] = bool(change["archived"])
+            if not isinstance(change["archived"], bool):
+                raise HTTPException(400, "archived must be a boolean")
+            record["archived"] = change["archived"]
         if len(record) == 1:
             raise HTTPException(400, "nothing to change")
         with open(reader.paths.annotations, "a", encoding="utf-8", newline="\n") as handle:

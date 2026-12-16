@@ -299,6 +299,31 @@ def test_annotations_and_stop_write_to_the_run_directory(client):
     assert client.first.paths.stop_file.exists()
 
 
+@pytest.mark.parametrize(
+    ("body", "detail"),
+    [
+        # bool("false") is True: the text once archived the run.
+        ({"archived": "false"}, "archived must be a boolean"),
+        ({"archived": 0}, "archived must be a boolean"),
+        # Each item was written as its Python text: "{'k': 1}", "None" and "3".
+        ({"add_tags": [{"k": 1}, None, 3]}, "add_tags must be a list of strings"),
+        ({"remove_tags": ["keeper", 3]}, "remove_tags must be a list of strings"),
+        ({"tags": ["keeper", None]}, "tags must be a list of strings"),
+        ({"tags": "keeper"}, "tags must be a list of strings"),
+        ({"note": None}, "note must be a string"),
+        ({"note": {"text": "x"}}, "note must be a string"),
+        # A request with one unacceptable change writes none of its changes.
+        ({"add_tags": ["keeper"], "archived": "true"}, "archived must be a boolean"),
+    ],
+)
+def test_annotations_of_the_wrong_type_are_refused_and_nothing_is_written(client, body, detail):
+    response = client.post(f"/api/runs/{client.first.id}/annotations", json=body)
+    assert response.status_code == 400
+    assert response.json() == {"detail": detail}
+    assert not client.first.paths.annotations.exists()
+    assert client.first.annotations() == {"tags": [], "note": "", "archived": False}
+
+
 def test_unknown_run_and_path_tricks_are_404(client):
     assert client.get("/api/runs/20200101-000000-nope").status_code == 404
     assert client.get("/api/runs/..%2F..%2Fsecret").status_code == 404

@@ -191,7 +191,7 @@ Stop requests replace the previous kind. Unknown kinds, non-boolean `cancel`,
 unknown fields, and `kind` combined with `cancel: true` return 400. The existing
 host, origin and JSON content-type checks apply to all three forms. The run row's
 `stop_requested` reflects the control file, not an acknowledgement from the script.
-| `POST /api/runs/{id}/annotations` | JSON body: any of `{tags, add_tags, remove_tags, note, archived}` | `{tags, note, archived}`. 415 if the body is not sent as `application/json`. |
+| `POST /api/runs/{id}/annotations` | JSON body: any of `{tags, add_tags, remove_tags, note, archived}`: each tag field a list of strings, `note` a string, `archived` a boolean | `{tags, note, archived}`. 400 if a field has another type, and nothing is written then. 415 if the body is not sent as `application/json`. |
 | `GET /api/runs/{id}/analysis` | | `[{name, kind, title, step, created}]`, oldest first. Entries of the run's analysis manifest whose `name` is not a result name are left out. |
 | `GET /api/runs/{id}/analysis/{name}` | | The full analysis record. Its images are artifacts at `analysis/{name}/{key}.png`; entries of `images` that would lead outside `artifacts/` are left out. 404 if `name` is not a result name. |
 | `GET /api/runs/{id}/lineage` | | `{run, inputs, parents, outputs, children, ancestry}` |

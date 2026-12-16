@@ -431,6 +431,72 @@ def test_whole_numbers_are_accepted_where_a_number_is_expected(env):
     assert isinstance(loaded.get("capture.telemetry_interval"), float)
 
 
+# A TOML integer that no float can hold.
+HUGE = "1" + "0" * 400
+
+
+def test_a_number_too_large_for_a_float_drops_only_its_own_key(env, monkeypatch):
+    """One such number in a cloned tt.toml once threw every file away, the user's own too.
+
+    The capture switches then went back to their defaults, which record the most.
+    """
+    write(env.config / "config.toml", "[capture]\nhost_details = false\nenv_vars = false\n")
+    write(env.project / "tt.toml", f"[capture]\ntelemetry_interval = {HUGE}\ntiming_every = 7\n")
+    monkeypatch.setenv("TT_PROJECT_DIR", str(env.project))
+    loaded = load()
+    assert loaded.get("capture.host_details") is False
+    assert loaded.get("capture.env_vars") is False
+    assert loaded.get("capture.timing_every") == 7
+    assert loaded.get("capture.telemetry_interval") == 2.0
+    assert loaded.warnings == [
+        "tt.toml: 'capture.telemetry_interval' must be between 0.2 and 3600; ignored"
+    ]
+
+
+def test_validate_value_refuses_a_number_too_large_for_a_float(env):
+    assert settings.validate_value("capture.telemetry_interval", int(HUGE)) == (
+        None,
+        "'capture.telemetry_interval' must be between 0.2 and 3600",
+    )
+    assert settings.validate_value("ui.charts.smoothing", -int(HUGE)) == (
+        None,
+        "'ui.charts.smoothing' must be between 0 and 0.98",
+    )
+
+
+def test_tt_config_set_refuses_a_number_too_large_for_a_float(env, monkeypatch, capsys):
+    from training_tracker.launcher.cli import main
+
+    # A crash would write its log to the store: this one is temporary.
+    monkeypatch.setenv("TT_HOME", str(env.tmp / "home"))
+    with pytest.raises(SystemExit) as raised:
+        main(["config", "set", "--global", "capture.telemetry_interval", HUGE])
+    assert raised.value.code == (
+        "tt config: 'capture.telemetry_interval' must be between 0.2 and 3600"
+    )
+    assert "unexpected error" not in capsys.readouterr().err
+    assert not settings.global_config_path().exists()
+    assert not (env.tmp / "home" / "crashes").exists()
+
+
+@pytest.mark.parametrize(
+    ("spec", "value", "expected"),
+    [
+        (settings._Key("float", 1.0, low=0.5), 0.1, (None, "must be at least 0.5")),
+        (settings._Key("float", 1.0, low=0.5), -int(HUGE), (None, "must be at least 0.5")),
+        (settings._Key("float", 1.0, low=0.5), int(HUGE), (None, "must be a finite number")),
+        (settings._Key("float", 1.0, low=0.5), 7, (7.0, None)),
+        (settings._Key("int", 5, high=10), 11, (None, "must be at most 10")),
+        (settings._Key("int", 5, high=10), -3, (-3, None)),
+    ],
+    ids=["below", "far-below", "too-large-for-a-float", "within", "above", "no-low-bound"],
+)
+def test_a_number_with_one_bound_is_checked_against_that_bound_alone(spec, value, expected):
+    report = settings._Report("global", None, portable_only=False, tracked=False)
+    assert settings._check(spec, value, "example.number", report) == expected
+    assert report.problems == []
+
+
 def test_a_file_that_does_not_parse_is_ignored_entirely(env):
     write(env.config / "config.toml", "[capture]\ntiming_every = 7\n")
     write(env.project / "tt.toml", "[capture\ntiming_every = 99\n")

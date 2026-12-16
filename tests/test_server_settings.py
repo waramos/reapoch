@@ -83,6 +83,22 @@ def test_invalid_update_writes_nothing(client, body):
     assert not settings.ui_overrides_path().exists()
 
 
+def test_a_number_too_large_for_a_float_is_refused_like_any_number_out_of_range(client):
+    # 1 followed by 400 zeros: JSON gives an integer that no float can hold.
+    for name, value, problem in [
+        ("max_points", 5, "must be between 100 and 20000"),
+        ("smoothing", 10**400, "must be between 0 and 0.98"),
+    ]:
+        response = client.put(
+            "/api/settings/ui", json={"scope": "global", "values": {"charts": {name: value}}}
+        )
+        assert response.status_code == 400
+        assert response.json() == {
+            "detail": [f"dashboard preferences: 'ui.charts.{name}' {problem}; ignored"]
+        }
+    assert not settings.ui_overrides_path().exists()
+
+
 @pytest.mark.parametrize("header", ["Origin", "Referer"])
 def test_cross_site_updates_are_refused(client, header):
     response = client.put(
