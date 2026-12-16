@@ -143,7 +143,7 @@ def _left_count(source: Any) -> dict[str, int]:
     try:
         data = json.loads(source.read(1024)) if source is not None else {}
         files, size, big = int(data["files"]), int(data["bytes"]), int(data.get("too_big", 0))
-    except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
         return {}
     out = {"files": files, "bytes": size} if files > 0 and size >= 0 else {}
     if big > 0:
@@ -173,7 +173,7 @@ def _skipped(stderr: bytes, excluded: set[str]) -> dict[str, list[list[Any]]]:
             continue
         try:
             entries = json.loads(line[len(_SKIPPED_MARK) :])
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
         for entry in entries if isinstance(entries, list) else []:
             if not (isinstance(entry, list) and len(entry) == 2 and isinstance(entry[0], str)):
@@ -204,7 +204,7 @@ def _more(stderr: bytes, excluded: set[str]) -> str | None:
             continue
         try:
             run = json.loads(line[len(_MORE_MARK) :])
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
         if isinstance(run, str) and valid_run_id(run) and run not in excluded:
             return run
@@ -302,10 +302,17 @@ def _apply(
             with open(target, "ab") as handle:
                 handle.write(data)
         else:
-            if rel == "launch.json":
-                data = _mark_launch(data, remote)
-            elif rel == "status.json":
-                data = _strip_status(data)
+            try:
+                if rel == "launch.json":
+                    data = _mark_launch(data, remote)
+                elif rel == "status.json":
+                    data = _strip_status(data)
+            except RecursionError:
+                # JSON nested deeper than this Python reads or writes, which another reader may
+                # read: kept as sent, it would show that reader the remote's command or host.
+                raise PullError(
+                    f"refused: {member.name!r} is nested too deeply to rewrite"
+                ) from None
             temporary = target.with_name(target.name + ".tt-pull")
             # Whatever an earlier pull left under this name goes first, and the file is then
             # made new: written in place, a link there would carry the bytes to the file it

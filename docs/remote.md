@@ -67,7 +67,7 @@ A VM is a remote machine with a lifecycle. Once it is reachable by SSH, steps 2 
 1. **SSH is the only transport, and it is the user's own.** The tracker never handles a password or a private key, never turns host-key checking off, never forwards an agent, and runs `ssh` with `BatchMode=yes` so that it fails instead of prompting where nobody can answer.
 2. **Remotes are machine settings.** Which hosts to contact is never read from a file that arrives with a project.
 3. **No command is built by pasting strings together.** The local side passes an argument list; the remote command line is produced by one quoting function with tests for every character a path or an argument can hold.
-4. **What comes back is untrusted.** A pulled run goes through the same checks as an imported bundle: names that could leave the run directory are refused, records of the wrong shape are ignored, nothing in it is executed.
+4. **What comes back is untrusted.** A pulled run goes through the same checks as an imported bundle: names that could leave the run directory are refused, records of the wrong shape are ignored, a `launch.json` or `status.json` nested too deeply to rewrite is refused, and nothing in it is executed.
 5. **The local store's privacy rules hold.** A pulled run keeps its remote host details in its `local` block, which exports and the dashboard API already leave out.
 6. **The browser can look, not act,** unless actions were switched on when the dashboard was started.
 

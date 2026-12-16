@@ -46,8 +46,8 @@ Each of them:
 - loads the checkpoint's `"model"` weights into the model, moves it to the device and sets it to evaluation mode (`load=False` when the spec loads them itself);
 - makes the loss and the batches the landscape and sharpness analyses need (`batch_size`, default 32);
 - picks the **examples** to explain (`examples`, default 8), spread evenly, or taken from each group in turn when there are groups;
-- picks the **background** the SHAP analyses compare with (`background`, default 16) from the other examples;
-- reads the **layers** as the model's main blocks, its direct children that have weights, at most eight (`layers=[...]` names them);
+- picks the **background** the SHAP analyses compare with (`background`, default 16) from the other examples, or uses the batch given as `background=tensor` (`background=None` for none);
+- reads the **layers** as the model's main blocks, its direct children that have weights, at most eight (`layers=[...]` names them, and one name may be given alone, `layers="enc1"`);
 - takes the last convolution with more than one output channel for Grad-CAM;
 - writes what it chose, in words, into `Context.about`.
 
@@ -64,7 +64,7 @@ What a factory cannot know is given by name:
 
 Layer names may end in `:KEY` to select an entry of a module's mapping output: `layers=["1:sentence_embedding"]` reads `sentence_embedding` from module `1`. Results retain the full name. Without a key, representation extraction reports the available mapping keys; a missing key or a non-mapping output with `:KEY` is an error.
 
-A name that is not a field of `Context` is refused, so a misspelt one does not pass silently. The example for the nuclei U-Net is twenty lines of its own: [examples/nuclei_unet/analysis_spec.py](../examples/nuclei_unet/analysis_spec.py). A model that fits no factory, such as the VAE of [examples/mnist_vae/analysis_spec.py](../examples/mnist_vae/analysis_spec.py), builds its `Context` directly; both are the same standard.
+A name that is not a field of `Context` is refused, so a misspelt one does not pass silently. So is a name in `layers` or `cam_layer` that is not among the model's `named_modules()`: a layer's name is looked up without its `:KEY` suffix, and `cam_layer` may also be a module, or `None` for no Grad-CAM. The example for the nuclei U-Net is twenty lines of its own: [examples/nuclei_unet/analysis_spec.py](../examples/nuclei_unet/analysis_spec.py). A model that fits no factory, such as the VAE of [examples/mnist_vae/analysis_spec.py](../examples/mnist_vae/analysis_spec.py), builds its `Context` directly; both are the same standard.
 
 ### How segmentation is judged against the masks
 

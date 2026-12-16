@@ -345,10 +345,15 @@ def _analysis_text(record: dict[str, Any]) -> str:
             columns = [k for k, v in value[0].items() if not isinstance(v, (list, dict))]
             lines.append(table(columns, [[row.get(c) for c in columns] for row in value]))
     for block in data.get("blocks") or []:
+        # A result imported in a bundle was written by someone else: what is not an object
+        # is no block, and no tile.
+        if not isinstance(block, dict):
+            continue
         if block.get("type") == "tiles":
             lines += [
                 f"  {item.get('label')} = {_fmt_number(item.get('value'))}"
                 for item in block.get("items") or []
+                if isinstance(item, dict)
             ]
         elif block.get("type") == "table":
             lines.append(table(block.get("columns") or [], block.get("rows") or []))

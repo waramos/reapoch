@@ -136,6 +136,58 @@ def test_what_the_caller_gives_wins_and_a_wrong_name_is_refused():
         spec.classification(request(), classifier(), images, labels, layres=["3"])
 
 
+def test_the_background_is_a_field_too_and_none_gives_no_extras():
+    images, labels = class_data()
+    typical = torch.zeros(4, 1, 6, 6)
+    ctx = spec.classification(request(), classifier(), images, labels, background=typical)
+    assert ctx.background is typical
+    assert ctx.about["background"] == "4 examples given by the spec"
+    # A number is still how many of the other examples to take, and None takes none.
+    counted = spec.classification(request(), classifier(), images, labels, background=5)
+    assert counted.background.shape == (5, 1, 6, 6)
+    assert counted.about["background"] == "5 other examples, spread evenly"
+    ctx = spec.classification(request(), classifier(), images, labels, background=None)
+    assert ctx.background is None and ctx.about["background"] == "none"
+    ctx = spec.classification(
+        request(), classifier(), images, labels, class_names=["a", "b", "c"], extra=None, about=None
+    )
+    assert ctx.extra == {"class_names": ["a", "b", "c"]}
+    assert ctx.about["task"] == "classification"
+
+
+def test_a_layer_is_named_whole_and_a_name_the_model_lacks_is_refused():
+    from collections import OrderedDict
+
+    images, labels = class_data()
+
+    def named():
+        torch.manual_seed(0)
+        return torch.nn.Sequential(
+            OrderedDict(
+                enc1=torch.nn.Conv2d(1, 4, 3, padding=1),
+                flat=torch.nn.Flatten(),
+                head=torch.nn.Linear(4 * 6 * 6, 3),
+            )
+        )
+
+    ctx = spec.classification(request(), named(), images, labels, layers="enc1")
+    assert ctx.layers == ["enc1"] and ctx.about["layers"] == "enc1"
+    # Every form the analyses accept passes: an entry of a mapping output, a module for
+    # Grad-CAM, and no Grad-CAM at all.
+    model = named()
+    ctx = spec.classification(
+        request(), model, images, labels, layers=["enc1", "head:logits"], cam_layer=model.enc1
+    )
+    assert ctx.layers == ["enc1", "head:logits"] and ctx.cam_layer is model.enc1
+    assert spec.classification(request(), named(), images, labels, cam_layer=None).cam_layer is None
+    with pytest.raises(ValueError, match="layers: the model has no layer named 'nonexistent'"):
+        spec.classification(request(), named(), images, labels, layers=["enc1", "nonexistent"])
+    with pytest.raises(ValueError, match="cam_layer: the model has no layer named 5"):
+        spec.classification(request(), named(), images, labels, cam_layer=5)
+    with pytest.raises(ValueError, match="cam_layer: the model has no layer named 'enc9'"):
+        spec.classification(request(), named(), images, labels, cam_layer="enc9")
+
+
 def test_a_factory_says_when_it_cannot_load_or_the_data_does_not_match():
     images, labels = class_data()
     with pytest.raises(ValueError, match="no 'model' entry"):

@@ -218,7 +218,13 @@ def test_following_says_it_once_per_change_and_at_the_end(store, tmp_path, capsy
 
 
 @pytest.mark.parametrize(
-    "body", [b'{"files": Infinity, "bytes": 1}', b'{"files": 1e400, "bytes": 1}']
+    "body",
+    [
+        b'{"files": Infinity, "bytes": 1}',
+        b'{"files": 1e400, "bytes": 1}',
+        # Python 3.11 gives up on this with RecursionError, which is not a ValueError.
+        b"[" * 1024,
+    ],
 )
 def test_a_hostile_count_is_ignored(stores, body):
     _, here, remote = stores
@@ -452,6 +458,24 @@ def test_hostile_members_are_refused(stores, member):
         pull_once(remote, home=here, run_command=answering(archive(member)))
     assert not (here.parent / "escape.txt").exists()
     assert not any((here / "runs").rglob("link"))
+
+
+def test_json_nested_too_deeply_to_read_is_refused_or_passed_over(stores):
+    # Python gives up on such a document with RecursionError, which is not a ValueError.
+    _, here, remote = stores
+    deep = b"[" * 1_000_000
+    # What a pull takes out of these two cannot be taken out of a document it cannot read.
+    for name in ("status.json", "launch.json"):
+        member = (f"{RUN}/{name}", deep, tarfile.REGTYPE, None)
+        with pytest.raises(PullError, match=f"refused: .*{name}' is nested too deeply"):
+            pull_once(remote, home=here, run_command=answering(archive(member)))
+    assert not (here / "runs" / RUN / "status.json").exists()
+    assert RunReader(here / "runs" / RUN).is_imported()
+    # A line about skipped files or more to come is passed over, as any unreadable line is.
+    run_file = (f"{RUN}/run.json", b'{"id": "x"}', tarfile.REGTYPE, None)
+    stderr = b"tt-pull-skipped: " + deep + b"\ntt-pull-more: " + deep + b"\n"
+    changed = pull_once(remote, home=here, run_command=answering(archive(run_file), stderr=stderr))
+    assert changed == {RUN: {"files": 1, "bytes": 11}}
 
 
 def test_a_failing_remote_says_why(stores):
