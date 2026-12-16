@@ -47,6 +47,8 @@ While the job runs, the driver also follows the session with `tt pull --follow` 
 
 The driver builds a wheel of this checkout, creates the runtime, uploads the wheel, a zip of `examples/` and a settings file, runs the job, downloads `remote-check-results-<date>.zip` and **always releases the runtime at the end**, also when a step fails. A runtime that is left running uses up your account's compute allowance, so if the driver itself is killed, run `colab stop -s reapoch-check`.
 
+The driver exits with 0 only when the job's `summary.json` says every step passed. `colab exec` ends with 0 even for a job that failed, so the driver reads the summary in the downloaded archive, and an archive without a readable summary counts as a failure. When the follower ran but the last pull failed, some runs are in the store already, partly copied: the driver then gives `tt import --force` for the bundles, which replaces those copies.
+
 Most of the time goes on preparing the data (a download of 83 MB, then a few minutes reading mask files) and then on training.
 
 `colab.ps1` does the same from PowerShell. Google's tool is not supported on Windows, and that driver has not been run.

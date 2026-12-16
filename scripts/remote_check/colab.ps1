@@ -186,5 +186,29 @@ finally {
     }
 }
 
+# `colab exec` can end with 0 for a job that failed: job.py ends by raising SystemExit in the
+# kernel, which the tool does not pass on. The job's own summary therefore has the last word,
+# and an archive without one is not taken for a success. The Python has no double quotes,
+# which Windows PowerShell 5.1 would strip from a native command's argument.
+if ($jobRc -eq 0 -and $dlRc -eq 0) {
+    $summaryScript = @'
+import json, sys, zipfile
+try:
+    with zipfile.ZipFile(sys.argv[1]) as archive:
+        summary = json.loads(archive.read('summary.json'))
+    failed = [str(s.get('name')) for s in summary.get('steps') or [] if not s.get('passed')]
+    passed = bool(summary.get('passed'))
+except (OSError, KeyError, ValueError, AttributeError, zipfile.BadZipFile) as error:
+    sys.exit(f'Error: no readable summary in the results archive ({error}); not a success.')
+if not passed:
+    sys.exit('Error: the check failed on Colab' + (': ' + ', '.join(failed) if failed else '') + '.')
+'@
+    $prevPref = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    & $pythonExe @pythonPrefix -c $summaryScript $outZip
+    if ($LASTEXITCODE -ne 0) { $jobRc = 1 }
+    $ErrorActionPreference = $prevPref
+}
+
 if ($jobRc -ne 0) { exit $jobRc }
 if ($dlRc -ne 0) { exit $dlRc }
