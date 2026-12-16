@@ -101,7 +101,7 @@ $RECYCLE.BIN/
 graphify-out/
 .graphifyignore
 
-# --- training-tracker ---
+# --- reapoch ---
 # Frontend toolchain; built assets are committed under src/training_tracker/server/static
 node_modules/
 /web/dist/

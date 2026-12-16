@@ -1,7 +1,7 @@
 [workspace]
 authors = ["waramos"]
 channels = ["conda-forge"]
-name = "training-tracker"
+name = "reapoch"
 platforms = ["win-64", "linux-64"]
 version = "0.1.0"
 description = "Local-first training tracker for PyTorch that records which backend really ran, on the GPU you own"
@@ -59,7 +59,7 @@ onnx = "*"
 onnxruntime = "*"
 
 [feature.torch.tasks]
-test-torch = { cmd = "pytest tests/test_preflight.py tests/test_torch.py tests/test_analysis_landscape.py tests/test_analysis_attribution.py tests/test_analysis_representation.py tests/test_analysis_runner.py tests/test_privacy_sharing.py tests/test_shareable.py tests/test_analysis_units.py tests/test_analysis_patching.py tests/test_analysis_timeline.py tests/test_analysis_sae.py tests/test_analysis_hooks.py tests/test_analysis_blocks.py tests/test_rocm_safety.py tests/test_mps.py tests/test_xpu.py tests/test_trainer_stop.py tests/test_trainer_resume.py tests/test_reported_fallbacks.py tests/test_lineage.py tests/test_example_nuclei.py tests/test_example_lausanne.py tests/test_example_vessel.py tests/test_flawed_runs.py tests/test_analysis_shap.py tests/test_analysis_m_phate.py tests/test_analysis_spec.py tests/test_torch_data.py tests/test_artifact_sync.py tests/test_example_vae.py tests/test_example_experiment_loop.py tests/test_analysis_metric.py tests/test_bf16_native.py tests/test_analysis_call.py tests/test_preflight_records.py", description = "Tests that need PyTorch (run with -e torch)" }
+test-torch = { cmd = "pytest tests/test_preflight.py tests/test_torch.py tests/test_analysis_landscape.py tests/test_analysis_attribution.py tests/test_analysis_representation.py tests/test_analysis_runner.py tests/test_privacy_sharing.py tests/test_shareable.py tests/test_analysis_units.py tests/test_analysis_patching.py tests/test_analysis_timeline.py tests/test_analysis_sae.py tests/test_analysis_hooks.py tests/test_analysis_blocks.py tests/test_rocm_safety.py tests/test_mps.py tests/test_xpu.py tests/test_trainer_stop.py tests/test_trainer_resume.py tests/test_reported_fallbacks.py tests/test_lineage.py tests/test_example_nuclei.py tests/test_example_lausanne.py tests/test_example_vessel.py tests/test_flawed_runs.py tests/test_analysis_shap.py tests/test_analysis_m_phate.py tests/test_analysis_spec.py tests/test_torch_data.py tests/test_artifact_sync.py tests/test_example_vae.py tests/test_example_experiment_loop.py tests/test_analysis_metric.py tests/test_bf16_native.py tests/test_analysis_call.py tests/test_preflight_records.py tests/test_analysis_landscape_varying.py tests/test_trainer_declares.py tests/test_example_vae_conv.py", description = "Tests that need PyTorch (run with -e torch)" }
 
 [environments]
 default = ["py314", "dev", "server"]
