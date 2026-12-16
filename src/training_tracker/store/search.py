@@ -206,6 +206,10 @@ def parse_space(text: str) -> tuple[str, dict[str, Any]]:
         )
     except ValueError:
         raise ValueError(f"{text!r}: expected {kind}:LOW:HIGH with two numbers") from None
+    # float() also reads inf, nan and 1e400. Drawn between such ends, every value is inf or
+    # nan, and each trial would train with it. int() reads none of them.
+    if kind != "int" and not (math.isfinite(low) and math.isfinite(high)):
+        raise ValueError(f"{text!r}: LOW and HIGH must be finite numbers")
     if not low < high or (kind == "log" and low <= 0):
         raise ValueError(
             f"{text!r}: LOW must be below HIGH" + (", and above 0" if kind == "log" else "")

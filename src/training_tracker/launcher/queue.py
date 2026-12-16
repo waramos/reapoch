@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 import itertools
 import json
+import math
 import os
 import random
 import socket
@@ -93,6 +94,17 @@ def _sort_key(job: dict[str, Any]) -> tuple[float, str]:
     return (float(job.get("created") or 0.0), str(job["id"]))
 
 
+def _finite(value: Any) -> bool:
+    """Whether this is a number a time can be: a whole number too large for a float is not,
+    and asking `math.isfinite` about one raises."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
 def add(
     request: LaunchRequest, cwd: Path | None = None, sweep: dict[str, Any] | None = None
 ) -> dict[str, Any]:
@@ -126,7 +138,11 @@ def add(
 
 
 def list_jobs(states: set[str] | None = None) -> list[dict[str, Any]]:
-    """Jobs oldest first. Unreadable or half-written files are skipped."""
+    """Jobs oldest first. Unreadable or half-written files are skipped.
+
+    A job whose time is not a number is listed with its time unknown, and sorted as a job
+    without one: it can still be run or cancelled.
+    """
     jobs = []
     try:
         files = list(queue_dir().glob("*.json"))
@@ -138,6 +154,9 @@ def list_jobs(states: set[str] | None = None) -> list[dict[str, Any]]:
             continue
         if states is not None and job["state"] not in states:
             continue
+        if not _finite(job.get("created")):
+            # Text or NaN here stopped the whole list: sorting and showing it both raised.
+            job["created"] = None
         jobs.append(job)
     jobs.sort(key=_sort_key)
     return jobs

@@ -117,6 +117,8 @@ def test_the_registry_is_one_json_file_in_the_config_directory(base):
         '{"version": 1}',
         '{"version": 1, "envs": []}',
         '{"version": 1, "envs": "demo"}',
+        # Deeper than the JSON parser recurses on any Python: it raises RecursionError.
+        pytest.param("[" * 1_000_000 + "]" * 1_000_000, id="nested-too-deeply"),
     ],
 )
 def test_a_file_of_the_wrong_shape_is_ignored_with_a_warning_and_never_written_over(
@@ -144,6 +146,9 @@ def test_a_record_of_the_wrong_shape_is_ignored_but_stays_in_the_file(base, caps
         "tool": {**good, "tool": "docker"},
         "created": {**good, "created": "yesterday"},
         "truth": {**good, "created": True},
+        # JSON NaN and Infinity read as floats; `tt env list` cannot make a date of either.
+        "nan": {**good, "created": float("nan")},
+        "infinite": {**good, "created": float("inf")},
         "entry": {**good, "entry": {"run": "calc.exe"}},
         "text": "demo",
         "../up": good,

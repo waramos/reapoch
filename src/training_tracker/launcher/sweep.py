@@ -134,6 +134,10 @@ def list_records() -> list[dict[str, Any]]:
         return []
     records = [read_json(path) for path in files]
     records = [r for r in records if isinstance(r, dict) and "id" in r and "kind" in r]
+    for record in records:
+        if not jobs._finite(record.get("created")):
+            # Text or NaN here stopped every lookup and listing: sorting or showing it raised.
+            record["created"] = None
     return sorted(records, key=lambda r: (float(r.get("created") or 0.0), str(r["id"])))
 
 
@@ -143,7 +147,9 @@ def load(ref: str) -> dict[str, Any]:
     for record in records:
         if record["id"] == ref:
             return record
-    matches = [record for record in records if ref and ref in record["id"]]
+    # tt writes every id as text. One that is not (a file edited by hand) matches nothing.
+    named = [record for record in records if isinstance(record["id"], str)]
+    matches = [record for record in named if ref and ref in record["id"]]
     if len(matches) == 1:
         return matches[0]
     if not matches:
