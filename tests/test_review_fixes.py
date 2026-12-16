@@ -113,6 +113,152 @@ def test_reading_settings_in_a_hostile_repository_runs_nothing(project, tmp_path
         pytest.skip("this git does not fetch missing objects here, so the control did not fire")
 
 
+def test_on_windows_a_tool_is_started_from_path_and_never_from_the_working_directory(
+    monkeypatch, tmp_path
+):
+    from training_tracker.remote import pull
+
+    here, tools = tmp_path / "project", tmp_path / "tools"
+    for directory in (here, tools):
+        directory.mkdir()
+    for name in ("git.exe", "ssh.exe"):
+        (here / name).write_bytes(b"")
+        (here / name).chmod(0o755)
+    (tools / "ssh.exe").write_bytes(b"")
+    (tools / "ssh.exe").chmod(0o755)
+    monkeypatch.chdir(here)
+    monkeypatch.setattr(_util.sys, "platform", "win32")
+    monkeypatch.setenv("PATH", os.pathsep.join(["", ".", str(tools)]))
+    started = []
+
+    def run(command, **kwargs):
+        started.append(command[0])
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(_util.subprocess, "run", run)
+    # git lies only in the working directory: it is not started at all.
+    assert _util.run_git(["ls-files"], here) is None and started == []
+    with pytest.raises(FileNotFoundError):
+        pull._run(["scp", "x"])
+
+    class Started(Exception):
+        pass
+
+    def popen(command, **kwargs):
+        started.append(command[0])
+        raise Started
+
+    monkeypatch.setattr(pull.subprocess, "Popen", popen)
+    # Only the lookup is Windows here; the process flags are this machine's own.
+    monkeypatch.setattr(pull, "own_process_group", lambda: {})
+    with pytest.raises(Started):
+        pull._run(["ssh", "host"])
+    assert started == [str(tools / "ssh.exe")]
+    # A dot in a name does not always say its kind, and an entry with a space is quoted.
+    (tools / "python3.12.exe").write_bytes(b"")
+    (tools / "python3.12.exe").chmod(0o755)
+    assert _util.program_on_path("python3.12") == str(tools / "python3.12.exe")
+    assert _util.program_on_path("ssh.exe") == str(tools / "ssh.exe")
+    # A script of that name earlier on PATH is not a program.
+    (here / "python3.12").write_bytes(b"#!/bin/sh")
+    (here / "python3.12").chmod(0o755)
+    monkeypatch.setenv("PATH", os.pathsep.join([str(here), str(tools)]))
+    assert _util.program_on_path("python3.12") == str(tools / "python3.12.exe")
+    monkeypatch.setenv("PATH", f'"{tools}"')
+    assert _util.program_on_path("ssh") == str(tools / "ssh.exe")
+
+
+def test_a_tool_is_never_started_through_a_relative_entry_of_path(monkeypatch, tmp_path):
+    suffix = ".exe" if sys.platform == "win32" else ""
+    here, tools = tmp_path / "project", tmp_path / "tools"
+    for directory in (here, tools):
+        directory.mkdir()
+    (here / f"git{suffix}").write_bytes(b"")
+    (here / f"git{suffix}").chmod(0o755)
+    monkeypatch.chdir(here)
+    monkeypatch.setenv("PATH", os.pathsep.join(["", ".", str(tools)]))
+    assert _util.program_on_path("git") is None
+    (tools / f"git{suffix}").write_bytes(b"")
+    (tools / f"git{suffix}").chmod(0o755)
+    assert _util.program_on_path("git") == str(tools / f"git{suffix}")
+
+
+def test_the_transport_is_stopped_when_it_sends_more_than_a_pull_may_bring(monkeypatch):
+    from training_tracker.remote import pull
+
+    echo = "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read()); sys.stderr.write('e' * 9)"
+    result = pull._run([sys.executable, "-c", echo], input=b"request", timeout=60)
+    assert (result.returncode, result.stdout, result.stderr) == (0, b"request", b"e" * 9)
+
+    monkeypatch.setattr(pull, "MAX_STDERR_BYTES", 4)
+    last = "import sys; sys.stderr.write('e' * 9 + 'last')"
+    result = pull._run([sys.executable, "-c", last], input=b"", timeout=60)
+    # The end of the messages is what is kept, and the loss is said.
+    assert result.stderr == b"[tt] earlier messages were dropped\nlast"
+
+    monkeypatch.setattr(pull, "MAX_RESPONSE_BYTES", 1000)
+    flood = "import sys; sys.stderr.write('e' * 9); sys.stdout.buffer.write(b'x' * 10_000_000)"
+    with pytest.raises(pull.PullError, match="more than one pull may bring"):
+        pull._run([sys.executable, "-c", flood], input=b"", timeout=60)
+
+
+def _running(pid: int) -> bool:
+    """Whether the process is still executing: one that is dead and unreaped is not."""
+    if not _util.pid_alive(pid):
+        return False
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except OSError:
+        return True
+    return stat.rpartition(")")[2].split()[0] != "Z"
+
+
+def _holding_child(note: Path, parent_sleeps: int) -> str:
+    """A program that starts a child holding its pipes, says who it is, then sleeps."""
+    child = "import time; time.sleep(120)"
+    return (
+        "import os, pathlib, subprocess, sys, time; "
+        f"p = subprocess.Popen([sys.executable, '-c', {child!r}]); "
+        f"t = pathlib.Path({str(note) + '.part'!r}); t.write_text(str(p.pid)); "
+        f"os.replace(t, {str(note)!r}); time.sleep({parent_sleeps})"
+    )
+
+
+def test_a_transport_that_does_not_answer_is_stopped_with_what_it_started(tmp_path):
+    import time
+
+    from training_tracker.remote import pull
+
+    note = tmp_path / "child.pid"
+    pid = None
+    try:
+        with pytest.raises(subprocess.TimeoutExpired):
+            command = [sys.executable, "-c", _holding_child(note, 120)]
+            pull._run(command, input=b"x" * 1_000_000, timeout=10)
+        pid = int(note.read_text())
+        deadline = time.monotonic() + 20
+        while _running(pid) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert not _running(pid), "what the transport started is stopped with it"
+    finally:
+        if pid is not None and _running(pid):
+            os.kill(pid, 9)
+
+
+def test_an_answer_still_held_open_after_the_transport_ended_is_not_read(tmp_path):
+    from training_tracker.remote import pull
+
+    # The transport ends at once; what it started keeps the pipes. The answer could still
+    # grow, so it is refused, and nothing is signalled: the leader's number is no longer its own.
+    note = tmp_path / "child.pid"
+    try:
+        with pytest.raises(pull.PullError, match="still holds its output"):
+            pull._run([sys.executable, "-c", _holding_child(note, 0)], input=b"", timeout=60)
+    finally:
+        if note.is_file() and _running(int(note.read_text())):
+            os.kill(int(note.read_text()), 9)
+
+
 def test_git_is_given_no_way_to_start_a_program(monkeypatch, tmp_path):
     seen = {}
 
@@ -121,9 +267,10 @@ def test_git_is_given_no_way_to_start_a_program(monkeypatch, tmp_path):
         return subprocess.CompletedProcess(command, 0, "", "")
 
     monkeypatch.setattr(_util.subprocess, "run", run)
+    monkeypatch.setattr(_util, "program_on_path", lambda name: f"/tools/{name}")
     _util.run_git(["ls-files"], tmp_path)
-    assert seen["command"][:5] == [
-        "git",
+    assert Path(seen["command"][0]).stem == "git"
+    assert seen["command"][1:5] == [
         "-c",
         "core.fsmonitor=false",
         "-c",

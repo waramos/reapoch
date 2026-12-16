@@ -36,9 +36,12 @@ def test_sync_order(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(manager._manifest, "write", lambda e: (order.append("manifest"), write(e)))
     manager.save({}, 1)
+    # Each manifest line waits for the disk too: an older checkpoint is removed on its strength.
     assert order == ["file", "rename"] + ([] if os.name == "nt" else ["directory"]) + [
         "manifest",
+        "file",
         "manifest",
+        "file",
     ]
 
 
@@ -52,6 +55,8 @@ def test_sync_failure_warns_once(tmp_path, monkeypatch, capsys):
     manager.save({}, 2)
     assert capsys.readouterr().err.count("checkpoint sync failed") == 1
     assert len(read_jsonl(manager.manifest_path)) == 3
+    # A disk that will not sync still has its checkpoints counted.
+    assert [entry["step"] for entry in manager.entries()] == [1, 2]
 
 
 def test_damaged_resume_and_manifest_tail(store, monkeypatch, capsys):

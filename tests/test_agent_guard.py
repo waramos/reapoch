@@ -825,6 +825,11 @@ def _import_and_pull_setup(store: Path, tmp_path: Path):
     assert cli.main(["run", "--name", "local-src", "--quiet", "--", *code]) == 0
     local = next(r for r in list_runs() if r.meta().get("name") == "local-src")
     bundle = export_run(local, tmp_path / "shared.ttrun.zip", include_logs=True)
+    # `tt run` was called in this process, so the run's supervisor is this test and is
+    # alive. The record is made to say what it would after a launcher that had exited.
+    status = json.loads(local.paths.status_json.read_text(encoding="utf-8"))
+    status["supervisor_pid"] = None
+    local.paths.status_json.write_text(json.dumps(status), encoding="utf-8")
     move_to_trash(local.paths.root, "rm")
     imported = import_run(bundle)
 

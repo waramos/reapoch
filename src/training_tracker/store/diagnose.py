@@ -18,12 +18,12 @@ import socket
 from datetime import UTC, datetime
 from typing import Any
 
-from .._util import pid_alive, read_jsonl, unreadable_jsonl_tail
+from .._util import read_jsonl, unreadable_jsonl_tail
 from .compare import timing_breakdown
 from .declarations import best as best_declared
 from .declarations import load as load_declarations
 from .read_output import frame_info, read_logs, recorded_traceback, traceback_info
-from .reader import RunReader
+from .reader import RunReader, run_process_alive
 from .retention import saves
 from .summary import stale_duration_text, summarize
 
@@ -114,7 +114,8 @@ def _process_alive(status: dict[str, Any]) -> bool | None:
     if status.get("host") and status["host"] != socket.gethostname():
         return None
     pids = [status.get(k) for k in ("pid", "supervisor_pid") if status.get(k)]
-    return any(pid_alive(pid) for pid in pids) if pids else None
+    # Against the session's start too: after a restart the id may be another program's.
+    return any(run_process_alive(pid, status) for pid in pids) if pids else None
 
 
 def _stop_request(reader: RunReader, info: dict[str, Any]) -> dict[str, Any] | None:
@@ -208,7 +209,8 @@ def _preflight_facts(reader, failure):
         )
     elif isinstance(failure, dict):
         message = (str(failure.get("type", "")) + " " + str(failure.get("message", ""))).lower()
-        oom = "outofmemory" in message or "out of memory" in message or "oom" in message
+        # The word, not the letters: `bedroom/001.png not found` is not out of memory.
+        oom = bool(re.search(r"outofmemory|out of memory|\boom\b", message))
         tight = any(
             resource.get("status") == "tight" for resource in report.get("resources", {}).values()
         )
@@ -1124,10 +1126,21 @@ def _step_time(reader: RunReader) -> dict[str, Any]:
         "data": timing["data"],
         "transfer": phases.get("transfer"),
         "compute": phases.get("compute"),
-        "other": timing["other"],
     }
+    for name, seconds in phases.items():
+        # A phase the script named `data` or `other` is not taken for the tracker's own,
+        # nor given a name another phase has.
+        label = f"{name} (phase)" if name in ("data", "other") else name
+        while label != name and label in phases:
+            label += " (phase)"
+        parts[label] = seconds
+    parts["other"] = timing["other"]
     shares = {k: (v / total if v is not None else None) for k, v in parts.items()}
-    pieces = [f"{k} {100 * s:.1f}%" for k, s in shares.items() if s is not None and k != "other"]
+    pieces = [
+        f"{k} {100 * s:.1f}%"
+        for k, s in shares.items()
+        if s is not None and (k != "other" or s > 0)
+    ]
     text = (
         f"Mean step time is {total * 1000:.2f} ms over {steps} profiled steps: "
         + ", ".join(pieces)

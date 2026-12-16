@@ -24,18 +24,29 @@ import hashlib
 import io
 import json
 import os
+import re
 import subprocess
 import tarfile
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from .._util import atomic_write_json, read_json
+from .._util import (
+    atomic_write_json,
+    is_link,
+    kill_process_tree,
+    own_process_group,
+    private_mkdir,
+    program_on_path,
+    read_json,
+)
 from ..paths import ensure_store, runs_dir
 from ..store.bundle import _unsafe_part
 from ..store.layout import valid_run_id
 from ..store.shareable import LOCAL_STATUS_KEYS
+from ..store.trash import store_lock_if_free
 from .agent import LEFT_MEMBER, NEVER_SENT
 from .transport import Remote
 
@@ -46,6 +57,10 @@ MAX_PULL_BYTES = 512 * 1024**2
 MAX_FILE_BYTES = 256 * 1024**2
 MAX_MEMBERS = 50_000
 PULL_TIMEOUT_S = 300.0
+# What the transport may hand back in all: the files a pull may bring, and room for the
+# archive's own headers and padding.
+MAX_RESPONSE_BYTES = MAX_PULL_BYTES + MAX_PULL_BYTES // 8 + 16 * 1024**2
+MAX_STDERR_BYTES = 4 * 1024**2
 
 
 class PullError(RuntimeError):
@@ -102,11 +117,14 @@ def _strip_status(data: bytes) -> bytes:
 def _target(run_dir: Path, parts: list[str]) -> Path:
     """Where a member lands, after checking that no directory on the way is a link."""
     target = run_dir.joinpath(*parts)
-    for parent in [run_dir, *list(target.parents)[: len(parts) - 1]]:
-        if parent.is_symlink():
-            raise PullError(f"refused: {parent} is a link")
-    if target.is_symlink():
-        raise PullError(f"refused: {target} is a link")
+    for place in [run_dir, *list(target.parents)[: len(parts) - 1], target]:
+        try:
+            found = os.lstat(place)
+        except OSError:
+            continue  # not there yet: made here, as a plain directory or file
+        # A junction on Windows redirects as a symbolic link does, and is not one.
+        if is_link(found):
+            raise PullError(f"refused: {place} is a link")
     return target
 
 
@@ -133,26 +151,97 @@ def _left_count(source: Any) -> dict[str, int]:
     return out
 
 
+# Files a pull rewrites before they are stored: the remote's command and process ids.
+_REWRITTEN = ("launch.json", "status.json")
+# The shape of a short name Windows generates beside a long one: up to six characters, a
+# tilde and a digit.
+_SHORT_NAME = re.compile(r"^[^.~]{1,6}~\d", re.ASCII)
+
+
+_SKIPPED_MARK = "tt-pull-skipped: "
+
+
+def _skipped(stderr: bytes, excluded: set[str]) -> dict[str, list[list[Any]]]:
+    """The files the remote said were too large to send: `{run: [[path, size], ...]}`.
+
+    The line comes from the remote machine, so each entry is checked like a member's name
+    before it is shown: it is only ever printed, never opened.
+    """
+    out: dict[str, list[list[Any]]] = {}
+    for line in stderr.decode("utf-8", "replace").splitlines():
+        if not line.startswith(_SKIPPED_MARK):
+            continue
+        try:
+            entries = json.loads(line[len(_SKIPPED_MARK) :])
+        except ValueError:
+            continue
+        for entry in entries if isinstance(entries, list) else []:
+            if not (isinstance(entry, list) and len(entry) == 2 and isinstance(entry[0], str)):
+                continue
+            name, size = entry
+            if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+                continue
+            run, _, rel = name.partition("/")
+            parts = rel.split("/")
+            if not valid_run_id(run) or run in excluded or not rel.isprintable():
+                continue
+            if "\\" in rel or any(_unsafe_part(part) for part in parts):
+                continue
+            out.setdefault(run, []).append([rel, size])
+    return out
+
+
+_MORE_MARK = "tt-pull-more: "
+
+
+def _more(stderr: bytes, excluded: set[str]) -> str | None:
+    """The run at which the remote stopped because one pull brings no more, or None.
+
+    Like a skipped name it comes from the remote machine, and is only ever printed.
+    """
+    for line in stderr.decode("utf-8", "replace").splitlines():
+        if not line.startswith(_MORE_MARK):
+            continue
+        try:
+            run = json.loads(line[len(_MORE_MARK) :])
+        except ValueError:
+            continue
+        if isinstance(run, str) and valid_run_id(run) and run not in excluded:
+            return run
+    return None
+
+
 def _apply(
     archive: tarfile.TarFile,
     home: Path,
     remote: Remote,
     state: dict,
     excluded: set[str],
-    left_behind: dict[str, int],
-) -> dict[str, dict[str, int]]:
+    *,
+    wanted: set[str] | None = None,
+    checkpoints: bool = True,
+    left_behind: dict[str, int] | None = None,
+) -> dict[str, dict[str, Any]]:
     root = runs_dir(home)
-    changed: dict[str, dict[str, int]] = {}
-    count = 0
+    changed: dict[str, dict[str, Any]] = {}
+    count = total = 0
     for member in archive:
         count += 1
         if count > MAX_MEMBERS:
             raise PullError(f"refused: more than {MAX_MEMBERS} files in one pull")
+        # The agent's count comes after the files, which may fill the limit: it is not one
+        # of them. A larger one falls through and is refused as a file of no run.
+        if member.name == LEFT_MEMBER and member.isreg() and member.size <= 1024:
+            if left_behind is not None:
+                left_behind.update(_left_count(archive.extractfile(member)))
+            continue
+        # The request told the remote how much to send, which runs, and whether checkpoints.
+        # A remote that sends more than was asked is not believed.
+        total += max(member.size, 0)
+        if total > MAX_PULL_BYTES:
+            raise PullError("refused: more bytes than one pull may bring")
         if not member.isreg():
             raise PullError(f"refused: {member.name!r} is not a regular file")
-        if member.name == LEFT_MEMBER:
-            left_behind.update(_left_count(archive.extractfile(member)))
-            continue
         if "\\" in member.name or "\x00" in member.name:
             raise PullError(f"refused: unsafe name {member.name!r}")
         run, *parts = member.name.split("/")
@@ -160,7 +249,29 @@ def _apply(
             raise PullError(f"refused: {member.name!r} is not a run this pull may write")
         if not parts or any(_unsafe_part(part) for part in parts) or parts[0] in NEVER_SENT:
             raise PullError(f"refused: unsafe path {member.name!r}")
+        if wanted and run not in wanted:
+            raise PullError(f"refused: {member.name!r} is not a run this pull asked for")
+        if (
+            not checkpoints
+            and len(parts) > 1
+            and parts[0].casefold() == "checkpoints"
+            and not parts[-1].casefold().endswith(".jsonl")
+        ):
+            raise PullError(f"refused: {member.name!r} is a checkpoint, and none was asked for")
+        # On Windows and on a default macOS volume `LAUNCH.JSON` and `Control/` are the same
+        # files as the names checked here. A member that differs from a guarded name only in
+        # letter case would land on it unmarked, so it is refused on every system.
+        folded = [part.casefold() for part in parts]
+        if folded[0] in NEVER_SENT or ("/".join(folded) in _REWRITTEN and folded != parts):
+            raise PullError(f"refused: unsafe path {member.name!r}")
+        # Windows also answers to a generated short name such as `LAUNCH~1.JSO`.
+        if any(_SHORT_NAME.match(part) for part in parts):
+            raise PullError(f"refused: unsafe path {member.name!r}")
         offset, size, mtime = (_header(member, f"tt.{k}") for k in ("offset", "size", "mtime_ns"))
+        # These two are rewritten whole on arrival. An appended piece would go in as sent,
+        # after the mark, and could close the object and open another.
+        if offset and "/".join(parts) in _REWRITTEN:
+            raise PullError(f"refused: {member.name!r} is never sent in pieces")
         if offset > size or member.size != size - offset or member.size > MAX_FILE_BYTES:
             raise PullError(f"refused: {member.name!r} does not add up")
         source = archive.extractfile(member)
@@ -170,14 +281,23 @@ def _apply(
 
         rel = "/".join(parts)
         run_dir = root / run
-        run_dir.mkdir(parents=True, exist_ok=True)
+        # Links are looked for before anything is written: a run directory that is a link
+        # would otherwise get its mark, through the link, ahead of being refused.
         target = _target(run_dir, parts)
-        target.parent.mkdir(parents=True, exist_ok=True)
+        launch = _target(run_dir, ["launch.json"])
+        private_mkdir(run_dir)
+        if not launch.exists():
+            # Marked before its first file lands: a pull that stops part of the way through
+            # must not leave a run that reads as one started here.
+            launch.write_bytes(_mark_launch(b"{}", remote))
+        private_mkdir(target.parent)
         known = state["runs"].setdefault(run, {})
         if offset:
             have = target.stat().st_size if target.is_file() else -1
             if have != offset or (known.get(rel) or [None])[0] != offset:
                 known.pop(rel, None)  # out of step: the whole file comes next time
+                # Said, so that this pull is not taken for a whole copy of the run.
+                changed.setdefault(run, {"files": 0, "bytes": 0})["more"] = True
                 continue
             with open(target, "ab") as handle:
                 handle.write(data)
@@ -187,7 +307,12 @@ def _apply(
             elif rel == "status.json":
                 data = _strip_status(data)
             temporary = target.with_name(target.name + ".tt-pull")
-            temporary.write_bytes(data)
+            # Whatever an earlier pull left under this name goes first, and the file is then
+            # made new: written in place, a link there would carry the bytes to the file it
+            # names, and a second name for another file would empty that file.
+            temporary.unlink(missing_ok=True)
+            with open(temporary, "xb") as handle:
+                handle.write(data)
             os.replace(temporary, target)
         known[rel] = [size, mtime]
         entry = changed.setdefault(run, {"files": 0, "bytes": 0})
@@ -201,6 +326,97 @@ def _apply(
     return changed
 
 
+def _run(command: list[str], **options: Any) -> subprocess.CompletedProcess:
+    """Start the transport's program, found on `PATH` and never in the working directory."""
+    program = program_on_path(command[0]) if not os.path.dirname(command[0]) else command[0]
+    if program is None:
+        raise FileNotFoundError(2, "not found on PATH", command[0])
+    proc = subprocess.Popen(
+        [program, *command[1:]],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        # ssh starts helpers of its own. They hold the pipes open, so stopping the transport
+        # means stopping all of them.
+        **own_process_group(),
+    )
+    out, err = bytearray(), bytearray()
+    too_much, dropped = threading.Event(), threading.Event()
+
+    def feed() -> None:
+        try:
+            proc.stdin.write(options.get("input") or b"")
+        except OSError:
+            pass  # it ended without reading its request; its exit code says so
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+
+    def take_answer() -> None:
+        while chunk := proc.stdout.read1(65536):
+            if len(out) + len(chunk) > MAX_RESPONSE_BYTES:
+                # The remote is not trusted. What it sends is counted as it arrives, not
+                # after all of it is in memory.
+                too_much.set()
+                return
+            out.extend(chunk)
+
+    def take_messages() -> None:
+        while chunk := proc.stderr.read1(65536):
+            err.extend(chunk)
+            if len(err) > MAX_STDERR_BYTES:
+                # The end is kept: the last lines say what went wrong and what was skipped.
+                del err[: len(err) - MAX_STDERR_BYTES]
+                dropped.set()
+
+    threads = [
+        threading.Thread(target=work, daemon=True) for work in (feed, take_answer, take_messages)
+    ]
+    for thread in threads:
+        thread.start()
+    timeout = options.get("timeout")
+    deadline = None if timeout is None else time.monotonic() + timeout
+    timed_out = False
+    try:
+        while proc.poll() is None and not too_much.is_set():
+            if deadline is not None and time.monotonic() > deadline:
+                timed_out = True
+                break
+            time.sleep(0.05)
+    finally:
+        # Also on Ctrl+C: the transport has a group of its own and would not hear it.
+        if proc.poll() is None:
+            kill_process_tree(proc, grace=2.0)
+        patience = time.monotonic() + 5
+        for thread in threads:
+            thread.join(timeout=max(0.0, patience - time.monotonic()))
+        # The transport has gone and something it started may still hold its pipes. Nothing
+        # is signalled now: once the leader is gone its number can belong to anyone.
+        held = any(thread.is_alive() for thread in threads)
+        if not held:
+            # A reader still blocked holds its stream's lock, and closing would wait for it
+            # for ever. Such a thread ends with this process.
+            for stream in (proc.stdout, proc.stderr):
+                stream.close()
+    if timed_out:
+        raise subprocess.TimeoutExpired(command, timeout)
+    if too_much.is_set():
+        raise PullError(
+            f"the remote sent more than one pull may bring ({MAX_RESPONSE_BYTES} bytes); "
+            "nothing was copied"
+        )
+    if held:
+        # The answer may still be growing under a reader; it is not read half-made.
+        raise PullError(
+            "the transport ended but a program it started still holds its output, so "
+            "nothing was copied; that program may still be running"
+        )
+    messages = (b"[tt] earlier messages were dropped\n" if dropped.is_set() else b"") + bytes(err)
+    return subprocess.CompletedProcess(command, proc.returncode, bytes(out), messages)
+
+
 def pull_once(
     remote: Remote,
     home: Path | None = None,
@@ -208,9 +424,14 @@ def pull_once(
     checkpoints: bool = False,
     timeout: float = PULL_TIMEOUT_S,
     left_behind: dict[str, int] | None = None,
-    run_command: Callable[..., subprocess.CompletedProcess] = subprocess.run,
-) -> dict[str, dict[str, int]]:
+    run_command: Callable[..., subprocess.CompletedProcess] | None = None,
+) -> dict[str, dict[str, Any]]:
     """Copy what is new on the remote. Returns `{run_id: {"files", "bytes"}}` for changed runs.
+
+    A run with files the remote left out as too large also has `"skipped"`, a list of
+    `[path, size]`, whether or not anything else of it changed. The run at which the
+    remote stopped, because one pull brings no more, has `"more": True`: it and the runs
+    after it are not whole until another pull.
 
     `left_behind`, if given, is replaced after a good pull (a failed one leaves it alone) by
     `{"files", "bytes"}` for checkpoint files the remote holds that this pull did not copy, and
@@ -248,7 +469,9 @@ def pull_once(
     }
     stdin = (json.dumps(request) + "\n").encode("utf-8") + agent
     try:
-        result = run_command(remote.command(), input=stdin, capture_output=True, timeout=timeout)
+        result = (run_command or _run)(
+            remote.command(), input=stdin, capture_output=True, timeout=timeout
+        )
     except FileNotFoundError as exc:
         raise PullError(f"cannot start {exc.filename!r}; is it installed?") from None
     except subprocess.TimeoutExpired:
@@ -257,12 +480,30 @@ def pull_once(
         tail = (result.stderr or b"").decode("utf-8", "replace").strip().splitlines()[-3:]
         raise PullError(f"{remote.label()}: exit code {result.returncode}: " + " | ".join(tail))
     try:
-        with tarfile.open(fileobj=io.BytesIO(result.stdout), mode="r|") as archive:
-            changed = _apply(archive, home, remote, state, excluded, found)
-            if left_behind is not None:  # only after a good pull: a failed one keeps the last
-                left_behind.clear()
-                left_behind.update(found)
-            return changed
+        # What came is all here already, so only the writing is under the lock a cleanup
+        # holds: a manifest or a lineage is not changed while a cleanup decides from it.
+        with (
+            store_lock_if_free(home),
+            tarfile.open(fileobj=io.BytesIO(result.stdout), mode="r|") as archive,
+        ):
+            changed = _apply(
+                archive,
+                home,
+                remote,
+                state,
+                excluded,
+                wanted=set(runs or []),
+                checkpoints=checkpoints,
+                left_behind=found,
+            )
+        if left_behind is not None:  # only after a good pull: a failed one keeps the last
+            left_behind.clear()
+            left_behind.update(found)
+        for run, files in _skipped(result.stderr or b"", excluded).items():
+            changed.setdefault(run, {"files": 0, "bytes": 0})["skipped"] = files
+        if (run := _more(result.stderr or b"", excluded)) is not None:
+            changed.setdefault(run, {"files": 0, "bytes": 0})["more"] = True
+        return changed
     except tarfile.TarError as exc:
         raise PullError(f"{remote.label()} sent an unreadable archive: {exc}") from None
     finally:

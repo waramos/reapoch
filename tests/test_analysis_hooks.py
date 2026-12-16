@@ -80,3 +80,55 @@ def test_dead_units_are_counted_before_an_in_place_relu():
 def test_the_slice_built_roll_matches_torch_roll(shift, axis):
     values = torch.arange(2 * 3 * 4 * 5, dtype=torch.float32).reshape(2, 3, 4, 5)
     assert torch.equal(units._rolled(values, shift, axis), torch.roll(values, shift, axis))
+
+
+def test_recorded_activations_are_reduced_where_they_are_produced(monkeypatch):
+    from training_tracker.analysis import activations, hooks
+
+    torch.manual_seed(0)
+    model = torch.nn.Sequential(
+        torch.nn.Conv2d(1, 3, 3, padding=1), torch.nn.ReLU(), torch.nn.Conv2d(3, 2, 1)
+    )
+    inputs = torch.rand(10, 1, 8, 8)
+    whole = {}
+    with hooks.capture(model.eval(), ["0", "2"]) as seen:
+        model(inputs)
+        whole = {name: hooks.unit_activations(seen[name].float()) for name in seen}
+
+    kept = []
+    real = hooks.capture
+
+    def watching(*args, **kwargs):
+        context = real(*args, **kwargs)
+        record = context.__enter__()
+        kept.append(record)
+
+        class Leaving:
+            def __enter__(self):
+                return record
+
+            def __exit__(self, *error):
+                return context.__exit__(*error)
+
+        return Leaving()
+
+    monkeypatch.setattr(activations, "capture", watching)
+    values = activations.layer_activations(model, ["0", "2"], inputs)
+    # One value per example and unit, the same as reducing the whole output afterwards.
+    assert values["0"].shape == (10, 3) and values["2"].shape == (10, 2)
+    for name in whole:
+        assert torch.allclose(values[name], whole[name], atol=1e-6)
+    # What the hooks held was already reduced: no (N, C, H, W) tensor waits for the pass to end.
+    assert all(tensor.dim() == 2 for tensor in kept[0].values())
+    # The examples go through together: a layer that uses its batch's statistics in eval
+    # mode gives what it gives for the whole batch.
+    normed = torch.nn.Sequential(
+        torch.nn.Linear(2, 2), torch.nn.BatchNorm1d(2, track_running_stats=False)
+    ).eval()
+    many = torch.cat([torch.rand(64, 2), torch.rand(1, 2) + 5])
+    with torch.no_grad():
+        together = normed(many)
+    assert torch.allclose(activations.layer_activations(normed, ["1"], many)["1"], together)
+    with pytest.raises(ValueError, match="reduce needs detach"):
+        with hooks.capture(model, ["0"], detach=False, reduce=lambda t: t):
+            pass

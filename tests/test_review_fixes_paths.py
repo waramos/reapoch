@@ -7,7 +7,7 @@ import shutil
 import subprocess
 import sys
 import zipfile
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import pytest
 
@@ -64,6 +64,21 @@ def test_without_paths_reaches_every_string_and_nothing_else():
         "lr": 0.1,
         "metric": "val/loss",
         "more": ["y.pt", 3, None],
+    }
+
+
+def test_without_paths_cuts_path_objects_tuples_and_paths_with_spaces():
+    value = {
+        "root": PureWindowsPath("C:/Users/Jane Doe/secret/mnist"),
+        "pair": ("/srv/a b/x.pt", 2),
+        "text": "C:\\Users\\Jane Doe\\secret\\mnist",
+        "note": "read from /srv/sets/mnist today",
+    }
+    assert without_paths(value) == {
+        "root": "mnist",
+        "pair": ["x.pt", 2],
+        "text": "mnist",
+        "note": "read from mnist today",
     }
 
 

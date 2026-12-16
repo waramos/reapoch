@@ -284,3 +284,19 @@ def test_show_effective_store_and_origin(monkeypatch, tmp_path, capsys, source, 
 def test_config_show_lists_energy_use(capsys):
     assert main(["config", "show"]) == 0
     assert 'use = "personal"' in capsys.readouterr().out
+
+
+def test_machine_settings_are_not_written_where_git_cannot_be_asked(monkeypatch, tmp_path):
+    monkeypatch.setenv("TT_PROJECT_DIR", str(tmp_path))
+    (tmp_path / ".git").mkdir()
+    monkeypatch.setattr(settings, "run_git", lambda *a, **k: None)
+    settings._TRACKED.clear()
+    local = tmp_path / "tt.local.toml"
+    with pytest.raises(ValueError, match="git could not be asked"):
+        config_cli.approval_needed("local", local, "store")
+    # A portable setting is one a committed file may hold, and is not refused.
+    assert config_cli.approval_needed("local", local, "project") is False
+    with pytest.raises(SystemExit, match="git could not be asked"):
+        main(["config", "init", "--local"])
+    assert not local.exists() and not settings.is_trusted(tmp_path)
+    settings._TRACKED.clear()

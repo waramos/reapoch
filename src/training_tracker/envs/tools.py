@@ -7,6 +7,7 @@ here is run.
 
 from __future__ import annotations
 
+import errno
 import importlib.util
 import os
 import platform
@@ -58,13 +59,53 @@ def on_path(name: str, path: str | None = None) -> str | None:
     `PATH`. conda and mamba are often there twice, as `conda.bat` and as
     `conda.exe`, and a batch file goes through cmd.exe (see `batch_file_problem`).
     """
-    text = os.environ.get("PATH", "") if path is None else path
-    directories = [entry for entry in text.split(os.pathsep) if os.path.isabs(entry)]
+    directories = _path_directories(os.environ.get("PATH", "") if path is None else path)
     if sys.platform != "win32":
         return _in_directories(name, directories, ("",))
     return _in_directories(name, directories, (".exe",)) or _in_directories(
         name, directories, BATCH_SUFFIXES
     )
+
+
+def child_path(env: dict[str, str]) -> str | None:
+    """The `PATH` a child started with this environment will have, or None if it names none.
+
+    An empty `PATH` is an answer, not an absence: the launcher's own directories may all
+    have been taken out of it, and falling back to this process's `PATH` would put them back.
+    """
+    if sys.platform != "win32":
+        return env.get("PATH")
+    # Windows does not mind the letters' case, and `Path` is how it usually spells it.
+    return next((value for key, value in env.items() if key.upper() == "PATH"), None)
+
+
+def _path_directories(text: str) -> list[str]:
+    """The absolute directories a `PATH` names."""
+    entries = text.split(os.pathsep)
+    if sys.platform == "win32":
+        entries = [entry.strip('"') for entry in entries]  # quoted when it holds a space
+    return [entry for entry in entries if os.path.isabs(entry)]
+
+
+def resolve_command(program: str, path: str | None = None) -> str:
+    """The program a command names, by its full path when `PATH` has it.
+
+    A name with a directory in it is left alone: the person wrote where it is. A bare name
+    is looked for as `on_path` does, so `python` or `pixi` lying in the working directory
+    is not taken in place of the one on `PATH`. A name the absolute directories of `PATH`
+    do not have is refused with FileNotFoundError. Handed on as written it could still be
+    found in the working directory: Windows looks there before it gives up, and elsewhere
+    an empty or relative entry of `PATH` means the same place.
+    """
+    if os.path.dirname(program):
+        return program
+    found = on_path(program, path)
+    if found is None and sys.platform == "win32" and os.path.splitext(program)[1]:
+        directories = _path_directories(os.environ.get("PATH", "") if path is None else path)
+        found = _in_directories(program, directories, ("",))
+    if found is None:
+        raise FileNotFoundError(errno.ENOENT, "not found on PATH", program)
+    return found
 
 
 def read_version(program: str, timeout: float = VERSION_TIMEOUT_S) -> str | None:

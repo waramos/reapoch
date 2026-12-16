@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import importlib.util
 import os
-import shutil
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -96,6 +95,9 @@ def from_flag(text: str) -> EnvSpec:
         if record:
             return from_config(record["entry"], Path.cwd())
     name, _, manifest = text.partition("@")
+    if not name or name.startswith("-"):
+        # It goes onto pixi's command line, where a leading dash would be read as an option.
+        raise ValueError(f"{name!r} is not the name of an environment")
     return EnvSpec("pixi", name=name, manifest=_abs(manifest, Path.cwd()) if manifest else None)
 
 
@@ -138,7 +140,11 @@ def default_python() -> str:
         here = False
     if here:
         return sys.executable
-    return shutil.which("python") or shutil.which("python3") or sys.executable
+    # Imported here: `envs` reads this module. `shutil.which` would also look in the
+    # working directory on Windows, which may be a project that arrived from elsewhere.
+    from ..envs.tools import on_path
+
+    return on_path("python") or on_path("python3") or sys.executable
 
 
 def _clean_env(env: dict[str, str]) -> dict[str, str]:

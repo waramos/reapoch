@@ -128,13 +128,16 @@ def test_kill_ignoring_run_and_child(kill_store, tmp_path, capsys, mode):
         capsys.readouterr()
         assert cli.main(["stop", reader.id, "--kill"]) == 0
         assert f"{reader.id} stopped" in capsys.readouterr().out
+        if proc is not None:
+            # Where the test started the script itself, it is the script's parent: until it
+            # collects the script, the script's id still answers on macOS, where an ended
+            # process cannot be told from a live one. Elsewhere this waits for the launcher.
+            proc.wait(timeout=15)
         until(lambda: all(not running(pid) for pid in pids))
         assert reader.status()["state"] == "stopped"
         assert reader.status()["forced_stop"] is True
         assert reader.status().get("failure") is None
         assert reader.status()["ended_at"]
-        if proc is not None:
-            proc.wait(timeout=15)
         assert cli.main(["stop", reader.id, "--kill"]) == 0
         assert "already ended (stopped)" in capsys.readouterr().out
     finally:
@@ -307,3 +310,264 @@ def test_windows_direct_kill_uses_taskkill_tree(monkeypatch):
     monkeypatch.setattr(_util, "pid_alive", lambda pid: False)
     _util.kill_pid_tree(42)
     assert calls == [[_util._taskkill(), "/PID", "42", "/T", "/F"]]
+
+
+def _fake_processes(monkeypatch, alive):
+    killed = []
+    monkeypatch.setattr(cli, "pid_alive", lambda pid: pid in alive)
+    monkeypatch.setattr(cli, "run_process_alive", lambda pid, status: pid in alive)
+
+    def kill(pid):
+        killed.append(pid)
+        alive.discard(pid)
+
+    monkeypatch.setattr(cli, "kill_pid_tree", kill)
+    return killed
+
+
+def test_kill_ends_a_child_that_started_while_its_supervisor_was_dying(kill_store, monkeypatch):
+    reader = record(kill_store, state="running", supervisor_pid=111)
+    alive = {111}
+    killed = _fake_processes(monkeypatch, alive)
+
+    def asked(pid):
+        # The child records its id, and the supervisor dies without ending it.
+        atomic_write_json(reader.paths.status_json, {**reader.status(), "pid": 222})
+        alive.discard(111)
+        alive.add(222)
+
+    monkeypatch.setattr(cli, "request_supervisor_kill", asked)
+    assert cli.main(["stop", reader.id, "--kill"]) == 0
+    assert killed == [222]
+    assert reader.status()["state"] == "stopped"
+
+
+def test_kill_goes_on_when_the_supervisors_event_is_gone(kill_store, monkeypatch):
+    reader = record(kill_store, state="running", supervisor_pid=111, pid=222)
+    alive = {111, 222}
+    killed = _fake_processes(monkeypatch, alive)
+
+    def gone(pid):
+        alive.discard(111)
+        raise FileNotFoundError(2, "no such event")
+
+    monkeypatch.setattr(cli, "request_supervisor_kill", gone)
+    assert cli.main(["stop", reader.id, "--kill"]) == 0
+    assert killed == [222]
+    assert reader.status()["state"] == "stopped"
+
+
+def test_kill_refuses_a_record_that_became_another_hosts_while_it_waited(kill_store, monkeypatch):
+    reader = record(kill_store, state="running", supervisor_pid=111)
+    alive = {111}
+    killed = _fake_processes(monkeypatch, alive)
+    monkeypatch.setattr("socket.gethostname", lambda: "local-host")
+
+    def asked(pid):
+        # Another machine takes the run on a shared store; its child's id is in use here.
+        atomic_write_json(
+            reader.paths.status_json, {**reader.status(), "pid": 222, "host": "other-host"}
+        )
+        alive.discard(111)
+        alive.add(222)
+
+    monkeypatch.setattr(cli, "request_supervisor_kill", asked)
+    assert cli.main(["stop", reader.id, "--kill"]) == 1
+    assert killed == [] and reader.status()["state"] == "running"
+
+
+def test_kill_does_not_mark_a_run_stopped_that_was_resumed_while_it_waited(kill_store, monkeypatch):
+    reader = record(kill_store, state="running", supervisor_pid=111, pid=222)
+    alive = {111, 222}
+    killed = _fake_processes(monkeypatch, alive)
+
+    def asked(pid):
+        # The session ends, and a resume claims the run before its child has an id.
+        alive.difference_update({111, 222})
+        alive.add(333)
+        atomic_write_json(
+            reader.paths.status_json,
+            {**reader.status(), "state": "created", "pid": None, "supervisor_pid": 333},
+        )
+
+    monkeypatch.setattr(cli, "request_supervisor_kill", asked)
+    assert cli.main(["stop", reader.id, "--kill"]) == 1
+    assert killed == []
+    status = reader.status()
+    assert status["state"] == "created" and "forced_stop" not in status
+    # Asked again, it is the new session that is ended.
+    monkeypatch.setattr(cli, "request_supervisor_kill", lambda pid: alive.discard(333))
+    assert cli.main(["stop", reader.id, "--kill"]) == 0
+    assert reader.status()["state"] == "stopped"
+
+
+def _identities(monkeypatch, alive, own):
+    """Processes that exist (`alive`) and those of them that are the run's own (`own`)."""
+    killed, asked = [], []
+    monkeypatch.setattr(cli, "pid_alive", lambda pid: pid in alive)
+    monkeypatch.setattr(cli, "run_process_alive", lambda pid, status: pid in alive and pid in own)
+
+    def kill(pid):
+        killed.append(pid)
+        alive.discard(pid)
+
+    monkeypatch.setattr(cli, "kill_pid_tree", kill)
+    return killed, asked
+
+
+def test_kill_ends_the_runs_child_beside_a_supervisor_id_given_to_another(kill_store, monkeypatch):
+    reader = record(kill_store, state="running", supervisor_pid=111, pid=222)
+    killed, asked = _identities(monkeypatch, {111, 222}, own={222})
+    monkeypatch.setattr(cli, "request_supervisor_kill", asked.append)
+    assert cli.main(["stop", reader.id, "--kill"]) == 0
+    assert killed == [222] and asked == []
+    assert reader.status()["state"] == "stopped"
+
+
+def test_kill_asks_the_runs_supervisor_beside_a_child_id_given_to_another(kill_store, monkeypatch):
+    reader = record(kill_store, state="running", supervisor_pid=111, pid=222)
+    alive = {111, 222}
+    killed, asked = _identities(monkeypatch, alive, own={111})
+
+    def ask(pid):
+        asked.append(pid)
+        alive.discard(111)
+
+    monkeypatch.setattr(cli, "request_supervisor_kill", ask)
+    assert cli.main(["stop", reader.id, "--kill"]) == 0
+    assert asked == [111] and killed == []
+
+
+def test_kill_leaves_a_session_started_without_the_launcher_while_it_waited(
+    kill_store, monkeypatch
+):
+    reader = record(
+        kill_store, state="running", supervisor_pid=111, pid=222, session_started_at=10.0
+    )
+    alive = {111, 222}
+    killed = _fake_processes(monkeypatch, alive)
+
+    def asked(pid):
+        # The session ends, and a script resumes the run by itself: no supervisor.
+        alive.difference_update({111, 222})
+        alive.add(333)
+        atomic_write_json(
+            reader.paths.status_json,
+            {
+                **reader.status(),
+                "state": "running",
+                "pid": 333,
+                "supervisor_pid": None,
+                "session_started_at": 20.0,
+            },
+        )
+
+    monkeypatch.setattr(cli, "request_supervisor_kill", asked)
+    assert cli.main(["stop", reader.id, "--kill"]) == 1
+    assert killed == [] and reader.status()["state"] == "running"
+
+
+def test_kill_ends_a_child_that_records_its_id_after_the_first_look(kill_store, monkeypatch):
+    reader = record(kill_store, state="running", supervisor_pid=111)
+    alive = {111}
+    killed = _fake_processes(monkeypatch, alive)
+    monkeypatch.setattr(cli, "request_supervisor_kill", lambda pid: alive.discard(111))
+    real = cli.atomic_write_json
+
+    def write(path, record):
+        real(path, record)
+        if record.get("state") == "stopped" and 222 not in alive and not killed:
+            # The child the dead supervisor had started reaches the SDK only now, after
+            # the last reading before the write.
+            alive.add(222)
+            real(path, {**record, "pid": 222})
+
+    monkeypatch.setattr(cli, "atomic_write_json", write)
+    assert cli.main(["stop", reader.id, "--kill"]) == 0
+    assert reader.status()["state"] == "stopped"
+    assert killed == [222]
+
+
+def test_kill_does_not_ask_the_supervisor_again_once_the_run_has_ended(kill_store, monkeypatch):
+    reader = record(kill_store, state="running", supervisor_pid=111, pid=222)
+    alive = {111, 222}
+    killed = _fake_processes(monkeypatch, alive)
+    asked = []
+
+    def ask(pid):
+        asked.append(pid)
+        # The script records its end and hangs as it closes; the supervisor, a queue
+        # worker, is still there and would hand a second signal to its next job.
+        atomic_write_json(reader.paths.status_json, {**reader.status(), "state": "finished"})
+
+    real_kill = cli.kill_pid_tree
+
+    def kill(pid):
+        real_kill(pid)
+        alive.discard(111)
+
+    monkeypatch.setattr(cli, "kill_pid_tree", kill)
+    monkeypatch.setattr(cli, "request_supervisor_kill", ask)
+    assert cli.main(["stop", reader.id, "--kill"]) == 0
+    assert asked == [111] and killed == [222]
+
+
+def test_a_supervisor_is_told_by_its_own_start_not_the_scripts(monkeypatch):
+    from training_tracker.store import reader as store_reader
+
+    monkeypatch.setattr(store_reader, "pid_alive", lambda pid: True)
+    # A program given the dead supervisor's id after it, and before the script reached the SDK.
+    monkeypatch.setattr(store_reader, "process_started", lambda pid: 150.0)
+    status = {
+        "pid": 222,
+        "supervisor_pid": 111,
+        "started_at": 100.0,
+        "supervisor_started_at": 100.0,
+        "session_started_at": 200.0,
+    }
+    assert store_reader.run_process_alive(111, status) is False
+    assert store_reader.run_process_alive(222, status) is True
+    # A record written before the field existed is read as it was.
+    del status["supervisor_started_at"]
+    assert store_reader.run_process_alive(111, status) is True
+
+
+def test_kill_leaves_a_run_that_recorded_its_end_while_it_waited(kill_store, monkeypatch, capsys):
+    reader = record(kill_store, state="running", supervisor_pid=111, pid=222)
+    alive = {111, 222}
+    killed = _fake_processes(monkeypatch, alive)
+    before = reader.status()
+
+    def asked(pid):
+        # The supervisor dies; the script finishes by itself and is still closing.
+        atomic_write_json(reader.paths.status_json, {**before, "state": "finished"})
+        alive.discard(111)
+
+    monkeypatch.setattr(cli, "request_supervisor_kill", asked)
+    seen = iter([{**before}, {**before}])
+    real = type(reader).status
+
+    def status(self):
+        # The first reading and the loop's are the old one; the one after is the record.
+        return next(seen, None) or real(self)
+
+    monkeypatch.setattr(type(reader), "status", status)
+    assert cli.main(["stop", reader.id, "--kill"]) == 0
+    assert killed == []
+    # Ended and another machine's by then: still ended, as on a first reading.
+    atomic_write_json(reader.paths.status_json, {**before, "state": "running"})
+    alive.add(111)
+    seen = iter([{**before}, {**before}])
+    monkeypatch.setattr("socket.gethostname", lambda: "local-host")
+    monkeypatch.setattr(
+        cli,
+        "request_supervisor_kill",
+        lambda pid: (
+            atomic_write_json(
+                reader.paths.status_json, {**before, "state": "finished", "host": "other-host"}
+            ),
+            alive.discard(111),
+        ),
+    )
+    assert cli.main(["stop", reader.id, "--kill"]) == 0
+    assert killed == []

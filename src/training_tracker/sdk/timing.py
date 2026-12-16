@@ -35,6 +35,12 @@ class StepTimer:
         self._step_start = 0.0
         self._data = 0.0
         self._phases: dict[str, float] = {}
+        # One entry for each phase that is open: the time of the phases inside it.
+        self._inside: list[float] = []
+        # The names of the open phases, and for each name the time from the start to the
+        # end of its outermost uses: its own time and that of the phases inside it.
+        self._names: list[str] = []
+        self._whole: dict[str, float] = {}
         # wall time of unprofiled steps since the last record
         self._plain_total = 0.0
         self._plain_count = 0
@@ -47,7 +53,9 @@ class StepTimer:
     def _synchronize(self) -> None:
         if self.sync is not None:
             try:
-                self.sync()
+                # A backend that catches its own failure says so by answering False.
+                if self.sync() is False:
+                    self.sync = None
             except Exception:  # noqa: BLE001 - a timing aid must not stop training
                 self.sync = None
 
@@ -68,6 +76,15 @@ class StepTimer:
             "other": other,
             "synced": self.sync is not None,
         }
+        inclusive = {
+            name: whole
+            for name, whole in self._whole.items()
+            if whole > phases.get(name, 0.0) + 1e-12
+        }
+        if inclusive:
+            # Only for a phase that had others inside it: `phases` holds its own time, and a
+            # reader that asks how long all of it took (the time outside compute) reads this.
+            record["inclusive"] = inclusive
         if self.index == 0:
             record["warmup"] = True
         if self._plain_count:
@@ -87,7 +104,12 @@ class StepTimer:
                 # for that work, outside every phase, and "other" absorbs about
                 # a whole step on a GPU-bound model.
                 if (self.index + 1) % self.every == 0:
+                    waited = time.perf_counter()
                     self._synchronize()
+                    if self._plain_count:
+                        # That work was queued by the unprofiled steps before, and their
+                        # clocks stopped without waiting for it.
+                        self._plain_total += time.perf_counter() - waited
                 start = time.perf_counter()
                 try:
                     item = next(iterator)
@@ -98,6 +120,9 @@ class StepTimer:
                 self._step_start = start
                 self._data = time.perf_counter() - start
                 self._phases = {}
+                self._inside = []
+                self._names = []
+                self._whole = {}
                 self._open = True
                 yield item
                 self._finish_step()
@@ -111,6 +136,9 @@ class StepTimer:
             self._synchronize()  # work queued by the step body belongs to that step
         self._close_step(time.perf_counter())
         self._open = False
+        # Between steps nothing is profiled: a phase timed there (an evaluation, say)
+        # is not synchronised and not charged to a step.
+        self._profiled = False
 
     @contextmanager
     def phase(self, name: str) -> Iterator[None]:
@@ -120,9 +148,21 @@ class StepTimer:
             return
         self._synchronize()  # do not charge earlier queued work to this phase
         start = time.perf_counter()
+        self._inside.append(0.0)
+        self._names.append(name)
         try:
             yield
         finally:
             self._synchronize()
             elapsed = time.perf_counter() - start
-            self._phases[name] = self._phases.get(name, 0.0) + elapsed
+            within = self._inside.pop() if self._inside else 0.0
+            if self._names:
+                self._names.pop()
+            if name not in self._names:
+                self._whole[name] = self._whole.get(name, 0.0) + elapsed
+            if self._inside:
+                self._inside[-1] += elapsed
+            # A phase inside another is counted once: the outer one keeps what is its own,
+            # so the phases of a step never add up to more than the step.
+            own = max(0.0, elapsed - within)
+            self._phases[name] = self._phases.get(name, 0.0) + own

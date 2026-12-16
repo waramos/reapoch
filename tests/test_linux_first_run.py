@@ -148,7 +148,10 @@ def test_linux_hardware_names_driver_and_fingerprint(tmp_path, monkeypatch):
     (device / "mem_info_vram_total").write_text(str(8 * 1024**3))
     driver = tmp_path / "bus/pci/drivers/amdgpu"
     driver.mkdir(parents=True)
-    (device / "driver").symlink_to(driver)
+    try:
+        (device / "driver").symlink_to(driver)
+    except OSError:
+        pytest.skip("symlinks are unavailable")
     pci = tmp_path / "pci.ids"
     pci.write_text("1002  AMD\n\t731f  Radeon RX 5700 XT\n\t\t1002 0001  Subsystem\n")
     monkeypatch.setattr(hardware.platform, "release", lambda: "7.0")
@@ -182,7 +185,10 @@ def test_linux_nvidia_card_is_described_by_nvml(tmp_path, monkeypatch):
     (device / "device").write_text("0x1eb8")
     driver = tmp_path / "bus/pci/drivers/nvidia"
     driver.mkdir(parents=True)
-    (device / "driver").symlink_to(driver)
+    try:
+        (device / "driver").symlink_to(driver)
+    except OSError:
+        pytest.skip("symlinks are unavailable")
     version = tmp_path / "module/nvidia/version"
     version.parent.mkdir(parents=True)
     version.write_text("580.82.07")

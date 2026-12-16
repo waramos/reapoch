@@ -27,10 +27,13 @@ Conventions shared by every analysis:
 
 from __future__ import annotations
 
+import contextlib
 import inspect
+import os
+import sys
 import time
 import warnings
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -38,9 +41,11 @@ from typing import Any
 import torch
 
 from ..store import analysis as _store
+from ..store.trash import StoreBusy, run_store, store_lock
 
 __all__ = [
     "Context",
+    "RunMoved",
     "Sink",
     "Skip",
     "batch_size",
@@ -241,6 +246,60 @@ def tensor_to_png(image: torch.Tensor, scale: int = 1) -> bytes:
 # --- recording -------------------------------------------------------------
 
 
+class RunMoved(RuntimeError):
+    """The run directory an analysis writes to is no longer the one it began with."""
+
+
+# How long a write waits for a command that is moving runs before it gives up.
+WRITE_WAIT_S = 60.0
+
+
+def run_place(path: Path) -> tuple[Any, ...] | None:
+    """What tells this directory from another at the same path, or None if it is gone.
+
+    A filesystem that numbers nothing gives every directory the number 0. On Windows the
+    time the directory was made stands in; elsewhere nothing does, and the result has one
+    element: two directories at one path cannot then be told apart, which `docs/limits.md`
+    says.
+    """
+    try:
+        found = os.stat(path)
+    except OSError:
+        return None
+    if found.st_ino:
+        return (found.st_dev, found.st_ino)
+    if sys.platform == "win32":
+        return (found.st_dev, 0, found.st_ctime_ns)
+    return (found.st_dev,)
+
+
+def _store_identity(home: Path) -> str:
+    """One name for a store however it is spelt, to hold its lock once and in one order.
+
+    The directory's number where the filesystem gives one: on a volume that ignores
+    case, two spellings of one store are still two strings.
+    """
+    try:
+        found = os.stat(home)
+    except OSError:
+        found = None
+    if found is not None and found.st_ino:
+        return f"{found.st_dev}:{found.st_ino}"
+    return os.path.normcase(os.path.realpath(home))
+
+
+def _same_directory(one: Any, other: Any) -> bool:
+    """Whether two paths are one directory. Never yes for two that merely cannot be told apart."""
+    try:
+        first, second = os.stat(one), os.stat(other)
+    except OSError:
+        first = second = None
+    if first is not None and first.st_ino and second.st_ino:
+        return (first.st_dev, first.st_ino) == (second.st_dev, second.st_ino)
+    # A filesystem that numbers no directory gives every one the same nothing.
+    return os.path.normcase(os.path.realpath(one)) == os.path.normcase(os.path.realpath(other))
+
+
 class Sink:
     """Where analyses write their results: one run, at one training step.
 
@@ -255,8 +314,14 @@ class Sink:
         checkpoint: str | None = None,
         backend: str | None = None,
         about: dict[str, Any] | None = None,
+        began_at: tuple[Any, ...] | None = None,
     ) -> None:
         self.run_dir = Path(getattr(target, "dir", target))
+        # A run that is being trained is held by its process: no command moves it, and a
+        # training script must not wait for, or fail on, a lock it has no need of. Asked
+        # at each write: once the run has finished it is held no longer, and a sink kept
+        # from before writes as one made for a directory does.
+        self._run = target if hasattr(target, "dir") else None
         self.step = step
         self.checkpoint = checkpoint
         self.backend = backend
@@ -264,6 +329,68 @@ class Sink:
         # settings, so a result says what it measured without the spec file to hand.
         self.about = about
         self.recorded: list[str] = []
+        # An analysis takes minutes, and the run it reads is finished: nothing stops
+        # `tt rm` or a forced import from moving it away meanwhile. The directory is
+        # known by more than its path, so that a result is never written into a run
+        # that has taken its place. `began_at` is what `run_place` gave before the
+        # run's checkpoint was read; without it the sink's own beginning is used, and a
+        # directory that is not there yet (a sink of one's own making) is not watched.
+        self._began_at = began_at if began_at is not None else run_place(self.run_dir)
+
+    def _training(self) -> bool:
+        """Whether this process still holds the run: it trains it, or is closing it."""
+        from ..sdk import run as sdk_run
+
+        run = self._run
+        if run is None:
+            # A script may hand over `run.dir` and not the run, spelt in another way.
+            active = sdk_run._active
+            if active is not None and _same_directory(active.dir, self.run_dir):
+                run = active
+        if run is None or getattr(run, "_closed", None) is not False:
+            return False
+        # A process forked from the one that trains keeps a copy of the run that never
+        # learns of its end: only the process that owns the run is exempt.
+        owner = getattr(run, "_is_owner", None)
+        return bool(owner()) if callable(owner) else False
+
+    @contextlib.contextmanager
+    def writing(self) -> Iterator[None]:
+        """Hold the store's lock around a write into the run.
+
+        Whatever moves a run holds that lock, so the directory checked here is the one
+        written to. Raises `RunMoved` if it is not the one the analysis began with, and
+        `StoreBusy` if the lock cannot be had: writing without it could cross a move.
+        A run kept outside any store has no lock, and only the check; so has a run
+        handed over as an active `Run`.
+        """
+        # By the path as given, as the commands that move runs find it, and by the real
+        # one. Where a store's `runs` is a link into another store's, a command may move
+        # the run through either, so both locks are held, always in the same order.
+        homes: dict[str, Path] = {}
+        if not self._training():
+            for spelt in (self.run_dir, Path(os.path.realpath(self.run_dir))):
+                home = run_store(spelt)
+                if home is not None:
+                    homes.setdefault(_store_identity(home), home)
+        with contextlib.ExitStack() as held:
+            for _, home in sorted(homes.items()):
+                try:
+                    held.enter_context(store_lock(home, WRITE_WAIT_S))
+                except StoreBusy:
+                    raise
+                except OSError as exc:
+                    # That the lock file cannot be opened now does not say that no command
+                    # can move the run a moment later.
+                    raise StoreBusy(
+                        f"the store's lock cannot be taken ({exc}); nothing is written"
+                    ) from None
+            if self._began_at is not None and run_place(self.run_dir) != self._began_at:
+                raise RunMoved(
+                    f"run {self.run_dir.name} was removed or replaced while it was being "
+                    "analysed; nothing more is written"
+                )
+            yield
 
     def record(
         self,
@@ -276,8 +403,12 @@ class Sink:
         images: dict[str, torch.Tensor | bytes] | None = None,
         seconds: float | None = None,
         image_scale: int = 1,
+        backend: str | None = None,
     ) -> dict[str, Any]:
         """Store one result. Image tensors (H x W or H x W x 3 in [0, 1]) are encoded as PNG.
+
+        `backend` names where this one result was computed, when that is not where the
+        rest of the sink's results are.
 
         Returns the stored record; its `name` may carry a numeric suffix if
         the requested name was taken, and `images` lists the stored paths.
@@ -288,19 +419,20 @@ class Sink:
         }
         if self.about:
             params = {**(params or {}), "spec": dict(self.about)}
-        record = _store.save_result(
-            self.run_dir,
-            kind,
-            name,
-            data,
-            title=title,
-            step=self.step,
-            checkpoint=self.checkpoint,
-            params=params,
-            images=encoded,
-            seconds=seconds,
-            backend=self.backend,
-        )
+        with self.writing():
+            record = _store.save_result(
+                self.run_dir,
+                kind,
+                name,
+                data,
+                title=title,
+                step=self.step,
+                checkpoint=self.checkpoint,
+                params=params,
+                images=encoded,
+                seconds=seconds,
+                backend=backend or self.backend,
+            )
         self.recorded.append(record["name"])
         return record
 
@@ -376,6 +508,9 @@ class Context:
     # behaves as wanted on the first and differently on the second.
     clean_inputs: torch.Tensor | None = None
     corrupted_inputs: torch.Tensor | None = None
+    # What `loss_fn` needs beside the clean inputs when an intervention is judged by the
+    # loss. Kept apart from `targets`, which attribution reads as the class to explain.
+    intervention_targets: torch.Tensor | None = None
     # Steering: two batches that differ in one concept. The difference of their
     # mean activations is the direction that is added to a layer.
     positive_inputs: torch.Tensor | None = None

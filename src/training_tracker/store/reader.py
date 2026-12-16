@@ -29,15 +29,39 @@ def _number(value: Any) -> float | None:
     """A finite number, else None; a record can hold null or text where one belongs."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return float(value) if math.isfinite(value) else None
+    try:
+        return float(value) if math.isfinite(value) else None
+    except OverflowError:  # a whole number too large to be a float
+        return None
+
+
+def listed_checkpoints(records: list[Any], directory: Path) -> list[dict]:
+    """The checkpoints a manifest's records leave standing, oldest first.
+
+    An entry whose `file` would lead outside the checkpoint directory is
+    left out: a manifest can come from someone else's bundle.
+    """
+    entries: dict[str, dict] = {}
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        if "deleted" in record:
+            if isinstance(record["deleted"], str):
+                entries.pop(record["deleted"], None)
+        elif isinstance(record.get("file"), str):
+            entries[record["file"]] = record
+    safe = [r for r in entries.values() if safe_join(directory, r["file"]) is not None]
+    return sorted(safe, key=lambda r: (r.get("step", 0), r.get("t", 0.0)))
 
 
 def process_started(pid: int) -> float | None:
     """When the process with this id started, in Unix seconds, or None if it cannot be told.
 
-    Only Linux is read, from `/proc`; elsewhere the answer is None and the
-    caller keeps to whether the process exists.
+    Linux is read from `/proc` and Windows from the process's own times; elsewhere
+    the answer is None and the caller keeps to whether the process exists.
     """
+    if sys.platform == "win32":
+        return _windows_process_started(pid)
     if not sys.platform.startswith("linux"):
         return None
     try:
@@ -50,20 +74,108 @@ def process_started(pid: int) -> float | None:
         return None
 
 
+def _windows_process_started(pid: int) -> float | None:
+    """The creation time Windows keeps for a process, as Unix seconds."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [
+            ctypes.POINTER(wintypes.FILETIME)
+        ] * 4
+        kernel32.GetProcessTimes.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = kernel32.OpenProcess(0x1000, False, int(pid))  # query limited information
+        if not handle:
+            return None
+        try:
+            created, ended, kernel, user = (wintypes.FILETIME() for _ in range(4))
+            if not kernel32.GetProcessTimes(
+                handle,
+                ctypes.byref(created),
+                ctypes.byref(ended),
+                ctypes.byref(kernel),
+                ctypes.byref(user),
+            ):
+                return None
+        finally:
+            kernel32.CloseHandle(handle)
+        ticks = (created.dwHighDateTime << 32) | created.dwLowDateTime
+        # A FILETIME counts 100-nanosecond steps from 1601; Unix time starts 11,644,473,600 s later.
+        return ticks / 10_000_000 - 11_644_473_600
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def run_being_written(status: dict) -> bool:
+    """Whether a process recorded for the run is alive on this machine and may write again."""
+    if status.get("host") and status["host"] != socket.gethostname():
+        return False
+    ended = status.get("state", "created") not in ("running", "created")
+    # The supervisor writes the status once more when the script exits, whatever state the
+    # script itself has recorded: a script may call `finish()` and go on with its cleanup.
+    # So the run is held until the supervisor has written all of it: the status, the
+    # record of a script that never called the SDK, the logs and the telemetry, some from
+    # threads of their own. Its last write takes its id out of the status, so a queue
+    # worker that goes on to its next job does not hold the one it has finished. A
+    # supervisor from before that was recorded holds the run for as long as it lives.
+    if run_process_alive(status.get("supervisor_pid"), status):
+        return True
+    # The script's own process counts only until it has ended the run: a notebook that has
+    # finished a run stays alive and writes nothing more. `created` counts: the supervisor
+    # writes that state before the script reaches `tt.init()`.
+    return not ended and run_process_alive(status.get("pid"), status)
+
+
 def run_process_alive(pid: Any, status: dict) -> bool:
     """Whether this process exists and is the one the run recorded, not a later one with its id.
 
-    A run's first session records `started_at` just after its process began, so
-    a process that began later than that reuses the id. A resumed run keeps the
-    first session's `started_at`, so it cannot be told this way.
+    Each session records `session_started_at` just after its process began, so a
+    process that began later than that reuses the id. A run written before that
+    field existed has only the first session's `started_at`, which says nothing
+    about a later session: such a run, once resumed, cannot be told this way.
     """
     if not isinstance(pid, int) or isinstance(pid, bool) or not pid_alive(pid):
         return False
-    started = _number(status.get("started_at"))
-    if started is None or status.get("resumes"):
+    session = _number(status.get("session_started_at"))
+    if pid == status.get("supervisor_pid") and pid != status.get("pid"):
+        # The script moves the session's start on when it reaches the SDK. The supervisor
+        # began before that, and a program given its id in between must not pass for it.
+        session = _number(status.get("supervisor_started_at")) or session
+    started = _number(status.get("started_at")) if session is None else session
+    if started is None or (session is None and status.get("resumes")):
         return True
     began = process_started(pid)
     return began is None or began <= started + START_TOLERANCE_S
+
+
+def without_aborted_resumes(events: list[dict]) -> list[dict]:
+    """The events without those of a resume that never finished starting.
+
+    Such a session writes `resume`, then `resume_aborted`, and without the launcher a
+    `run_end` of its own. None of the three began or ended a stretch of training.
+    """
+    kept: list[dict] = []
+    closing = False
+    for event in events:
+        kind = event.get("type") if isinstance(event, dict) else None
+        if kind == "resume_aborted":
+            for index in range(len(kept) - 1, -1, -1):
+                if isinstance(kept[index], dict) and kept[index].get("type") == "resume":
+                    del kept[index]
+                    break
+            closing = True
+            continue
+        if kind == "run_end" and closing:
+            closing = False
+            continue
+        if kind in ("run_start", "resume"):
+            closing = False
+        kept.append(event)
+    return kept
 
 
 def drop_superseded(points: list[dict], events: list[dict]) -> list[dict]:
@@ -81,13 +193,20 @@ def drop_superseded(points: list[dict], events: list[dict]) -> list[dict]:
     `checkpoint_t`; for them every earlier point at step N or later is dropped,
     as it always was.
     """
-    resumes = [
-        e
-        for e in events
-        if isinstance(e, dict)
-        and e.get("type") == "resume"
-        and _number(e.get("from_step")) is not None
-    ]
+    resumes: list[dict] = []
+    latest: dict | None = None
+    for e in events:
+        if not isinstance(e, dict):
+            continue
+        if e.get("type") == "resume":
+            latest = e
+            if _number(e.get("from_step")) is not None:
+                resumes.append(e)
+        elif e.get("type") == "resume_aborted":
+            # The session that announced the resume never started: it replaced nothing.
+            if resumes and resumes[-1] is latest:
+                resumes.pop()
+            latest = None
     if not resumes:
         return points
     kept = points
@@ -175,7 +294,7 @@ class RunReader:
 
         The fallback covers scripts that never called `tt.init()`.
         """
-        meta = _object(self.paths.run_json)
+        meta = self._run_record()
         if meta:
             return meta
         launch = self.launch()
@@ -190,6 +309,9 @@ class RunReader:
             "prediction": launch.get("prediction"),
             "instrumented": False,
         }
+
+    def _run_record(self) -> dict[str, Any]:
+        return _object(self.paths.run_json)
 
     def config(self) -> dict[str, Any]:
         return _object(self.paths.config_json)
@@ -326,18 +448,9 @@ class RunReader:
         An entry whose `file` would lead outside the checkpoint directory is
         left out: a manifest can come from someone else's bundle.
         """
-        entries: dict[str, dict] = {}
-        for record in read_jsonl(self.paths.checkpoint_manifest):
-            if not isinstance(record, dict):
-                continue
-            if "deleted" in record:
-                if isinstance(record["deleted"], str):
-                    entries.pop(record["deleted"], None)
-            elif isinstance(record.get("file"), str):
-                entries[record["file"]] = record
-        directory = self.paths.checkpoints_dir
-        safe = [r for r in entries.values() if safe_join(directory, r["file"]) is not None]
-        return sorted(safe, key=lambda r: (r.get("step", 0), r.get("t", 0.0)))
+        return listed_checkpoints(
+            read_jsonl(self.paths.checkpoint_manifest), self.paths.checkpoints_dir
+        )
 
     def artifacts(self) -> list[dict]:
         """Recorded artifacts, leaving out any whose `file` leads outside `artifacts/`."""

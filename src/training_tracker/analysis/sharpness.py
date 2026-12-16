@@ -152,8 +152,11 @@ def top_eigenvalue(
 ) -> dict[str, Any]:
     """Largest-magnitude Hessian eigenvalue (signed), by power iteration on the mean Hessian.
 
-    Stops when the relative change of the Rayleigh quotient falls below `tol`.
-    Returns `{"top_eigenvalue", "iterations", "converged"}`.
+    Stops when the relative change of the Rayleigh quotient falls below `tol` and the
+    Hessian maps the vector onto itself to within `2 * sqrt(tol)`. The second test is what
+    makes the value an eigenvalue: between two eigenvalues of equal size and opposite sign
+    the vector swings for ever while the quotient stands still at a value that is neither.
+    Then `converged` is false. Returns `{"top_eigenvalue", "iterations", "converged"}`.
     """
     if iterations < 1:
         raise ValueError("iterations must be at least 1")
@@ -171,11 +174,12 @@ def top_eigenvalue(
             if product_norm < 1e-30:
                 eigenvalue, converged = 0.0, True
                 break
-            if previous is not None and abs(eigenvalue - previous) <= tol * max(
-                abs(eigenvalue), 1e-12
-            ):
-                converged = True
-                break
+            scale = max(abs(eigenvalue), 1e-12)
+            if previous is not None and abs(eigenvalue - previous) <= tol * scale:
+                residual = _norm([h - eigenvalue * v for h, v in zip(product, vector, strict=True)])
+                if residual <= 2.0 * math.sqrt(tol) * scale:
+                    converged = True
+                    break
             previous = eigenvalue
             vector = [h / product_norm for h in product]
     return {"top_eigenvalue": eigenvalue, "iterations": used, "converged": converged}

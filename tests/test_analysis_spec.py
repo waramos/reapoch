@@ -364,3 +364,152 @@ def test_each_result_stores_what_the_spec_chose(trained):
     # A spec written by hand says nothing about itself, and nothing is added for it.
     sink = Sink(reader.paths.root, step=5)
     assert "spec" not in sink.record("report", "plain", {}, params={"a": 1})["params"]
+
+
+def test_identical_inputs_show_no_gap_under_dice_in_attribution_patching(tmp_path):
+    from training_tracker.analysis import patching
+
+    images, masks = mask_data()
+    ctx = spec.segmentation(
+        request(), segmenter(), images, masks, loss=dice_loss, corrupt=lambda x: x.clone()
+    )
+    names = ctx.layers[:1]
+    result = patching.attribution_patching(
+        None,
+        ctx.model,
+        ctx.clean_inputs,
+        ctx.corrupted_inputs,
+        names,
+        ctx.metric,
+        targets=ctx.targets,
+    )
+    tiles = {
+        tile["label"]: tile["value"]
+        for block in result["blocks"]
+        if block.get("type") == "tiles"
+        for tile in block["items"]
+    }
+    # A hard Dice at one end and a soft Dice at the other would differ on the same images.
+    assert abs(tiles["clean metric"] - tiles["corrupted metric"]) < 1e-6, tiles
+    rows = [
+        row for block in result["blocks"] if block.get("type") == "table" for row in block["rows"]
+    ]
+    assert rows and all(row[-1] is None for row in rows), "no gap, so recovery is undefined"
+    texts = [block["text"] for block in result["blocks"] if block.get("type") == "text"]
+    assert any("differentiable form" in text for text in texts)
+
+
+def test_a_supervised_spec_judged_by_its_loss_gives_the_loss_its_targets(tmp_path):
+    from training_tracker.analysis import patching
+
+    images, labels = class_data()
+    ctx = spec.supervised(
+        request(),
+        classifier(),
+        images,
+        labels,
+        loss=torch.nn.functional.cross_entropy,
+        corrupt=lambda x: 1 - x,
+    )
+    # Attribution is not handed class targets it was not asked to explain.
+    assert ctx.targets is None and len(ctx.intervention_targets) == len(ctx.clean_inputs)
+    from collections import namedtuple
+
+    Output = namedtuple("Output", "logits extra")
+    graph = torch.ones(2, requires_grad=True) * 2
+    cut = patching._detached(Output(graph, [graph, "text"]))
+    assert isinstance(cut, Output) and not cut.logits.requires_grad
+    assert not cut.extra[0].requires_grad and cut.extra[1] == "text"
+    patching.ANALYSES["activation_patching"](ctx, Sink(tmp_path / "run", step=3), {})
+    assert load_result(tmp_path / "run", "activation-patching-step3")["data"]["blocks"]
+
+
+def test_attribution_patching_treats_both_ends_alike_whatever_the_model_returns(tmp_path):
+    from collections import namedtuple
+
+    from training_tracker.analysis import patching
+
+    Output = namedtuple("Output", "logits extra")
+
+    class Pooled(torch.nn.Module):
+        """No weights at all, and an output in a container of its own."""
+
+        def __init__(self):
+            super().__init__()
+            self.pool = torch.nn.AvgPool2d(1)
+
+        def forward(self, x):
+            return Output(self.pool(x) * 4 - 2, "text")
+
+    seen = []
+
+    def metric(output):
+        seen.append(output.logits.requires_grad)
+        soft = torch.sigmoid(output.logits)
+        return (soft if output.logits.requires_grad else (soft > 0.5).float()).mean()
+
+    torch.manual_seed(0)
+    images = torch.rand(4, 1, 4, 4)
+    result = patching.attribution_patching(None, Pooled(), images, images.clone(), ["pool"], metric)
+    # Scored with a gradient at both ends; once more without, to look for a second form of
+    # the metric, which the clean end already shows.
+    assert seen == [True, False, True]
+    text = " ".join(str(block) for block in result["blocks"])
+    assert "differentiable form" in text
+
+
+def test_a_steering_group_larger_than_the_targets_is_run_for_its_activations(tmp_path):
+    from training_tracker.analysis import patching
+
+    images, labels = class_data()
+    ctx = spec.supervised(
+        request(),
+        classifier(),
+        images,
+        labels,
+        loss=torch.nn.functional.cross_entropy,
+        corrupt=lambda x: 1 - x,
+    )
+    call, metric = patching._context_call(ctx)
+    more = torch.cat([ctx.clean_inputs, ctx.clean_inputs, ctx.clean_inputs[:1]])
+    assert len(more) > len(ctx.intervention_targets)
+    # The loss is never quietly replaced by the model's output: too few targets is an error
+    # wherever the result is scored.
+    with pytest.raises(ValueError):
+        call(more)
+    assert call(ctx.clean_inputs).dim() == 0
+    # Steering runs its two groups through the model alone.
+    result = patching.steering(
+        None,
+        ctx.model,
+        ctx.clean_inputs,
+        more,
+        1 - more,
+        ctx.layers[0],
+        metric,
+        forward=call,
+        group_forward=patching._group_call(ctx, call),
+    )
+    assert result["blocks"]
+    # A context judged through its own forward runs the groups through that forward too.
+    import dataclasses
+
+    seen = []
+
+    def narrowed(inputs):
+        seen.append(len(inputs))
+        return ctx.model(inputs)
+
+    own = dataclasses.replace(
+        ctx,
+        loss_fn=None,
+        forward=narrowed,
+        targets=ctx.intervention_targets,
+        inputs=ctx.clean_inputs,
+        positive_inputs=more,
+        negative_inputs=1 - more,
+    )
+    own_call, _ = patching._context_call(own)
+    assert patching._group_call(own, own_call) is own_call
+    patching.ANALYSES["steering"](own, Sink(tmp_path / "own", step=1), {})
+    assert seen[:2] == [len(more), len(more)]

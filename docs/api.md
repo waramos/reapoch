@@ -27,7 +27,7 @@ The server sends no `Access-Control-Allow-Origin` header, so a page on another o
 
 ### Actions
 
-By default no request can make the server start a program. `tt serve --allow-actions` lets the dashboard create environments and start their interpreters: it turns on `POST /api/envs/jobs`, `POST /api/envs/jobs/{id}/cancel` and `POST /api/envs/check`. Without the flag those three answer 403 with `{"detail": "actions are off: start the dashboard with tt serve --allow-actions"}`, and everything else under `/api/envs` still answers, so the page can show the plan and the command to copy.
+By default no request can make the server start a program. `tt serve --allow-actions` lets the dashboard create environments and start their interpreters: it turns on `POST /api/envs/jobs`, `POST /api/envs/jobs/{id}/cancel` and `POST /api/envs/check`. The flag also allows `PUT /api/settings/energy` (below), which starts no program but writes `energy.region` and `energy.live` to the global settings file. Without the flag the three `/api/envs` requests answer 403 with `{"detail": "actions are off: start the dashboard with tt serve --allow-actions"}`, and everything else under `/api/envs` still answers, so the page can show the plan and the command to copy.
 
 - The flag exists on the command line only. No settings file and no environment variable turns it on, so nothing that arrives with a project can.
 - It is refused together with a `--host` that is not a loopback address: `tt serve` then prints why and exits with status 2.
@@ -266,7 +266,7 @@ Artifact `kind` is one of `image`, `audio`, `model`, `report`, `data`, `patch`, 
 
 ### Timing
 
-`TimingRecord`: `{step, t, session?, total, data, phases: {name: seconds}, other, synced, warmup?, mean_total?, n?}`. One record per profiled step. New records always have integer `session` (zero at first init, incremented per resume); it is absent in old runs. `mean_total` is the mean wall time of the `n` unprofiled steps since the previous record. Trailing unprofiled steps without a later sampled record are not included.
+`TimingRecord`: `{step, t, session?, total, data, phases: {name: seconds}, inclusive?: {name: seconds}, other, synced, warmup?, mean_total?, n?}`. A phase timed inside another is counted once: `phases` holds each phase's own time, and `inclusive` (present only when phases were nested) holds, for a phase that had others inside it, its time with theirs. One record per profiled step. New records always have integer `session` (zero at first init, incremented per resume); it is absent in old runs. `mean_total` is the mean wall time of the `n` unprofiled steps since the previous record. Trailing unprofiled steps without a later sampled record are not included.
 
 `Breakdown` (mean over profiled steps, warm-up excluded; `{}` if there is no timing):
 ```

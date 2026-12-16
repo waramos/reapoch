@@ -115,6 +115,28 @@ def downsample(xs: list[float], ys: list[float | None], max_points: int) -> tupl
     return out_x, out_y
 
 
+# SQLite stores a 64-bit integer; a step beyond that cannot be a training step.
+_MAX_STEP = 2**62
+
+
+def _step_time_metrics(record: Any) -> tuple[int, float, dict] | None:
+    """A scalar or system record as (step, time, metrics), or None if it is not one."""
+    if not isinstance(record, dict):
+        return None
+    metrics = record.get("m")
+    if metrics is None:
+        metrics = {}
+    if not isinstance(metrics, dict):
+        return None
+    try:
+        step, t = int(record.get("step", 0)), float(record.get("t", 0.0))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if abs(step) > _MAX_STEP or not math.isfinite(t):
+        return None
+    return step, t, metrics
+
+
 class Indexer:
     """Keeps the SQLite index in step with the run directories."""
 
@@ -217,6 +239,7 @@ class Indexer:
                     self._db.execute(f"DELETE FROM {table} WHERE run_id=?", (run_id,))
 
         events, offset = read_jsonl_from(reader.paths.events, self._offset(run_id, "events"))
+        events = [event for event in events if isinstance(event, dict)]
         self._set_offset(run_id, "events", offset)
         if events:
             messages.append({"type": "events", "run": run_id, "records": events})
@@ -227,7 +250,7 @@ class Indexer:
         # Live clients are sent only what this ingest read for the first time.
         fresh = {id(record) for record in scalars}
         if truncated & {"events", "scalars"} or any(
-            event.get("type") == "resume" for event in events
+            event.get("type") in ("resume", "resume_aborted") for event in events
         ):
             # A resume decides which earlier points still count, and that rule
             # is the reader's (`drop_superseded`), not a second copy in SQL. The
@@ -243,9 +266,12 @@ class Indexer:
         if scalars:
             rows, clean = [], []
             for record in scalars:
-                step, t = int(record.get("step", 0)), float(record.get("t", 0.0))
+                shaped = _step_time_metrics(record)
+                if shaped is None:
+                    continue  # not a point: an imported or pulled file can hold anything
+                step, t, metrics = shaped
                 values = {}
-                for key, raw in (record.get("m") or {}).items():
+                for key, raw in metrics.items():
                     value = _number(raw)
                     if value is None:
                         continue
@@ -263,9 +289,12 @@ class Indexer:
         if system:
             rows, clean = [], []
             for record in system:
-                t = float(record.get("t", 0.0))
+                shaped = _step_time_metrics(record)
+                if shaped is None:
+                    continue
+                _, t, metrics = shaped
                 values = {}
-                for key, raw in (record.get("m") or {}).items():
+                for key, raw in metrics.items():
                     value = _number(raw)
                     if value is not None and math.isfinite(value):
                         rows.append((run_id, key, t, value))
@@ -340,9 +369,25 @@ class Indexer:
                     previous = known.get(entry.name)
                     if previous and previous[1] in TERMINAL_STATES and not check_all:
                         continue
+                    # A run that fails part of the way in keeps nothing from this poll: its
+                    # file offsets would otherwise move past points that were never stored.
+                    self._db.execute("SAVEPOINT one_run")
                     try:
                         messages += self._ingest(RunReader(entry), previous)
-                    except (OSError, ValueError, sqlite3.Error) as exc:
+                        self._db.execute("RELEASE one_run")
+                    except (
+                        OSError,
+                        ValueError,
+                        TypeError,
+                        AttributeError,
+                        OverflowError,
+                        sqlite3.Error,
+                    ) as exc:
+                        # One run's files were not written by this program alone: a bundle or
+                        # a pull can bring any JSON. A run that cannot be read is reported and
+                        # the rest are still indexed, so the server always starts.
+                        self._db.execute("ROLLBACK TO one_run")
+                        self._db.execute("RELEASE one_run")
                         messages.append({"type": "error", "run": entry.name, "error": repr(exc)})
             if check_all:
                 for run_id in set(known) - present:

@@ -19,7 +19,15 @@ from typing import Any
 
 from .. import settings
 from ..paths import tt_home
-from ..remote.pull import PullError, _load_state, _state_path, follow, pull_once
+from ..remote.pull import (
+    MAX_FILE_BYTES,
+    MAX_PULL_BYTES,
+    PullError,
+    _load_state,
+    _state_path,
+    follow,
+    pull_once,
+)
 from ..remote.transport import Remote, parse_url
 from .config_cli import target_file, write_setting
 from .guard import AGENT_REFUSAL_CODE, require_yes
@@ -128,7 +136,8 @@ def cmd_pull(args: argparse.Namespace) -> int:
     said: list[tuple[int, int]] = []  # the counts last announced, so following repeats nothing
 
     def say_left(final: bool = False) -> None:
-        now = (left.get("files", 0), left.get("too_big", 0))
+        # With --checkpoints a file too big to copy is already named where it is left out.
+        now = (left.get("files", 0), 0 if args.checkpoints else left.get("too_big", 0))
         if now == (0, 0) or (not final and said and said[-1] == now):
             return
         said[:] = [now]
@@ -145,14 +154,31 @@ def cmd_pull(args: argparse.Namespace) -> int:
                 flush=True,
             )
 
-    def report(changed: dict[str, dict[str, int]] | None, error: str | None) -> None:
+    told: set[tuple[str, str]] = set()
+
+    def report(changed: dict[str, dict[str, Any]] | None, error: str | None) -> None:
         stamp = time.strftime("%H:%M:%S")
         if error:
             print(f"[tt] {stamp} pull failed: {error}", file=sys.stderr, flush=True)
             return
         for run, entry in sorted((changed or {}).items()):
-            print(f"[tt] {stamp} {run}: {entry['files']} file(s), {_bytes(entry['bytes'])}",
-                  flush=True)  # fmt: skip
+            if entry["files"]:
+                print(f"[tt] {stamp} {run}: {entry['files']} file(s), {_bytes(entry['bytes'])}",
+                      flush=True)  # fmt: skip
+            for rel, size in entry.get("skipped") or []:
+                # Said once: while following, the same file is left out on every pull.
+                if (run, rel) not in told:
+                    told.add((run, rel))
+                    print(f"[tt] {stamp} {run}: {rel} ({_bytes(size)}) was not copied: it is "
+                          f"over the {_bytes(MAX_FILE_BYTES)} one pull brings of one file",
+                          file=sys.stderr, flush=True)  # fmt: skip
+            # While following, the next pull brings the rest without being asked.
+            if entry.get("more") and not args.follow:
+                # Either reason: a file that can never be read is said on every pull.
+                print(f"[tt] {stamp} {run}: there is more than the {_bytes(MAX_PULL_BYTES)} one "
+                      "pull brings, or a file there could not be read this time. This run "
+                      "and those after it are not whole yet: run tt pull again",
+                      file=sys.stderr, flush=True)  # fmt: skip
         if not changed and not args.follow:
             print("[tt] nothing new")
         if args.follow:

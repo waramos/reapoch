@@ -119,7 +119,7 @@ the spec says:
 | `latent` | `posterior`, `loader` |
 | `m_phate` | activations recorded during training, or 3 checkpoints with `inputs` and `layers` |
 
-"A number to judge by" is `metric`, or `forward` with `targets`, or `loss_fn`. The table is `NEEDS` in `analysis/runner.py`, and a test runs every analysis against four specs to check that what the table calls ready runs and what it calls lacking is skipped. An analysis can still be skipped for what the data turns out to be: inputs that are not images, a metric with no gradient.
+"A number to judge by" is `metric`, or `forward` with `targets`, or `loss_fn`. When it is `loss_fn` and the loss needs targets, patching takes them from `targets`, or from `intervention_targets` where `targets` is left empty so that attribution is not handed classes to explain; the ready-made specs fill it in. The table is `NEEDS` in `analysis/runner.py`, and a test runs every analysis against four specs to check that what the table calls ready runs and what it calls lacking is skipped. An analysis can still be skipped for what the data turns out to be: inputs that are not images, a metric with no gradient.
 
 ## Conventions every spec follows
 

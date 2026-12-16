@@ -37,9 +37,11 @@ from .._util import safe_join
 from ..sdk.config import Config, parse_value
 from ..store import registry
 from ..store.reader import RunReader
+from ..store.trash import StoreBusy
 from ..torch import load_checkpoint, select_device
 from . import (
     Context,
+    RunMoved,
     Sink,
     Skip,
     attribution,
@@ -47,13 +49,14 @@ from . import (
     m_phate,
     patching,
     representation,
+    run_place,
     sae,
     sharpness,
     timeline,
     timer,
     units,
 )
-from .activations import read_history
+from .activations import comparable, read_history
 
 # The order analyses run in when none are named: cheap and most informative first.
 ORDER = [
@@ -274,6 +277,34 @@ def _analysis_options(options: dict[str, Any], name: str) -> dict[str, Any]:
     return shared
 
 
+def _device_kind(device: Any, accelerator: str = "cuda") -> str:
+    """The kind of a device, without its index: `cuda:1` and `cuda` are one kind.
+
+    A bare index is whatever PyTorch takes it for, as `Tensor.to` would: the tracker's own
+    choice of accelerator stands in only where PyTorch gives no answer.
+    """
+    if isinstance(device, int) and not isinstance(device, bool):
+        return _index_kind(device, accelerator)
+    return str(device).split(":")[0].strip().lower()
+
+
+def _model_kinds(model: Any) -> set[str]:
+    """The kinds of device a model's weights and buffers are on: none where it has none."""
+    from .activations import model_devices
+
+    try:
+        return {_device_kind(device) for device in model_devices(model)}
+    except (AttributeError, TypeError):
+        return set()
+
+
+def _index_kind(index: int, fallback: str) -> str:
+    try:
+        return str(torch.device(index).type).lower()
+    except (RuntimeError, TypeError, ValueError):
+        return fallback
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run analyses against a finished run")
     parser.add_argument("--run-dir", required=True)
@@ -291,30 +322,45 @@ def main(argv: list[str] | None = None) -> int:
         options[key] = parse_value(value)
 
     reader = RunReader(Path(args.run_dir))
+    # Taken before anything of the run is read: what is computed from this run's
+    # checkpoint is written only into the directory it was read from.
+    began_at = run_place(reader.paths.root)
+    if began_at is None:
+        raise SystemExit(f"there is no run at {reader.paths.root}")
     backend = select_device(None, probe=False)
-    entry = _pick_checkpoint(
-        reader,
-        args.checkpoint,
-        options.get("checkpoint_metric", options.get("metric", "val/loss")),
-        options.get(
-            "checkpoint_mode",
-            options.get("mode") if options.get("mode") in ("min", "max") else "min",
-        ),
-    )
-    state = None
-    if entry is not None:
-        # The file name comes from a manifest and the file may come from a
-        # bundle, so the path is checked and the file is read weights-only.
-        path = safe_join(reader.paths.checkpoints_dir, entry["file"])
-        if path is None:
-            raise SystemExit(f"checkpoint {entry['file']!r} is not inside the run directory")
-        try:
-            state = load_checkpoint(path)
-        except pickle.UnpicklingError as exc:
-            raise SystemExit(f"cannot analyse this checkpoint: {exc}") from None
+    # The checkpoint and the config are read with the run held, as results are written:
+    # a run put in this one's place for a moment and then taken away again would otherwise
+    # lend its weights to results that are filed under this run.
+    try:
+        with Sink(reader.paths.root, began_at=began_at).writing():
+            entry = _pick_checkpoint(
+                reader,
+                args.checkpoint,
+                options.get("checkpoint_metric", options.get("metric", "val/loss")),
+                options.get(
+                    "checkpoint_mode",
+                    options.get("mode") if options.get("mode") in ("min", "max") else "min",
+                ),
+            )
+            state = None
+            if entry is not None:
+                # The file name comes from a manifest and the file may come from a
+                # bundle, so the path is checked and the file is read weights-only.
+                path = safe_join(reader.paths.checkpoints_dir, entry["file"])
+                if path is None:
+                    raise SystemExit(
+                        f"checkpoint {entry['file']!r} is not inside the run directory"
+                    )
+                try:
+                    state = load_checkpoint(path)
+                except pickle.UnpicklingError as exc:
+                    raise SystemExit(f"cannot analyse this checkpoint: {exc}") from None
+            config = Config(reader.config())
+    except (RunMoved, StoreBusy) as exc:
+        raise SystemExit(str(exc)) from None
     request = Request(
         run=reader,
-        config=Config(reader.config()),
+        config=config,
         device=backend.device,
         backend=backend.name,
         state=state,
@@ -333,18 +379,53 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(f"unknown analysis: {', '.join(unknown)}. Known: {', '.join(ORDER)}")
     if args.check:
         # The spec is built, which loads its model and data, and nothing is analysed.
-        plan = check(context, len(reader.checkpoints()), len(read_history(reader.paths.root)[1]))
+        recorded = len(comparable(read_history(reader.paths.root)[1]))
+        plan = check(context, len(reader.checkpoints()), recorded)
         _print_check(context, {name: plan[name] for name in wanted}, args.json)
         return 0
     from_checkpoints = {"trajectory", "interpolation", "timeline"}
-    if "m_phate" in wanted and len(read_history(reader.paths.root)[1]) < 3:
+    if "m_phate" in wanted and len(comparable(read_history(reader.paths.root)[1])) < 3:
         # Without a recorded history of activations, M-PHATE reads them from the checkpoints.
         from_checkpoints.add("m_phate")
     if not context.trajectory and from_checkpoints & set(wanted):
         context.trajectory = _trajectory(reader)
 
+    ran_on = backend.name
+    selected = _device_kind(backend.device)
+    if isinstance(context.device, int) and not isinstance(context.device, bool):
+        if context.device < 0:
+            raise SystemExit(
+                f"the spec's context names device {context.device}, which is no device; "
+                "build the context on request.device"
+            )
+    used = _device_kind(context.device, selected if selected != "cpu" else "cuda")
+    if used != selected:
+        if used != "cpu":
+            raise SystemExit(
+                f"the spec's context is on a {used} device, but the backend in use is "
+                f"{backend.name}; build the context on request.device, or choose the backend "
+                "with TT_BACKEND"
+            )
+        # A context the spec put on the CPU runs there whatever was selected, and its
+        # results must not carry the name of a device that did none of the work.
+        ran_on = "cpu"
+        print(f"note: the context runs on cpu, not on {backend.name}; results are labelled cpu")
+    held = _model_kinds(context.model)
+    if len(held) == 1 and used not in held:
+        # The forward passes follow the model, and the results are named for the context.
+        # A model spread over several kinds of device is its spec's own business.
+        raise SystemExit(
+            f"the spec's model is on a {next(iter(held))} device, but its context says "
+            f"{used}; move the model to the context's device, as "
+            "`model.to(request.device)` does"
+        )
     sink = Sink(
-        reader.paths.root, request.step, request.checkpoint, backend.name, context.about or None
+        reader.paths.root,
+        request.step,
+        request.checkpoint,
+        ran_on,
+        context.about or None,
+        began_at=began_at,
     )
     failed = 0
     for name in wanted:
@@ -355,6 +436,9 @@ def main(argv: list[str] | None = None) -> int:
         except Skip as reason:
             print(f"  skipped  {name}: {reason}")
             continue
+        except (RunMoved, StoreBusy) as exc:
+            # No later analysis could write either, and each would take minutes to find out.
+            raise SystemExit(str(exc)) from None
         except Exception as exc:  # noqa: BLE001 - one failing analysis must not stop the rest
             failed += 1
             print(f"  FAILED   {name}: {type(exc).__name__}: {exc}")

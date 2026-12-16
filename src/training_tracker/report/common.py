@@ -158,7 +158,7 @@ def has_differences(rows: list[dict[str, Any]]) -> bool:
 def what_changed_line(comparison: dict[str, Any]) -> str:
     changed = comparison["what_changed"]
     if not changed:
-        return "No differences in config, code, environment, hardware or backend."
+        return "No differences in config, code, data, environment, hardware or backend."
     return "What differs: " + ", ".join(changed) + "."
 
 

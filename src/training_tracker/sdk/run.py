@@ -7,6 +7,7 @@ failure is reported on stderr rather than raised into the training loop.
 from __future__ import annotations
 
 import atexit
+import functools
 import math
 import multiprocessing
 import os
@@ -29,6 +30,7 @@ from .._util import (
     now,
     private_mkdir,
     read_json,
+    safe_join,
     sha256_file,
     warn,
 )
@@ -37,8 +39,8 @@ from ..probes import Sampler
 from ..probes import provenance as prov
 from ..store.control import StopKind, read_stop
 from ..store.layout import SCHEMA_VERSION, RunPaths
-from ..store.reader import find_run
-from ..store.trash import StoreBusy, store_lock
+from ..store.reader import find_run, run_being_written
+from ..store.trash import StoreBusy, _try_lock, _unlock, run_lock_if_free, store_lock
 from ..store.writer import JsonlWriter
 from .callbacks import Callback, CallbackList
 from .checkpoints import CheckpointManager
@@ -54,6 +56,10 @@ _ARTIFACT_KINDS = {
 }  # fmt: skip
 
 _active: Run | None = None
+# The status file of a run this process has claimed and not yet finished starting.
+_starting: Path | None = None
+# The run object of that start, once there is one: it may have threads to stop.
+_starting_run: Run | None = None
 _worker_warned = False
 
 
@@ -177,8 +183,18 @@ class Run:
 
         self._owner_pid = os.getpid()
         self._finished = False
+        # True once the last status is written. Until then the status holds the run
+        # for this process, through the callbacks that `finish()` calls.
+        self._closed = False
         self._failure: dict[str, str] | None = None
         self._interrupted = False
+        # The code of a `sys.exit` the main thread asked for, if it was not zero.
+        self._exit_code: int | None = None
+        # Set when the interpreter starts running its exit handlers after a failed
+        # `sys.exit`: from then on nothing the script does is carrying on.
+        self._leaving = False
+        # Whether this session has written its `resume` event.
+        self._resume_logged = False
         self._step = 0
         self._warned: set[str] = set()
         self._stop_checked_at = 0.0
@@ -194,6 +210,8 @@ class Run:
 
         self._scalars = JsonlWriter(paths.scalars)
         self._system = JsonlWriter(paths.system)
+        self._telemetry_ended = False
+        self._telemetry_gate = threading.Lock()
         self._timing = JsonlWriter(paths.timing)
         self._events = JsonlWriter(paths.events)
         self._artifacts = JsonlWriter(paths.artifact_manifest)
@@ -207,6 +225,8 @@ class Run:
         )
         self._timer = StepTimer(self._record_timing, every=timing_every)
         self._backend_name: str | None = None
+        # What `register_backend` was last given, so the same one is not recorded twice.
+        self._backend_descriptor: dict[str, Any] | None = None
         self._memory_stats: Callable[[], dict[str, float]] | None = None
         self._sampler: Sampler | None = None
         self._flush_stop = threading.Event()
@@ -249,6 +269,8 @@ class Run:
         """Append scalar metrics. Never raises into the training loop."""
         if self._finished or not self._is_owner():
             return
+        if self._exit_code is not None:
+            self._went_on()
         try:
             if step is None:
                 step = self._step
@@ -279,6 +301,19 @@ class Run:
         except Exception as exc:  # noqa: BLE001
             self._warn_once("event", f"event() failed: {exc!r}")
 
+    def _went_on(self) -> None:
+        """Forget a `sys.exit` that the script caught and carried on from.
+
+        While the exit is still on its way out, in a `finally` block or a closing
+        context manager, the exception is in flight and the code is kept.
+        """
+        if (
+            not self._leaving
+            and sys.exc_info()[1] is None
+            and threading.current_thread() is threading.main_thread()
+        ):
+            self._exit_code = None
+
     def log_artifact(
         self,
         path: str | Path,
@@ -291,7 +326,18 @@ class Run:
             return None
         try:
             source = Path(path)
-            target = self.paths.artifacts_dir / (name or source.name)
+            # The name is joined as given, so `../run.json` or an absolute path would write
+            # over the run's own record or a file elsewhere.
+            target = safe_join(self.paths.artifacts_dir, str(name or source.name))
+            if (
+                target is None
+                # Windows and a default macOS volume ignore letter case, and Windows drops
+                # a trailing dot or space: all of these are the manifest's own file.
+                or target.name.rstrip(". ").casefold() == "manifest.jsonl"
+                and target.parent == self.paths.artifacts_dir
+            ):
+                warn(f"log_artifact({path}) refused: {name or source.name!r} is outside artifacts/")
+                return None
             private_mkdir(target.parent)
             if source.resolve() != target.resolve():
                 shutil.copy2(source, target)
@@ -524,7 +570,18 @@ class Run:
 
         path = Path(path)
         try:
-            self._record_input({"type": "checkpoint", **source_of_file(path)})
+            # Hashed and written down under the lock a cleanup holds while it decides and
+            # deletes: either the cleanup sees this declaration, or the file was gone
+            # before this run could be said to have started from it.
+            # The hashing can take long and is done first. The lock is for the moment
+            # the declaration is written: the file is looked at again under it.
+            seen = path.stat()
+            record = source_of_file(path)
+            with run_lock_if_free(self.paths.root):
+                found = path.stat()
+                if (found.st_size, found.st_mtime_ns) != (seen.st_size, seen.st_mtime_ns):
+                    record = source_of_file(path)
+                self._record_input({"type": "checkpoint", **record})
         except Exception as exc:  # noqa: BLE001
             warn(f"could not record checkpoint lineage for {path.name}: {exc!r}")
         return path
@@ -533,16 +590,17 @@ class Run:
         """Declare that this run starts from a registered model. Returns the checkpoint path."""
         from ..store import registry
 
-        model = registry.get_model(name, version)
-        self._record_input(
-            {
-                "type": "model",
-                "name": model["name"],
-                "version": model["version"],
-                "sha256": model.get("sha256"),
-                "source_run": model.get("run_id"),
-            }
-        )
+        with run_lock_if_free(self.paths.root):
+            model = registry.get_model(name, version)
+            self._record_input(
+                {
+                    "type": "model",
+                    "name": model["name"],
+                    "version": model["version"],
+                    "sha256": model.get("sha256"),
+                    "source_run": model.get("run_id"),
+                }
+            )
         return Path(model["path"])
 
     def use_run(self, run_ref: str, role: str = "parent") -> str:
@@ -602,6 +660,7 @@ class Run:
                 session["backend"] = descriptor
         atomic_write_json(self.paths.provenance_json, provenance)
         self._backend_name = descriptor.get("backend")
+        self._backend_descriptor = descriptor
         self._timer.sync = sync
         self._memory_stats = memory_stats
         if memory_stats is not None and self._sampler is None and self.supervised:
@@ -614,11 +673,23 @@ class Run:
     def _extra_telemetry(self) -> dict[str, float]:
         return self._memory_stats() if self._memory_stats is not None else {}
 
+    def _telemetry(self, record: dict[str, Any]) -> None:
+        # A sample that comes back after the run was ended is dropped: the last flush has
+        # been made, and nothing is written into a run that has been called finished.
+        with self._telemetry_gate:
+            if not self._telemetry_ended:
+                self._system.append(record)
+
+    def _end_telemetry(self) -> None:
+        # Under the lock an append holds, so that none lands after the last flush.
+        with self._telemetry_gate:
+            self._telemetry_ended = True
+
     def _start_sampler(self, probes: list | None = None) -> None:
         if not self._capture["telemetry"]:
             return
         self._sampler = Sampler(
-            self._system.append,
+            self._telemetry,
             pid=self._owner_pid,
             interval=self._telemetry_interval,
             extra=self._extra_telemetry,
@@ -646,6 +717,50 @@ class Run:
         status.update(changes)
         atomic_write_json(self.paths.status_json, status)
 
+    def _abort_start(self, failure: dict[str, Any], record: bool) -> None:
+        """Close a run whose start did not finish: stop its threads and let go of it.
+
+        With `record`, the status says the run failed. What an earlier session of a
+        resumed run recorded is left as it was: its last step is not replaced, and the
+        resume this session announced is withdrawn so that it hides no earlier point.
+        """
+        if self._finished or not self._is_owner():
+            return
+        self._finished = True
+        self._failure = failure
+        self._flush_stop.set()
+        for stop in (
+            lambda: self._sampler is not None and self._sampler.stop(),
+            self._end_telemetry,
+            lambda: (
+                self._flusher is not None
+                and self._flusher.ident is not None
+                and self._flusher.join(timeout=3.0)
+            ),
+            self.flush,
+        ):
+            try:
+                stop()
+            except Exception as exc:  # noqa: BLE001 - each is tried whatever the other did
+                warn(f"a run that did not start could not be closed cleanly: {exc!r}")
+        if self._resume_logged:
+            self.event("resume_aborted")
+        try:
+            if record:
+                self.event("run_end", status="failed", failure=failure)
+                self._write_status(state="failed", ended_at=now(), failure=failure)
+        finally:
+            self._closed = True
+
+    def _finish_at_exit(self) -> None:
+        """Close a run its script left open, as the interpreter exits."""
+        if not self._finished and self._failure is None and self._exit_code is not None:
+            self._failure = {
+                "type": "SystemExit",
+                "message": f"the script exited with code {self._exit_code}",
+            }
+        self.finish()
+
     def finish(self, status: str | None = None) -> None:
         """Close the run. Safe to call more than once; also runs at interpreter exit."""
         global _active
@@ -669,9 +784,10 @@ class Run:
             peaks: dict[str, float] = {}
             if self._sampler is not None:
                 self._sampler.stop()
+                self._end_telemetry()
                 peaks = dict(self._sampler.peaks)
             self._flush_stop.set()
-            if self._flusher is not None:
+            if self._flusher is not None and self._flusher.ident is not None:
                 self._flusher.join(timeout=3.0)
             self.flush()
             # The event keeps the type and message only; status.json holds the traceback.
@@ -694,8 +810,12 @@ class Run:
             self._write_status(**changes)
         except Exception as exc:  # noqa: BLE001
             warn(f"finish() could not write the final state: {exc!r}")
-        if _active is self:
-            _active = None
+        finally:
+            # Also when a callback is interrupted: the run is this process's no longer,
+            # whatever of its ending was written.
+            self._closed = True
+            if _active is self:
+                _active = None
 
 
 def _epoch_budget(text: str | None) -> int | None:
@@ -748,6 +868,46 @@ def _install_excepthook() -> None:
     hook._tt_hook = True  # type: ignore[attr-defined]
     if not getattr(sys.excepthook, "_tt_hook", False):
         sys.excepthook = hook
+    _install_exit_watch()
+
+
+def _install_exit_watch() -> None:
+    """Note a non-zero `sys.exit`, which never reaches the exception hook.
+
+    A script that catches its error, prints it and calls `sys.exit(1)` has failed, but the
+    interpreter then runs the exit handlers as for a clean end. Under the launcher the exit
+    code corrects the record; a script started with plain `python` has only this. A bare
+    `raise SystemExit(1)` does not pass through `sys.exit` and is not seen.
+
+    Calling `sys.exit` is not yet leaving: the exception can be caught and the script go on.
+    So the code is only remembered here, and it counts when the interpreter's exit handler
+    is what closes the run. A run the script closes itself with `finish()` is unaffected,
+    and so is an exit asked for in a thread other than the main one.
+
+    A script that caught the exit and logged afterwards has gone on, and the code is
+    forgotten. Once the interpreter runs its exit handlers nothing counts as going on: a
+    handler that logs cannot be told from one that runs after an exit nobody caught, and
+    of the two mistakes a clean run recorded as failed is the one that is looked at.
+    """
+    if getattr(sys.exit, "_tt_exit", False):
+        return
+    leave = sys.exit
+
+    def exit(code=None):  # noqa: ANN001, A001
+        run = _active
+        failed = code not in (None, 0, False)
+        if run is not None and threading.current_thread() is threading.main_thread():
+            numbered = isinstance(code, int) and not isinstance(code, bool)
+            run._exit_code = (code if numbered else 1) if failed else None
+            if failed:
+                # Exit handlers run last registered first, so this one runs before any the
+                # script registered: a handler of its own that logs is then not taken for
+                # the script having caught the exit.
+                atexit.register(setattr, run, "_leaving", True)
+        leave(code)
+
+    exit._tt_exit = True  # type: ignore[attr-defined]
+    sys.exit = exit
 
 
 def _default_name(launch: dict[str, Any], run_id: str) -> str:
@@ -757,7 +917,123 @@ def _default_name(launch: dict[str, Any], run_id: str) -> str:
     return f"{entry or 'run'}-{run_id[-4:]}"
 
 
-def init(
+def _refuse_if_held(status: dict[str, Any], run_id: str) -> None:
+    """Raise if another live process is recorded as writing this run.
+
+    Two writers of one run save over each other's checkpoints. The launcher refuses
+    this itself; a script started without it is refused here.
+    """
+    if status.get("pid") == os.getpid() or not run_being_written(status):
+        return
+    raise RuntimeError(
+        f"run {run_id} is being written by another process on this machine; stop it "
+        "(tt stop) or wait for it to end before starting or resuming the run here"
+    )
+
+
+# How long a start waits for another start in the same run directory.
+CLAIM_WAIT_S = 10.0
+
+
+@contextmanager
+def _start_claim(root: Path) -> Iterator[None]:
+    """One start at a time in a run directory, whether or not it is in a store.
+
+    Two processes that both read "nobody writes this run" would both go on to write it.
+    The few lines between reading the status and writing the claim are done holding the
+    operating system's lock on a file in the directory. The lock goes when its process
+    does, so a start that was killed leaves nothing to wait for or to judge by its age.
+    """
+    mark = root / ".starting"
+    deadline = time.monotonic() + CLAIM_WAIT_S
+    fd = None
+    while True:
+        try:
+            fd = os.open(mark, os.O_RDWR | os.O_CREAT, 0o600)
+        except OSError:
+            # Windows refuses for a moment while another start removes the file. A start
+            # that went on without the lock then would be a second writer, so it waits,
+            # and gives up when the file cannot be had at all: a directory that takes no
+            # file could not hold a run either.
+            fd, taken = None, False
+        else:
+            taken = _try_lock(fd)
+        if taken is None:
+            break  # a file system without locks: the file is still removed afterwards
+        if taken:
+            # The holder before removed the file as it let go. A lock had on that removed
+            # file excludes nobody who comes later and makes a new one, so it is given up.
+            # Windows does not remove a file that is open, so there it is always the same.
+            try:
+                current = os.name == "nt" or os.path.samestat(os.fstat(fd), os.stat(mark))
+            except OSError:
+                current = False
+            if current:
+                break
+            _unlock(fd)
+        if fd is not None:
+            os.close(fd)
+            fd = None
+        if time.monotonic() >= deadline:
+            raise RuntimeError(
+                f"another process is starting a run in {root.name}, or the directory "
+                "cannot be written; try again shortly"
+            )
+        time.sleep(0.05)
+    try:
+        yield
+    finally:
+        if fd is not None:
+            if os.name == "nt":
+                os.close(fd)
+                fd = None
+            try:
+                mark.unlink()
+            except OSError:
+                pass  # another start has it open by now, and removes it in its turn
+            if fd is not None:
+                os.close(fd)
+
+
+def init(*args: Any, **kwargs: Any) -> Run | NullRun:
+    global _active, _starting, _starting_run
+    try:
+        return _init(*args, **kwargs)
+    except BaseException as exc:
+        # Stopped half-way, by an error or by a cell being interrupted: the process may
+        # live on (a notebook's does), and the run it claimed must not stay held by it.
+        claimed, _starting = _starting, None
+        run, _starting_run = _starting_run, None
+        failure = {"type": type(exc).__name__, "message": "the run did not finish starting"}
+        if run is not None:
+            # It may have threads running and files open. Closed, it lets go of them, and it
+            # is no longer the run a second `init` would hand back. Under the launcher the
+            # status is the supervisor's to write, and only the closing is done here.
+            try:
+                run._abort_start(failure, record=claimed is not None)
+            except Exception:  # noqa: BLE001 - the error that stopped the start is the one raised
+                pass
+            if _active is run:
+                _active = None
+        if claimed is not None:
+            status = read_json(claimed, {}) or {}
+            if status.get("pid") == os.getpid() and status.get("state") in ("created", "running"):
+                try:
+                    atomic_write_json(
+                        claimed,
+                        {
+                            **status,
+                            "state": "failed",
+                            "ended_at": now(),
+                            "failure": failure,
+                        },
+                    )
+                except OSError:
+                    pass
+        raise
+
+
+def _init(
     project: str | None = None,
     config: Any = None,
     *,
@@ -777,7 +1053,7 @@ def init(
     `key=value` arguments on the command line override it; pass `argv=[]` to
     ignore the command line.
     """
-    global _active, _worker_warned
+    global _active, _starting, _starting_run, _worker_warned
     if multiprocessing.parent_process() is not None:
         if not _worker_warned:
             _worker_warned = True
@@ -807,6 +1083,33 @@ def init(
     paths.ensure()
     launch = read_json(paths.launch_json, {}) or {}
     supervised = env.get("TT_SUPERVISED") == "1"
+    if not supervised:
+        # Asked and claimed in one step, and under the lock a cleanup holds while it reads
+        # a run's state: of two processes started on one run, one is refused, and a run
+        # that is resumed is seen as running from here on. Written before the file that
+        # makes a new directory a run: gathering the provenance takes seconds, and until
+        # the status is there nothing would say that a process is writing here. A status
+        # left by a process that died is taken over.
+        with run_lock_if_free(root), _start_claim(root):
+            left = read_json(paths.status_json, {}) or {}
+            _refuse_if_held(left, paths.run_id)
+            _starting = paths.status_json
+            resuming = resumed and bool(read_json(paths.run_json))
+            atomic_write_json(
+                paths.status_json,
+                {
+                    # Not an earlier session's host: with host details off none is written
+                    # here, and the old name would say the run is another machine's.
+                    **{key: value for key, value in left.items() if key != "host"},
+                    "state": "running" if resuming else "created",
+                    "pid": os.getpid(),
+                    # There is no supervisor now, whatever an earlier session had. Its id
+                    # beside this session's time could pass for a program given it since.
+                    "supervisor_pid": None,
+                    "session_started_at": now(),
+                    **({"host": socket.gethostname()} if capture_settings["host_details"] else {}),
+                },
+            )
 
     default_config = effective.get("run.config")
     if default_config:
@@ -893,17 +1196,36 @@ def init(
         capture=capture_settings,
         checkpoints=effective.section("checkpoints"),
     )
-    previous = read_json(paths.status_json, {}) or {}
-    run._write_status(
-        state="running",
-        pid=os.getpid(),
-        **({"host": socket.gethostname()} if capture_settings["host_details"] else {}),
-        started_at=previous.get("started_at") or now(),
-        ended_at=None,
-        failure=None,
-        supervised=supervised,
-        resumes=run.session,
-    )
+    # Under the lock a cleanup holds while it reads a run's state and deletes from it: a
+    # run that is resumed is either seen as running or not touched until it is.
+    with run_lock_if_free(root):
+        previous = read_json(paths.status_json, {}) or {}
+        if not supervised:
+            # The claim was made above; this holds only if something wrote over it since.
+            _refuse_if_held(previous, paths.run_id)
+        # Under the launcher too: the threads and the place as the active run are this
+        # process's own to give up, whoever writes the status.
+        _starting_run = run
+        run._write_status(
+            state="running",
+            pid=os.getpid(),
+            **({"host": socket.gethostname()} if capture_settings["host_details"] else {}),
+            started_at=previous.get("started_at") or now(),
+            session_started_at=now(),
+            # Without the launcher there is no supervisor now, whatever an earlier session had,
+            # and nothing else would replace that session's exit code. Under the launcher the
+            # exit code is the supervisor's to write: a reader waits for it to appear.
+            **({} if supervised else {"supervisor_pid": None}),
+            **({"exit_code": None} if not supervised and "exit_code" in previous else {}),
+            ended_at=None,
+            failure=None,
+            supervised=supervised,
+            resumes=run.session,
+        )
+        if existing:
+            # The checkpoints were listed before the lock was had, and a cleanup that held
+            # it may have removed some. From here on the run is seen as running.
+            run.checkpoints.reload()
     # Persist the counter before emitting any timing, including after a crash.
     stored = read_json(paths.provenance_json, {}) or {}
     sessions = list(stored.get("backend_sessions") or [])
@@ -915,9 +1237,12 @@ def init(
         }
     )
     run._amend_provenance("backend_sessions", sessions)
-    # A stop request left over from the previous session must not stop this one.
     if existing:
-        paths.stop_file.unlink(missing_ok=True)
+        # A stop request left over from the previous session must not stop this one. Under
+        # the launcher it has been removed already, before this process began, and one that
+        # is here now was made for this session: a time limit that ran out during imports.
+        if not supervised:
+            paths.stop_file.unlink(missing_ok=True)
         latest = run.checkpoints.latest_step()
         run.resume_step = latest
         from_step = latest if latest is not None else 0
@@ -926,6 +1251,7 @@ def init(
         if latest is not None:
             checkpoint_fields["checkpoint_t"] = run.checkpoints.entries()[-1]["t"]
         run.event("resume", from_step=from_step, checkpoint=latest is not None, **checkpoint_fields)
+        run._resume_logged = True
         stored = read_json(paths.provenance_json, {}) or {}
         original = stored.get("environment") or {}
         current = prov.environment_info()
@@ -938,7 +1264,15 @@ def init(
             run._amend_provenance("environment_history", history)
             run.event("environment_changed", previous=original.get("name"), current=current["name"])
         original_config = flatten(read_json(paths.config_json, {}) or {})
-        current_config = flatten(redact(resolved))
+        compared = redact(resolved)
+        if not capture_settings["host_details"]:
+            # As it was stored. Compared with its paths, every path in the config would
+            # read as a change, and the event would carry the directories the setting
+            # is there to keep out.
+            from ..store.shareable import without_paths
+
+            compared = without_paths(compared)
+        current_config = flatten(compared)
         changes = {
             key: {"stored": original_config.get(key), "new": current_config.get(key)}
             for key in sorted(original_config.keys() | current_config.keys())
@@ -955,9 +1289,11 @@ def init(
 
     _active = run
     _install_excepthook()
-    atexit.register(run.finish)
+    atexit.register(run._finish_at_exit)
     run._start()
     run.callbacks.emit("on_run_start", {"run": run})
+    # Only now has it started: a failure up to here closes the run as failed.
+    _starting = _starting_run = None
     return run
 
 
@@ -1016,3 +1352,8 @@ def seed_everything(seed: int) -> list[str]:
     if _active is not None:
         _active.record_seed(seed, seeded)
     return seeded
+
+
+# The public name keeps the signature and the words of the function that does the work,
+# and its own name: pickle finds a function by it.
+init = functools.update_wrapper(init, _init, assigned=("__module__", "__doc__", "__annotations__"))

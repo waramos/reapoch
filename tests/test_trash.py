@@ -215,6 +215,28 @@ def test_a_swap_that_fails_half_way_is_undone(store, monkeypatch):
     assert trash.journal_path().read_bytes() == before, "nothing happened, so nothing is written"
 
 
+def test_a_run_whose_supervisor_may_still_write_is_never_displaced(store):
+    reader = make_run()
+    assert main(["rm", reader.id]) == 0
+    atomic_write_json(reader.paths.run_json, {"id": reader.id})
+    # The script has called finish(); its supervisor has yet to write the exit code.
+    status = {"state": "finished", "supervisor_pid": os.getpid()}
+    atomic_write_json(reader.paths.status_json, status)
+    with pytest.raises(RuntimeError, match="still running"):
+        trash.restore(reader.id, force=True)
+    assert (trash_dir() / reader.id).is_dir() and reader.paths.status_json.is_file()
+
+
+def test_a_run_resumed_after_the_callers_check_is_not_moved(store):
+    reader = make_run()
+    # As `tt rm` would find it had it checked before the run was resumed: the move asks again.
+    status = {"state": "created", "supervisor_pid": os.getpid()}
+    atomic_write_json(reader.paths.status_json, status)
+    with pytest.raises(trash.RunInUse, match=f"tt stop {reader.id}"):
+        trash.move_to_trash(reader.paths.root)
+    assert reader.paths.root.is_dir() and not list(trash_dir().glob("*"))
+
+
 def test_a_running_run_is_never_displaced(store):
     reader = make_run()
     assert main(["rm", reader.id]) == 0

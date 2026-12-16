@@ -50,6 +50,22 @@ SPEC = """
 
     def wrong(request):
         return {"not": "a context"}
+
+    def on_cpu(request):
+        import dataclasses
+        return build(dataclasses.replace(request, device="cpu"))
+
+    def elsewhere(request):
+        return Context(model=make_model(), device="cuda:1")
+
+    def by_index(request):
+        return Context(model=make_model(), device=0)
+
+    def negative(request):
+        return Context(model=make_model(), device=-1)
+
+    def unmoved(request):
+        return Context(model=make_model(), device=request.device)
 """
 
 
@@ -362,3 +378,354 @@ def test_mnist_example_exercises_interventions_and_sae(tmp_path, monkeypatch):
         )
     assert len(list_results(sink.run_dir)) == 5
     assert all(load_result(sink.run_dir, name)["kind"] == "report" for name in sink.recorded)
+
+
+def test_results_say_where_the_context_ran_not_what_was_selected(trained, monkeypatch, capsys):
+    import dataclasses
+
+    reader, spec = trained
+    real = runner.select_device
+
+    def selected(*args, **kwargs):
+        return dataclasses.replace(real(*args, **kwargs), name="directml", device="privateuseone:0")
+
+    monkeypatch.setattr(runner, "select_device", selected)
+    assert _analyze(reader, f"{spec}:on_cpu", "--what", "sharpness") == 0
+    (only,) = list_results(reader.paths.root)
+    assert load_result(reader.paths.root, only["name"])["backend"] == "cpu"
+    assert "the context runs on cpu, not on directml" in capsys.readouterr().out
+    # A context on some third device is refused: nothing says which of the two is right.
+    with pytest.raises(SystemExit, match="context is on a cuda device"):
+        _analyze(reader, f"{spec}:elsewhere", "--what", "sharpness")
+    # A bare index is the device PyTorch takes it for, which need not be the one selected.
+    monkeypatch.setattr(runner, "_index_kind", lambda index, fallback: "cuda")
+    with pytest.raises(SystemExit, match="context is on a cuda device"):
+        _analyze(reader, f"{spec}:by_index")
+    monkeypatch.setattr(runner, "_index_kind", lambda index, fallback: "privateuseone")
+    # No index is below nought, whatever PyTorch would make of it.
+    with pytest.raises(SystemExit, match="names device -1"):
+        _analyze(reader, f"{spec}:negative")
+    # The model was left on the CPU: its passes would run there under the other's name.
+    with pytest.raises(SystemExit, match="model is on a cpu device, but its context says"):
+        _analyze(reader, f"{spec}:unmoved")
+    with pytest.raises(SystemExit, match="model is on a cpu device"):
+        _analyze(reader, f"{spec}:by_index")
+    # A model on two kinds of device moves its own tensors: nothing here says it is wrong.
+    monkeypatch.setattr(runner, "_model_kinds", lambda model: {"cpu", "privateuseone"})
+    assert _analyze(reader, f"{spec}:by_index") == 0
+    monkeypatch.setattr(runner, "_model_kinds", lambda model: {"privateuseone"})
+    assert _analyze(reader, f"{spec}:by_index") == 0
+    assert runner._device_kind(True) == "true"
+
+
+def test_a_bare_index_is_resolved_by_pytorch_and_falls_back_to_the_selection(monkeypatch):
+    asked, real = [], torch.device
+
+    def resolves(index):
+        asked.append(index)
+        return real("cuda", index)
+
+    def refuses(index):
+        raise RuntimeError("no accelerator is available")
+
+    monkeypatch.setattr(runner.torch, "device", resolves)
+    assert runner._device_kind(1, "xpu") == "cuda" and asked == [1]
+    monkeypatch.setattr(runner.torch, "device", refuses)
+    assert runner._device_kind(0, "xpu") == "xpu"
+
+
+def test_results_are_not_written_into_a_run_that_took_the_place_of_the_analysed_one(
+    trained, monkeypatch
+):
+    import os
+
+    from training_tracker.analysis import RunMoved, Sink
+
+    reader, spec = trained
+    root = reader.paths.root
+    sink = Sink(root, step=1)
+    sink.record("note", "before", {"x": 1})
+    # Removed, and another run put where it was, as `tt import --force` does.
+    os.rename(root, root.with_name(root.name + "-moved"))
+    root.mkdir()
+    with pytest.raises(RunMoved, match="removed or replaced"):
+        sink.record("note", "after", {"x": 2})
+    assert list(root.iterdir()) == []
+    # Removed and nothing in its place: the directory is not made again.
+    root.rmdir()
+    with pytest.raises(RunMoved):
+        sink.record("note", "after", {"x": 2})
+    assert not root.exists()
+    os.rename(root.with_name(root.name + "-moved"), root)
+    assert [r["name"] for r in list_results(root)] == ["before"]
+
+    # `tt analyze` stops at the first analysis that finds the run gone.
+    ran = []
+
+    def moved(ctx, sink, options):
+        ran.append("first")
+        os.rename(root, root.with_name(root.name + "-moved"))
+        sink.record("note", "late", {"x": 3})
+
+    monkeypatch.setitem(runner.ANALYSES, "landscape_1d", moved)
+    monkeypatch.setitem(runner.ANALYSES, "sharpness", lambda *a: ran.append("second"))
+    with pytest.raises(SystemExit, match="removed or replaced"):
+        _analyze(reader, spec, "--what", "landscape_1d,sharpness")
+    assert ran == ["first"] and not root.exists()
+
+
+def test_the_run_is_known_from_before_its_checkpoint_is_read(trained, monkeypatch):
+    import os
+
+    from training_tracker.analysis import StoreBusy, run_place
+
+    reader, spec = trained
+    root = reader.paths.root
+    real = runner._load_spec
+
+    def swapped(path):
+        # While the spec builds its context, another run is put where this one was.
+        os.rename(root, root.with_name(root.name + "-moved"))
+        root.mkdir()
+        return real(path)
+
+    monkeypatch.setattr(runner, "_load_spec", swapped)
+    with pytest.raises(SystemExit, match="removed or replaced"):
+        _analyze(reader, spec, "--what", "sharpness")
+    assert list(root.iterdir()) == []
+    root.rmdir()
+    os.rename(root.with_name(root.name + "-moved"), root)
+    monkeypatch.setattr(runner, "_load_spec", real)
+
+    # A store whose lock cannot be had in time is not written to without it.
+    from training_tracker import analysis
+    from training_tracker.store import trash
+
+    monkeypatch.setattr(analysis, "WRITE_WAIT_S", 0.1)
+    with trash.store_lock(trash.run_store(root)), pytest.raises(SystemExit, match="moving runs"):
+        _analyze(reader, spec, "--what", "sharpness")
+    assert issubclass(StoreBusy, TimeoutError) and list_results(root) == []
+
+    # A filesystem that numbers nothing: on Windows the time of making stands in.
+    class Unnumbered:
+        st_dev, st_ino, st_ctime_ns = 3, 0, 77
+
+    monkeypatch.setattr(analysis.os, "stat", lambda path: Unnumbered)
+    monkeypatch.setattr(analysis.sys, "platform", "win32")
+    assert run_place(root) == (3, 0, 77)
+    monkeypatch.setattr(analysis.sys, "platform", "linux")
+    assert run_place(root) == (3,)
+
+
+def test_the_checkpoint_is_read_with_the_run_held(trained, monkeypatch):
+    from training_tracker.store import trash
+
+    reader, spec = trained
+    home = trash.run_store(reader.paths.root)
+    held = []
+    real = runner.load_checkpoint
+
+    def watched(path):
+        try:
+            with trash.store_lock(home, 0):
+                held.append(False)
+        except trash.StoreBusy:
+            held.append(True)
+        return real(path)
+
+    monkeypatch.setattr(runner, "load_checkpoint", watched)
+    assert _analyze(reader, spec, "--what", "sharpness") == 0
+    assert held == [True]
+
+
+def test_a_run_that_is_training_or_closing_is_written_to_without_the_stores_lock(
+    store, monkeypatch
+):
+    from training_tracker.analysis import Sink, StoreBusy
+    from training_tracker.sdk.callbacks import Callback
+    from training_tracker.store import trash
+
+    recorded = []
+
+    class AtTheEnd(Callback):
+        def on_run_end(self, ctx):
+            # The run is closing: its status still holds it, and no lock is asked for.
+            recorded.append(Sink(ctx["run"], step=3).record("note", "last", {"x": 1})["name"])
+            recorded.append(Sink(ctx["run"].dir, step=3).record("note", "by-dir", {"x": 1})["name"])
+
+    run = tt.init(project="p", argv=[])
+    run.callbacks.add(AtTheEnd())
+    real = trash.os.open
+
+    def refused(path, *args, **kwargs):
+        if str(path).endswith(trash.LOCK_NAME):
+            raise PermissionError("no lock file")
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(trash.os, "open", refused)
+    # By its directory, while it trains, as by the run itself.
+    Sink(run.dir, step=1).record("note", "during", {"x": 1})
+    kept = Sink(run, step=2)
+    run.finish()
+    assert recorded == ["last", "by-dir"]
+    # Once it is closed, neither form writes without the lock.
+    for sink in (kept, Sink(run.dir, step=2)):
+        with pytest.raises(StoreBusy):
+            sink.record("note", "after", {"x": 1})
+
+
+def test_only_the_process_that_owns_a_run_writes_without_the_lock(store, monkeypatch):
+    import os
+
+    from training_tracker.analysis import Sink, StoreBusy
+    from training_tracker.sdk import run as run_module
+    from training_tracker.sdk.callbacks import Callback
+    from training_tracker.store import trash
+
+    run = tt.init(project="p", argv=[])
+    real = trash.os.open
+
+    def refused(path, *args, **kwargs):
+        if str(path).endswith(trash.LOCK_NAME):
+            raise PermissionError("no lock file")
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(trash.os, "open", refused)
+    # The same directory spelt relative to where the script runs is still the run's.
+    monkeypatch.chdir(run.dir.parent)
+    Sink(run.dir.name, step=1).record("note", "relative", {"x": 1})
+    # A forked worker has a copy of the run and is not its owner.
+    monkeypatch.setattr(run, "_owner_pid", os.getpid() + 1)
+    for target in (run, run.dir):
+        with pytest.raises(StoreBusy):
+            Sink(target, step=1).record("note", "worker", {"x": 1})
+    monkeypatch.setattr(run, "_owner_pid", os.getpid())
+
+    class Interrupted(Callback):
+        def on_run_end(self, ctx):
+            raise KeyboardInterrupt
+
+    run.callbacks.add(Interrupted())
+    kept = Sink(run, step=2)
+    with pytest.raises(KeyboardInterrupt):
+        run.finish()
+    # An ending that was interrupted still ends the exemption.
+    assert run._closed is True and run_module._active is None
+    with pytest.raises(StoreBusy):
+        kept.record("note", "after", {"x": 1})
+    if run._sampler is not None:
+        run._sampler.stop()
+    run._flush_stop.set()
+
+
+def test_a_run_named_through_a_link_is_still_written_under_its_stores_lock(store, tmp_path):
+    import os
+
+    from training_tracker.analysis import Sink, StoreBusy
+    from training_tracker.store import trash
+
+    run = tt.init(project="p", argv=[])
+    run.finish()
+    alias = tmp_path / "alias"
+    try:
+        os.symlink(run.dir.parent, alias, target_is_directory=True)
+    except OSError:
+        _winapi = pytest.importorskip("_winapi")
+        _winapi.CreateJunction(str(run.dir.parent), str(alias))
+    home = trash.run_store(run.dir)
+    assert trash.run_store(alias / run.dir.name) is None
+    with trash.store_lock(home), pytest.MonkeyPatch.context() as patch:
+        from training_tracker import analysis
+
+        patch.setattr(analysis, "WRITE_WAIT_S", 0.1)
+        with pytest.raises(StoreBusy):
+            Sink(alias / run.dir.name, step=1).record("note", "linked", {"x": 1})
+
+
+def test_a_store_whose_runs_directory_is_a_link_keeps_its_lock(tmp_path, monkeypatch):
+    import os
+
+    from training_tracker import analysis
+    from training_tracker.analysis import Sink, StoreBusy
+    from training_tracker.store import trash
+
+    home = tmp_path / "home"
+    (home / "trash").mkdir(parents=True)
+    payload = tmp_path / "elsewhere"
+    (payload / "r1").mkdir(parents=True)
+    try:
+        os.symlink(payload, home / "runs", target_is_directory=True)
+    except OSError:
+        _winapi = pytest.importorskip("_winapi")
+        _winapi.CreateJunction(str(payload), str(home / "runs"))
+    root = home / "runs" / "r1"
+    assert trash.run_store(root) == home
+    monkeypatch.setattr(analysis, "WRITE_WAIT_S", 0.1)
+    with trash.store_lock(home), pytest.raises(StoreBusy):
+        Sink(root, step=1).record("note", "linked", {"x": 1})
+
+
+def test_two_stores_that_share_one_runs_directory_are_both_locked(tmp_path, monkeypatch):
+    import os
+
+    from training_tracker import analysis
+    from training_tracker.analysis import Sink, StoreBusy
+    from training_tracker.store import trash
+    from training_tracker.store.analysis import list_results
+
+    first, second = tmp_path / "a-store", tmp_path / "b-store"
+    (first / "trash").mkdir(parents=True)
+    (second / "trash").mkdir(parents=True)
+    (second / "runs" / "r1").mkdir(parents=True)
+    try:
+        os.symlink(second / "runs", first / "runs", target_is_directory=True)
+    except OSError:
+        _winapi = pytest.importorskip("_winapi")
+        _winapi.CreateJunction(str(second / "runs"), str(first / "runs"))
+    linked, direct = first / "runs" / "r1", second / "runs" / "r1"
+    assert trash.run_store(linked) == first and trash.run_store(direct) == second
+    monkeypatch.setattr(analysis, "WRITE_WAIT_S", 0.1)
+    # A command may move the run through either store the sink's own spelling leads to.
+    # From the real directory nothing says that another store links to it.
+    for home, spelt in ((first, linked), (second, linked), (second, direct)):
+        with trash.store_lock(home), pytest.raises(StoreBusy):
+            Sink(spelt, step=1).record("note", "shared", {"x": 1})
+    assert list_results(direct) == []
+    Sink(linked, step=1).record("note", "shared", {"x": 1})
+    assert len(list_results(direct)) == 1
+    # Two directories that a filesystem numbers alike, with no number, are still two.
+    real_stat = os.stat
+
+    class Numberless:
+        def __init__(self, found):
+            self.st_dev, self.st_ino, self.st_ctime_ns = 7, 0, found.st_ctime_ns
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(os, "stat", lambda path, *a, **k: Numberless(real_stat(path, *a, **k)))
+        assert analysis._same_directory(first / "trash", second / "trash") is False
+        assert analysis._same_directory(direct, second / "runs" / "." / "r1") is True
+    assert analysis._same_directory(direct, linked) is True
+    # A store is one store however it is spelt, and two stores are two.
+    assert analysis._store_identity(first) != analysis._store_identity(second)
+    assert analysis._store_identity(first / "trash" / "..") == analysis._store_identity(first)
+    shouted = tmp_path / "A-STORE"
+    if shouted.exists():
+        # A volume that ignores case, where the platform's own folding may not (macOS).
+        monkeypatch.setattr(os.path, "normcase", lambda path: path)
+        assert analysis._store_identity(shouted) == analysis._store_identity(first)
+
+
+def test_the_kinds_of_device_a_model_is_on_are_all_counted():
+    from types import SimpleNamespace
+
+    class Spread(torch.nn.Module):
+        def parameters(self, recurse=True):
+            return iter([SimpleNamespace(device="cpu"), SimpleNamespace(device="cuda:0")])
+
+        def buffers(self, recurse=True):
+            return iter([SimpleNamespace(device="cuda:1")])
+
+    # A frozen scalar left on the CPU beside weights on a GPU is two kinds, not the first.
+    assert runner._model_kinds(Spread()) == {"cpu", "cuda"}
+    assert runner._model_kinds(torch.nn.Linear(2, 2)) == {"cpu"}
+    assert runner._model_kinds(torch.nn.ReLU()) == set()

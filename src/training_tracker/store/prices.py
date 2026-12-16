@@ -59,12 +59,25 @@ def _charts(body: bytes) -> tuple[list[list[Any]], str, str | None]:
     if len(stamps) != len(values) or len(stamps) < 2:
         raise ValueError("Energy-Charts returned incomplete timestamp arrays")
     rows = []
-    for i, value in enumerate(values):
-        start = _number(stamps[i])
-        end = _number(stamps[i + 1]) if i + 1 < len(stamps) else start + start - stamps[i - 1]
+    stamps = [_number(stamp) for stamp in stamps]
+    # A stamp that does not follow the one before it would give a row no length, or one
+    # reaching back over other rows, whether or not that row carries a price.
+    if any(b <= a for a, b in zip(stamps, stamps[1:], strict=False)):
+        raise ValueError("Energy-Charts returned timestamps out of order")
+    # A stamp the source left out leaves that time without a price, and the day
+    # incomplete; a change of step within the day keeps each row its own length.
+    for start, seconds, value in zip(stamps, _daycache.row_seconds(stamps), values, strict=True):
         if value is not None:
-            rows.append([start, end, _number(value) / 1000, "EUR"])
+            rows.append([start, start + seconds, _number(value) / 1000, "EUR"])
     return rows, str(data.get("license_info", "")), None
+
+
+def _mean_rate(intervals: list[Any]) -> float:
+    """The day's mean price by the time each price held, not by the number of rows."""
+    seconds = sum(max(0.0, r[1] - r[0]) for r in intervals)
+    if seconds <= 0:
+        return statistics.mean(r[2] for r in intervals)
+    return sum(r[2] * max(0.0, r[1] - r[0]) for r in intervals) / seconds
 
 
 def _energinet(body: bytes) -> tuple[list[list[Any]], str, str | None]:
@@ -607,14 +620,50 @@ def describe_runs(accounts: list[tuple[str, dict[str, Any] | None]]) -> list[str
     return [f"{', '.join(runs)}: {text}" for text, runs in lines.items()]
 
 
+def _midnight(day: date) -> float:
+    return datetime(day.year, day.month, day.day, tzinfo=UTC).timestamp()
+
+
+def _priced_pieces(samples: list[tuple[float, ...]], day_entry: Any) -> Any:
+    """Each stretch of power as energy in pieces that lie within one price interval.
+
+    A stretch is `(start, end, watts at start, watts at end)`, the power between taken as a
+    straight line. It is cut at every interval boundary and every UTC midnight inside it, so
+    energy used either side of a price change is priced at its own rate. A stretch that ends
+    exactly at midnight does not ask for the next day. `(stamp, joules, seconds)` is energy
+    already placed at one moment and is passed through.
+    """
+    for sample in samples:
+        if len(sample) == 3:
+            yield sample[0], sample[1]
+            continue
+        a, b, p0, p1 = sample
+        if b <= a:
+            continue
+        cuts = {a, b}
+        day = datetime.fromtimestamp(a, UTC).date()
+        while _midnight(day) < b:
+            if a < _midnight(day):
+                cuts.add(_midnight(day))
+            entry = day_entry(day)
+            if entry:
+                cuts.update(t for r in entry["intervals"] for t in r[:2] if a < t < b)
+            day += timedelta(days=1)
+        ordered = sorted(cuts)
+        for start, end in zip(ordered, ordered[1:], strict=False):
+            w0 = p0 + (p1 - p0) * (start - a) / (b - a)
+            w1 = p0 + (p1 - p0) * (end - a) / (b - a)
+            yield start, (w0 + w1) * (end - start) / 2
+
+
 def price_samples(
-    samples: list[tuple[float, float, float]],
+    samples: list[tuple[float, ...]],
     source: str,
     fallback: float | None,
     currency: str | None,
     adder: float | None,
 ) -> dict[str, Any]:
-    """Price trapezoid endpoint energy at the interval holding each sample."""
+    """Price measured energy at the interval that holds the time it was used."""
     try:
         provider, _ = source_parts(source)
         check_use(source)
@@ -638,18 +687,21 @@ def price_samples(
     fallback_kwh = 0.0
     missing_kwh = 0.0
     fetched_currency = None
-    for stamp, joules, _seconds in samples:
-        day = datetime.fromtimestamp(stamp, UTC).date()
+
+    def day_entry(day: date) -> Any:
         key = day.isoformat()
         if key not in days:
             days[key] = get_day(source, day)
-        entry = days[key]
+        return days[key]
+
+    for stamp, joules in _priced_pieces(samples, day_entry):
+        entry = day_entry(datetime.fromtimestamp(stamp, UTC).date())
         kwh = joules / 3_600_000
         if entry:
             intervals = entry["intervals"]
             fetched_currency = intervals[0][3]
             match = next((r for r in intervals if r[0] <= stamp < r[1]), None)
-            rate = match[2] if match else statistics.mean(r[2] for r in intervals)
+            rate = match[2] if match else _mean_rate(intervals)
             if match:
                 interval_kwh += kwh
             else:
@@ -665,7 +717,10 @@ def price_samples(
             priced += kwh
     # A manual price in another currency cannot be added to fetched money.
     incompatible = (
-        fetched_currency and fallback_kwh and fallback is not None and currency != fetched_currency
+        fetched_currency
+        and fallback_kwh
+        and fallback is not None
+        and (currency or "").upper() != fetched_currency.upper()
     )
     if incompatible:
         missing_kwh += fallback_kwh
@@ -683,7 +738,7 @@ def price_samples(
                 "mirror": v.get("mirror"),
                 "complete": bool(v.get("complete")),
                 "intervals": len(v["intervals"]),
-                "mean_per_kwh": statistics.mean(r[2] for r in v["intervals"]),
+                "mean_per_kwh": _mean_rate(v["intervals"]),
             }
             for k, v in days.items()
             if v

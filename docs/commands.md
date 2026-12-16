@@ -62,7 +62,7 @@ Use `tt stop <run>` first, to give the script a chance to finish its step and sa
 
 `--kill` ends the process tree and waits for the final state, which it prints. With a live supervisor, the supervisor performs the termination and writes the final record. Without one, including a script started directly with the SDK, the command ends the recorded process and its descendants itself, then records `state: stopped`, `forced_stop: true`, an end time and no failure. These are the existing forced-stop fields; a requested kill is not recorded as an unexplained failure or left as a stale run. A run that already ended is reported without changes and exits successfully. `--kill` cannot be combined with `--at` or `--cancel`.
 
-The command refuses a record from another host and refuses a live PID which the reader's start-time comparison identifies as belonging to a later process. That comparison is available on Linux; on Windows, when start time cannot be read, and for resumed runs, it has the reader's existing limitation of checking process existence only. It cannot recover a process identity missing from an older record.
+The command refuses a record from another host and refuses a live PID which the reader's start-time comparison identifies as belonging to a later process. That comparison is available on Linux and Windows; on macOS, when start time cannot be read, and for a run resumed before `session_started_at` was recorded, it has the reader's existing limitation of checking process existence only. It cannot recover a process identity missing from an older record.
 
 The dashboard has a Settings page for its appearance: the theme, the colours of plots, and which tabs and pages are shown. It can change nothing else.
 
@@ -458,9 +458,10 @@ once, after completion or timeout. The timeout and interval must be finite and p
 there is no timeout by default. Stale detection uses the existing reader: a run recorded
 as running becomes stale immediately when recorded local PIDs are certainly gone.
 With missing PIDs or a different recorded host, the 60-second idle timeout still applies. A process id counts as alive only if the
-process that has it now started no later than the run did (read from `/proc` on Linux,
-and only for a run's first session: a resumed run keeps its first start time, and
-other systems check only that the process exists). A modification time in the future,
+process that has it now started no later than the run did (read on Linux and Windows,
+against the start each session records in `session_started_at`, and for the supervisor
+against its own in `supervisor_started_at`, which the script's later start does not move; macOS, and a run resumed
+before that field was recorded, check only that the process exists). A modification time in the future,
 left by a clock that stepped back, is not activity. A run still recorded as created
 is stale after 120 seconds without activity when no recorded process is alive: its
 supervisor died before it started. Stale counts as failed. A run whose directory is

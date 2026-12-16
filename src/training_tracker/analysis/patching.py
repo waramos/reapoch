@@ -13,7 +13,17 @@ from typing import Any
 
 import torch
 
-from . import Context, Sink, Skip, blocks, prepare_metric, require, timer, to_device
+from . import (
+    Context,
+    Sink,
+    Skip,
+    blocks,
+    call_model,
+    prepare_metric,
+    require,
+    timer,
+    to_device,
+)
 from .hooks import capture, first_tensor, intervene, preserved, unit_axis
 
 Metric = Callable[..., torch.Tensor]
@@ -54,6 +64,34 @@ def _score(output: Any, metric: Metric, notes: list[str], batch: Any = None) -> 
     if not math.isfinite(float(score.detach())):
         raise ValueError("metric must be finite")
     return score
+
+
+def _other_form(output: Any, scored: float, metric: Any, batch: Any) -> bool:
+    """Whether the metric gives another value for this output once it has no gradient.
+
+    Only a remark depends on the answer, so an output that cannot be rebuilt without its
+    graph (a container this module does not know) counts as no difference found.
+    """
+    try:
+        with torch.no_grad():
+            plain = float(_score(_detached(output), metric, [], batch))
+    except Exception:  # noqa: BLE001
+        return False
+    return abs(plain - scored) > 1e-6
+
+
+def _detached(output: Any) -> Any:
+    """The same output with every tensor cut from the graph."""
+    if isinstance(output, torch.Tensor):
+        return output.detach()
+    if isinstance(output, Mapping):
+        values = {key: _detached(value) for key, value in output.items()}
+        return values if type(output) is dict else type(output)(values)
+    if isinstance(output, (list, tuple)):
+        items = [_detached(value) for value in output]
+        # A named tuple takes its fields one by one.
+        return type(output)(*items) if hasattr(output, "_fields") else type(output)(items)
+    return output
 
 
 def _selection(values: Any, layer: str) -> Any:
@@ -312,10 +350,13 @@ def attribution_patching(
     max_patches = _limit(max_patches, "max_patches", 400)
     if clean_inputs.shape != corrupted_inputs.shape:
         raise ValueError("clean and corrupted inputs must have matching shapes")
-    clean = _batch(clean_inputs, device, max_samples)
+    clean = _batch(clean_inputs, device, max_samples).detach().clone()
     corrupted = _batch(corrupted_inputs, device, max_samples).detach().clone()
-    if corrupted.is_floating_point():
-        corrupted.requires_grad_(True)
+    # Both ends alike, so a metric that asks whether its output has a gradient gets the
+    # same answer for each, even through a model with no trainable weights.
+    for end in (clean, corrupted):
+        if end.is_floating_point():
+            end.requires_grad_(True)
     call, notes = forward or model, []
     targets = to_device(targets[: len(clean)] if targets is not None else None, device)
     # Corruption and patched mixtures are judged against the clean examples' targets.
@@ -324,10 +365,28 @@ def attribution_patching(
         for parameter in model.parameters():
             if parameter.is_floating_point():
                 parameter.requires_grad_(True)
-        with torch.no_grad(), capture(model, names, to_cpu=True) as clean_seen:
-            clean_score = float(_score(call(clean), metric, notes, (clean, targets)))
+        # The clean end is scored with gradients on, as the corrupted end must be. A metric
+        # may take a differentiable form when its output has a gradient (Dice on the
+        # probabilities, not on the thresholded mask): scored without one, the two ends
+        # would be two measures, and identical inputs would show a gap.
+        with capture(model, names, to_cpu=True) as clean_seen:
+            clean_output = call(clean)
+            clean_score = float(_score(clean_output, metric, notes, (clean, targets)).detach())
+            two_forms = _other_form(clean_output, clean_score, metric, (clean, targets))
+            del clean_output
         with capture(model, names, detach=False) as seen:
-            score = _score(call(corrupted), metric, notes, (corrupted, targets))
+            corrupted_output = call(corrupted)
+            score = _score(corrupted_output, metric, notes, (corrupted, targets))
+        # An end whose output is saturated can hide the difference; the other may show it.
+        if two_forms or _other_form(
+            corrupted_output, float(score.detach()), metric, (corrupted, targets)
+        ):
+            notes.append(
+                "The metric takes a differentiable form where a gradient is needed. Both ends "
+                "of this estimate use that form, so its scores are not those of activation "
+                "patching, which uses the metric as it is."
+            )
+        del corrupted_output
         if set(seen) != set(names) or set(clean_seen) != set(names):
             raise ValueError("a selected layer did not run on both input batches")
         corrupted_score = float(score.detach())
@@ -458,6 +517,7 @@ def steering(
     max_images: int = 4,
     render: Callable | None = None,
     forward: Callable | None = None,
+    group_forward: Callable | None = None,
     targets: torch.Tensor | None = None,
     positive_label: str = "positive_inputs",
     negative_label: str = "negative_inputs",
@@ -481,9 +541,12 @@ def steering(
     call = forward or model
     with timer() as clock, preserved(model), torch.no_grad():
         means = []
+        # The two groups are run for what the layer does with them. `forward` may be a
+        # loss that pairs its inputs with the targets of `inputs`, which are other examples.
+        gather = group_forward or call
         for group in (positive, negative):
             with capture(model, [layer], to_cpu=True) as seen:
-                call(group)
+                gather(group)
             if layer not in seen:
                 raise ValueError("the selected layer did not run")
             means.append(seen[layer].float().mean(dim=0, keepdim=True))
@@ -580,7 +643,11 @@ def steering(
 
 def _context_call(ctx: Context) -> tuple[Callable, Metric]:
     if ctx.metric is not None:
-        return ctx.model, ctx.metric
+        if ctx.call is None:
+            return ctx.model, ctx.metric
+        # A model that is not called with one positional input comes with an adapter, and
+        # the other analyses use it. Without it here the model was called the plain way.
+        return (lambda inputs: call_model(ctx.model, inputs, ctx.call)), ctx.metric
     if ctx.forward is not None and ctx.targets is not None:
 
         def metric(output):
@@ -592,15 +659,33 @@ def _context_call(ctx: Context) -> tuple[Callable, Metric]:
     if ctx.loss_fn is not None:
 
         def call(inputs):
+            targets = ctx.targets if ctx.targets is not None else ctx.intervention_targets
             batch = (
                 inputs
-                if ctx.targets is None
-                else (inputs, to_device(ctx.targets[: len(inputs)], ctx.device))
+                if targets is None
+                else (inputs, to_device(targets[: len(inputs)], ctx.device))
             )
             return ctx.loss_fn(ctx.model, batch)
 
         return call, lambda output: output
     raise Skip("needs metric, forward with targets, or loss_fn in the analysis context")
+
+
+def _group_call(ctx: Context, call: Callable) -> Callable:
+    """What steering runs its two groups through.
+
+    The call the scores use, unless that call is the loss: a loss pairs its inputs with
+    the targets of `inputs`, which are other examples than a group's. Then the model is
+    called on the group alone, through the context's own forward or adapter where it has one.
+    """
+    judged_by_loss = ctx.metric is None and (ctx.forward is None or ctx.targets is None)
+    if not judged_by_loss:
+        return call
+    if ctx.forward is not None:
+        return ctx.forward
+    if ctx.call is not None:
+        return lambda inputs: call_model(ctx.model, inputs, ctx.call)
+    return ctx.model
 
 
 def _required_inputs(ctx: Context, *names: str) -> None:
@@ -680,6 +765,7 @@ def _run_steering(ctx: Context, sink: Sink, opts: dict) -> None:
         device=ctx.device,
         render=ctx.render,
         forward=call,
+        group_forward=_group_call(ctx, call),
         targets=ctx.targets,
         **options,
     )

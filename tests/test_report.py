@@ -62,6 +62,25 @@ def test_two_run_report_marks_differences(monkeypatch, tmp_path):
     assert "What differs" in md
 
 
+def test_two_run_report_shows_the_data_that_differs(monkeypatch, tmp_path):
+    monkeypatch.setenv("TT_HOME", str(tmp_path / "home"))
+    for var in ("TT_RUN_DIR", "TT_RESUME", "TT_RESUME_FROM", "TT_SUPERVISED", "TT_BACKEND"):
+        monkeypatch.delenv(var, raising=False)
+    readers = []
+    for name, examples in (("run-a", 100), ("run-b", 50)):
+        run = tt.init(project="demo", name=name, config={"lr": 0.1}, argv=[])
+        run.data_selection("train", "subset", examples, 100)
+        run.log({"train/loss": 1.0}, step=0)
+        run.finish()
+        readers.append(RunReader(run.dir))
+    html_path, _ = write_report(readers, tmp_path / "out")
+    html = read(html_path)
+    headline = html.split("What differs:")[1].split("<")[0]
+    assert "data" in headline
+    # The headline says data differs; the page has to show which data.
+    assert "<h3>Data</h3>" in html
+
+
 def test_nan_in_series(monkeypatch, tmp_path):
     reader = make_run(monkeypatch, tmp_path, "nan", [1.0, 0.9, float("nan"), 0.7, 0.6])
     html_path, md_path = write_report([reader], tmp_path / "out")

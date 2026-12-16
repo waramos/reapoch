@@ -184,6 +184,7 @@ def supervised(
         "forward": forward or model,
         "inputs": picked,
         "targets": targets[chosen] if example_targets or task == "segmentation" else None,
+        "intervention_targets": targets[chosen],
         "background": inputs[others] if others else None,
         "metric": metric,
         "layers": names,

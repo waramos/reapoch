@@ -26,6 +26,7 @@ from typing import Any
 
 from .._util import (
     atomic_write_json,
+    is_link,
     is_windows_device,
     json_line,
     now,
@@ -38,7 +39,7 @@ from .._util import (
 from ..paths import ensure_store, runs_dir, staging_dir, tt_home
 from . import trash
 from .layout import RunPaths, valid_run_id
-from .reader import RunReader
+from .reader import RunReader, run_being_written
 from .shareable import (
     LOCAL_STATUS_KEYS,
     is_absolute_path,
@@ -62,7 +63,7 @@ MAX_BUNDLE_BYTES = 4 * 1024**3
 MAX_BUNDLE_MEMBERS = 100_000
 _MAX_RUN_JSON_BYTES = 1024**2
 
-_LOGS = ("stdout.log", "stderr.log")
+_LOGS = ("stdout.log", "stderr.log", "supervisor.log")
 
 _SEPARATOR = re.compile(r"[\\/]")
 _ANY_SEPARATORS = r"[\\/]+"
@@ -306,7 +307,9 @@ def export_run(
     scrubber = None if keep_local else _local_scrubber(reader)
     with zipfile.ZipFile(destination, "w", zipfile.ZIP_DEFLATED) as archive:
         for path in sorted(root.rglob("*")):
-            if not path.is_file():
+            # A link inside a run can point anywhere on the machine; what it points at is
+            # not part of the run and must not leave in the bundle.
+            if is_link(os.lstat(path)) or not path.is_file():
                 continue
             rel = path.relative_to(root).as_posix()
             # A file can be named after the machine: TensorBoard does that.
@@ -392,8 +395,16 @@ def _bundle_run_id(archive: zipfile.ZipFile, label: str) -> str:
     if info.file_size > _MAX_RUN_JSON_BYTES:
         raise ValueError(f"{label} is not a run bundle (run.json is too large)")
     try:
-        meta = json.loads(archive.read(info))
-    except ValueError:
+        # The size above is what the archive says of itself. The read is bounded too, so a
+        # member that unpacks to far more than it declares cannot fill memory.
+        with archive.open(info) as source:
+            raw = source.read(_MAX_RUN_JSON_BYTES + 1)
+        if len(raw) > _MAX_RUN_JSON_BYTES:
+            raise ValueError(f"{label} is not a run bundle (run.json is too large)")
+        meta = json.loads(raw)
+    except ValueError as exc:
+        if "too large" in str(exc):
+            raise
         meta = None
     run_id = meta.get("id") if isinstance(meta, dict) else None
     # The id becomes a directory name, so only the shape `new_run_id()` makes is accepted.
@@ -439,9 +450,12 @@ def _checked_members(infos: list[zipfile.ZipInfo]) -> list[tuple[zipfile.ZipInfo
         parts = tuple(info.filename[len(_PREFIX) :].split("/"))
         if any(_unsafe_part(part) for part in parts):
             raise ValueError(f"unsafe path in bundle: {info.filename!r}")
-        if parts in seen:
+        # Folded: `run.json` and `RUN.JSON` are one file where case is not kept, and the
+        # second would replace the one that was checked.
+        folded = tuple(part.casefold() for part in parts)
+        if folded in seen:
             raise ValueError(f"unsafe bundle: {info.filename!r} is listed twice")
-        seen.add(parts)
+        seen.add(folded)
         members.append((info, parts))
     return members
 
@@ -491,6 +505,11 @@ def _present(path: Path) -> bool:
     return path.exists() or path.is_symlink()
 
 
+def _being_written(reader: RunReader) -> bool:
+    """Whether a process recorded for the run is alive now, so that it may write again."""
+    return run_being_written(reader.status())
+
+
 def import_run(bundle: Path, home: Path | None = None, force: bool = False) -> RunReader:
     """Add a bundle to the local store and return the imported run.
 
@@ -538,11 +557,20 @@ def import_run(bundle: Path, home: Path | None = None, force: bool = False) -> R
             staging = Path(tempfile.mkdtemp(prefix="import-", dir=staging_root))
             try:
                 paths = RunPaths(staging)
+                unpacked = 0
                 for info, parts in members:
                     out = staging.joinpath(*parts)
                     private_mkdir(out.parent)
                     with archive.open(info) as source, open(out, "wb") as sink:
-                        shutil.copyfileobj(source, sink)
+                        # Counted as it is written: the declared sizes were checked above,
+                        # and a forged header must not be what bounds the disk.
+                        while chunk := source.read(1024 * 1024):
+                            unpacked += len(chunk)
+                            if unpacked > MAX_BUNDLE_BYTES:
+                                raise ValueError(
+                                    f"{label} would unpack to more than {MAX_BUNDLE_BYTES} bytes"
+                                )
+                            sink.write(chunk)
                 _mark_imported(paths)
                 # Unpacking can take minutes and needs no lock. The lock is for
                 # the moves alone, and what is in the store is looked at again
@@ -550,6 +578,11 @@ def import_run(bundle: Path, home: Path | None = None, force: bool = False) -> R
                 with trash.store_lock(home):
                     if _present(target) and not force:
                         raise FileExistsError(f"run {run_id} is already in the store (use --force)")
+                    # A run that is still being written cannot be displaced: its process
+                    # writes by path, so its next records would land in the bundle's copy.
+                    # `tt restore` refuses for the same reason.
+                    if _present(target) and _being_written(RunReader(target)):
+                        raise FileExistsError(f"run {run_id} is still running; stop it first")
                     # --force over a run that is here already. That run leaves
                     # whole, for the trash, where `tt rm` would have put it:
                     # nothing of it is mixed with the bundle's files, and

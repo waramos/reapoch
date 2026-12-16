@@ -535,3 +535,63 @@ def test_amp_records_scaler_choice_without_mps_hardware(monkeypatch, scaler_enab
     assert result["supported"] is True
     assert result["grad_scaler"] is scaler_enabled
     assert (result["grad_scaler_reason"] is None) is scaler_enabled
+
+
+def test_smoke_tries_a_scaler_on_any_float16_device(monkeypatch):
+    pytest.importorskip("torch")
+    from contextlib import nullcontext
+
+    from training_tracker.torch import smoke
+
+    class Tensor:
+        def to(self, device):
+            return self
+
+        def backward(self):
+            pass
+
+        def parameters(self):
+            return []
+
+        def __call__(self, *args):
+            return self
+
+    tensor, asked = Tensor(), []
+
+    def layer(*a, **kw):
+        return tensor
+
+    def make_scaler(name):
+        asked.append(name)
+        return SimpleNamespace(
+            is_enabled=lambda: True,
+            scale=lambda loss: loss,
+            step=lambda optimizer: None,
+            update=lambda: None,
+        )
+
+    names = ("Sequential", "Conv2d", "ReLU", "AdaptiveAvgPool2d", "Flatten", "Linear")
+    fake = SimpleNamespace(
+        float16="half",
+        manual_seed=lambda seed: None,
+        Generator=lambda: SimpleNamespace(manual_seed=lambda seed: None),
+        randn=layer,
+        randint=layer,
+        autocast=lambda *a, **kw: nullcontext(),
+        nn=SimpleNamespace(
+            functional=SimpleNamespace(cross_entropy=layer), **dict.fromkeys(names, layer)
+        ),
+        optim=SimpleNamespace(
+            SGD=lambda *a, **kw: SimpleNamespace(zero_grad=lambda: None, step=lambda: None)
+        ),
+        amp=SimpleNamespace(GradScaler=make_scaler),
+    )
+    monkeypatch.setattr(smoke, "torch", fake)
+    info = SimpleNamespace(
+        device="fake-device",
+        synchronize=lambda: None,
+        _backend=SimpleNamespace(autocast_device_type=lambda device: "privateuseone"),
+    )
+    result = smoke.amp_benchmark(info, steps=1, warmup=0)
+    # Timed as the Trainer would train: it uses float16 here only with a scaler.
+    assert asked == ["privateuseone"] and result["grad_scaler"] is True

@@ -303,7 +303,7 @@ is meant, `metric` (string).
 | `declared` | `task`, `primary` (strings or null), `metrics` (object keyed by metric name: `direction`, `split`, `reduction`, `unit`, `declared_by`, `points`, `first`, `last`, `best` (each `{value, step}`, `best` null when no finite value) and `last_minus_best`; an unlogged metric has null `first`, `last`, `best` and `last_minus_best`, plus a string `reason`). Facts: `nothing_declared`, `metric` (the same keys), `checkpoint` (`metric`, `exists`, `step`; `file` when it exists; `was_saved` and `nearest` (`{step, file}` or null) when it does not) |
 | `validation` | `validation_metrics` (array of names declared with split `val` or `test`), `evaluations` (integer count of steps at which one was logged, or null when no split is declared). Facts: `validation_metric` (`metric`, `split`, `points`), `evaluations` (`steps`), `validation` |
 | `curves` | `constant` (array of `{metric, value, count, of, from_step, to_step}`: a declared metric's longest stretch of `count` of its `of` points at one exact `value`, where its finite values begin or at its worst value, the primary metric first; empty when none is long enough to report), `last_quarter` (object keyed by metric name: `points`, `window_points`, `from_step`, `from_value`, `to_step`, `to_value`, `change`), `split_gaps` (array of `{train, val, reduction, last, at_val_best}`; `last` has `train`, `train_step`, `val`, `val_step`, `val_minus_train`, and `at_val_best` has `step`, `val`, `train`, `val_minus_train` or is null when the training metric was not logged at that step). Facts: `constant` (the same keys; only when one was found), `last_quarter`, `split_gap` |
-| `step_time` | `recorded` (boolean). Fact `step_time`: `profiled_steps`, `total_s`, `seconds` and `shares` (objects with `data`, `transfer`, `compute`, `other`; a share is a fraction of `total_s`, null when the phase was not recorded), `synced`, `mixed_backends` |
+| `step_time` | `recorded` (boolean). Fact `step_time`: `profiled_steps`, `total_s`, `seconds` and `shares` (objects with `data`, `transfer`, `compute`, every other phase the run timed, and `other`; a share is a fraction of `total_s`, null when the phase was not recorded), `synced`, `mixed_backends` |
 
 `not_assessed` at the top level is every entry of the sections, in order. `checks` is
 `{ran, total}`. The check names are `completion.state`, `completion.stop`,
@@ -434,6 +434,8 @@ batch), `sources.system`, and `mode` (`error` or `warn` for script checks).
 GPU-target system memory uses a 2 GiB process allowance, weights, `cpu_pass_bytes`,
 two requested batch copies and known resident data, multiplied by 1.3 for high.
 CPU targets retain the full allocator account plus resident data.
+`data.resident_in_account` is false when free memory was read with the dataset already
+loaded, so its bytes were not added a second time.
 `preflight_refused` events contain `resources` (only those that do not fit) and
 `suggestions` copied from the report. A `preflight_skipped` event has `reason` (a sentence)
 and `dtype` (`float16` or `bfloat16`): the model's weights were in half precision and were not measured. Diagnose completion facts may have IDs

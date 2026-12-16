@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import time
 
 import pytest
@@ -12,6 +13,7 @@ import training_tracker as tt
 from training_tracker._util import atomic_write_json
 from training_tracker.server.indexer import Indexer, downsample
 from training_tracker.store import RunReader
+from training_tracker.store.reader import process_started
 
 fastapi_testclient = pytest.importorskip("fastapi.testclient")
 from training_tracker.server.app import create_app  # noqa: E402
@@ -311,6 +313,24 @@ def test_artifact_is_served(client, tmp_path):
     assert response.status_code == 200 and response.text == "hello"
 
 
+@pytest.mark.skipif(
+    process_started(os.getpid()) is None,
+    reason="a process's start time is not read here",
+)
+def test_a_worker_lock_whose_process_id_passed_to_another_program_shows_no_worker(client):
+    from training_tracker.launcher import queue
+
+    lock = queue._lock_path()
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    stale = {"pid": os.getpid(), "host": "elsewhere", "started": 1_000_000.0}
+    lock.write_text(json.dumps(stale), encoding="utf-8")
+    assert client.get("/api/queue").json()["worker"] is None
+    import socket
+
+    lock.write_text(json.dumps({**stale, "host": socket.gethostname()}), encoding="utf-8")
+    assert client.get("/api/queue").json()["worker"] is None
+
+
 def test_queue_endpoints(client, tmp_path):
     from training_tracker.launcher import queue
     from training_tracker.launcher.supervisor import LaunchRequest
@@ -387,3 +407,60 @@ def test_logs_endpoint(client):
     body = client.get(f"/api/runs/{client.first.id}/logs?stream=stdout&tail=9").json()
     assert body["text"] == "line two\n" and body["size"] == 18
     assert client.get(f"/api/runs/{client.first.id}/logs?stream=nope").status_code == 400
+
+
+def test_keys_failure_messages_and_model_environments_carry_no_directory(client, monkeypatch):
+    from training_tracker.server import app as server_app
+    from training_tracker.store import registry
+
+    cleaned = server_app._clean({"a/b": [{"k": "v"}], 3: "x"}, str.upper)
+    assert cleaned == {"A/B": [{"K": "V"}], 3: "X"}
+    # Two names that redact to one are both still there.
+    alike = server_app._clean({"a/loss": 1, "A/LOSS": 2, "a/Loss": 3}, str.upper)
+    assert alike == {"A/LOSS": 1, "A/LOSS (2)": 2, "A/LOSS (3)": 3}
+    # A number is not given that is the name of another entry: that entry keeps its name.
+    real = server_app._clean({"a": 1, "A": 2, "A (2)": 3}, str.upper)
+    assert real == {"A": 1, "A (3)": 2, "A (2)": 3}
+
+    row = {"environment": "D:/venvs/example", "failure": {"message": "no D:/data/set/train.csv"}}
+    shown = server_app._public_row(row)
+    assert shown == {"environment": "example", "failure": {"message": "no train.csv"}}
+    assert server_app._public_row({"failure": None}) == {"failure": None}
+    events = server_app._public_events(
+        [
+            {"type": "run_end", "failure": {"type": "E", "message": "no D:/data/set/train.csv"}},
+            {"type": "environment_changed", "previous": "D:/venvs/old", "current": "D:/venvs/new"},
+            {"type": "note", "previous": "D:/kept/as/it/is"},
+            "text",
+            {"type": "best_checkpoint", "path": "D:/work/out/checkpoint-100"},
+            {"type": "exception", "message": "no D:/a/b.csv", "traceback": "at D:/a/c.py"},
+            {"type": "run_end", "failure": {"message": "x", "traceback": "at D:/a/c.py"}},
+        ]
+    )
+    assert events[4:] == [
+        {"type": "best_checkpoint", "path": "checkpoint-100"},
+        {"type": "exception", "message": "no b.csv", "traceback": "at c.py"},
+        {"type": "run_end", "failure": {"message": "x", "traceback": "at c.py"}},
+    ]
+    del events[4:]
+    assert events == [
+        {"type": "run_end", "failure": {"type": "E", "message": "no train.csv"}},
+        {"type": "environment_changed", "previous": "old", "current": "new"},
+        {"type": "note", "previous": "D:/kept/as/it/is"},
+        "text",
+    ]
+
+    run = tt.init(project="proj", name="src", argv=[])
+    run.checkpoints.save({"w": 1}, step=5, metrics={"val/loss": 0.5})
+    run.finish()
+    registry.promote(RunReader(run.dir), "demo-model")
+    real = registry.get_model
+
+    def elsewhere(*args):
+        model = real(*args)
+        model["lineage"]["environment"] = {"kind": "venv", "name": "D:/venvs/example"}
+        return model
+
+    monkeypatch.setattr(registry, "get_model", elsewhere)
+    (model,) = client.get("/api/models").json()
+    assert model["versions"][0]["lineage"]["environment"] == {"kind": "venv", "name": "example"}

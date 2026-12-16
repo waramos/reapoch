@@ -940,7 +940,15 @@ def test_trainer_amp_scaler_gated_on_xpu_float64(store, monkeypatch, has_fp64):
     monkeypatch.setattr(torch, "xpu", xpu)
 
     scaler_calls = []
-    fake_scaler = SimpleNamespace(state_dict=lambda: {}, load_state_dict=lambda s: None)
+    fake_scaler = SimpleNamespace(
+        state_dict=lambda: {},
+        load_state_dict=lambda s: None,
+        is_enabled=lambda: True,
+        scale=lambda loss: loss,
+        unscale_=lambda optimizer: None,
+        step=lambda optimizer: None,
+        update=lambda: None,
+    )
 
     def make_scaler(name):
         scaler_calls.append(name)
@@ -972,12 +980,15 @@ def test_trainer_amp_scaler_gated_on_xpu_float64(store, monkeypatch, has_fp64):
         amp=True,
     )
     run.finish()
-    events = [e for e in RunReader(run.dir).events() if e["type"] == "amp_grad_scaler"]
-    assert trainer.autocast_type == "xpu"
+    events = [e for e in RunReader(run.dir).events() if e["type"] == "amp_unavailable"]
     if has_fp64 is True:
-        assert scaler_calls == ["xpu"] and trainer.scaler is fake_scaler
+        assert trainer.autocast_type == "xpu"
+        # One to try a scaled step with, and one to train with.
+        assert scaler_calls == ["xpu", "xpu"] and trainer.scaler is fake_scaler
         assert events == []
     else:
+        # No scaler, so no float16: an unscaled step would round small gradients to zero.
+        assert trainer.autocast_type is None
         assert scaler_calls == [] and trainer.scaler is None
         assert len(events) == 1
         assert events[0]["grad_scaler"] is False
@@ -1132,3 +1143,85 @@ def test_cli_and_smoke_help_include_xpu(capsys):
     with pytest.raises(SystemExit):
         smoke.main(["--help"])
     assert "xpu" in capsys.readouterr().out
+
+
+def test_a_failed_synchronise_is_answered_so_the_timer_can_mark_it():
+    pytest.importorskip("torch")
+    from types import SimpleNamespace
+
+    from training_tracker.torch import BackendInfo
+
+    waited = []
+    backend = SimpleNamespace(synchronize=waited.append, _sync_failed=True)
+    info = SimpleNamespace(_backend=backend, device="xpu:0")
+    assert BackendInfo.synchronize(info) is False
+    backend._sync_failed = False
+    assert BackendInfo.synchronize(info) is True
+    # A backend that keeps no such record waited as far as anyone can tell.
+    assert (
+        BackendInfo.synchronize(
+            SimpleNamespace(_backend=SimpleNamespace(synchronize=waited.append), device="cpu")
+        )
+        is True
+    )
+    assert waited == ["xpu:0", "xpu:0", "cpu"]
+
+
+@pytest.mark.parametrize("fault", ["disabled", "raises", "cannot unscale"])
+def test_trainer_on_xpu_trains_in_full_precision_when_its_scaler_does_not_work(
+    store, monkeypatch, fault
+):
+    torch = pytest.importorskip("torch")
+    import training_tracker as tt
+    from training_tracker.store import RunReader
+    from training_tracker.torch import BackendInfo
+    from training_tracker.trainer import Trainer
+
+    torch.optim.SGD(torch.nn.Linear(2, 1).parameters(), lr=0.1)
+    xpu, _ = fake_xpu()
+    xpu.get_device_properties = lambda device: {"has_fp64": True}
+    monkeypatch.setattr(torch, "xpu", xpu)
+
+    def cannot(optimizer):
+        raise RuntimeError("unscale_ needs float64")
+
+    def make_scaler(name):
+        if fault == "raises":
+            raise RuntimeError("xpu scaler unavailable")
+        return SimpleNamespace(
+            is_enabled=lambda: fault != "disabled",
+            scale=lambda loss: loss,
+            unscale_=cannot,
+            step=lambda optimizer: None,
+            update=lambda: None,
+        )
+
+    monkeypatch.setattr(torch.amp, "GradScaler", make_scaler)
+    run = tt.init(project="p", argv=[])
+    backend = BackendInfo(
+        name="xpu",
+        device=torch.device("cpu"),
+        device_name="Intel Test GPU",
+        driver="test-driver",
+        vram_total_mb=8.0,
+        framework=f"torch {torch.__version__}",
+        requested="xpu",
+        selected_by="explicit",
+        fallback_from=None,
+        capabilities={"amp": True},
+        details={"has_fp64": True},
+        _backend=XpuBackend(),
+    )
+    # The device says it has float64, and the scaler still does not work: no float16 then.
+    trainer = Trainer(
+        run,
+        torch.nn.Linear(2, 1),
+        lambda p: torch.optim.SGD(p, lr=0.1),
+        lambda m, b, ctx: m(b).mean(),
+        backend=backend,
+        amp=True,
+    )
+    run.finish()
+    assert trainer.autocast_type is None and trainer.scaler is None
+    (event,) = [e for e in RunReader(run.dir).events() if e["type"] == "amp_unavailable"]
+    assert event["grad_scaler"] is False and event["grad_scaler_reason"]

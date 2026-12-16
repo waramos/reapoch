@@ -44,6 +44,18 @@ function clean(x: number[], ys: (number | null)[][]): [number[], (number | null)
   return [outX, outY];
 }
 
+/** What a chart is built from. The chart is rebuilt when this changes, and only then. */
+export function chartShape(
+  lines: Line[],
+  options: { xLabel?: string; xFormat?: (value: number) => string; logY: boolean; smooth: number;
+    theme?: string; themeKey: string; height: number },
+): string {
+  // The x axis's label and formatter are set when the chart is built, so they belong here:
+  // left out, a change from steps to elapsed time kept the old axis over the new values.
+  return JSON.stringify([lines.map((l) => [l.label, l.color, l.dash]), options.logY, options.smooth > 0,
+    options.theme, options.themeKey, options.height, options.xLabel ?? "", options.xFormat?.name ?? ""]);
+}
+
 export function Chart({ lines, height: propHeight, xLabel, logY = false, smooth = 0, xFormat, theme }: Props) {
   const { charts, themeKey } = useSettings();
   const height = propHeight ?? charts.height;
@@ -61,7 +73,7 @@ export function Chart({ lines, height: propHeight, xLabel, logY = false, smooth 
   }, [lines, logY, smooth]);
 
   // Rebuild when the set of series, options, palette or theme changes; new points just update data.
-  const shape = JSON.stringify([lines.map((l) => [l.label, l.color, l.dash]), logY, smooth > 0, theme, themeKey, height]);
+  const shape = chartShape(lines, { xLabel, xFormat, logY, smooth, theme, themeKey, height });
 
   useEffect(() => {
     const element = container.current;
