@@ -405,19 +405,20 @@ class RunReader:
         out: dict[str, dict[str, float]] = {}
         for key, points in self.series().items():
             finite = [p for p in points if math.isfinite(p[2])]
+            count, finite_count = len(points), len(finite)
             entry: dict[str, float] = {
                 "first": points[0][2],
                 "first_step": points[0][0],
-                "nonfinite": len(points) - len(finite),
+                "nonfinite": count - finite_count,
                 "last": points[-1][2],
                 "last_step": points[-1][0],
-                "count": len(points),
+                "count": count,
             }
             if finite:
                 low = min(finite, key=lambda p: p[2])
                 high = max(finite, key=lambda p: p[2])
                 entry.update(min=low[2], min_step=low[0], max=high[2], max_step=high[0])
-                entry["mean"] = sum(p[2] / len(finite) for p in finite)
+                entry["mean"] = sum(p[2] / finite_count for p in finite)
             out[key] = entry
         return out
 

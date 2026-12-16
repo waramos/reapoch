@@ -224,3 +224,44 @@ def test_import_refuses_paths_that_escape_the_run_directory(store, tmp_path):
     with pytest.raises(ValueError, match="unsafe"):
         import_run(bundle, home=tmp_path / "h")
     assert not (tmp_path / "escaped.txt").exists()
+
+
+def test_summary_mean_divides_before_adding_so_large_values_do_not_overflow(tmp_path, monkeypatch):
+    reader = RunReader(tmp_path)
+    points = [(8, 1.0, 1e308), (2, 2.0, 1e308), (5, 3.0, -1e308)]
+    monkeypatch.setattr(reader, "series", lambda: {"loss": points})
+    assert reader.summary()["loss"] == {
+        "first": 1e308,
+        "first_step": 8,
+        "last": -1e308,
+        "last_step": 5,
+        "count": 3,
+        "nonfinite": 0,
+        "min": -1e308,
+        "min_step": 5,
+        "max": 1e308,
+        "max_step": 8,
+        "mean": 1e308 / 3,
+    }
+
+
+def test_summary_keeps_first_tied_extrema_and_nonfinite_endpoints(tmp_path, monkeypatch):
+    reader = RunReader(tmp_path)
+    monkeypatch.setattr(
+        reader,
+        "series",
+        lambda: {
+            "loss": [(9, 0.0, math.nan), (7, 1.0, -0.0), (3, 2.0, 0.0), (1, 3.0, math.inf)],
+            "invalid": [(4, 1.0, math.nan), (2, 2.0, -math.inf)],
+        },
+    )
+    summary = reader.summary()
+    loss = summary["loss"]
+    assert math.isnan(loss["first"]) and loss["last"] == math.inf
+    assert loss["first_step"] == 9 and loss["last_step"] == 1
+    assert loss["count"] == 4 and loss["nonfinite"] == 2
+    assert loss["min_step"] == loss["max_step"] == 7
+    assert math.copysign(1, loss["min"]) == math.copysign(1, loss["max"]) == -1
+    assert loss["mean"] == 0.0
+    assert summary["invalid"]["count"] == summary["invalid"]["nonfinite"] == 2
+    assert not {"min", "max", "mean"} & summary["invalid"].keys()

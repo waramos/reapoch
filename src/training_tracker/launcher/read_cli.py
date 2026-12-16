@@ -279,7 +279,6 @@ def metric_table(summary: dict[str, dict]) -> str:
 def cmd_metrics(args: argparse.Namespace) -> int:
     reader = find_run(args.run)
     source = reader.untrusted_source()
-    series = reader.series()
     if not args.names:
         summary = reader.summary()
         if args.json:
@@ -300,6 +299,7 @@ def cmd_metrics(args: argparse.Namespace) -> int:
         else:
             print(metric_table(summary))
         return 0
+    series = reader.series()
     selected = []
     for pattern in args.names:
         matches = (

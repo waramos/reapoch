@@ -850,3 +850,24 @@ def test_no_estimate_when_the_clock_gives_no_training_time(frozen, tmp_path, cap
     _live_run(tmp_path, events=[{"type": "run_start", "t": T0 + 500}])
     assert cli.main(["show", "live", "--json"]) == 0
     assert strict(capsys)["remaining"] is None
+
+
+@pytest.mark.parametrize("json_output", [False, True])
+def test_metric_summary_reads_series_once(runs, monkeypatch, capsys, json_output):
+    original = RunReader.series
+    calls = []
+
+    def series(self, *args, **kwargs):
+        calls.append(self.id)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(RunReader, "series", series)
+    words = ["metrics", "alpha", *(["--json"] if json_output else [])]
+    assert cli.main(words) == 0
+    assert calls == ["alpha"]
+    if json_output:
+        summary = strict(capsys)["summary"]["loss"]
+        assert summary["count"] == 4 and summary["nonfinite"] == 1
+        assert summary["min"] == -2 and summary["max"] == 9
+    else:
+        assert "loss" in capsys.readouterr().out
