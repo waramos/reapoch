@@ -651,4 +651,9 @@ def run_git(
 
 def warn(message: str) -> None:
     """Tracker problems are reported on stderr and never raised into training."""
-    print(f"[tt] warning: {message}", file=sys.stderr, flush=True)
+    try:
+        print(f"[tt] warning: {message}", file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        # Nothing reads stderr any more: a killed supervisor leaves a broken pipe, and a
+        # closed stream raises ValueError. The warning is lost; the training goes on.
+        pass

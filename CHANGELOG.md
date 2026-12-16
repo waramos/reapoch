@@ -25,6 +25,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `tt analyze` refuses a negative device index, and a spec whose model is on another kind of device than its context says.
 - `tt stop --kill` tells a supervisor by its own start time (`supervisor_started_at` in `status.json`), stops when the run is on another host or has been resumed, and after a run has reached an end it ends the run's own process instead of signalling the supervisor again.
 - A supervisor that fails while ending its process keeps hold of the run until its writers are done.
+- The tracker's own warnings are dropped, not raised into training, once nothing reads stderr (a killed supervisor leaves a broken pipe). `docs/commands.md` says what such a kill does to a script that goes on printing.
 - Energy is not integrated across sessions that overlap, the gap into a resumed session is joined only when it is no longer than one and a half sample intervals, and the last row of a day's cache stops at midnight.
 - `tt pull` says a copy is not whole when a file was appended out of step, could not be read or changed while it was read, and the remote sends only directories named as runs.
 - Stopping the telemetry sampler waits a bounded time: the last sample and the closing of the probes are done on the sampler's own thread, so a driver call that never returns no longer holds up the end of a run, and probes a slow sample was using are closed when it comes back.
