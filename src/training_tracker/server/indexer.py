@@ -72,7 +72,7 @@ def _records_before(path: Path, end: int) -> list[Any]:
             continue
         try:
             records.append(json.loads(raw))
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
     return records
 

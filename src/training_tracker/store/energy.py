@@ -622,21 +622,23 @@ def used_gpu(provenance: dict[str, Any]) -> bool | None:
     if not isinstance(provenance, dict):
         return None
     history = provenance.get("backend_history") or []
-    sessions = provenance.get("backend_sessions") or []
+    # A bundle can hold anything here. Read as `compare.current_backend` reads them (that
+    # module imports this one): sessions that are not a list count as none, and a session
+    # that is not an object as one that registered nothing. A history that is not a list
+    # cannot say what the earlier sessions used.
+    sessions = provenance.get("backend_sessions")
+    sessions = sessions if isinstance(sessions, list) else []
+    backends = [s.get("backend") if isinstance(s, dict) else None for s in sessions]
     if history:
-        records = (
-            [s.get("backend") for s in sessions]
-            if sessions
-            else [*history, provenance.get("backend")]
-        )
+        earlier = history if isinstance(history, list) else [None]
+        records = backends or [*earlier, provenance.get("backend")]
         verdicts = [_backend_uses_gpu(item) for item in records]
         if verdicts and all(v is False for v in verdicts):
             return False
         if verdicts and all(v is True for v in verdicts):
             return True
         return None
-    current = (sessions[-1].get("backend") if sessions else provenance.get("backend")) or {}
-    return _backend_uses_gpu(current)
+    return _backend_uses_gpu(backends[-1] if backends else provenance.get("backend"))
 
 
 def coverage(reader: RunReader, gpu: dict[str, Any]) -> tuple[float | None, float | None]:
@@ -753,36 +755,23 @@ def run_energy(
 ) -> dict[str, Any]:
     """Compute a run's unrounded energy account, reading `metrics/system.jsonl` once."""
     gpu = gpu_energy(reader)
+    options = dict(
+        reader=reader,
+        region=region,
+        live=live,
+        price_source=price_source,
+        price_adder_per_kwh=price_adder_per_kwh,
+        other_watts=other_watts,
+        price_per_kwh=price_per_kwh,
+        currency=currency,
+        g_co2e_per_kwh=g_co2e_per_kwh,
+    )
     try:
-        account = energy_account(
-            gpu,
-            reader=reader,
-            region=region,
-            live=live,
-            price_source=price_source,
-            price_adder_per_kwh=price_adder_per_kwh,
-            other_watts=other_watts,
-            price_per_kwh=price_per_kwh,
-            currency=currency,
-            country=country,
-            g_co2e_per_kwh=g_co2e_per_kwh,
-        )
+        account = energy_account(gpu, country=country, **options)
     except ValueError:
         if strict_country:
             raise
-        account = energy_account(
-            gpu,
-            reader=reader,
-            region=region,
-            live=live,
-            price_source=price_source,
-            price_adder_per_kwh=price_adder_per_kwh,
-            other_watts=other_watts,
-            price_per_kwh=price_per_kwh,
-            currency=currency,
-            country=None,
-            g_co2e_per_kwh=g_co2e_per_kwh,
-        )
+        account = energy_account(gpu, country=None, **options)
     duration_s, coverage_ratio = coverage(reader, gpu)
     gpu_used = used_gpu(reader.provenance())
     return account_payload(gpu, account, duration_s, coverage_ratio, gpu_used)

@@ -29,12 +29,20 @@ def run_label(summary: dict[str, Any]) -> str:
     return f"{short_id(summary['id'])} {summary.get('name') or ''}".strip()
 
 
-def timing_rows(readers: list[RunReader]) -> list[tuple[str, dict[str, Any]]]:
-    """One labelled row per backend/framework stretch, never a mixed mean."""
+def timing_rows(
+    readers: list[RunReader], comparison: dict[str, Any] | None = None
+) -> list[tuple[str, dict[str, Any]]]:
+    """One labelled row per backend/framework stretch, never a mixed mean.
+
+    `comparison`, the result of `compare(readers)`, saves reading the runs again.
+    """
+    if comparison is None:
+        summaries = [summarize(r) for r in readers]
+        timings = [timing_breakdown(r) for r in readers]
+    else:
+        summaries, timings = comparison["runs"], comparison["timing"]
     rows = []
-    for reader in readers:
-        summary = summarize(reader)
-        timing = timing_breakdown(reader)
+    for summary, timing in zip(summaries, timings, strict=True):
         for index, segment in enumerate(timing.get("segments", [])):
             backend = segment.get("backend") or "backend not verified"
             framework = segment.get("framework") or "framework not recorded"

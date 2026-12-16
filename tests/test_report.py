@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 import training_tracker as tt
 from training_tracker.report import write_log_entry, write_report
 from training_tracker.store import RunReader
@@ -79,6 +81,45 @@ def test_two_run_report_shows_the_data_that_differs(monkeypatch, tmp_path):
     assert "data" in headline
     # The headline says data differs; the page has to show which data.
     assert "<h3>Data</h3>" in html
+
+
+def test_a_report_reads_each_run_for_one_comparison(monkeypatch, tmp_path):
+    """The page and the Markdown share one comparison, and say what each says on its own."""
+    import training_tracker.report as report
+    from training_tracker.report.page import build_html
+    from training_tracker.report.text import build_markdown
+
+    readers = [
+        make_run(monkeypatch, tmp_path, "run-a", [1.0, 0.8, 0.6]),
+        make_run(monkeypatch, tmp_path, "run-b", [1.0, 0.7, 0.4], argv=["lr=0.5"]),
+    ]
+    calls = {"annotations": 0, "timing": 0}
+    for name in calls:
+        read_file = getattr(RunReader, name)
+
+        def counted(self, name=name, read_file=read_file):
+            calls[name] += 1
+            return read_file(self)
+
+        monkeypatch.setattr(RunReader, name, counted)
+    monkeypatch.setattr(report, "timestamp", lambda: "2026-01-02_030405")
+    html_path, md_path = write_report(readers, tmp_path / "out")
+    # A summary reads the annotations, and a step-time breakdown the timing records: once
+    # each per run. Each document used to compare the runs, and read them again for timing.
+    assert calls == {"annotations": len(readers), "timing": len(readers)}
+    assert read(html_path) == build_html(readers, "2026-01-02 030405")
+    assert read(md_path) == build_markdown(readers, "2026-01-02 030405")
+
+
+@pytest.mark.parametrize("count", [30, 31])
+def test_the_page_says_how_many_events_it_leaves_out(monkeypatch, tmp_path, count):
+    reader = make_run(monkeypatch, tmp_path, "events", [1.0, 0.5])
+    with open(reader.paths.events, "a", encoding="utf-8", newline="\n") as handle:
+        for index in range(count):
+            handle.write(json.dumps({"t": 1.0, "type": "note", "index": index}) + "\n")
+    html_path, _ = write_report([reader], tmp_path / "out")
+    # The page lists the first 30.
+    assert (f"Showing 30 of {count} events." in read(html_path)) == (count > 30)
 
 
 def test_nan_in_series(monkeypatch, tmp_path):

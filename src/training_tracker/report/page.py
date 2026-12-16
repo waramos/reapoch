@@ -190,9 +190,9 @@ def _metric_charts(readers: list[RunReader], summaries: list[dict[str, Any]]) ->
     return f'<h2>Metrics</h2><div class="charts">{"".join(charts)}</div>'
 
 
-def _timing(readers: list[RunReader], summaries: list[dict[str, Any]]) -> str:
+def _timing(readers: list[RunReader], comparison: dict[str, Any]) -> str:
     rows = []
-    timings = timing_rows(readers)
+    timings = timing_rows(readers, comparison)
     for label, t in timings:
         if not t["profiled_steps"]:
             continue
@@ -335,7 +335,8 @@ def _events(readers: list[RunReader], summaries: list[dict[str, Any]]) -> str:
             ]
             for e in shown
         ]
-        more = f"<p class='note'>Showing {len(shown)} of {total} events.</p>" if total > 30 else ""
+        note = f"<p class='note'>Showing {len(shown)} of {total} events.</p>"
+        more = note if total > len(shown) else ""
         parts.append(
             f"<h3>{_e(run_label(summary))}</h3>" + _table(["t", "type", "fields"], rows) + more
         )
@@ -375,8 +376,10 @@ def _peaks(summaries: list[dict[str, Any]]) -> str:
     return "<h2>Telemetry peaks</h2>" + _table(headers, [[_td(v) for v in row] for row in rows])
 
 
-def build_html(readers: list[RunReader], generated: str) -> str:
-    comparison = compare(readers)
+def build_html(
+    readers: list[RunReader], generated: str, comparison: dict[str, Any] | None = None
+) -> str:
+    comparison = compare(readers) if comparison is None else comparison
     summaries = comparison["runs"]
     several = len(readers) > 1
     title = "Run report" if not several else f"Run comparison ({len(readers)} runs)"
@@ -390,7 +393,7 @@ def build_html(readers: list[RunReader], generated: str) -> str:
         _run_table(summaries),
         _questions(summaries),
         _metric_charts(readers, summaries),
-        _timing(readers, summaries),
+        _timing(readers, comparison),
         _telemetry(readers, summaries),
         _peaks(summaries),
         _config(readers, summaries, comparison),

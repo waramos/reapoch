@@ -214,7 +214,7 @@ The store holds command lines, uncommitted diffs, logs and checkpoints. On Linux
 | `metrics/system.jsonl` | Appended | Telemetry samples; also serves as the heartbeat |
 | `metrics/timing.jsonl` | Appended | Step phase breakdown for profiled steps |
 | `events.jsonl` | Appended | Lifecycle, warnings, fallback detections, OOM, resume markers |
-| `annotations.jsonl` | Appended | Edits made later from the dashboard or CLI: tags, the note, archive flag |
+| `annotations.jsonl` | Appended | Edits made later from the dashboard or CLI: tags, the note, archive flag. Readers take only lists of strings as tags and only `true` or `false` as the flag, as those two write them |
 | `lineage.jsonl` | Appended | Inputs the run declared: a registered model, a checkpoint file, another run (section 20) |
 | `stdout.log`, `stderr.log` | Appended | Captured by the launcher |
 | `supervisor.log` | Appended, optional | The supervisor's own `[tt]` messages, written only for a run started with `tt run --detach` (it has no terminal to print them to). Older runs and foreground runs lack it |
@@ -265,7 +265,7 @@ new text readers still accept legacy comparisons. See docs/json.md for details.
 - `t` is Unix time in seconds.
 - Metric keys use `/` for grouping, which the dashboard turns into chart sections.
 - NaN and infinities are written as the strings `"NaN"`, `"Infinity"`, `"-Infinity"`, since JSON has no literals for them. The first occurrence per key also writes a `nonfinite_metric` event.
-- Writers buffer and flush at most once per second. Readers ignore a trailing partial line, which is what a crash leaves behind.
+- Writers buffer and flush at most once per second. Readers ignore a trailing partial line, which is what a crash leaves behind, and skip any other line that does not parse, as a crafted file's can be, including one nested deeper than the JSON parser can follow.
 
 ### Machine stops and checkpoint durability
 

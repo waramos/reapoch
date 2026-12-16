@@ -17,6 +17,8 @@ from training_tracker.store.energy import (
     energy_account,
     gpu_energy,
     lookup_country,
+    run_energy,
+    used_gpu,
 )
 
 
@@ -813,6 +815,48 @@ def test_cpu_fallback_and_unverified_gpu_labels_across_commands(
     assert main(["compare", cpu_run.id, gpu_run.id, "--json"]) == 0
     cmp_json = _strict_json(capsys.readouterr().out)
     assert [e["used_gpu"] for e in cmp_json["energy"]] == [False, True]
+
+
+@pytest.mark.parametrize(
+    ("provenance", "expected"),
+    [
+        ({"backend_sessions": [{"session": 0, "backend": _gpu_backend()}]}, True),
+        ({"backend_sessions": {"x": {}}, "backend": {"backend": "cpu"}}, False),
+        ({"backend_sessions": [1]}, None),
+        ({"backend_sessions": [{"backend": {"backend": "cpu"}}, 1]}, None),
+        (
+            {
+                "backend_history": [{"backend": "cpu"}],
+                "backend_sessions": {"x": {}},
+                "backend": {"backend": "cpu"},
+            },
+            False,
+        ),
+        (
+            {
+                "backend_history": [{"backend": "cpu"}],
+                "backend_sessions": [1, {"backend": {"backend": "cpu"}}],
+            },
+            None,
+        ),
+        ({"backend_history": 5, "backend": {"backend": "cpu"}}, None),
+    ],
+)
+def test_used_gpu_reads_sessions_of_the_wrong_shape_as_compare_does(provenance, expected) -> None:
+    """Sessions that are not a list count as none, and one that is not an object as one that
+    registered nothing; a history that is not a list cannot say what the run used."""
+    assert used_gpu(provenance) is expected
+
+
+def test_a_lenient_account_leaves_out_a_country_it_does_not_know(isolated: Path) -> None:
+    """`tt show` and `tt compare` ask for one, and still get an account with no country."""
+    samples = [{"t": float(t), "m": {"gpu/power_w": 50.0}} for t in range(0, 61, 2)]
+    reader = _write_run(isolated, "20261117-100090-cty0", samples)
+    with pytest.raises(ValueError):
+        run_energy(reader, country="Atlantis", other_watts=10.0)
+    lenient = run_energy(reader, country="Atlantis", other_watts=10.0, strict_country=False)
+    assert lenient == run_energy(reader, other_watts=10.0)
+    assert lenient["other_power_w"] == 10.0
 
 
 def test_energy_statements_print_only_when_applicable(

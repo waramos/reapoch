@@ -44,6 +44,16 @@ def provenance_section(provenance: dict[str, Any], name: str) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+def _object(value: Any) -> dict[str, Any]:
+    """The value if it is an object, else `{}`: a bundle can hold anything where one belongs."""
+    return value if isinstance(value, dict) else {}
+
+
+def _session_number(value: Any) -> int | None:
+    """A session's number, a whole number as the SDK writes it; None for anything else."""
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
 def current_backend(provenance: dict[str, Any]) -> dict[str, Any]:
     """The backend the run's latest session registered, or `{}` if it registered none.
 
@@ -141,7 +151,8 @@ def summarize(reader: RunReader) -> dict[str, Any]:
     # A time that is not a finite number cannot be shown or subtracted: it counts as not recorded.
     started, ended = _number(status.get("started_at")), _number(status.get("ended_at"))
     events = reader.events()
-    peaks = status.get("peaks") or {}
+    # Peaks that are not an object, as a bundle's can be, are not recorded.
+    peaks = _object(status.get("peaks"))
     if backend.get("backend") == "cpu" and not provenance.get("backend_history"):
         # The GPU's readings are the machine's, such as a desktop drawing on the
         # card. Listed as this run's peaks they read as its own use.
@@ -226,24 +237,36 @@ def timing_breakdown(reader: RunReader) -> dict[str, Any]:
         return {}
     provenance = reader.provenance()
     current = current_backend(provenance)
-    history = provenance.get("backend_history") or []
-    sessions = provenance.get("backend_sessions") or []
+    # A bundle can bring any JSON. A history or sessions that are not a list count as none,
+    # an entry or a backend that is not an object as one that recorded nothing, and a
+    # session number that is not a whole number or a time that is not a number as not recorded.
+    history = provenance.get("backend_history")
+    history = [_object(b) for b in history] if isinstance(history, list) else []
+    sessions = provenance.get("backend_sessions")
+    sessions = [_object(s) for s in sessions] if isinstance(sessions, list) else []
+    untils = [_number(b.get("until")) or 0.0 for b in history]
     legacy = [dict(backend=b, sessions=[], records=[]) for b in [*history, current]]
-    modern = [
-        dict(backend=s.get("backend") or {}, sessions=[s["session"]], records=[]) for s in sessions
-    ]
-    by_session = {s["sessions"][0]: s for s in modern}
-    for record in records:
-        if record.get("session") in by_session:
-            by_session[record["session"]]["records"].append(record)
-        else:
-            index = next(
-                (i for i, b in enumerate(history) if record.get("t", 0) < b.get("until", 0)),
-                len(history),
+    modern = []
+    for s in sessions:
+        number = _session_number(s.get("session"))
+        modern.append(
+            dict(
+                backend=_object(s.get("backend")),
+                sessions=[] if number is None else [number],
+                records=[],
             )
+        )
+    by_session = {s["sessions"][0]: s for s in modern if s["sessions"]}
+    for record in records:
+        number = _session_number(record.get("session"))
+        if number in by_session:
+            by_session[number]["records"].append(record)
+        else:
+            t = _number(record.get("t")) or 0.0
+            index = next((i for i, until in enumerate(untils) if t < until), len(untils))
             legacy[index]["records"].append(record)
-            if "session" in record and record["session"] not in legacy[index]["sessions"]:
-                legacy[index]["sessions"].append(record["session"])
+            if number is not None and number not in legacy[index]["sessions"]:
+                legacy[index]["sessions"].append(number)
 
     def identity(backend: dict[str, Any]) -> tuple[Any, Any]:
         return backend.get("backend"), backend.get("framework")
@@ -271,7 +294,33 @@ def timing_breakdown(reader: RunReader) -> dict[str, Any]:
     return {**_timing_figures(selected), "segments": segments, "mixed_backends": len(segments) > 1}
 
 
+def _figures(record: dict[str, Any]) -> dict[str, Any]:
+    """The figures of one timing record, leaving out those that are not what they should be.
+
+    A bundle can bring any JSON: a time that is not a finite number, phases that are not
+    an object and a count of steps that is not a whole number count as not recorded.
+    """
+    figures = {key: record.get(key) for key in ("warmup", "synced")}
+    for key in ("total", "data", "other", "mean_total"):
+        if (value := _number(record.get(key))) is not None:
+            figures[key] = value
+    n = record.get("n")
+    # No run takes 2**53 steps, and the sum of the counts, which the mean is divided by,
+    # must stay small enough to become a float.
+    if isinstance(n, int) and not isinstance(n, bool) and n < 2**53:
+        figures["n"] = n
+    for key in ("phases", "inclusive"):
+        times = record.get(key)
+        figures[key] = {
+            name: value
+            for name, seconds in (times.items() if isinstance(times, dict) else ())
+            if (value := _number(seconds)) is not None
+        }
+    return figures
+
+
 def _timing_figures(records: list[dict[str, Any]]) -> dict[str, Any]:
+    records = [_figures(r) for r in records]
     plain = [r for r in records if r.get("n", 0) > 0 and r.get("mean_total") is not None]
     unprofiled_steps = sum(r["n"] for r in plain)
     unprofiled = (

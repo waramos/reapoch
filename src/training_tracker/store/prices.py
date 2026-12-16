@@ -10,6 +10,7 @@ import re
 import statistics
 import time
 import zipfile
+from bisect import bisect_left, bisect_right
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from urllib.error import HTTPError
@@ -322,7 +323,7 @@ def check_use(source: str) -> None:
     """Refuse a restricted price source before reading its cache or fetching it."""
     provider, _ = source_parts(source)
     cfg = settings.load().section("energy")
-    problem = _daycache.use_problem(PROVIDERS[provider], settings.load().section("energy"))
+    problem = _daycache.use_problem(PROVIDERS[provider], cfg)
     if problem:
         raise ValueError(problem)
     if (
@@ -633,6 +634,7 @@ def _priced_pieces(samples: list[tuple[float, ...]], day_entry: Any) -> Any:
     exactly at midnight does not ask for the next day. `(stamp, joules, seconds)` is energy
     already placed at one moment and is passed through.
     """
+    edges: dict[date, list[float]] = {}
     for sample in samples:
         if len(sample) == 3:
             yield sample[0], sample[1]
@@ -647,7 +649,10 @@ def _priced_pieces(samples: list[tuple[float, ...]], day_entry: Any) -> Any:
                 cuts.add(_midnight(day))
             entry = day_entry(day)
             if entry:
-                cuts.update(t for r in entry["intervals"] for t in r[:2] if a < t < b)
+                if day not in edges:
+                    edges[day] = sorted({t for r in entry["intervals"] for t in r[:2]})
+                found = edges[day]
+                cuts.update(found[bisect_right(found, a) : bisect_left(found, b)])
             day += timedelta(days=1)
         ordered = sorted(cuts)
         for start, end in zip(ordered, ordered[1:], strict=False):
@@ -694,13 +699,19 @@ def price_samples(
             days[key] = get_day(source, day)
         return days[key]
 
+    starts: dict[date, list[float]] = {}
     for stamp, joules in _priced_pieces(samples, day_entry):
-        entry = day_entry(datetime.fromtimestamp(stamp, UTC).date())
+        day = datetime.fromtimestamp(stamp, UTC).date()
+        entry = day_entry(day)
         kwh = joules / 3_600_000
         if entry:
             intervals = entry["intervals"]
             fetched_currency = intervals[0][3]
-            match = next((r for r in intervals if r[0] <= stamp < r[1]), None)
+            # A day's intervals are sorted and apart (`fetch_provider_day`, `validate_mirror`).
+            if day not in starts:
+                starts[day] = [r[0] for r in intervals]
+            index = bisect_right(starts[day], stamp) - 1
+            match = intervals[index] if index >= 0 and stamp < intervals[index][1] else None
             rate = match[2] if match else _mean_rate(intervals)
             if match:
                 interval_kwh += kwh

@@ -22,7 +22,6 @@ from .common import (
     fmt_num,
     last_values,
     metric_order,
-    notable_events,
     run_label,
     summarize,
     timing_ms,
@@ -62,8 +61,10 @@ def _comparison_cautions(comparison: dict) -> list[str]:
     ]
 
 
-def build_markdown(readers: list[RunReader], generated: str) -> str:
-    comparison = compare(readers)
+def build_markdown(
+    readers: list[RunReader], generated: str, comparison: dict[str, Any] | None = None
+) -> str:
+    comparison = compare(readers) if comparison is None else comparison
     summaries = comparison["runs"]
     several = len(readers) > 1
     labels = [run_label(s) for s in summaries]
@@ -102,7 +103,12 @@ def build_markdown(readers: list[RunReader], generated: str) -> str:
                 out += [f"- Prediction: {_md(s['prediction'])}"]
             out.append("")
 
-    lasts = [last_values(r) for r in readers]
+    # The comparison holds each run's metric summary: its last values need no second reading.
+    lasts: list[dict[str, float]] = [{} for _ in readers]
+    for row in comparison["metrics"]:
+        for last, entry in zip(lasts, row["values"], strict=True):
+            if entry is not None:
+                last[row["key"]] = entry["last"]
     keys = metric_order({k for last in lasts for k in last})
     out += ["## Metrics (last value)", ""]
     if keys:
@@ -130,7 +136,7 @@ def build_markdown(readers: list[RunReader], generated: str) -> str:
         )
         out.append("")
 
-    timings = timing_rows(readers)
+    timings = timing_rows(readers, comparison)
     if timings:
         names: list[str] = []
         for _, t in timings:
@@ -363,4 +369,4 @@ def timestamp() -> str:
     return time.strftime("%Y-%m-%d_%H%M%S")
 
 
-__all__ = ["build_log_entry", "build_markdown", "log_filename", "notable_events", "timestamp"]
+__all__ = ["build_log_entry", "build_markdown", "log_filename", "timestamp"]

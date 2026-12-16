@@ -6,6 +6,7 @@ from pathlib import Path
 
 from .._util import private_mkdir
 from ..paths import tt_home
+from ..store.compare import compare
 from ..store.reader import RunReader
 from .page import build_html
 from .text import build_log_entry, build_markdown, log_filename, timestamp
@@ -37,8 +38,10 @@ def write_report(readers: list[RunReader], output: Path | None = None) -> tuple[
             html_path = output / f"tt-report_{stamp}.html"
     md_path = html_path.with_suffix(".md")
     generated = stamp.replace("_", " ")
-    _write(html_path, build_html(readers, generated))
-    _write(md_path, build_markdown(readers, generated))
+    # One comparison serves both documents: it reads every run's files several times.
+    comparison = compare(readers)
+    _write(html_path, build_html(readers, generated, comparison))
+    _write(md_path, build_markdown(readers, generated, comparison))
     return html_path, md_path
 
 

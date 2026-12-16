@@ -445,6 +445,43 @@ def test_interval_arithmetic_weighted_power_and_fallback(monkeypatch):
     assert "For comparison" in grid.describe(result)
 
 
+def test_live_stretches_are_split_at_each_interval_they_cross(monkeypatch):
+    """Rows of uneven length on two days, an hour without one, and stretches across all."""
+    names = ["Wind", "Gas", "Solar", "Hydro", "Nuclear", "Coal"]
+
+    def rows(first, gap):
+        out = []
+        for hour in range(24):
+            a = first + hour * 3600
+            if hour != gap:
+                out.append([a, a + 900, {names[2 * hour % 6]: 1}, 100, "actual"])
+                out.append([a + 900, a + 3600, {names[(2 * hour + 1) % 6]: 1}, 200, "forecast"])
+        return out
+
+    days = {DAY: rows(START, gap=10), date(2026, 11, 19): rows(START + 86400, gap=None)}
+    monkeypatch.setattr(grid, "get_day", lambda source, day: entry(days[day]))
+    begin, end, watts = START + 8 * 3600, START + 26 * 3600, 3600
+    pieces = [(a, min(a + 5000, end), watts, watts) for a in range(int(begin), int(end), 5000)]
+    plan = regions.resolve("GBR/13")
+    kwh_per_second = watts / 3_600_000
+    result = grid.account(plan, (end - begin) * kwh_per_second, "configuration", True, None, pieces)
+
+    live = {name: 0.0 for name in names}
+    grams = 0.0
+    for row in days[DAY] + days[date(2026, 11, 19)]:
+        overlap = max(0.0, min(row[1], end) - max(row[0], begin)) * kwh_per_second
+        live[next(iter(row[2]))] += overlap
+        grams += overlap * row[3]
+    gap = 3600 * kwh_per_second
+    yearly = {r["source"]: r["share"] for r in result["yearly"]["by_source"]}
+    by_source = {r["source"]: r["kwh"] for r in result["by_source"]}
+    for name in names:
+        assert by_source[name] == pytest.approx(live[name] + gap * yearly.get(name, 0.0))
+    annual = result["yearly"]["emissions"]["g_co2e_per_kwh"]
+    assert result["emissions"]["g_co2e"] == pytest.approx(grams + gap * annual)
+    assert result["mix"]["live_fraction"] == pytest.approx(17 / 18)
+
+
 def test_estimation_world_source_fallback_and_unknown_origins(monkeypatch):
     original = grid.yearly_mix
 

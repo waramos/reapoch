@@ -252,6 +252,11 @@ def _records(path: Path) -> list[dict]:
     return [r for r in read_jsonl(path) if isinstance(r, dict)]
 
 
+def _texts(value: Any) -> list[str]:
+    """The strings of a list a record holds, or none if it holds something else."""
+    return [item for item in value if isinstance(item, str)] if isinstance(value, list) else []
+
+
 class RunReader:
     """Read-only view of one run directory."""
 
@@ -481,19 +486,21 @@ class RunReader:
         # The same rule as for the edits below: tags that are not a list are not read.
         tags = list(meta["tags"]) if isinstance(meta.get("tags"), list) else []
         note, archived = "", False
+        # Only what `tt tag` and the server write is read: a bundle's or a hand-edited file
+        # can hold anything, and "false" must not archive a run or a number become a tag.
         for record in _records(self.paths.annotations):
             if isinstance(record.get("tags"), list):
-                tags = list(record["tags"])
-            for tag in record.get("add_tags") or []:
+                tags = _texts(record["tags"])
+            for tag in _texts(record.get("add_tags")):
                 if tag not in tags:
                     tags.append(tag)
-            for tag in record.get("remove_tags") or []:
+            for tag in _texts(record.get("remove_tags")):
                 if tag in tags:
                     tags.remove(tag)
             if isinstance(record.get("note"), str):
                 note = record["note"]
-            if "archived" in record:
-                archived = bool(record["archived"])
+            if isinstance(record.get("archived"), bool):
+                archived = record["archived"]
         return {"tags": tags, "note": note, "archived": archived}
 
     def log_tail(self, stream: str = "stdout", max_bytes: int = 16384) -> str:

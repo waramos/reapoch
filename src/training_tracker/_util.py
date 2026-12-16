@@ -290,7 +290,8 @@ def read_jsonl_from(path: Path, offset: int = 0) -> tuple[list[Any], int]:
             continue
         try:
             records.append(json.loads(raw))
-        except ValueError:
+        except (ValueError, RecursionError):
+            # RecursionError: nested deeper than the parser's stack, as a crafted line can be.
             continue
     return records, offset + end + 1
 
@@ -319,7 +320,7 @@ def unreadable_jsonl_tail(path: Path) -> int:
                         break
                     try:
                         json.loads(lines[index])
-                    except (ValueError, UnicodeDecodeError):
+                    except (ValueError, UnicodeDecodeError, RecursionError):
                         continue
                     return end - (offset + 1)
                 pending = lines[0] if len(lines) > 1 else pending
