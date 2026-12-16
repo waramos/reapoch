@@ -78,10 +78,18 @@ PYCONFIG
 
 echo "Running the check. It trains a small model a few times and takes several minutes..."
 rm -f .job-status
+# A pipeline's status is tee's, so job.py's own goes through a file, and `|| job_status=$?`
+# stops set -e ending the group before it is written. A Ctrl+C reaches job.py, which packs
+# what it has into results.zip and exits 130: until it has, the traps keep this shell and the
+# one that writes the status from ending, and tee -i keeps writing job.log.
+trap : INT
 {
-    .venv/bin/python job.py --config config.json 2>&1
-    echo "$?" > .job-status
-} | tee job.log
+    trap : INT
+    job_status=0
+    .venv/bin/python job.py --config config.json 2>&1 || job_status=$?
+    echo "$job_status" > .job-status
+} | tee -i job.log
+trap - INT
 status=$(cat .job-status 2>/dev/null || echo 1)
 rm -f .job-status
 

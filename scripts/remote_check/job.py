@@ -3,11 +3,16 @@
 Runs end-to-end checks on a target machine using Python 3.11+ standard library
 only and packs all outputs into a single results archive. Safe to invoke via
 ``python job.py --config FILE``, IPython ``%run``, or ``colab exec -f``.
+
+A Ctrl+C, or closing the terminal, ends the step that is running and skips the
+rest, and the archive is still packed with what there is; the job then exits
+with 130.
 """
 
 from __future__ import annotations
 
 import builtins
+import contextlib
 import json
 import os
 import platform
@@ -20,6 +25,7 @@ import threading
 import time
 import zipfile
 from collections import deque
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -33,6 +39,13 @@ TAIL_LINE_LIMIT = 40
 STOP_CHECK_EPOCHS = 200
 STOP_CKPT_WAIT_S = 180.0
 STOP_EXIT_WAIT_S = 90.0
+# The status a shell gives a command that Ctrl+C ended (128 + SIGINT).
+INTERRUPTED_EXIT = 130
+# After a Ctrl+C, the time a running command gets to stop by itself (it shares the
+# console, so it had the Ctrl+C too, and `tt run` then ends its run after the current
+# step), and then the time it gets once it is told to end.
+CHILD_STOP_WAIT_S = 30.0
+CHILD_END_WAIT_S = 10.0
 
 NVML_TOLERANCES: tuple[tuple[str, int, str, float, str], ...] = (
     ("utilization.gpu", 0, "gpu/util", 15.0, "points"),
@@ -71,12 +84,14 @@ class StepRecord:
     failure: str | None = None
     tail: list[str] = field(default_factory=list)
     detail: str | None = None
+    interrupted: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "name": self.name,
             "passed": self.passed,
             "skipped": self.skipped,
+            "interrupted": self.interrupted,
             "duration_s": round(self.duration_s, 3),
             "exit_code": self.exit_code,
             "failure": self.failure,
@@ -101,9 +116,78 @@ class CheckConfig:
     config_source: str
 
 
+def _say(text: str) -> None:
+    """Print a line, unless standard output has gone.
+
+    After a Ctrl+C the program reading this output (tee in the kits) may have
+    ended with it, and a failed print must not stop the results being packed.
+    """
+    try:
+        print(text, flush=True)
+    except OSError:  # BrokenPipeError; Windows reports a closed pipe as EINVAL
+        _drop_stdout()
+
+
+def _drop_stdout() -> None:
+    # Python flushes standard output again on the way out, and a failure there turns the
+    # exit status into 120. On the null device that flush succeeds.
+    try:
+        null = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(null, sys.stdout.fileno())
+        finally:
+            os.close(null)
+    except (OSError, ValueError):
+        pass
+
+
+@contextlib.contextmanager
+def _hang_up_as_ctrl_c() -> Iterator[None]:
+    """While the steps run, let a closed terminal end the job as a Ctrl+C does.
+
+    SIGHUP would end the job at once: nothing packed, and the epoch-stop run, in a
+    session of its own, left training with no one to stop it. A job started under
+    nohup, which ignores SIGHUP, keeps ignoring it.
+    """
+    hang_up = getattr(signal, "SIGHUP", None)  # Windows has none
+    previous = None
+    try:
+        if hang_up is not None and signal.getsignal(hang_up) == signal.SIG_DFL:
+            previous = signal.signal(hang_up, signal.default_int_handler)
+    except ValueError:  # not the main thread, as under some notebook runners
+        pass
+    try:
+        yield
+    finally:
+        if previous is not None:
+            signal.signal(hang_up, previous)
+
+
+@contextlib.contextmanager
+def _interrupts_held() -> Iterator[None]:
+    """Ignore Ctrl+C and a hang-up for the seconds the archive takes to pack.
+
+    A second Ctrl+C there would otherwise leave no archive at all.
+    """
+    saved = []
+    for name in ("SIGINT", "SIGHUP"):
+        number = getattr(signal, name, None)
+        try:
+            if number is not None:
+                saved.append((number, signal.signal(number, signal.SIG_IGN)))
+        except ValueError:  # not the main thread
+            pass
+    try:
+        yield
+    finally:
+        for number, handler in saved:
+            if handler is not None:
+                signal.signal(number, handler)
+
+
 def _log(msg: str) -> None:
     stamp = datetime.now(UTC).strftime("%H:%M:%S")
-    print(f"[{stamp}] {msg}", flush=True)
+    _say(f"[{stamp}] {msg}")
 
 
 def _in_ipython() -> bool:
@@ -236,29 +320,53 @@ def _stream_command(
     last_printed = started
     eof = False
 
-    while not eof:
-        try:
-            item = lines_q.get(timeout=HEARTBEAT_INTERVAL_S)
-        except queue.Empty:
-            elapsed = int(time.monotonic() - started)
-            _log(f"[heartbeat {elapsed}s] still running: {desc}")
-            last_printed = time.monotonic()
-            continue
-        if item is None:
-            eof = True
-        else:
-            all_lines.append(item)
-            if echo:
-                print(item, flush=True)
-                last_printed = time.monotonic()
-            elif time.monotonic() - last_printed >= HEARTBEAT_INTERVAL_S:
+    try:
+        while not eof:
+            try:
+                item = lines_q.get(timeout=HEARTBEAT_INTERVAL_S)
+            except queue.Empty:
                 elapsed = int(time.monotonic() - started)
-                _log(f"[heartbeat {elapsed}s] running: {desc}")
+                _log(f"[heartbeat {elapsed}s] still running: {desc}")
                 last_printed = time.monotonic()
-
-    rc = proc.wait()
+                continue
+            if item is None:
+                eof = True
+            else:
+                all_lines.append(item)
+                if echo:
+                    _say(item)
+                    last_printed = time.monotonic()
+                elif time.monotonic() - last_printed >= HEARTBEAT_INTERVAL_S:
+                    elapsed = int(time.monotonic() - started)
+                    _log(f"[heartbeat {elapsed}s] running: {desc}")
+                    last_printed = time.monotonic()
+        rc = proc.wait()
+    except KeyboardInterrupt:
+        _end_after_interrupt(proc)
+        raise
     thread.join(timeout=2.0)
     return rc, all_lines
+
+
+def _end_after_interrupt(proc: subprocess.Popen[str]) -> None:
+    """Leave nothing running after a Ctrl+C: first wait, then terminate, then kill.
+
+    The command had the Ctrl+C as well and is usually stopping already. A second
+    Ctrl+C ends the wait, and every wait is bounded, so that a process stuck in
+    a driver cannot keep the results from being packed.
+    """
+    for end, timeout in (
+        (None, CHILD_STOP_WAIT_S),
+        (proc.terminate, CHILD_END_WAIT_S),
+        (proc.kill, CHILD_END_WAIT_S),
+    ):
+        if end is not None:
+            end()
+        try:
+            proc.wait(timeout=timeout)
+            return
+        except subprocess.TimeoutExpired:
+            continue
 
 
 def _run_checked(
@@ -1255,10 +1363,12 @@ def _step_pack(
     steps: list[StepRecord],
     started_at: str,
     started_monotonic: float,
+    interrupted: bool = False,
 ) -> None:
     overall_passed = all(rec.passed for rec in steps)
     summary_payload = {
         "passed": overall_passed,
+        "interrupted": interrupted,
         "started_at": started_at,
         "finished_at": datetime.now(UTC).isoformat(),
         "duration_s": round(time.monotonic() - started_monotonic, 3),
@@ -1322,7 +1432,10 @@ def _run_step(steps: list[StepRecord], name: str, fn: Any) -> None:
 
 
 def main() -> int:
-    """Execute all remote verification steps and return 0 iff all pass."""
+    """Run the verification steps and pack the results.
+
+    Returns 0 if every step passed, 1 if one did not, and 130 after a Ctrl+C.
+    """
     try:
         cli_cfg, wants_help = _parse_cli_args(sys.argv[1:])
         if wants_help:
@@ -1368,11 +1481,6 @@ def main() -> int:
     created_runs: list[str] = []
     nuclei_dir: Path | None = None
 
-    _run_step(steps, "1_machine_info", lambda: _step_machine_info(results_dir, env, cfg.backend))
-    _run_step(steps, "2_install_and_version", lambda: _step_install_wheel(cfg, env))
-    _run_step(steps, "3_probes_and_nvml", lambda: _step_probes(results_dir, env))
-    _run_step(steps, "4_smoke_test", lambda: _step_smoke(cfg, results_dir, env))
-
     def _mps_unavailable() -> bool:
         return cfg.backend == "mps" and not next(
             rec.passed for rec in steps if rec.name == "4_smoke_test"
@@ -1385,8 +1493,6 @@ def main() -> int:
         nuclei_dir = _locate_nuclei_dir(cfg)
         return _step_prepare_data(cfg, nuclei_dir, env)
 
-    _run_step(steps, "5_benchmark_data", _prepare_and_locate)
-
     def _run_benchmarks() -> tuple[str, bool]:
         nonlocal nuclei_dir
         if _mps_unavailable():
@@ -1395,8 +1501,6 @@ def main() -> int:
             nuclei_dir = _locate_nuclei_dir(cfg)
         return _step_benchmark_runs(cfg, nuclei_dir, env, created_runs, benchmark_runs)
 
-    _run_step(steps, "6_benchmark_runs", _run_benchmarks)
-
     def _run_stop_check() -> tuple[str, bool]:
         nonlocal nuclei_dir
         if _mps_unavailable():
@@ -1404,8 +1508,6 @@ def main() -> int:
         if nuclei_dir is None:
             nuclei_dir = _locate_nuclei_dir(cfg)
         return _step_stop_epoch(cfg, nuclei_dir, results_dir, env, created_runs)
-
-    _run_step(steps, "7_epoch_stop", _run_stop_check)
 
     def _collect_existing_runs(candidates: list[str]) -> list[str]:
         found: list[str] = []
@@ -1426,41 +1528,94 @@ def main() -> int:
             targets = _collect_existing_runs([*targets, "stop-check"])
         return _step_read_results(targets, nuclei_dir, results_dir, env)
 
-    _run_step(steps, "8_read_results", _read_back)
-
     def _export_all() -> tuple[str, bool]:
         expected = [f"{cfg.backend}-seed{s}" for s in cfg.seeds] + ["stop-check"]
         targets = _collect_existing_runs([*created_runs, *expected])
         return _step_export_bundles(targets, results_dir, env)
 
-    _run_step(steps, "9_export_bundles", _export_all)
-
-    pack_error: str | None = None
-    _log("=== Step: 10_pack_results ===")
-    t_pack = time.monotonic()
+    plan: list[tuple[str, Any]] = [
+        ("1_machine_info", lambda: _step_machine_info(results_dir, env, cfg.backend)),
+        ("2_install_and_version", lambda: _step_install_wheel(cfg, env)),
+        ("3_probes_and_nvml", lambda: _step_probes(results_dir, env)),
+        ("4_smoke_test", lambda: _step_smoke(cfg, results_dir, env)),
+        ("5_benchmark_data", _prepare_and_locate),
+        ("6_benchmark_runs", _run_benchmarks),
+        ("7_epoch_stop", _run_stop_check),
+        ("8_read_results", _read_back),
+        ("9_export_bundles", _export_all),
+    ]
+    interrupted = False
+    current, current_t0 = "", time.monotonic()
     try:
+        with _hang_up_as_ctrl_c():
+            for name, fn in plan:
+                current, current_t0 = name, time.monotonic()
+                _run_step(steps, name, fn)
+    except KeyboardInterrupt:
+        interrupted = True
+
+    # Packed before anything more is printed: after a Ctrl+C the reader of this output may
+    # be gone, and the archive is what comes back.
+    pack_error: str | None = None
+    with _interrupts_held():
+        if interrupted:
+            # Every step is still listed, so that summary.json says how far the job got.
+            recorded = {rec.name for rec in steps}
+            for name, _fn in plan:
+                if name in recorded:
+                    continue
+                if name == current:
+                    steps.append(
+                        StepRecord(
+                            name=name,
+                            passed=False,
+                            interrupted=True,
+                            duration_s=time.monotonic() - current_t0,
+                            failure="interrupted by Ctrl+C or a closed terminal",
+                        )
+                    )
+                else:
+                    steps.append(
+                        StepRecord(
+                            name=name,
+                            passed=False,
+                            skipped=True,
+                            detail="not run: the job was interrupted",
+                        )
+                    )
+        t_pack = time.monotonic()
         pack_rec = StepRecord(name="10_pack_results", passed=True)
         steps.append(pack_rec)
-        _step_pack(cfg, results_dir, steps, started_at, started_monotonic)
-        pack_rec.duration_s = round(time.monotonic() - t_pack, 3)
+        try:
+            _step_pack(cfg, results_dir, steps, started_at, started_monotonic, interrupted)
+            pack_rec.duration_s = round(time.monotonic() - t_pack, 3)
+        except Exception as exc:
+            pack_error = f"{type(exc).__name__}: {exc}"
+            steps[-1] = StepRecord(
+                name="10_pack_results",
+                passed=False,
+                duration_s=time.monotonic() - t_pack,
+                failure=pack_error,
+            )
+    if interrupted:
+        _log(f"INTERRUPTED {current}: Ctrl+C or a closed terminal; the steps after it were not run")
+    _log("=== Step: 10_pack_results ===")
+    if pack_error is None:
         _log(f"PASS 10_pack_results ({pack_rec.duration_s:.1f}s)")
-    except Exception as exc:
-        pack_error = f"{type(exc).__name__}: {exc}"
-        steps[-1] = StepRecord(
-            name="10_pack_results",
-            passed=False,
-            duration_s=time.monotonic() - t_pack,
-            failure=pack_error,
-        )
+    else:
         _log(f"FAIL 10_pack_results: {pack_error}")
 
     passed_count = sum(1 for rec in steps if rec.passed)
     total_count = len(steps)
-    all_passed = passed_count == total_count and pack_error is None
-    verdict = "PASS" if all_passed else "FAIL"
-    print(f"Results archive: {cfg.out}", flush=True)
-    print(f"VERDICT: {verdict} ({passed_count}/{total_count} steps passed)", flush=True)
-    return 0 if all_passed else 1
+    if interrupted:
+        verdict, code = "INTERRUPTED", INTERRUPTED_EXIT
+    elif passed_count == total_count and pack_error is None:
+        verdict, code = "PASS", 0
+    else:
+        verdict, code = "FAIL", 1
+    _say(f"Results archive: {cfg.out}")
+    _say(f"VERDICT: {verdict} ({passed_count}/{total_count} steps passed)")
+    return code
 
 
 if __name__ == "__main__":
