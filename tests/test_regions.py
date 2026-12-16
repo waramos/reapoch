@@ -587,7 +587,6 @@ def test_the_price_command_uses_the_price_zone_of_the_region_in_force(store, mon
         }
 
     monkeypatch.setattr(prices, "get_day", day)
-    monkeypatch.setattr("training_tracker.launcher.price_cli.get_day", day)
     assert main(["price", "--json"]) == 0
     document = json.loads(capsys.readouterr().out)
     assert asked == ["energy-charts:DE-LU"]

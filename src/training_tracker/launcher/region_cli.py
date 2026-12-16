@@ -6,14 +6,16 @@ import argparse
 from typing import Any
 
 from .. import settings
-from ..store import regions
-from ..store.grid import yearly_mix
 from .config_cli import write_setting
 from .guard import AGENT_REFUSAL_CODE, require_yes
 from .read_cli import ReadError, json_document
 
 
 def _show(plan: dict[str, Any]) -> str:
+    # Here, not at the top: their network code is not needed to start tt.
+    from ..store import regions
+    from ..store.grid import yearly_mix
+
     region = plan["region"]
     lines = [" > ".join(n["name"] + " (" + n["code"] + ")" for n in region["path"])]
     price = plan["price"]
@@ -51,6 +53,8 @@ def _show(plan: dict[str, Any]) -> str:
 
 
 def cmd_region(args: argparse.Namespace) -> int:
+    from ..store import regions
+
     cfg = settings.load().section("energy")
     action = args.region_action
     try:

@@ -140,6 +140,15 @@ def test_an_end_that_is_not_a_finite_number_is_refused(text):
         search.parse_space(text)
 
 
+@pytest.mark.parametrize("text", ["lr=float:-1e308:1e308", "lr=float:-9e307:9e307"])
+def test_ends_too_far_apart_to_draw_between_are_refused(text):
+    # A value is drawn as LOW + (HIGH - LOW) * a fraction, and here HIGH - LOW is inf.
+    with pytest.raises(ValueError, match=r"^'lr=\S+': HIGH - LOW must be a finite number$"):
+        search.parse_space(text)
+    space = dict([search.parse_space("lr=float:-8e307:8e307")])
+    assert all(math.isfinite(float(c["lr"])) for c in search.sample_space(space, 50, seed=1))
+
+
 # --- cuts ------
 
 

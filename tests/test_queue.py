@@ -223,6 +223,24 @@ def test_a_job_whose_time_is_not_a_number_is_listed_with_an_unknown_time(store, 
     ]
 
 
+@pytest.mark.parametrize("created", [1e20, 10**30], ids=["1e20", "10**30"])
+def test_a_job_whose_time_no_date_can_be_made_of_is_listed_with_an_unknown_time(
+    store, capsys, created
+):
+    # A finite number, so the job keeps it and sorts by it; no date can be made of it.
+    first = jobs.add(_request(["echo", "first"]))
+    damaged = jobs.add(_request(["echo", "damaged"]))
+    path = queue_dir() / f"{damaged['id']}.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    path.write_text(json.dumps({**data, "created": created}), encoding="utf-8")
+
+    assert _run_cli(["queue", "ls"]) == 0
+    rows = {line.split()[0]: line.split() for line in capsys.readouterr().out.splitlines()[2:]}
+    assert rows[damaged["id"]][:5] == [damaged["id"], "queued", "-", "-", "-"]
+    assert rows[first["id"]][4] != "-"
+    assert [j["id"] for j in jobs.list_jobs()] == [first["id"], damaged["id"]]
+
+
 def test_get_by_suffix(store):
     job = jobs.add(_request(["echo"]))
     assert jobs.get(job["id"][-6:])["id"] == job["id"]

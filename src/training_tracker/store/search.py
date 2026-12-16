@@ -214,6 +214,10 @@ def parse_space(text: str) -> tuple[str, dict[str, Any]]:
         raise ValueError(
             f"{text!r}: LOW must be below HIGH" + (", and above 0" if kind == "log" else "")
         )
+    # A value is drawn as LOW + (HIGH - LOW) * a fraction: ends as far apart as -1e308 and
+    # 1e308 make that width inf, and every value drawn inf as well.
+    if kind != "int" and not math.isfinite(high - low):
+        raise ValueError(f"{text!r}: HIGH - LOW must be a finite number")
     return key, {"kind": kind, "low": low, "high": high}
 
 

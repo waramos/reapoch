@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import difflib
 import fnmatch
+import heapq
 import json
 import math
 import re
@@ -191,6 +192,12 @@ def lookup_error(exc: LookupError) -> ReadError | None:
 
 def json_document(value: Any) -> str:
     """Replace non-finite numbers, recording their paths in their containing object."""
+    try:
+        # Most documents hold no non-finite number and are written as they are. json.dumps
+        # refuses one that does, and the walk below replaces it and records where it was.
+        return json.dumps(value, ensure_ascii=False, allow_nan=False, default=str)
+    except ValueError:
+        pass
 
     def clean(item: Any, paths: list[str], path: str) -> Any:
         if isinstance(item, float) and not math.isfinite(item):
@@ -362,13 +369,17 @@ def thin(points: list, limit: int) -> list:
         )
     if len(keep) > limit:
         raise ReadError("--points is too small to retain the first, last, minimum and maximum")
-    # Fill the largest gaps first so anchors do not crowd out the rest of the curve.
+    # Fill the largest gaps first, the leftmost of equal ones first, so anchors do not
+    # crowd out the rest of the curve. A heap gives the next gap without sorting again.
+    ordered = sorted(keep)
+    gaps = [(left - right, left, right) for left, right in zip(ordered, ordered[1:], strict=False)]
+    heapq.heapify(gaps)
     while len(keep) < limit:
-        ordered = sorted(keep)
-        left, right = max(
-            zip(ordered, ordered[1:], strict=False), key=lambda pair: pair[1] - pair[0]
-        )
-        keep.add((left + right) // 2)
+        _, left, right = heapq.heappop(gaps)
+        middle = (left + right) // 2
+        keep.add(middle)
+        heapq.heappush(gaps, (left - middle, left, middle))
+        heapq.heappush(gaps, (middle - right, middle, right))
     return [points[i] for i in sorted(keep)]
 
 

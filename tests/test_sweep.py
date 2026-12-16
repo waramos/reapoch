@@ -423,6 +423,20 @@ def test_a_record_whose_time_is_not_a_number_is_listed_with_an_unknown_time(stor
     assert sweep.load("noise-a")["id"] == "noise-a" and sweep.load("noise-b")["created"] is None
 
 
+@pytest.mark.parametrize("created", [1e20, 10**30], ids=["1e20", "10**30"])
+def test_a_record_whose_time_no_date_can_be_made_of_is_listed_with_an_unknown_time(
+    store, capsys, created
+):
+    # A finite number, so the record keeps it and sorts by it; no date can be made of it.
+    sweep.save_noise("noise-a", {"metric": "val/score", "runs": [], "evaluations": []})
+    damaged_noise("noise-b", created=created)
+    assert cli(["sweep", "ls"]) == 0
+    rows = {line.split()[0]: line.split() for line in capsys.readouterr().out.splitlines()[2:]}
+    assert rows["noise-b"][:4] == ["noise-b", "noise", "-", "-"]
+    assert rows["noise-a"][3] != "-"
+    assert [r["id"] for r in sweep.list_records()] == ["noise-a", "noise-b"]
+
+
 def test_the_command_pauses_with_exit_code_2_and_continue_finishes_the_search(script, capsys):
     argv = ["sweep", "--grid", "lr=0.2,0.3", "--cuts", "2", "--keep", "1", "--quiet"]
     argv += ["--metric", "val/score", "--mode", "max", "--confirm-seeds", "0", "--group", "s3"]

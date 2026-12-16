@@ -386,6 +386,34 @@ def test_an_empty_list_says_how_to_start(work, capsys):
     assert json.loads(capsys.readouterr().out) == {"envs": []}
 
 
+@pytest.mark.parametrize(
+    "created", [1e20, 10**30, 10**400, -1.0], ids=["1e20", "10**30", "10**400", "-1"]
+)
+def test_a_time_no_date_can_be_made_of_is_listed_as_unknown(work, monkeypatch, capsys, created):
+    from datetime import datetime
+
+    class Windows(datetime):
+        """Makes no date of a time before 1970, as Windows does: Python raises OSError there."""
+
+        @classmethod
+        def fromtimestamp(cls, stamp, tz=None):
+            if stamp < 0:
+                raise OSError(22, "Invalid argument")
+            return super().fromtimestamp(stamp, tz)
+
+    monkeypatch.setattr("training_tracker.launcher.cli.datetime", Windows)
+    # The list of environments takes any finite number for a time.
+    for name, when in (("demo", created), ("other", 1.0e9)):
+        location = str(work / name)
+        record = {"tool": "uv", "path": location, "python": "3.12", "torch": "none"}
+        entry = registry.entry_for("uv", location, host_platform())
+        registry.add(name, {**record, "created": when, "entry": entry})
+    assert main(["env", "list"]) == 0
+    rows = {line.split()[0]: line.split() for line in capsys.readouterr().out.splitlines()[2:]}
+    # NAME, TOOL, KIND, PYTHON, TORCH, BACKENDS, EXISTS, then CREATED.
+    assert rows["demo"][7] == "-" and rows["other"][7] != "-"
+
+
 def test_remove_forgets_and_delete_is_guarded(work, store, capsys):
     assert main(["env", "create", "demo", "--tool", "uv", "--register-as", "cpu"]) == 0
     location = Path(os.path.realpath(store)) / "envs" / "demo"

@@ -19,14 +19,6 @@ from ..store.reader import RunReader, find_run
 from .read_cli import ReadError, Refusal, json_document, lookup_error
 
 
-def _table(headers: list[str], rows: list[list[str]]) -> str:
-    widths = [max(len(h), *(len(r[i]) for r in rows)) for i, h in enumerate(headers)]
-    lines = ["  ".join(h.ljust(w) for h, w in zip(headers, widths, strict=True))]
-    lines.append("  ".join("-" * w for w in widths))
-    lines += ["  ".join(c.ljust(w) for c, w in zip(row, widths, strict=True)) for row in rows]
-    return "\n".join(lines)
-
-
 def fmt_energy(kwh: float | None) -> str:
     if kwh is None:
         return "-"
@@ -57,11 +49,6 @@ def fmt_co2e(co2e_g: float | None) -> str:
         # something instead of printing zero.
         return f"{co2e_g:.{1 - math.floor(math.log10(co2e_g))}f} g"
     return f"{co2e_g:.2f} g" if 0 < co2e_g < 1 else f"{co2e_g:.1f} g"
-
-
-_fmt_energy = fmt_energy
-_fmt_cost = fmt_cost
-_fmt_co2e = fmt_co2e
 
 
 def _resolve_settings(args: argparse.Namespace) -> dict[str, dict[str, Any]]:
@@ -294,6 +281,8 @@ def cmd_energy(args: argparse.Namespace) -> int:
             row.append(fmt_co2e(entry["emissions_g_co2e"]))
         row[1] += f" (sensor: {entry['sensor']}; GPU only, not wall power)"
         rows.append(row)
+
+    from .cli import _table
 
     print(_table(headers, rows))
     for reader, _, entry in entries:

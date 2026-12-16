@@ -31,7 +31,6 @@ from .._util import (
     warn,
 )
 from ..paths import cache_dir, ensure_store, runs_dir, tt_home
-from ..report.common import timing_ms, timing_rows
 from ..sdk.config import REDACTED, redact_argv
 from ..store import RunReader, find_run, list_runs, validate_run_dir
 from ..store.compare import (
@@ -82,8 +81,15 @@ from .supervisor import (
 # --- formatting ------------------------------------------------------------
 
 
-def _fmt_time(value: float | None) -> str:
-    return datetime.fromtimestamp(value).strftime("%Y-%m-%d %H:%M") if value else "-"
+def _fmt_time(value: float | None, pattern: str = "%Y-%m-%d %H:%M") -> str:
+    # The time comes from a file, which may be damaged or written elsewhere: one that is not
+    # a number, or that no date can be made of, is shown as not known.
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not value:
+        return "-"
+    try:
+        return datetime.fromtimestamp(value).strftime(pattern)
+    except (ValueError, OverflowError, OSError):  # NaN, 1e20; on Windows, before 1970
+        return "-"
 
 
 def _fmt_duration(seconds: float | None) -> str:
@@ -800,9 +806,11 @@ _UNREADABLE_RUN = (
 
 
 def _ls_row(reader: RunReader, info: dict[str, Any]) -> list[Any]:
+    # A run made elsewhere may name itself with a number: shown as no name, it is still listed.
+    name = info["name"] if isinstance(info["name"], str) else None
     return [
         info["id"],
-        (info["name"] or "-") + (f" @{info['remote']}" if info.get("remote") else ""),
+        (name or "-") + (f" @{info['remote']}" if info.get("remote") else ""),
         info["project"] or "-",
         info["state"],
         backend_label(info, short=True),
@@ -1026,7 +1034,7 @@ def _show_text(
           f"python {environment.get('python')} [{environment.get('fingerprint')}]")  # fmt: skip
     print(f"  hardware     {hardware.get('gpu')} driver {hardware.get('gpu_driver')} "
           f"[{hardware.get('fingerprint')}]")  # fmt: skip
-    for alias, fingerprint in (provenance.get("datasets") or {}).items():
+    for alias, fingerprint in provenance_section(provenance, "datasets").items():
         fingerprint = fingerprint if isinstance(fingerprint, dict) else {}
         print(f"  dataset      {alias}: {fingerprint.get('files')} files, "
               f"{str(fingerprint.get('sha256') or '')[:12]}")  # fmt: skip
@@ -1492,7 +1500,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
         ]
         print(_table(["key", *ids], rows))
     _print_declared(result, ids)
-    _print_timings(readers)
+    _print_timings(readers, result)
     if matched:
         # The Compare page draws the same set, one line for each run on every metric.
         runs = ",".join(r["id"] for r in result["runs"])
@@ -1600,8 +1608,11 @@ def _fit_timing_table(
     return fitted_headers, fitted_rows
 
 
-def _print_timings(readers: list[RunReader]) -> None:
-    timings = timing_rows(readers)
+def _print_timings(readers: list[RunReader], comparison: dict[str, Any] | None = None) -> None:
+    # Here, not at the top: the report package is not needed to start tt.
+    from ..report.common import timing_ms, timing_rows
+
+    timings = timing_rows(readers, comparison)
     if not timings:
         return
     names = sorted({p for _, t in timings for p in t["phases"]})
@@ -2540,8 +2551,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.set_defaults(func=cmd_log_entry)
 
-    # `tt queue`, `tt sweep`, `tt promote`, `tt models`, `tt env` and `tt project` live in
-    # their own modules.
+    # The other commands live in their own modules.
     from . import (
         agent_cli,
         config_cli,
@@ -2550,10 +2560,13 @@ def build_parser() -> argparse.ArgumentParser:
         energy_cli,
         env_cli,
         gc_cli,
+        grid_cli,
         preflight_cli,
+        price_cli,
         project_cli,
         queue_cli,
         read_cli,
+        region_cli,
         registry_cli,
         remote_cli,
         storage_cli,
@@ -2565,14 +2578,8 @@ def build_parser() -> argparse.ArgumentParser:
     config_cli.register(sub)
     demo_cli.register(sub)
     energy_cli.register(sub)
-    from . import price_cli
-
     price_cli.register(sub)
-    from . import grid_cli
-
     grid_cli.register(sub)
-    from . import region_cli
-
     region_cli.register(sub)
     env_cli.register(sub)
     gc_cli.register(sub)
@@ -2585,9 +2592,6 @@ def build_parser() -> argparse.ArgumentParser:
     registry_cli.register(sub)
     trace_cli.register(sub)
     preflight_cli.register(sub)
-    for action in getattr(sub, "_choices_actions", ()):
-        if action.dest == "analyses":
-            action.help = "results of model analyses, if any were run"
     remote_cli.register(sub)
     return parser
 

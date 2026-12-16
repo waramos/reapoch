@@ -154,6 +154,34 @@ def test_show_and_ls_nonfinite_metadata(runs, capsys):
     assert strict(capsys)[1]["nonfinite_fields"] == ["/peaks/bad"]
 
 
+@pytest.mark.parametrize("datasets", [[{"files": 3}], "mnist", 5])
+def test_show_lists_no_datasets_from_a_provenance_entry_that_is_not_an_object(
+    runs, capsys, datasets
+):
+    # A run imported in a bundle holds files that someone else wrote.
+    provenance = runs[0].paths.provenance_json
+    provenance.write_text(json.dumps({"datasets": datasets}), encoding="utf-8")
+    assert cli.main(["show", "alpha"]) == 0
+    out = capsys.readouterr().out
+    assert "\nprovenance\n" in out and "  dataset " not in out
+    datasets = {"train": {"files": 3, "sha256": "ab" * 32}}
+    provenance.write_text(json.dumps({"datasets": datasets}), encoding="utf-8")
+    assert cli.main(["show", "alpha"]) == 0
+    assert "  dataset      train: 3 files, abababababab\n" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("name", [5, ["alpha"], True])
+def test_ls_lists_a_run_whose_name_is_not_text(runs, capsys, name):
+    meta = {"name": name, "project": "demo", "created": 1}
+    runs[0].paths.run_json.write_text(json.dumps(meta), encoding="utf-8")
+    assert cli.main(["ls"]) == 0
+    captured = capsys.readouterr()
+    assert "left out" not in captured.err
+    rows = {line.split()[0]: line.split() for line in captured.out.splitlines()[2:]}
+    assert rows["alpha"][:3] == ["alpha", "-", "demo"]
+    assert rows["beta"][:3] == ["beta", "beta", "demo"]
+
+
 def test_thinning_bounds_tail_and_empty_range(runs, capsys):
     points = [(i, i, -100 if i == 17 else 1000 if i == 73 else i) for i in range(1000)]
     kept = read_cli.thin(points, 200)
@@ -182,6 +210,25 @@ def test_thinning_bounds_tail_and_empty_range(runs, capsys):
     assert strict(capsys)["metrics"]["loss"]["points"] == []
     with pytest.raises(read_cli.ReadError):
         read_cli.thin(points, 2)
+
+
+def test_thinning_splits_the_widest_gap_first_and_the_leftmost_of_equal_ones():
+    def plainly(points, limit):
+        """The rule as it reads: the anchors, then the middle of the widest gap, and again."""
+        values = {i: p[2] for i, p in enumerate(points) if p[2] == p[2]}
+        keep = {0, len(points) - 1, min(values, key=values.get), max(values, key=values.get)}
+        while len(keep) < limit:
+            ordered = sorted(keep)
+            pairs = zip(ordered, ordered[1:], strict=False)
+            left, right = max(pairs, key=lambda pair: pair[1] - pair[0])
+            keep.add((left + right) // 2)
+        return [points[i] for i in sorted(keep)]
+
+    for count in (5, 16, 61, 100):
+        # Ties, and a value that is not a number, which is never the minimum or maximum.
+        points = [(i, i, float("nan") if i == 3 else float(i * 7 % 5)) for i in range(count)]
+        for limit in range(4, count):
+            assert read_cli.thin(points, limit) == plainly(points, limit), (count, limit)
 
 
 @pytest.mark.parametrize(

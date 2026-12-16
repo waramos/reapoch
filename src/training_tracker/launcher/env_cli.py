@@ -15,7 +15,6 @@ import argparse
 import json
 import os
 import sys
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -263,12 +262,8 @@ def cmd_create(args: argparse.Namespace) -> int:
     return create(data, args.dry_run, "tt env create", yes=args.yes)
 
 
-def _when(created: float | None) -> str:
-    return datetime.fromtimestamp(created).strftime("%Y-%m-%d") if created else "-"
-
-
 def cmd_list(args: argparse.Namespace) -> int:
-    from .cli import _table, _tilde, _without_home
+    from .cli import _fmt_time, _table, _tilde, _without_home
 
     rows = envs.list_environments()
     if args.json:
@@ -286,7 +281,7 @@ def cmd_list(args: argparse.Namespace) -> int:
             row["torch"] or "-",
             ",".join(row["backends"]) or "-",
             "yes" if row["exists"] else "no",
-            _when(row["created"]),
+            _fmt_time(row["created"], "%Y-%m-%d"),
             _tilde(row["location"]),
         ]
         for row in rows

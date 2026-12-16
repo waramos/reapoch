@@ -330,11 +330,24 @@ def _analysis_text(record: dict[str, Any]) -> str:
     """One analysis in words: its summary sentence, its numbers and its tables."""
     from .cli import _fmt_number, _table
 
-    def table(columns: list[str], rows: list[list[Any]]) -> str:
-        cells = [[_fmt_number(cell) for cell in row] for row in rows]
+    # A result imported in a bundle was written by someone else: what is not of the shape a
+    # result has is left out, and the rest is printed.
+    def listed(value: Any) -> list[Any]:
+        return value if isinstance(value, list) else []
+
+    def table(columns: Any, rows: Any) -> str:
+        # A row of another length than the columns is padded with `-` or cut to fit them.
+        columns = [str(column) for column in listed(columns)]
+        width = len(columns)
+        cells = [
+            [_fmt_number(cell) for cell in (row + [None] * width)[:width]]
+            for row in listed(rows)
+            if isinstance(row, list)
+        ]
         return "  " + _table(columns, cells).replace("\n", "\n  ")
 
-    data = record.get("data") or {}
+    data = record.get("data")
+    data = data if isinstance(data, dict) else {}
     lines = [f"{record.get('name')}  ({record.get('title')}, step {record.get('step')})"]
     for key, value in data.items():
         if key == "blocks":
@@ -344,19 +357,17 @@ def _analysis_text(record: dict[str, Any]) -> str:
         elif isinstance(value, list) and value and all(isinstance(row, dict) for row in value):
             columns = [k for k, v in value[0].items() if not isinstance(v, (list, dict))]
             lines.append(table(columns, [[row.get(c) for c in columns] for row in value]))
-    for block in data.get("blocks") or []:
-        # A result imported in a bundle was written by someone else: what is not an object
-        # is no block, and no tile.
+    for block in listed(data.get("blocks")):
         if not isinstance(block, dict):
             continue
         if block.get("type") == "tiles":
             lines += [
                 f"  {item.get('label')} = {_fmt_number(item.get('value'))}"
-                for item in block.get("items") or []
+                for item in listed(block.get("items"))
                 if isinstance(item, dict)
             ]
         elif block.get("type") == "table":
-            lines.append(table(block.get("columns") or [], block.get("rows") or []))
+            lines.append(table(block.get("columns"), block.get("rows")))
     return "\n".join(lines)
 
 
@@ -468,7 +479,7 @@ def register(sub: Any) -> None:
 
     p = sub.add_parser(
         "analyses",
-        help="list a run's analysis results, or print the numbers of some",
+        help="results of model analyses, if any were run",
         epilog="examples:\n  tt analyses latest\n  tt analyses latest ablation dead_units",
     )
     p.add_argument("run", nargs="?", default="latest")

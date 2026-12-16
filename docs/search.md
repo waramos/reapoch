@@ -89,7 +89,7 @@ When it does not fit, the plan says how many candidates would. The disk figure i
 | Option | Meaning |
 |---|---|
 | `--grid KEY=V1,V2` | Values to try, every combination; `--random N` samples N of them |
-| `--space KEY=KIND:...` | A range to draw from: `float:LOW:HIGH`, `log:LOW:HIGH` (uniform in the logarithm, for rates), `int:LOW:HIGH`, `choice:A,B`. LOW and HIGH are finite numbers, LOW below HIGH (and above 0 for `log`). With `--random N`, or `--sampler optuna` |
+| `--space KEY=KIND:...` | A range to draw from: `float:LOW:HIGH`, `log:LOW:HIGH` (uniform in the logarithm, for rates), `int:LOW:HIGH`, `choice:A,B`. LOW and HIGH are finite numbers, LOW below HIGH (and above 0 for `log`), and HIGH - LOW is a finite number too. With `--random N`, or `--sampler optuna` |
 | `--cuts E1,E2` | The epochs at which candidates are compared. This is what makes the sweep a search |
 | `--keep K1,K2` | How many continue after each cut. Default: the best third each time, rounded up |
 | `--cut-window N` | Rank a cut on the mean of each candidate's last N values; default 3. `1` ranks on the epoch of the cut alone |

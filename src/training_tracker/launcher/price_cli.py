@@ -8,14 +8,6 @@ from datetime import UTC, date, datetime
 from typing import Any
 
 from .. import settings
-from ..store.prices import (
-    PROVIDERS,
-    _mean_rate,
-    get_day,
-    mirror_base,
-    source_parts,
-    terms_lines,
-)
 from .read_cli import ReadError, json_document
 
 _GUIDANCE = (
@@ -27,6 +19,16 @@ _GUIDANCE = (
 
 
 def cmd_price(args: argparse.Namespace) -> int:
+    # Here, not at the top: their network code is not needed to start tt.
+    from ..store.prices import (
+        PROVIDERS,
+        _mean_rate,
+        get_day,
+        mirror_base,
+        source_parts,
+        terms_lines,
+    )
+
     cfg = settings.load().section("energy")
     source = args.source if args.source is not None else cfg.get("price_source", "")
     from_region = None
