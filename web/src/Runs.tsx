@@ -9,7 +9,7 @@ import {
 } from "iconoir-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, type RunRow, type StreamMessage, useFetch, useStream } from "./api";
-import { fmtDuration, fmtNum, loadSetting, saveSetting, shortId } from "./format";
+import { fmtDuration, fmtNum, fmtTime, fmtWhen, loadSetting, saveSetting, shortId } from "./format";
 import { useSettings } from "./settings";
 import { BackendChip, Flags, ProjectMarker, StateBadge, Status } from "./ui";
 
@@ -337,6 +337,7 @@ export function Runs() {
                 {header("state", "State")}
                 {header("name", "Name")}
                 {header("id", "Run")}
+                {header("started_at", "Started")}
                 {header("backend", "Backend")}
                 {header("device_name", "Device")}
                 {header("duration", "Time", true)}
@@ -387,6 +388,9 @@ export function Runs() {
                   </td>
                   <td className="mono" title={row.id}>
                     {shortId(row.id)}
+                  </td>
+                  <td className="nowrap" title={fmtTime(row.started_at)}>
+                    {fmtWhen(row.started_at)}
                   </td>
                   <td>
                     <BackendChip run={row} />

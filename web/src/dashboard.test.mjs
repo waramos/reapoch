@@ -17,6 +17,7 @@ const result = await build({
       export { keysWithCurves, DiffTable } from "./Compare";
       export { default as worldmap } from "./worldmap.json";
       export { categoricalPalette, DEFAULT_OKABE_ITO, ELECTRICITY_COLORS } from "./colors";
+      export { fmtWhen } from "./format";
       export { createElement, __SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED as reactInternals } from "react";
       export { renderToStaticMarkup } from "react-dom/server";`,
     // As a file path: on Windows the URL's own path begins with a slash before the drive.
@@ -29,7 +30,7 @@ const result = await build({
   format: "esm",
   write: false,
 });
-const { Chart, reactInternals, SettingsProvider, chartShape, RunResult, defaultColumns, rowUpdate, rowRemoved, runsFooter, streamUpdate, Result, Scatter, MetricsTab, EnergyView, EnergyCharts, MixBar, RegionMap, RegionPanel, LoggedOnce, appendScalars, appendSystem, keysWithCurves, DiffTable, worldmap, ELECTRICITY_COLORS, BarsBlock, GalleryBlock, TableBlock, ReportSection, ScatterLegend, categoricalPalette, DEFAULT_OKABE_ITO, createElement, renderToStaticMarkup, plain, energyText, carbonText } = await import(
+const { Chart, reactInternals, SettingsProvider, chartShape, RunResult, defaultColumns, rowUpdate, rowRemoved, runsFooter, streamUpdate, Result, Scatter, MetricsTab, EnergyView, EnergyCharts, MixBar, RegionMap, RegionPanel, LoggedOnce, appendScalars, appendSystem, fmtWhen, keysWithCurves, DiffTable, worldmap, ELECTRICITY_COLORS, BarsBlock, GalleryBlock, TableBlock, ReportSection, ScatterLegend, categoricalPalette, DEFAULT_OKABE_ITO, createElement, renderToStaticMarkup, plain, energyText, carbonText } = await import(
   `data:text/javascript;base64,${Buffer.from(result.outputFiles[0].text).toString("base64")}`
 );
 const render = (component, props) => renderToStaticMarkup(createElement(component, props));
@@ -530,4 +531,13 @@ test("a live burst appends to each series once and gives what record-by-record a
   assert.deepEqual(appendSystem(system, sysBurst), oneByOne(system, sysBurst, ["t", "value"]));
   assert.deepEqual(system, { "gpu/util": { t: [1], value: [50] } });
   assert.deepEqual(appendScalars(scalars, []), scalars);
+});
+
+test("a run's start is shown as the time today, the day this year, and the date before", () => {
+  const at = (...parts) => new Date(...parts).getTime() / 1000;
+  const now = at(2026, 11, 15, 18, 30);
+  assert.equal(fmtWhen(at(2026, 11, 15, 9, 5, 59), now), "09:05");
+  assert.equal(fmtWhen(at(2026, 0, 2, 23, 0), now), "01-02 23:00");
+  assert.equal(fmtWhen(at(2025, 11, 31, 23, 59), now), "2025-12-31");
+  assert.equal(fmtWhen(null, now), "–");
 });

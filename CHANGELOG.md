@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `tt diagnose` reports a declared metric's longest stretch at one exact value (`constant` among the curve facts), as when a model answers one probability everywhere.
 - A run launched on a machine without a checkout records the commit and dirty flag the launcher reports (`provenance.code.source` is `launcher`), so a run on a rented GPU still names its code.
 - Faster reads: `tt metrics RUN` reads a run's series once, not twice (3.4 s to 2.0 s on a synthetic 200,000-step run). The dashboard loads a page's code when the page is first opened (the first download fell from 559 to 384 kB), a run's charts keep their sorted and smoothed inputs through live updates, and a burst of live records copies each series once, not once per record.
+- The dashboard's run list has a sortable Started column: the time for a run started today, the day and time for one this year, the date for one before.
 
 - Removed the duplicate electricity-price mirror builder and its tests. The public mirror at `raw.githubusercontent.com/waramos/reapoch-energy-data/main` is now the default for Energinet DK1 and DK2 only, within existing price lookup gates. Explicit mirror URLs still apply to all sources; an empty string disables the default. Mirror failures retain the existing behaviour, including no direct Energinet fallback.
 
