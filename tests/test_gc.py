@@ -20,6 +20,9 @@ from training_tracker.store import RunReader, gc
 
 DAY = 86400.0
 LOSSES = {1: 0.9, 2: 0.2, 3: 0.5, 4: 0.4, 5: 0.6}
+# Given to every save whose name a test checks. Left to the default, a checkpoint ends in .pt
+# once torch is imported, and pytest imports every test file it collects before running any.
+SUFFIX = ".pkl"
 
 
 def make_run(name, project="p", losses=LOSSES, finish=True, metric="val/loss"):
@@ -27,7 +30,9 @@ def make_run(name, project="p", losses=LOSSES, finish=True, metric="val/loss"):
     run = tt.init(project=project, name=name, config={}, argv=[])
     run.checkpoints.configure(keep_last=0)
     for step, loss in losses.items():
-        run.checkpoints.save({"step": step, "name": name}, step=step, metrics={metric: loss})
+        run.checkpoints.save(
+            {"step": step, "name": name}, step=step, metrics={metric: loss}, suffix=SUFFIX
+        )
     if finish:
         run.finish()
     return RunReader(run.dir)
@@ -38,7 +43,7 @@ def files(reader):
 
 
 def name_of(step):
-    return f"step-{step:09d}.pkl"
+    return f"step-{step:09d}{SUFFIX}"
 
 
 def later(days):
@@ -141,7 +146,10 @@ def test_the_best_checkpoint_is_the_one_the_script_called_best(isolated):
     run.checkpoints.configure(keep_last=0, best_metric="val/acc", mode="max")
     for step, accuracy in {1: 0.2, 2: 0.9, 3: 0.5, 4: 0.6}.items():
         run.checkpoints.save(
-            {"step": step}, step=step, metrics={"val/acc": accuracy, "val/loss": step}
+            {"step": step},
+            step=step,
+            metrics={"val/acc": accuracy, "val/loss": step},
+            suffix=SUFFIX,
         )
     run.finish()
     reader = RunReader(run.dir)

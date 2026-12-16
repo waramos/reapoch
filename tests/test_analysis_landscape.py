@@ -89,6 +89,9 @@ def mlp_trajectory(model: torch.nn.Module, count: int = 4) -> list:
     for i in range(count):
         state = {}
         for key, value in model.state_dict().items():
+            if not isinstance(value, torch.Tensor):
+                state[key] = copy.deepcopy(value)  # a module's extra state
+                continue
             value = value.detach().clone()
             if key in names:
                 value = value + 0.05 * (count - 1 - i) * torch.randn(value.shape, generator=g)
@@ -125,7 +128,10 @@ def counting(inner):
 
 def snapshot(model: torch.nn.Module) -> dict:
     return {
-        "state": {k: v.clone() for k, v in model.state_dict().items()},
+        "state": {
+            k: v.clone() if isinstance(v, torch.Tensor) else copy.deepcopy(v)
+            for k, v in model.state_dict().items()
+        },
         "requires_grad": [p.requires_grad for p in model.parameters()],
         "grads": [None if p.grad is None else p.grad.clone() for p in model.parameters()],
         "modes": [m.training for m in model.modules()],
@@ -136,6 +142,9 @@ def assert_unchanged(model: torch.nn.Module, before: dict) -> None:
     after = snapshot(model)
     assert after["state"].keys() == before["state"].keys()
     for key, value in before["state"].items():
+        if not isinstance(value, torch.Tensor):
+            assert after["state"][key] == value, key
+            continue
         assert after["state"][key].dtype == value.dtype
         assert torch.equal(after["state"][key], value), key
     assert after["requires_grad"] == before["requires_grad"]
@@ -342,6 +351,44 @@ def test_model_unchanged_when_loss_fn_raises(tmp_path, name, training):
         RUNNERS[name](model, plain_sink(tmp_path), failing(after=2))
     assert_unchanged(model, before)
     assert list_results(tmp_path / "run") == []
+
+
+class Counted(torch.nn.Linear):
+    """A layer with extra state: a dict, not a tensor, that each call changes in place."""
+
+    def __init__(self) -> None:
+        super().__init__(3, 1)
+        self.seen = {"calls": 0}
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        self.seen["calls"] += 1
+        return super().forward(x)
+
+    def get_extra_state(self) -> dict:
+        return self.seen
+
+    def set_extra_state(self, state: dict) -> None:
+        self.seen = state
+
+
+# The analyses that write other weights into the model and then put its own back.
+@pytest.mark.parametrize("name", [name for name in RUNNERS if name != "sharpness"])
+def test_a_module_s_extra_state_is_kept_and_put_back(tmp_path, name):
+    model = torch.nn.Sequential(Counted())
+    before = snapshot(model)
+    RUNNERS[name](model, plain_sink(tmp_path), mse)
+    assert_unchanged(model, before)
+    assert model[0].seen == {"calls": 0}
+
+
+def test_extra_state_loaded_from_the_states_given_is_a_copy():
+    model = torch.nn.Sequential(Counted())
+    trajectory = mlp_trajectory(model)
+    first, last = trajectory[0][1], trajectory[-1][1]
+    ls.interpolate(None, model, mse, LOADER, DEVICE, first, last, points=3, max_batches=1)
+    ls.trajectory_pca(None, model, mse, LOADER, DEVICE, trajectory, points=3, max_batches=1)
+    assert [state["0._extra_state"] for _, state in trajectory] == [{"calls": 0}] * 4
+    assert model[0].seen == {"calls": 0}
 
 
 @pytest.mark.parametrize(

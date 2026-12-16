@@ -6,9 +6,9 @@ Goodfellow et al. 2015 (linear interpolation between solutions).
 
 Cost: every grid point is one loss evaluation over (at most) `max_batches`
 batches, so a 21 x 21 plane is 441 evaluations. Losses are always evaluated in
-eval mode. The model is restored (weights, buffers, per-module train/eval mode)
-afterwards, even when `loss_fn` raises. `requires_grad` flags and `.grad` are
-never touched.
+eval mode. The model is restored (weights, buffers, extra state, per-module
+train/eval mode) afterwards, even when `loss_fn` raises. `requires_grad` flags
+and `.grad` are never touched.
 
 `chunk` says how many points are evaluated in one call of the model. With 1 the
 weights are copied into the model point by point (`param.copy_(...)` under
@@ -30,6 +30,7 @@ run.
 
 from __future__ import annotations
 
+import copy
 import itertools
 import math
 from collections.abc import Callable, Iterable, Iterator, Sequence
@@ -146,18 +147,34 @@ def _entry(state: dict[str, torch.Tensor], name: str, label: str) -> torch.Tenso
 # --- shared machinery -----------------------------------------------------------
 
 
-def _load_state(model: torch.nn.Module, values: dict[str, torch.Tensor]) -> None:
-    """Copy values into the live state-dict tensors (parameters and buffers) in place."""
+def _load_state(model: torch.nn.Module, values: dict[str, Any]) -> None:
+    """Copy values into the live state-dict tensors (parameters and buffers) in place, and
+    hand each module's extra state back through its `set_extra_state`."""
     with torch.no_grad():
         for key, ref in model.state_dict().items():
-            if key in values:
+            if key not in values:
+                continue
+            if isinstance(ref, torch.Tensor):
                 ref.copy_(values[key])
+                continue
+            path, _, name = key.rpartition(".")
+            if name != "_extra_state":
+                continue  # an entry a state-dict hook adds, say: there is nothing to copy it into
+            module = model.get_submodule(path)
+            # Only to a module that takes it back, as load_state_dict does; and a copy, so that
+            # what the module changes later is neither the snapshot nor the caller's checkpoint.
+            if type(module).set_extra_state is not torch.nn.Module.set_extra_state:
+                module.set_extra_state(copy.deepcopy(values[key]))
 
 
 @contextmanager
-def _preserved(model: torch.nn.Module) -> Iterator[dict[str, torch.Tensor]]:
+def _preserved(model: torch.nn.Module) -> Iterator[dict[str, Any]]:
     """Yield a snapshot of the model's state; restore it and every module's mode on exit."""
-    state = {key: value.detach().clone() for key, value in model.state_dict().items()}
+    # Extra state can be any object, and may be one the module goes on changing.
+    state = {
+        key: value.detach().clone() if isinstance(value, torch.Tensor) else copy.deepcopy(value)
+        for key, value in model.state_dict().items()
+    }
     modes = [(module, module.training) for module in model.modules()]
     try:
         yield state
@@ -561,19 +578,24 @@ def interpolate(
     """Loss along `(1 - alpha) * a + alpha * b` for alpha in `[-extend, 1 + extend]`.
 
     Every floating-point state entry (including batch-norm running statistics)
-    is interpolated; other entries (such as `num_batches_tracked`) take
-    `state_a`'s value. To keep the endpoint losses on the grid, the grid points
-    nearest alpha = 0 and 1 are moved onto them (so spacing is uniform only up to
-    half a step). `barrier` is the largest rise of the loss on [0, 1] above the
-    straight line between the endpoint losses (0 if it never rises above).
+    is interpolated; other entries (such as `num_batches_tracked`, or a module's
+    extra state) take `state_a`'s value. To keep the endpoint losses on the grid,
+    the grid points nearest alpha = 0 and 1 are moved onto them (so spacing is
+    uniform only up to half a step). `barrier` is the largest rise of the loss on
+    [0, 1] above the straight line between the endpoint losses (0 if it never
+    rises above).
     """
     alphas = _interpolation_grid(points, extend)
     with timer() as clock, _preserved(model):
         start: dict[str, torch.Tensor] = {}
         end: dict[str, torch.Tensor] = {}
-        fixed: dict[str, torch.Tensor] = {}
+        fixed: dict[str, Any] = {}
         for key, ref in model.state_dict().items():
-            a = _entry(state_a, key, "state_a").detach().to(ref.device, ref.dtype)
+            a = _entry(state_a, key, "state_a")
+            if not isinstance(ref, torch.Tensor):
+                fixed[key] = a  # a module's extra state, which cannot be interpolated
+                continue
+            a = a.detach().to(ref.device, ref.dtype)
             if ref.is_floating_point():
                 start[key] = a
                 end[key] = _entry(state_b, key, "state_b").detach().to(ref.device, ref.dtype)
@@ -707,8 +729,9 @@ def trajectory_pca(
     final ones are decomposed through their n x n Gram matrix (CPU, float64).
     The grid covers the projected trajectory plus `margin` times its extent on
     each side (at least a small positive span for a degenerate trajectory); the
-    origin is the final checkpoint (its parameters and buffers are loaded into
-    the model for the evaluation; the original state is restored afterwards).
+    origin is the final checkpoint (its parameters, buffers and extra state are
+    loaded into the model for the evaluation; the original state is restored
+    afterwards).
     `explained` is each direction's share of the total squared distance of the
     checkpoints from the final one (uncentred). A direction that does not exist
     (rank-deficient trajectory) is zero and explains 0. The sign of each

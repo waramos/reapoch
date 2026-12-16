@@ -228,7 +228,7 @@ Names are at most 100 characters. With `tt config set`, write the value as `venv
 
 Machine setting. Each entry is a short name for a dataset directory. A script asks for it with `run.dataset("mnist")`, and the run records the name and a fingerprint of the files, never the path.
 
-The fingerprint is one of two kinds. `stat`, the default, hashes file names, sizes and modification times: it is quick and it misses a change that keeps a file's size and time. `content` hashes the bytes of every file: it catches any change and reads the whole dataset. Ask for it in the script with `run.dataset("mnist", method="content")`, or make it the default with `dataset_fingerprint` under `[capture]`. Either kind is cached for a day; `run.dataset("mnist", refresh=True)` computes it again. A comparison lists the fingerprints under `data`, and adds a caution for a run whose fingerprint is `stat`.
+The fingerprint is one of two kinds. `stat`, the default, hashes file names, sizes and modification times: it is quick and it misses a change that keeps a file's size and time. A name that is not valid UTF-8 on Linux, or holds a lone surrogate on Windows, is hashed as the file system holds it. `content` hashes the bytes of every file: it catches any change and reads the whole dataset. Ask for it in the script with `run.dataset("mnist", method="content")`, or make it the default with `dataset_fingerprint` under `[capture]`. Either kind is cached for a day; `run.dataset("mnist", refresh=True)` computes it again. A comparison lists the fingerprints under `data`, and adds a caution for a run whose fingerprint is `stat`.
 
 ```toml
 [datasets]

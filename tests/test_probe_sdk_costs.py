@@ -9,7 +9,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sys
 from importlib import metadata
+
+import pytest
 
 from training_tracker.probes import provenance
 from training_tracker.sdk import checkpoints as ck
@@ -82,6 +85,59 @@ def test_fingerprints_of_a_known_tree(tmp_path):
     }
     single = fingerprint_path(root / "a.bin", method="content")["sha256"]
     assert single == hashlib.sha256(framed([("a.bin", b"12345")])).hexdigest()
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or sys.getfilesystemencoding() != "utf-8",
+    reason="needs Linux, where a name can be any bytes, with names read as UTF-8",
+)
+def test_a_name_that_is_not_utf8_is_hashed_as_its_bytes(tmp_path):
+    """The stat fingerprint used to fail on such a name, and run.dataset() recorded none."""
+    when = 1_700_000_000_000_000_000
+    # In the order of the names as Python holds them: U+00E9 comes before the surrogate that
+    # stands for the byte 0xE9. The first name is valid UTF-8 and is hashed as it always was.
+    names = ["caf\u00e9.bin".encode(), b"caf\xe9.bin", b"plain.bin"]
+    for name in names:
+        full = os.path.join(os.fsencode(tmp_path), name)
+        try:
+            with open(full, "wb") as handle:
+                handle.write(b"12345")
+        except OSError:
+            pytest.skip("this file system refuses a name that is not UTF-8")
+        os.utime(full, ns=(when, when))
+    lines = [name + b"|5|%d\n" % when for name in names]
+    assert fingerprint_path(tmp_path) == {
+        "sha256": hashlib.sha256(b"".join(lines)).hexdigest(),
+        "files": 3,
+        "bytes": 15,
+        "method": "stat",
+    }
+    single = fingerprint_path(tmp_path / os.fsdecode(names[1]))["sha256"]
+    assert single == hashlib.sha256(lines[1]).hexdigest()
+    # The content fingerprint frames each name in JSON, which escapes the surrogate: unchanged.
+    digest = hashlib.sha256(b"12345").hexdigest()
+    framed = b"".join(
+        json.dumps([os.fsdecode(name), digest], ensure_ascii=True).encode() for name in names
+    )
+    content = fingerprint_path(tmp_path, method="content")
+    assert content["sha256"] == hashlib.sha256(framed).hexdigest() and content["files"] == 3
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32", reason="needs Windows, where a name can hold a lone surrogate"
+)
+def test_a_windows_name_with_a_lone_surrogate_is_hashed(tmp_path):
+    """NTFS keeps a name as UTF-16 units, unpaired ones included; strict UTF-8 refused it."""
+    when = 1_700_000_000_000_000_000
+    name = "half\ud800.bin"
+    try:
+        (tmp_path / name).write_bytes(b"12345")
+    except (OSError, UnicodeError):
+        pytest.skip("this file system refuses a name with a lone surrogate")
+    os.utime(tmp_path / name, ns=(when, when))
+    line = f"{name}|5|{when}\n".encode("utf-8", "surrogatepass")
+    assert fingerprint_path(tmp_path)["sha256"] == hashlib.sha256(line).hexdigest()
+    assert fingerprint_path(tmp_path / name)["sha256"] == hashlib.sha256(line).hexdigest()
 
 
 def test_a_checkpoint_manager_reads_its_manifest_once(tmp_path, monkeypatch):

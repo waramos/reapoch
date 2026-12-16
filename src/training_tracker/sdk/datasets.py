@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sys
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -75,9 +76,15 @@ def fingerprint_path(path: Path, method: str = "stat") -> dict[str, Any]:
             digest.update(json.dumps([relative, content.hexdigest()], ensure_ascii=True).encode())
             count += 1
         return {"sha256": digest.hexdigest(), "files": count, "bytes": total, "method": method}
+    # A Linux name can be any bytes, and Python keeps those that are not UTF-8 as lone
+    # surrogates; a Windows name can hold a lone surrogate itself. Strict UTF-8 refuses both.
+    # The error handler Python reads file names with here gives back what the file system
+    # holds, and every other name is encoded as before.
+    errors = sys.getfilesystemencodeerrors()
     if path.is_file():
         stat = path.stat()
-        digest.update(f"{path.name}|{stat.st_size}|{stat.st_mtime_ns}\n".encode())
+        line = f"{path.name}|{stat.st_size}|{stat.st_mtime_ns}\n"
+        digest.update(line.encode("utf-8", errors))
         count, total = 1, stat.st_size
     else:
         entries = []
@@ -88,7 +95,7 @@ def fingerprint_path(path: Path, method: str = "stat") -> dict[str, Any]:
                 continue
             entries.append((relative, stat.st_size, stat.st_mtime_ns))
         for rel, size, mtime in sorted(entries):
-            digest.update(f"{rel}|{size}|{mtime}\n".encode())
+            digest.update(f"{rel}|{size}|{mtime}\n".encode("utf-8", errors))
             count += 1
             total += size
     return {"sha256": digest.hexdigest(), "files": count, "bytes": total, "method": "stat"}
