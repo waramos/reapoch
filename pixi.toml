@@ -4,7 +4,7 @@ channels = ["conda-forge"]
 name = "training-tracker"
 platforms = ["win-64", "linux-64"]
 version = "0.1.0"
-description = "Local-first training tracker for consumer AMD hardware"
+description = "Local-first training tracker for PyTorch that records which backend really ran, on the GPU you own"
 
 # The package itself, editable, in every environment. It has no runtime
 # dependencies, which is what lets it install next to any torch build.
