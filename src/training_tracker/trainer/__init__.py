@@ -310,14 +310,12 @@ class Trainer:
             self.scaler.unscale_(self.optimizer)
         if observed:
             self.run.callbacks.emit("on_before_optimizer_step", self._context())
+        if self.max_grad_norm is not None:
+            torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.max_grad_norm)
         if self.scaler is not None:
-            if self.max_grad_norm is not None:
-                torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.max_grad_norm)
             self.scaler.step(self.optimizer)
             self.scaler.update()
         else:
-            if self.max_grad_norm is not None:
-                torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.max_grad_norm)
             self.optimizer.step()
         self.optimizer.zero_grad(set_to_none=True)
 

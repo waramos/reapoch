@@ -706,6 +706,30 @@ def test_cpu_resident_dataset_updates_batch_advice(hardware):
     assert f"batch size of {n}" in " ".join(r["suggestions"])
 
 
+def test_cpu_resident_dataset_updates_evaluation_batch_advice(hardware):
+    batch = torch.ones(4, 3)
+    hardware["system_available_bytes"] = 40000
+
+    def report(eval_batch_size):
+        r = pf.estimate(
+            linear(),
+            batch,
+            batch_size=2,
+            eval_batch_size=eval_batch_size,
+            target="cpu",
+            hardware=hardware,
+        )
+        pf.include_data(r, torch.ones(100, 3), batch)
+        return r
+
+    n = report(1000)["largest_eval_batch_size"]
+    assert n > 0
+    for size, status in [(n, "fits"), (n + 1, "tight")]:
+        again = report(size)
+        assert again["deciding_phase"] == "evaluation"
+        assert again["resources"]["system"]["status"] == status
+
+
 @pytest.mark.parametrize(
     "model", [linear, lambda: torch.nn.Conv2d(1, 2, 1), lambda: torch.nn.Embedding(8, 3)]
 )

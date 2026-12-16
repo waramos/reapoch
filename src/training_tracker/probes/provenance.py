@@ -140,13 +140,10 @@ def command_info(git_root: str | None = None) -> dict[str, Any]:
 
 def environment_info() -> dict[str, Any]:
     """Which environment this interpreter belongs to, and a hash that pins it."""
+    # Each `dist.metadata` reads and parses the file again, and `dist.version` is one more.
+    found = (dist.metadata for dist in metadata.distributions())
     packages = sorted(
-        {
-            f"{dist.metadata['Name']}=={dist.version}"
-            for dist in metadata.distributions()
-            if dist.metadata["Name"]
-        },
-        key=str.lower,
+        {f"{meta['Name']}=={meta['Version']}" for meta in found if meta["Name"]}, key=str.lower
     )
     info: dict[str, Any] = {
         "python": sys.version.split()[0],

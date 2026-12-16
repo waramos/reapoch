@@ -36,6 +36,24 @@ def test_short_accumulation_uses_the_mean_of_actual_batches(store, count, stream
     run.finish()
 
 
+@pytest.mark.parametrize("scaled", [False, True])
+def test_callbacks_see_the_true_gradient_and_the_step_takes_it_clipped(store, scaled):
+    run = tt.init(project="p", argv=[])
+    seen = []
+
+    class Watch(Callback):
+        def on_before_optimizer_step(self, ctx):
+            seen.append(ctx["trainer"].model.weight.grad.item())
+
+    trainer = make_trainer(run, max_grad_norm=0.5, callbacks=[Watch()])
+    if scaled:
+        trainer.scaler = torch.amp.GradScaler("cpu", init_scale=8.0)
+    trainer.fit([torch.tensor([[3.0]])])
+    assert seen == [3.0]
+    assert trainer.model.weight.item() == pytest.approx(-0.5, rel=1e-5)
+    run.finish()
+
+
 def test_stop_discards_pending_gradients_without_saving_an_incomplete_epoch(store):
     run = tt.init(project="p", argv=[])
 
