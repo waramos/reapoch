@@ -202,32 +202,10 @@ export function RunDetail({ id, theme }: { id: string; theme: string }) {
         setRow(message.row);
       } else if (message.type === "scalars") {
         if (!metricsLoadedRef.current || !views.metrics) return;
-        setMetrics((current) => {
-          const next = { ...current };
-          for (const record of message.records) {
-            for (const [key, value] of Object.entries(record.m)) {
-              const series = next[key] ?? { step: [], t: [], value: [] };
-              next[key] = {
-                step: [...series.step, record.step],
-                t: [...series.t, record.t],
-                value: [...series.value, value],
-              };
-            }
-          }
-          return next;
-        });
+        setMetrics((current) => appendScalars(current, message.records));
       } else if (message.type === "system") {
         if (!systemLoadedRef.current || !views.system) return;
-        setSystem((current) => {
-          const next = { ...current };
-          for (const record of message.records) {
-            for (const [key, value] of Object.entries(record.m)) {
-              const series = next[key] ?? { t: [], value: [] };
-              next[key] = { t: [...series.t, record.t], value: [...series.value, value] };
-            }
-          }
-          return next;
-        });
+        setSystem((current) => appendSystem(current, message.records));
       } else if (message.type === "events" && data) {
         if (!views.events) return;
         setData({ ...data, events: [...data.events, ...message.records] });
@@ -475,6 +453,54 @@ function Annotations({ run, annotate }: { run: RunRow; annotate: (change: Record
       />
     </div>
   );
+}
+
+type ScalarRecords = Extract<StreamMessage, { type: "scalars" }>["records"];
+type SystemRecords = Extract<StreamMessage, { type: "system" }>["records"];
+
+// One live message can carry many records. Each series it touches is copied once and then
+// appended to, not copied again for every record: over a long run that was a full copy of
+// the series' history per record. Series it does not touch keep their identity.
+export function appendScalars(
+  current: Record<string, MetricSeries>,
+  records: ScalarRecords,
+): Record<string, MetricSeries> {
+  const next = { ...current };
+  const copied = new Set<string>();
+  for (const record of records) {
+    for (const [key, value] of Object.entries(record.m)) {
+      if (!copied.has(key)) {
+        const old = next[key];
+        next[key] = old ? { step: [...old.step], t: [...old.t], value: [...old.value] } : { step: [], t: [], value: [] };
+        copied.add(key);
+      }
+      const series = next[key];
+      series.step.push(record.step);
+      series.t.push(record.t);
+      series.value.push(value);
+    }
+  }
+  return next;
+}
+
+export function appendSystem(
+  current: Record<string, SystemSeries>,
+  records: SystemRecords,
+): Record<string, SystemSeries> {
+  const next = { ...current };
+  const copied = new Set<string>();
+  for (const record of records) {
+    for (const [key, value] of Object.entries(record.m)) {
+      if (!copied.has(key)) {
+        const old = next[key];
+        next[key] = old ? { t: [...old.t], value: [...old.value] } : { t: [], value: [] };
+        copied.add(key);
+      }
+      next[key].t.push(record.t);
+      next[key].value.push(value);
+    }
+  }
+  return next;
 }
 
 export function MetricsTab(props: {

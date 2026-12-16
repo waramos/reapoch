@@ -13,7 +13,7 @@ const result = await build({
       export { SettingsProvider } from "./settings";
       export { RunResult, defaultColumns, rowUpdate, rowRemoved, runsFooter, streamUpdate } from "./Runs";
       export { Chart, chartShape } from "./Chart";
-      export { LoggedOnce, MetricsTab } from "./RunDetail";
+      export { LoggedOnce, MetricsTab, appendScalars, appendSystem } from "./RunDetail";
       export { keysWithCurves, DiffTable } from "./Compare";
       export { default as worldmap } from "./worldmap.json";
       export { categoricalPalette, DEFAULT_OKABE_ITO, ELECTRICITY_COLORS } from "./colors";
@@ -29,7 +29,7 @@ const result = await build({
   format: "esm",
   write: false,
 });
-const { Chart, reactInternals, SettingsProvider, chartShape, RunResult, defaultColumns, rowUpdate, rowRemoved, runsFooter, streamUpdate, Result, Scatter, MetricsTab, EnergyView, EnergyCharts, MixBar, RegionMap, RegionPanel, LoggedOnce, keysWithCurves, DiffTable, worldmap, ELECTRICITY_COLORS, BarsBlock, GalleryBlock, TableBlock, ReportSection, ScatterLegend, categoricalPalette, DEFAULT_OKABE_ITO, createElement, renderToStaticMarkup, plain, energyText, carbonText } = await import(
+const { Chart, reactInternals, SettingsProvider, chartShape, RunResult, defaultColumns, rowUpdate, rowRemoved, runsFooter, streamUpdate, Result, Scatter, MetricsTab, EnergyView, EnergyCharts, MixBar, RegionMap, RegionPanel, LoggedOnce, appendScalars, appendSystem, keysWithCurves, DiffTable, worldmap, ELECTRICITY_COLORS, BarsBlock, GalleryBlock, TableBlock, ReportSection, ScatterLegend, categoricalPalette, DEFAULT_OKABE_ITO, createElement, renderToStaticMarkup, plain, energyText, carbonText } = await import(
   `data:text/javascript;base64,${Buffer.from(result.outputFiles[0].text).toString("base64")}`
 );
 const render = (component, props) => renderToStaticMarkup(createElement(component, props));
@@ -496,4 +496,38 @@ test("metric chart inputs survive unrelated updates and refresh for data, axes a
   } finally {
     dispatcher.current = previous;
   }
+});
+
+test("a live burst appends to each series once and gives what record-by-record appending gave", () => {
+  // The way records were appended before: a fresh copy of the series for every record.
+  const oneByOne = (current, records, fields) => {
+    const next = { ...current };
+    for (const record of records) {
+      for (const [key, value] of Object.entries(record.m)) {
+        const old = next[key] ?? Object.fromEntries(fields.map((f) => [f, []]));
+        next[key] = Object.fromEntries(fields.map((f) => [f, [...old[f], f === "value" ? value : record[f]]]));
+      }
+    }
+    return next;
+  };
+  const scalars = {
+    "train/loss": { step: [0, 1], t: [10, 11], value: [0.9, null] },
+    "val/score": { step: [1], t: [11], value: [0.2] },
+  };
+  const frozen = JSON.stringify(scalars);
+  const burst = [
+    { step: 2, t: 12, m: { "train/loss": 0.7, "lr": 0.001 } },
+    { step: 3, t: 13, m: { "train/loss": null } },
+    { step: 4, t: 14, m: { "train/loss": 0.5, "lr": 0.0005 } },
+  ];
+  const next = appendScalars(scalars, burst);
+  assert.deepEqual(next, oneByOne(scalars, burst, ["step", "t", "value"]));
+  assert.equal(JSON.stringify(scalars), frozen, "the state it was given is not changed");
+  assert.equal(next["val/score"], scalars["val/score"], "a series the burst did not touch is kept as it was");
+  assert.notEqual(next["train/loss"], scalars["train/loss"]);
+  const system = { "gpu/util": { t: [1], value: [50] } };
+  const sysBurst = [{ t: 2, m: { "gpu/util": 60, "cpu/util": 5 } }, { t: 3, m: { "gpu/util": 70 } }];
+  assert.deepEqual(appendSystem(system, sysBurst), oneByOne(system, sysBurst, ["t", "value"]));
+  assert.deepEqual(system, { "gpu/util": { t: [1], value: [50] } });
+  assert.deepEqual(appendScalars(scalars, []), scalars);
 });
