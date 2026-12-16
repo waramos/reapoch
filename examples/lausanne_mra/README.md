@@ -201,5 +201,6 @@ Each further seed adds the training and the final detection, not the download or
 - `nifti1.py`: a NIfTI-1 reader and writer with the standard library and numpy only.
 - `train.py`: model, sampling, training, validation, final detection (uses `prepare.py` for the rule that places a lesion in a patch).
 - `score.py`: the final detection again, on saved weights (uses `train.py`).
+- `cases.py`: reads one run's `test_subjects.json`, or two runs' over the same subjects, and prints proportions with Wilson intervals, tied scores, lesion sizes and what flipped between the runs (an exact sign test). Standard library only; it writes nothing.
 - `job.py`: the steps run on Colab (standard library only).
 - `colab.sh`: the driver, run on Linux or macOS.
