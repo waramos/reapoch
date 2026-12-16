@@ -490,7 +490,16 @@ export function MetricsTab(props: {
   running: boolean;
 }) {
   const { seriesColor } = useSettings();
-  const keys = Object.keys(props.metrics).sort();
+  const keys = useMemo(() => Object.keys(props.metrics).sort(), [props.metrics]);
+  const origin = props.startedAt ?? Math.min(...keys.map((key) => props.metrics[key].t[0] ?? Infinity));
+  // Stable inputs let Chart keep its sorted and smoothed data during unrelated live updates.
+  const curves = useMemo(() => Object.fromEntries(keys.filter((key) => props.metrics[key].value.length >= 2).map((key) => {
+    const series = props.metrics[key];
+    const x = props.xMode === "step" ? series.step : series.t.map((t) => t - origin);
+    const line: Line = { label: key, color: seriesColor(0), x, y: series.value };
+    const last = [...series.value].reverse().find((v) => v !== null);
+    return [key, { lines: [line], last }];
+  })), [keys, props.metrics, props.xMode, origin, seriesColor]);
   if (keys.length === 0) {
     return (
       <div className="notice">
@@ -500,7 +509,6 @@ export function MetricsTab(props: {
       </div>
     );
   }
-  const origin = props.startedAt ?? Math.min(...keys.map((key) => props.metrics[key].t[0] ?? Infinity));
   return (
     <>
       <ChartControls {...props} />
@@ -508,10 +516,7 @@ export function MetricsTab(props: {
         <Section key={group} title={group}>
           <div className="chart-grid">
             {members.map((key) => {
-              const series = props.metrics[key];
-              const x = props.xMode === "step" ? series.step : series.t.map((t) => t - origin);
-              const line: Line = { label: key, color: seriesColor(0), x, y: series.value };
-              const last = [...series.value].reverse().find((v) => v !== null);
+              const { lines, last } = curves[key];
               return (
                 <figure key={key} className="chart-card">
                   <figcaption>
@@ -519,7 +524,7 @@ export function MetricsTab(props: {
                     <span className="num muted">{fmtNum(last)}</span>
                   </figcaption>
                   <Chart
-                    lines={[line]}
+                    lines={lines}
                     xLabel={props.xMode === "step" ? "step" : "elapsed"}
                     xFormat={props.xMode === "time" ? fmtElapsed : undefined}
                     logY={props.logY}
