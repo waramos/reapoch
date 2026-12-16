@@ -1,6 +1,6 @@
 """Find unruptured intracranial aneurysms in TOF-MRA (Lausanne cohort, OpenNeuro ds003949).
 
-Instrumented with training-tracker. A small 3D U-Net learns from what prepare.py cut: each
+Instrumented with Reapoch. A small 3D U-Net learns from what prepare.py cut: each
 epoch it cuts new patches at random places around every training lesion and draws lesion-free
 patches from a pool. Each epoch it is scored on held-out patches, always the same ones; at the
 end the epoch with the best validation score is run over the whole scans of the validation
@@ -575,11 +575,8 @@ def unpack(packed: np.ndarray, size: int) -> np.ndarray:
 
 
 def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
     with path.open("rb") as handle:
-        while block := handle.read(1 << 22):
-            digest.update(block)
-    return digest.hexdigest()
+        return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
 def read_meta(directory: Path) -> dict[str, Any]:

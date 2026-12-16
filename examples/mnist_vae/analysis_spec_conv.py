@@ -10,9 +10,8 @@ noise, as in the MLP spec.
 
 from __future__ import annotations
 
-import struct
-
 import torch
+from train import read_idx_images, read_idx_labels
 from train_conv import ConvVAE, conv_loss
 
 from training_tracker.analysis import Context
@@ -34,23 +33,6 @@ class AnalysisConvVAE(ConvVAE):
     def forward(self, x):  # noqa: ANN001, ANN202
         mu, log_var = self.posterior(x)
         return self.decode_logits(mu), mu, log_var
-
-
-def read_idx_images(path) -> torch.Tensor:  # noqa: ANN001
-    data = path.read_bytes()
-    magic, count, rows, cols = struct.unpack(">IIII", data[:16])
-    if magic != 2051:
-        raise ValueError(f"{path} is not an IDX image file")
-    images = torch.frombuffer(bytearray(data[16:]), dtype=torch.uint8)
-    return images.view(count, 1, rows, cols).float() / 255.0
-
-
-def read_idx_labels(path) -> torch.Tensor:  # noqa: ANN001
-    data = path.read_bytes()
-    magic, _count = struct.unpack(">II", data[:8])
-    if magic != 2049:
-        raise ValueError(f"{path} is not an IDX label file")
-    return torch.frombuffer(bytearray(data[8:]), dtype=torch.uint8).long()
 
 
 def build(request) -> Context:  # noqa: ANN001

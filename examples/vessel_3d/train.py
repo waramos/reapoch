@@ -1,6 +1,6 @@
 """Tell a healthy vessel segment from one with an aneurysm (VesselMNIST3D).
 
-Instrumented with training-tracker.
+Instrumented with Reapoch.
 
 The network is a ResNet-18 whose 2D kernels are applied in the three planes of the volume
 (ACS convolutions), so the weights of a 2D ImageNet checkpoint fit it unchanged. `weights=FILE`

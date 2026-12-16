@@ -161,7 +161,7 @@ def read_header(path: str | Path) -> dict[str, Any]:
 
 
 def read_nifti(path: str | Path) -> NiftiImage:
-    """Read an image. Scaling (scl_slope, scl_inter) is applied, giving float32 voxels.
+    """Read an image. Scaling (scl_slope, scl_inter) is applied, giving float32 voxels in C order.
 
     The header is read first, and then only the bytes it says the image takes: a small
     compressed file can hold far more than that, which is never decompressed.
@@ -187,16 +187,17 @@ def read_nifti(path: str | Path) -> NiftiImage:
     header["affine"] = header_affine(header)
     if len(raw) < end:
         raise ValueError(f"{path.name}: file holds {len(raw)} bytes, the image needs {end}")
-    # NIfTI stores the first axis fastest, which is Fortran order.
+    # NIfTI stores the first axis fastest, which is Fortran order. The voxels are put in C
+    # order here, in one copy from the file's bytes: prepare.py's resampling, normalising and
+    # patch cutting would otherwise make slower strided copies of the float32 volume.
     data = np.frombuffer(raw, dtype=dtype, count=count, offset=offset)
-    data = data.reshape(header["shape"], order="F")
+    data = data.reshape(header["shape"], order="F").astype(np.float32, order="C")
     slope, inter = header["scl_slope"], header["scl_inter"]
     # A slope of zero (or not a number) means "no scaling", by the standard.
-    scaled = np.isfinite(slope) and slope != 0 and not (slope == 1 and inter == 0)
-    if scaled:
-        data = data.astype(np.float32) * np.float32(slope) + np.float32(inter)
-    else:
-        data = data.astype(np.float32)
+    if np.isfinite(slope) and slope != 0 and not (slope == 1 and inter == 0):
+        # In place, so that a scaled file never needs a second volume.
+        data *= np.float32(slope)
+        data += np.float32(inter)
     return NiftiImage(data=data, spacing=header["spacing"], affine=header["affine"], header=header)
 
 

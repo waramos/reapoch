@@ -1,4 +1,4 @@
-"""Train a small 2D U-Net for cell nuclei segmentation, instrumented with training-tracker.
+"""Train a small 2D U-Net for cell nuclei segmentation, instrumented with Reapoch.
 
 Run through the launcher to compare backends on one machine:
 

@@ -94,15 +94,22 @@ def conv_loss(logits, x, mu, log_var, beta, cfg):  # noqa: ANN001, ANN201
     """Reconstruction term (MSE, SSIM or both) plus the KL term."""
     target = x.flatten(1)
     pred = torch.sigmoid(logits)
-    mse_sum = F.mse_loss(pred, target, reduction="sum") / x.size(0)
-    ssim_loss = (1 - ssim_per_image(pred.view(-1, 1, 28, 28), target.view(-1, 1, 28, 28))).sum()
-    ssim_loss = ssim_loss / x.size(0) * 784
+
+    # Each term only when it is used: with "mse", building SSIM anyway took 8.5 to 18 % of a
+    # training step on the CPU.
+    def mse() -> torch.Tensor:
+        return F.mse_loss(pred, target, reduction="sum") / x.size(0)
+
+    def ssim() -> torch.Tensor:
+        images = pred.view(-1, 1, 28, 28), target.view(-1, 1, 28, 28)
+        return (1 - ssim_per_image(*images)).sum() / x.size(0) * 784
+
     if cfg.recon == "mse":
-        recon = mse_sum
+        recon = mse()
     elif cfg.recon == "ssim":
-        recon = ssim_loss
+        recon = ssim()
     elif cfg.recon == "mix":
-        recon = mse_sum + cfg.ssim_weight * ssim_loss
+        recon = mse() + cfg.ssim_weight * ssim()
     else:
         raise ValueError(f"unknown recon {cfg.recon!r}")
     kl = -0.5 * torch.sum(1 + log_var - mu.pow(2) - log_var.exp()) / x.size(0)
@@ -144,10 +151,10 @@ def main() -> None:
     train, test, source = load_data(run, cfg)
     if cfg.limit:
         train = train[: cfg.limit]
-    # The last 5,000 training images are held out for selection. Test images are
-    # reported after each epoch but are not used to choose anything.
-    val = train[55000:]
-    train = train[:55000]
+    # The last 5,000 training images (a twelfth of a smaller set) are held out for
+    # selection. Test images are reported after each epoch but choose nothing.
+    held_out = min(5000, max(1, len(train) // 12))
+    val, train = train[-held_out:], train[:-held_out]
     run.event("data", source=source, train=len(train), val=len(val), test=len(test))
     loader = DataLoader(
         TensorDataset(train), batch_size=cfg.batch_size, shuffle=True, num_workers=cfg.num_workers

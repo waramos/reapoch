@@ -340,6 +340,18 @@ def test_nifti_applies_scaling_reads_big_endian_and_converts_units(tmp_path):
     assert nifti1.read_nifti(microns).spacing == pytest.approx((0.5, 0.5, 1.0))
 
 
+@pytest.mark.parametrize(("slope", "inter"), [(1.0, 0.0), (2.5, -5.0)])
+def test_nifti_voxels_come_back_in_c_order(tmp_path, slope, inter):
+    # prepare.py resamples, normalises and cuts patches many times slower from the Fortran
+    # order the file's bytes are in.
+    data = np.arange(60, dtype=np.int16).reshape(3, 4, 5)
+    path = nifti1.write_nifti(tmp_path / "x.nii", data, slope=slope, inter=inter)
+    image = nifti1.read_nifti(path).data
+    assert image.flags.c_contiguous and image.flags.writeable
+    expected = data.astype(np.float32) * np.float32(slope) + np.float32(inter)
+    np.testing.assert_array_equal(image, expected)
+
+
 def _patched(path: Path, offset: int, fmt: str, *values) -> Path:
     raw = bytearray(path.read_bytes())
     struct.pack_into(fmt, raw, offset, *values)

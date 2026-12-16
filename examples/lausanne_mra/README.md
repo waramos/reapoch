@@ -196,7 +196,7 @@ Apart from the last row, these are pre-first-run estimates from the dataset list
 | Time | about 10 to 15 minutes | 1.5 to 3 hours: download 5 to 20 min, cutting 25 to 75 min, training 20 to 40 min, test 10 to 45 min. Estimates for what has changed, from T4 rates below: keeping 50 whole validation scans adds a few minutes at most to the cutting (reading, resampling and writing all 89 whole scans took about 6), and final detection, now over 89 scans (50 validation and 39 test), takes about 9 minutes at 39 scans in about 4 |
 | Scoring (`--score`) | not measured | measured once, on a T4: about 28 minutes install to results, 0.57 compute units (`weights` 2.5 s; `prepare.py --scans-only` for download and 89 validation/test scans 634 s; `mean` 532 s; `centre` 511 s). First full run (also measured once, T4): 493 files (11.25 GB) downloaded in about 3 minutes, 89 validation/test scans resampled in about 6 (206 training scans skipped by `--scans-only` took 11), and 39 test scans scored in about 4 minutes |
 
-Each further seed adds training and detection time only. Free Colab sessions can end before long jobs finish; pulled runs remain locally, and restarted sessions lose ephemeral disk so downloads start fresh.
+These times were measured before `nifti1.py` returned voxels in C order. On a desktop CPU under Linux that change cut reading, resampling and normalising a synthetic 512 by 512 by 160 scan from about 15 s to 1.2 s; on Colab it was not timed. Each further seed adds training and detection time only. Free Colab sessions can end before long jobs finish; pulled runs remain locally, and restarted sessions lose ephemeral disk so downloads start fresh.
 
 ## What this does not show
 
