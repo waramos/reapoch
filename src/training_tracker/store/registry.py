@@ -22,7 +22,9 @@ from pathlib import Path
 from typing import Any
 
 from .._util import (
+    MAX_DEPTH,
     atomic_write_json,
+    clip_depth,
     json_line,
     now,
     private_mkdir,
@@ -31,6 +33,7 @@ from .._util import (
     warn,
 )
 from ..paths import models_dir
+from .compare import provenance_section
 from .reader import RunReader
 
 _NAME_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
@@ -134,10 +137,11 @@ def _load_version(vdir: Path) -> dict | None:
 
 def _lineage(reader: RunReader) -> dict[str, Any]:
     provenance = reader.provenance()
-    code = provenance.get("code") or {}
-    env = provenance.get("environment") or {}
-    backend = provenance.get("backend") or {}
-    hardware = provenance.get("hardware") or {}
+    # An imported run's provenance can hold anything where an object belongs.
+    code = provenance_section(provenance, "code")
+    env = provenance_section(provenance, "environment")
+    backend = provenance_section(provenance, "backend")
+    hardware = provenance_section(provenance, "hardware")
     return {
         "commit": code.get("commit"),
         "dirty": code.get("dirty"),
@@ -146,7 +150,7 @@ def _lineage(reader: RunReader) -> dict[str, Any]:
         "framework": backend.get("framework"),
         "hardware_fingerprint": hardware.get("fingerprint"),
         "gpu": hardware.get("gpu"),
-        "datasets": provenance.get("datasets") or {},
+        "datasets": provenance_section(provenance, "datasets"),
         "config": reader.config(),
     }
 
@@ -239,6 +243,10 @@ def promote(
             "selected_by": selected_by,
             "lineage": _lineage(reader),
         }
+        clipped = clip_depth(record, MAX_DEPTH)
+        if clipped is not record:
+            warn(f"values nested more than {MAX_DEPTH} levels deep replaced by [nested too deeply]")
+        record = clipped
         for _ in range(10):
             version = max(_version_dirs(model_dir), default=0) + 1
             record["version"] = version

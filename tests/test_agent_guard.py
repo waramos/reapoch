@@ -657,7 +657,8 @@ def test_budgets_enforced_in_and_out_of_agent_mode(store, tmp_path, monkeypatch,
         import time
         import training_tracker as tt
         run = tt.init(project="p", config={"lr": 0.1})
-        for step in range(1, 200):
+        # It ends on a stop; the 30 s cap only keeps a broken stop from hanging the test.
+        for step in range(1, 600):
             run.log({"val/score": float(step)}, step=step)
             if run.should_stop(at="step"):
                 break
@@ -698,12 +699,17 @@ def test_budgets_enforced_in_and_out_of_agent_mode(store, tmp_path, monkeypatch,
     assert cli.main(["queue", "run", "--max-runs", "1", "--quiet"]) == 0
     assert "--max-runs (1)" in capsys.readouterr().err
     assert len(queue_mod.list_jobs({"queued"})) == 1
+    # `queue clear` removes finished jobs only. The fast job left over would run first, and
+    # could end inside the allowance below, so that slow.py never ran: take it out.
+    for job in queue_mod.list_jobs({"queued"}):
+        queue_mod.cancel(job["id"])
     assert cli.main(["queue", "clear"]) == 0
+    assert queue_mod.list_jobs({"queued"}) == []
 
     # `tt queue run --max-minutes` stops active job at step and leaves next queued.
     assert cli.main(["queue", "add", "--", *slow]) == 0
     assert cli.main(["queue", "add", "--", *fast]) == 0
-    assert cli.main(["queue", "run", "--max-minutes", "0.005", "--quiet"]) == 0
+    assert cli.main(["queue", "run", "--max-minutes", "0.025", "--quiet"]) == 0
     err = capsys.readouterr().err
     assert "--max-minutes" in err
     assert len(queue_mod.list_jobs({"queued"})) >= 1

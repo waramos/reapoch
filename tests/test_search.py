@@ -121,11 +121,32 @@ def test_a_space_is_parsed_and_sampled_the_same_for_the_same_seed():
 @pytest.mark.parametrize(
     "text",
     ["lr", "lr=", "lr=log", "lr=log:1:2:3", "lr=log:0:1", "lr=float:2:1", "n=int:1.5:3",
-     "act=choice:relu", "lr=cosine:1:2"],
+     "act=choice:relu", "lr=cosine:1:2", "n=int:0:inf", "n=int:nan:1"],
 )  # fmt: skip
 def test_a_space_that_cannot_be_read_is_refused(text):
     with pytest.raises(ValueError):
         search.parse_space(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["lr=float:0:inf", "lr=log:1e-4:inf", "lr=float:-inf:0", "lr=float:nan:1", "lr=log:nan:1",
+     "lr=float:0:1e400"],
+)  # fmt: skip
+def test_an_end_that_is_not_a_finite_number_is_refused(text):
+    # float() reads each of these. Drawn between such ends every value is inf or nan, and
+    # every trial would train with it; nan was refused before only because it compares false.
+    with pytest.raises(ValueError, match=r"^'lr=\S+': LOW and HIGH must be finite numbers$"):
+        search.parse_space(text)
+
+
+@pytest.mark.parametrize("text", ["lr=float:-1e308:1e308", "lr=float:-9e307:9e307"])
+def test_ends_too_far_apart_to_draw_between_are_refused(text):
+    # A value is drawn as LOW + (HIGH - LOW) * a fraction, and here HIGH - LOW is inf.
+    with pytest.raises(ValueError, match=r"^'lr=\S+': HIGH - LOW must be a finite number$"):
+        search.parse_space(text)
+    space = dict([search.parse_space("lr=float:-8e307:8e307")])
+    assert all(math.isfinite(float(c["lr"])) for c in search.sample_space(space, 50, seed=1))
 
 
 # --- cuts ------

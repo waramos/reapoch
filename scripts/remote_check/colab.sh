@@ -114,6 +114,7 @@ SESSION_ACTIVE=0
 NEW_SUCCEEDED=0
 FOLLOW_PID=""
 FOLLOW_LOG="./remote-check-results-${DATE_TAG}-follow.log"
+FOLLOWED=0
 PULLED=0
 
 cleanup() {
@@ -224,6 +225,7 @@ if [[ "$FOLLOW" == "true" && ${#TT_CMD[@]} -gt 0 ]]; then
     echo "Following the runs into the local store as they train (log: $FOLLOW_LOG)..."
     "${TT_CMD[@]}" pull "$FOLLOW_URL" --follow --interval 15 >"$FOLLOW_LOG" 2>&1 &
     FOLLOW_PID=$!
+    FOLLOWED=1
 elif [[ "$FOLLOW" == "true" ]]; then
     echo "No 'tt' found here, so the runs are not followed; import the bundles afterwards."
 fi
@@ -261,15 +263,40 @@ The runs are already in your local store, pulled from the session ('tt ls' marks
   tt compare cuda-seed0 cuda-seed1 cuda-seed2    # with --quick there is only cuda-seed0
 EOF
     else
+        # A follower that ran has put some of the runs in the store already, and a plain
+        # import refuses a run that is there: --force replaces those partial copies.
+        IMPORT="tt import"
+        [[ "$FOLLOWED" -eq 1 ]] && IMPORT="tt import --force"
         cat <<EOF
 Next commands to unpack, import bundles, and compare locally:
   unzip $OUT_ZIP -d $OUT_DIR
-  for b in $OUT_DIR/bundles/*.ttrun.zip; do tt import "\$b"; done
+  for b in $OUT_DIR/bundles/*.ttrun.zip; do $IMPORT "\$b"; done
   tt compare cuda-seed0 cuda-seed1 cuda-seed2    # with --quick there is only cuda-seed0
 EOF
     fi
 else
     echo "Warning: could not download /content/reapoch_check/results.zip (exit $DL_RC)." >&2
+fi
+
+# `colab exec` can end with 0 for a job that failed: job.py ends by raising SystemExit in the
+# kernel, which the tool does not pass on. The job's own summary therefore has the last word,
+# and an archive without one is not taken for a success.
+if [[ "$JOB_RC" -eq 0 && "$DL_RC" -eq 0 ]]; then
+    "$PYTHON_BIN" - "$OUT_ZIP" <<'PY' || JOB_RC=1
+import json
+import sys
+import zipfile
+
+try:
+    with zipfile.ZipFile(sys.argv[1]) as archive:
+        summary = json.loads(archive.read("summary.json"))
+    failed = [str(s.get("name")) for s in summary.get("steps") or [] if not s.get("passed")]
+    passed = bool(summary.get("passed"))
+except (OSError, KeyError, ValueError, AttributeError, zipfile.BadZipFile) as error:
+    sys.exit(f"Error: no readable summary in the results archive ({error}); not a success.")
+if not passed:
+    sys.exit("Error: the check failed on Colab" + (f": {', '.join(failed)}" if failed else "") + ".")
+PY
 fi
 
 if [[ "$JOB_RC" -ne 0 ]]; then

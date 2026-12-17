@@ -157,6 +157,139 @@ def test_checkpoints_come_only_when_asked(stores):
     assert (here / "runs" / RUN / "checkpoints" / "step-1.pt").read_bytes() == b"weights"
 
 
+def test_a_pull_reports_the_checkpoints_it_left_behind(stores):
+    far, here, remote = stores
+    write_run(far)
+    (far / "runs" / RUN / "checkpoints" / "step-2.pt").write_bytes(b"more")
+    left = {}
+    pull_once(remote, home=here, left_behind=left)
+    assert left == {"files": 2, "bytes": 11}
+    pull_once(remote, home=here, checkpoints=True, left_behind=left)
+    assert left == {}
+    pull_once(remote, home=here, left_behind=left)
+    assert left == {}, "copied files are not left behind"
+
+
+def test_an_agent_that_was_not_asked_sends_no_report(stores):
+    far, _, remote = stores
+    write_run(far)
+    request = {"store": str(far), "known": {}, "agent_bytes": len(pull_mod.AGENT_SOURCE.encode())}
+    stdin = (json.dumps(request) + "\n").encode() + pull_mod.AGENT_SOURCE.encode()
+    out = subprocess.run(remote.command(), input=stdin, capture_output=True, check=True).stdout
+    with tarfile.open(fileobj=io.BytesIO(out)) as tar:
+        assert all(m.name.startswith(RUN + "/") for m in tar)
+
+
+def test_a_result_without_the_report_leaves_the_count_empty(stores):
+    _, here, remote = stores
+    left = {"files": 9, "bytes": 9}
+    pull_once(remote, home=here, run_command=answering(archive()), left_behind=left)
+    assert left == {}
+
+
+def test_pull_prints_one_line_about_checkpoints_left_behind(store, tmp_path, capsys):
+    far = tmp_path / "far"
+    write_run(far)
+    url = f"local://{far}"
+    assert main(["pull", url]) == 0
+    out = capsys.readouterr().out
+    assert out.count("tt pull --checkpoints") == 1
+    assert "1 checkpoint file(s) (7 B)" in out
+    assert main(["pull", url, "--checkpoints"]) == 0
+    assert "tt pull --checkpoints" not in capsys.readouterr().out
+    assert main(["pull", url]) == 0
+    assert "tt pull --checkpoints" not in capsys.readouterr().out
+
+
+def test_following_says_it_once_per_change_and_at_the_end(store, tmp_path, capsys, monkeypatch):
+    far = tmp_path / "far"
+    write_run(far)
+    ticks = iter([False, False, False, True])
+    monkeypatch.setattr("training_tracker.launcher.remote_cli.time.sleep", lambda _: None)
+    monkeypatch.setattr("training_tracker.launcher.remote_cli.signal.signal", lambda *a: None)
+    real_follow = follow
+
+    def quick(remote, report, interval, stop, **kwargs):
+        return real_follow(remote, report, interval=0, stop=lambda: next(ticks), **kwargs)
+
+    monkeypatch.setattr("training_tracker.launcher.remote_cli.follow", quick)
+    assert main(["pull", f"local://{far}", "--follow"]) == 0
+    assert capsys.readouterr().out.count("tt pull --checkpoints") == 2
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b'{"files": Infinity, "bytes": 1}',
+        b'{"files": 1e400, "bytes": 1}',
+        # Python 3.11 gives up on this with RecursionError, which is not a ValueError.
+        b"[" * 1024,
+    ],
+)
+def test_a_hostile_count_is_ignored(stores, body):
+    _, here, remote = stores
+    left = {}
+    members = [("tt-checkpoints-left", body, tarfile.REGTYPE, {})]
+    pull_once(remote, home=here, run_command=answering(archive(*members)), left_behind=left)
+    assert left == {}
+
+
+def test_an_oversized_count_is_refused_as_a_file_of_no_run(stores):
+    _, here, remote = stores
+    members = [("tt-checkpoints-left", b" " * 2000, tarfile.REGTYPE, {})]
+    with pytest.raises(PullError, match="not a run"):
+        pull_once(remote, home=here, run_command=answering(archive(*members)), left_behind={})
+
+
+def test_a_failed_pull_keeps_the_last_good_count(stores):
+    far, here, remote = stores
+    write_run(far)
+    left = {}
+    pull_once(remote, home=here, left_behind=left)
+    assert left["files"] == 1
+    with pytest.raises(PullError):
+        pull_once(remote, home=here, run_command=answering(b"", returncode=1), left_behind=left)
+    assert left["files"] == 1
+
+
+def test_checkpoints_too_big_to_copy_are_counted_even_when_asked_for(stores, monkeypatch):
+    far, here, remote = stores
+    write_run(far)
+    (far / "runs" / RUN / "checkpoints" / "huge.pt").write_bytes(b"x" * 2000)
+    monkeypatch.setattr(pull_mod, "MAX_FILE_BYTES", 1000)
+    left = {}
+    pull_once(remote, home=here, checkpoints=True, left_behind=left)
+    assert left == {"too_big": 1}
+    pull_once(remote, home=here, left_behind=left)
+    assert left == {"too_big": 1}, "the copied file is not left, the huge one still is"
+
+
+def test_a_follow_that_ends_on_a_failed_pull_still_says_it(store, tmp_path, capsys, monkeypatch):
+    far = tmp_path / "far"
+    write_run(far)
+    ticks = iter([False, False, False, True])
+    real_pull = pull_mod.pull_once
+    calls = []
+
+    def flaky(remote, **kwargs):
+        calls.append(1)
+        if len(calls) > 1:
+            kwargs["run_command"] = answering(b"", returncode=1)
+        return real_pull(remote, **kwargs)
+
+    monkeypatch.setattr(pull_mod, "pull_once", flaky)
+    monkeypatch.setattr("training_tracker.launcher.remote_cli.time.sleep", lambda _: None)
+    monkeypatch.setattr("training_tracker.launcher.remote_cli.signal.signal", lambda *a: None)
+    real_follow = follow
+
+    def quick(remote, report, interval, stop, **kwargs):
+        return real_follow(remote, report, interval=0, stop=lambda: next(ticks), **kwargs)
+
+    monkeypatch.setattr("training_tracker.launcher.remote_cli.follow", quick)
+    main(["pull", f"local://{far}", "--follow"])
+    assert capsys.readouterr().out.count("tt pull --checkpoints") == 2
+
+
 def test_a_file_too_large_for_one_pull_is_named_and_a_grown_log_still_comes(
     stores, monkeypatch, capsys
 ):
@@ -325,6 +458,24 @@ def test_hostile_members_are_refused(stores, member):
         pull_once(remote, home=here, run_command=answering(archive(member)))
     assert not (here.parent / "escape.txt").exists()
     assert not any((here / "runs").rglob("link"))
+
+
+def test_json_nested_too_deeply_to_read_is_refused_or_passed_over(stores):
+    # Python gives up on such a document with RecursionError, which is not a ValueError.
+    _, here, remote = stores
+    deep = b"[" * 1_000_000
+    # What a pull takes out of these two cannot be taken out of a document it cannot read.
+    for name in ("status.json", "launch.json"):
+        member = (f"{RUN}/{name}", deep, tarfile.REGTYPE, None)
+        with pytest.raises(PullError, match=f"refused: .*{name}' is nested too deeply"):
+            pull_once(remote, home=here, run_command=answering(archive(member)))
+    assert not (here / "runs" / RUN / "status.json").exists()
+    assert RunReader(here / "runs" / RUN).is_imported()
+    # A line about skipped files or more to come is passed over, as any unreadable line is.
+    run_file = (f"{RUN}/run.json", b'{"id": "x"}', tarfile.REGTYPE, None)
+    stderr = b"tt-pull-skipped: " + deep + b"\ntt-pull-more: " + deep + b"\n"
+    changed = pull_once(remote, home=here, run_command=answering(archive(run_file), stderr=stderr))
+    assert changed == {RUN: {"files": 1, "bytes": 11}}
 
 
 def test_a_failing_remote_says_why(stores):

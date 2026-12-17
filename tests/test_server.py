@@ -271,6 +271,26 @@ def test_run_detail_hides_local_details(client):
     assert f'"user": "{getpass.getuser()}"' not in raw
 
 
+def test_run_detail_says_whether_the_run_holds_its_dirty_patch(client):
+    # The artifact manifest never lists the patch, and a dirty run need not have one.
+    url = f"/api/runs/{client.first.id}"
+    patch = client.first.paths.artifacts_dir / "dirty.patch"
+    patch.unlink(missing_ok=True)
+    assert client.get(url).json()["patch_saved"] is False
+    patch.write_text("diff\n", encoding="utf-8")
+    assert client.get(url).json()["patch_saved"] is True
+
+
+def test_run_detail_reads_telemetry_whose_metrics_are_not_an_object(client):
+    """A bundle's telemetry can hold anything where a sample's metrics belong."""
+    records = ['{"t": 1.0, "m": 5}', '{"t": 2.0, "m": [1]}', '{"t": 3.0, "m": {"cpu/util": 5.0}}']
+    with client.first.paths.system.open("a", encoding="utf-8", newline="\n") as handle:
+        handle.write("".join(record + "\n" for record in records))
+    response = client.get(f"/api/runs/{client.first.id}")
+    assert response.status_code == 200
+    assert "cpu/util" in response.json()["system_keys"]
+
+
 def test_metrics_never_contain_nonfinite_json(client):
     response = client.get(f"/api/runs/{client.second.id}/metrics")
     assert "Infinity" not in response.text and "NaN" not in response.text
@@ -297,6 +317,31 @@ def test_annotations_and_stop_write_to_the_run_directory(client):
 
     assert client.post(f"/api/runs/{run_id}/stop").json() == {"ok": True, "stop_requested": "step"}
     assert client.first.paths.stop_file.exists()
+
+
+@pytest.mark.parametrize(
+    ("body", "detail"),
+    [
+        # bool("false") is True: the text once archived the run.
+        ({"archived": "false"}, "archived must be a boolean"),
+        ({"archived": 0}, "archived must be a boolean"),
+        # Each item was written as its Python text: "{'k': 1}", "None" and "3".
+        ({"add_tags": [{"k": 1}, None, 3]}, "add_tags must be a list of strings"),
+        ({"remove_tags": ["keeper", 3]}, "remove_tags must be a list of strings"),
+        ({"tags": ["keeper", None]}, "tags must be a list of strings"),
+        ({"tags": "keeper"}, "tags must be a list of strings"),
+        ({"note": None}, "note must be a string"),
+        ({"note": {"text": "x"}}, "note must be a string"),
+        # A request with one unacceptable change writes none of its changes.
+        ({"add_tags": ["keeper"], "archived": "true"}, "archived must be a boolean"),
+    ],
+)
+def test_annotations_of_the_wrong_type_are_refused_and_nothing_is_written(client, body, detail):
+    response = client.post(f"/api/runs/{client.first.id}/annotations", json=body)
+    assert response.status_code == 400
+    assert response.json() == {"detail": detail}
+    assert not client.first.paths.annotations.exists()
+    assert client.first.annotations() == {"tags": [], "note": "", "archived": False}
 
 
 def test_unknown_run_and_path_tricks_are_404(client):

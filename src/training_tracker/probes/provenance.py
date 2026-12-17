@@ -98,6 +98,22 @@ def git_info(cwd: Path | None = None) -> tuple[dict[str, Any], str | None]:
     return info, patch
 
 
+def capture_code(cwd: Path | None = None) -> tuple[dict[str, Any], str | None]:
+    """Record code for a run, accepting a launcher's report outside a checkout."""
+    code, patch = git_info(cwd)
+    if not code["available"]:
+        commit = os.environ.get("REAPOCH_LAUNCH_GIT_COMMIT", "")
+        dirty = os.environ.get("REAPOCH_LAUNCH_GIT_DIRTY")
+        if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit) and dirty in ("true", "false"):
+            code = {
+                "available": True,
+                "commit": commit,
+                "dirty": dirty == "true",
+                "source": "launcher",
+            }
+    return code, patch
+
+
 def command_info(git_root: str | None = None) -> dict[str, Any]:
     """The command line of this process, with credential values replaced.
 
@@ -124,13 +140,10 @@ def command_info(git_root: str | None = None) -> dict[str, Any]:
 
 def environment_info() -> dict[str, Any]:
     """Which environment this interpreter belongs to, and a hash that pins it."""
+    # Each `dist.metadata` reads and parses the file again, and `dist.version` is one more.
+    found = (dist.metadata for dist in metadata.distributions())
     packages = sorted(
-        {
-            f"{dist.metadata['Name']}=={dist.version}"
-            for dist in metadata.distributions()
-            if dist.metadata["Name"]
-        },
-        key=str.lower,
+        {f"{meta['Name']}=={meta['Version']}" for meta in found if meta["Name"]}, key=str.lower
     )
     info: dict[str, Any] = {
         "python": sys.version.split()[0],
@@ -208,7 +221,7 @@ def capture(
     """Full provenance snapshot and the dirty patch, if any."""
     effective = effective or settings.load(cwd)
     capture_settings = effective.section("capture")
-    code, patch = git_info(cwd)
+    code, patch = capture_code(cwd)
     git_root = code.pop("root", None)
     provenance = {
         "code": code,

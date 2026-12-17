@@ -865,9 +865,9 @@ def _launch_locked(
 
 
 def _code_now() -> tuple[dict[str, Any], str | None] | None:
-    """The commit, branch, dirty state and uncommitted diff of the working directory, now."""
+    """Keep the launcher's report when a run ends before tt.init()."""
     try:
-        code, patch = prov.git_info()
+        code, patch = prov.capture_code()
     except Exception:  # noqa: BLE001 - provenance is best effort and never stops a launch
         return None
     code.pop("root", None)

@@ -47,7 +47,7 @@ from ..store.bundle import _unsafe_part
 from ..store.layout import valid_run_id
 from ..store.shareable import LOCAL_STATUS_KEYS
 from ..store.trash import store_lock_if_free
-from .agent import NEVER_SENT
+from .agent import LEFT_MEMBER, NEVER_SENT
 from .transport import Remote
 
 AGENT_SOURCE = (Path(__file__).with_name("agent.py")).read_text(encoding="utf-8")
@@ -138,6 +138,19 @@ def _header(member: tarfile.TarInfo, key: str) -> int:
     return value
 
 
+def _left_count(source: Any) -> dict[str, int]:
+    """The agent's count of checkpoint files left behind; nothing usable means none."""
+    try:
+        data = json.loads(source.read(1024)) if source is not None else {}
+        files, size, big = int(data["files"]), int(data["bytes"]), int(data.get("too_big", 0))
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
+        return {}
+    out = {"files": files, "bytes": size} if files > 0 and size >= 0 else {}
+    if big > 0:
+        out["too_big"] = big
+    return out
+
+
 # Files a pull rewrites before they are stored: the remote's command and process ids.
 _REWRITTEN = ("launch.json", "status.json")
 # The shape of a short name Windows generates beside a long one: up to six characters, a
@@ -160,7 +173,7 @@ def _skipped(stderr: bytes, excluded: set[str]) -> dict[str, list[list[Any]]]:
             continue
         try:
             entries = json.loads(line[len(_SKIPPED_MARK) :])
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
         for entry in entries if isinstance(entries, list) else []:
             if not (isinstance(entry, list) and len(entry) == 2 and isinstance(entry[0], str)):
@@ -191,7 +204,7 @@ def _more(stderr: bytes, excluded: set[str]) -> str | None:
             continue
         try:
             run = json.loads(line[len(_MORE_MARK) :])
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
         if isinstance(run, str) and valid_run_id(run) and run not in excluded:
             return run
@@ -207,6 +220,7 @@ def _apply(
     *,
     wanted: set[str] | None = None,
     checkpoints: bool = True,
+    left_behind: dict[str, int] | None = None,
 ) -> dict[str, dict[str, Any]]:
     root = runs_dir(home)
     changed: dict[str, dict[str, Any]] = {}
@@ -215,6 +229,12 @@ def _apply(
         count += 1
         if count > MAX_MEMBERS:
             raise PullError(f"refused: more than {MAX_MEMBERS} files in one pull")
+        # The agent's count comes after the files, which may fill the limit: it is not one
+        # of them. A larger one falls through and is refused as a file of no run.
+        if member.name == LEFT_MEMBER and member.isreg() and member.size <= 1024:
+            if left_behind is not None:
+                left_behind.update(_left_count(archive.extractfile(member)))
+            continue
         # The request told the remote how much to send, which runs, and whether checkpoints.
         # A remote that sends more than was asked is not believed.
         total += max(member.size, 0)
@@ -282,10 +302,17 @@ def _apply(
             with open(target, "ab") as handle:
                 handle.write(data)
         else:
-            if rel == "launch.json":
-                data = _mark_launch(data, remote)
-            elif rel == "status.json":
-                data = _strip_status(data)
+            try:
+                if rel == "launch.json":
+                    data = _mark_launch(data, remote)
+                elif rel == "status.json":
+                    data = _strip_status(data)
+            except RecursionError:
+                # JSON nested deeper than this Python reads or writes, which another reader may
+                # read: kept as sent, it would show that reader the remote's command or host.
+                raise PullError(
+                    f"refused: {member.name!r} is nested too deeply to rewrite"
+                ) from None
             temporary = target.with_name(target.name + ".tt-pull")
             # Whatever an earlier pull left under this name goes first, and the file is then
             # made new: written in place, a link there would carry the bytes to the file it
@@ -403,6 +430,7 @@ def pull_once(
     runs: list[str] | None = None,
     checkpoints: bool = False,
     timeout: float = PULL_TIMEOUT_S,
+    left_behind: dict[str, int] | None = None,
     run_command: Callable[..., subprocess.CompletedProcess] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Copy what is new on the remote. Returns `{run_id: {"files", "bytes"}}` for changed runs.
@@ -411,7 +439,13 @@ def pull_once(
     `[path, size]`, whether or not anything else of it changed. The run at which the
     remote stopped, because one pull brings no more, has `"more": True`: it and the runs
     after it are not whole until another pull.
+
+    `left_behind`, if given, is replaced after a good pull (a failed one leaves it alone) by
+    `{"files", "bytes"}` for checkpoint files the remote holds that this pull did not copy, and
+    `too_big` for those no pull can copy. It stays empty when there are none, or when the
+    remote's agent does not report them.
     """
+    found: dict[str, int] = {}
     home = ensure_store(home)
     state_path = _state_path(home, remote)
     state = _load_state(state_path, remote)
@@ -435,6 +469,7 @@ def pull_once(
         "runs": runs or [],
         "exclude": sorted(excluded),
         "checkpoints": checkpoints,
+        "report_skipped": True,
         "max_file_bytes": MAX_FILE_BYTES,
         "max_bytes": MAX_PULL_BYTES,
         "agent_bytes": len(agent),
@@ -466,7 +501,11 @@ def pull_once(
                 excluded,
                 wanted=set(runs or []),
                 checkpoints=checkpoints,
+                left_behind=found,
             )
+        if left_behind is not None:  # only after a good pull: a failed one keeps the last
+            left_behind.clear()
+            left_behind.update(found)
         for run, files in _skipped(result.stderr or b"", excluded).items():
             changed.setdefault(run, {"files": 0, "bytes": 0})["skipped"] = files
         if (run := _more(result.stderr or b"", excluded)) is not None:

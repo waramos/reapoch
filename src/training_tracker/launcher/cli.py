@@ -31,13 +31,14 @@ from .._util import (
     warn,
 )
 from ..paths import cache_dir, ensure_store, runs_dir, tt_home
-from ..report.common import timing_ms, timing_rows
 from ..sdk.config import REDACTED, redact_argv
 from ..store import RunReader, find_run, list_runs, validate_run_dir
 from ..store.compare import (
+    _object,
     backend_label,
     compare,
     current_backend,
+    provenance_section,
     runs_sharing,
     timing_breakdown,
 )
@@ -45,8 +46,13 @@ from ..store.control import cancel_stop, request_stop
 from ..store.energy import configured_energy_settings, run_energy
 from ..store.layout import TERMINAL_STATES
 from ..store.read_output import SafeStream, safe_text
-from ..store.reader import run_being_written, run_process_alive
-from ..store.summary import stale_duration_text, summarize, training_duration
+from ..store.reader import _number, run_being_written, run_process_alive
+from ..store.summary import (
+    remaining_estimate,
+    stale_duration_text,
+    summarize,
+    training_duration,
+)
 from ..store.usage import PARTS, run_usage
 from . import detach, envspec
 from .demo_cli import OVERVIEW, env_label, print_hint
@@ -76,12 +82,19 @@ from .supervisor import (
 # --- formatting ------------------------------------------------------------
 
 
-def _fmt_time(value: float | None) -> str:
-    return datetime.fromtimestamp(value).strftime("%Y-%m-%d %H:%M") if value else "-"
+def _fmt_time(value: float | None, pattern: str = "%Y-%m-%d %H:%M") -> str:
+    # The time comes from a file, which may be damaged or written elsewhere: one that is not
+    # a number, or that no date can be made of, is shown as not known.
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not value:
+        return "-"
+    try:
+        return datetime.fromtimestamp(value).strftime(pattern)
+    except (ValueError, OverflowError, OSError):  # NaN, 1e20; on Windows, before 1970
+        return "-"
 
 
 def _fmt_duration(seconds: float | None) -> str:
-    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or seconds != seconds:
+    if _number(seconds) is None:
         return "-"
     seconds = int(seconds)
     if seconds < 60:
@@ -89,6 +102,15 @@ def _fmt_duration(seconds: float | None) -> str:
     if seconds < 3600:
         return f"{seconds // 60}m{seconds % 60:02d}s"
     return f"{seconds // 3600}h{(seconds % 3600) // 60:02d}m"
+
+
+def _remaining_text(remaining: dict[str, Any]) -> str:
+    minutes = round(remaining["seconds"] / 60)
+    left = f"{minutes // 60}h{minutes % 60:02d}m" if minutes >= 60 else f"{max(minutes, 1)} min"
+    return (
+        f"about {left} left ({remaining['epochs_done']} of {remaining['epochs_total']} epochs "
+        f"took {_fmt_duration(remaining['training_s'])}; a rough guess)"
+    )
 
 
 def _fmt_number(value: Any) -> str:
@@ -771,23 +793,60 @@ def _headline_metric(reader: RunReader) -> str:
     return f"best {text}" if headline["kind"] == "best" else text
 
 
+# What reading one run's files can raise: a bundle or a pull can bring any JSON. The
+# index leaves out a run that raises one of these, and so does `tt ls`.
+_UNREADABLE_RUN = (
+    OSError,
+    ValueError,
+    TypeError,
+    AttributeError,
+    OverflowError,
+    LookupError,
+    RecursionError,
+)
+
+
+def _ls_row(reader: RunReader, info: dict[str, Any]) -> list[Any]:
+    # A run made elsewhere may name itself with a number: shown as no name, it is still listed.
+    name = info["name"] if isinstance(info["name"], str) else None
+    return [
+        info["id"],
+        (name or "-") + (f" @{info['remote']}" if info.get("remote") else ""),
+        info["project"] or "-",
+        info["state"],
+        backend_label(info, short=True),
+        info["last_step"] if info["last_step"] is not None else "-",
+        _headline_metric(reader),
+        stale_duration_text(info, _fmt_duration, short=True)
+        or _fmt_duration(training_duration(reader, info["duration_s"])),
+        ",".join(f.replace("_", "-") for f in info["flags"]),
+    ]
+
+
 def cmd_ls(args: argparse.Namespace) -> int:
     shown = []
     total = 0
     for reader in reversed(list_runs(project=args.project)):
-        if not args.all and reader.annotations()["archived"]:
+        # Everything the listing reads of a run is read inside this, so a run that cannot
+        # be read is named and left out, and the rest are still listed.
+        try:
+            if not args.all and reader.annotations()["archived"]:
+                continue
+            if len(shown) < args.limit:
+                info = summarize(reader)
+                shown.append((info, _headline(reader) if args.json else _ls_row(reader, info)))
+        except _UNREADABLE_RUN as exc:
+            detail = " ".join(str(exc).splitlines()).strip()
+            reason = f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
+            message = f"tt ls: left out {reader.id}, which cannot be read ({reason})"
+            print(safe_text(message), file=sys.stderr)
             continue
         total += 1
-        if len(shown) < args.limit:
-            shown.append((reader, summarize(reader)))
     if args.json:
         listing = {"total": total, "limit": args.limit, "truncated": len(shown) < total}
         print(
             json_document(
-                [
-                    {**info, "headline": _headline(reader), "listing": listing}
-                    for reader, info in shown
-                ]
+                [{**info, "headline": headline, "listing": listing} for info, headline in shown]
             )
         )
         if len(shown) < total:
@@ -800,23 +859,8 @@ def cmd_ls(args: argparse.Namespace) -> int:
         else:
             print(f"showing 0 of {total} runs (-n N to show more)")
         return 0
-    rows = [
-        [
-            info["id"],
-            (info["name"] or "-") + (f" @{info['remote']}" if info.get("remote") else ""),
-            info["project"] or "-",
-            info["state"],
-            backend_label(info, short=True),
-            info["last_step"] if info["last_step"] is not None else "-",
-            _headline_metric(reader),
-            stale_duration_text(info, _fmt_duration, short=True)
-            or _fmt_duration(training_duration(reader, info["duration_s"])),
-            ",".join(f.replace("_", "-") for f in info["flags"]),
-        ]
-        for reader, info in shown
-    ]
     headers = ["ID", "NAME", "PROJECT", "STATE", "BACKEND", "STEPS", "METRIC", "TIME", "FLAGS"]
-    print(_table(headers, rows))
+    print(_table(headers, [row for _, row in shown]))
     if len(shown) < total:
         print(f"showing {len(shown)} of {total} runs (-n N to show more)")
     return 0
@@ -834,6 +878,7 @@ def cmd_show(args: argparse.Namespace) -> int:
             "summary": reader.summary(),
             "declarations": _declarations_payload(reader),
             "timing": timing_breakdown(reader),
+            "remaining": remaining_estimate(reader, info),
             "energy": energy,
             "checkpoints": reader.checkpoints(),
             "artifacts": reader.artifacts(),
@@ -917,9 +962,9 @@ def _show_text(
 ) -> None:
     provenance = reader.provenance()
     backend = current_backend(provenance)
-    environment = provenance.get("environment") or {}
-    hardware = provenance.get("hardware") or {}
-    code = provenance.get("code") or {}
+    environment = provenance_section(provenance, "environment")
+    hardware = provenance_section(provenance, "hardware")
+    code = provenance_section(provenance, "code")
     print(f"{info['id']}  {info['name']}  [{info['state']}]")
     if note := pending_stop_note(reader):
         print(f"  {note}")
@@ -941,6 +986,8 @@ def _show_text(
     )
     duration = stale_duration_text(info, _fmt_duration) or _fmt_duration(info["duration_s"])
     print(f"  started      {_fmt_time(info['started_at'])}   ran {duration}")
+    if remaining := remaining_estimate(reader, info):
+        print(f"  estimate     {_remaining_text(remaining)}")
     print(f"  directory    {reader.paths.root}")
     result_text = primary_result_text(reader)
     if result_text:
@@ -949,8 +996,9 @@ def _show_text(
         print(f"  question     {info['question']}")
     if info["prediction"]:
         print(f"  prediction   {info['prediction']}")
-    if info["failure"]:
-        failure = info["failure"]
+    failure = info["failure"]
+    # A bundle can hold anything here; what is not an object says nothing that can be shown.
+    if failure and isinstance(failure, dict):
         message = str(failure.get("message"))
         if len(message) > 300:
             message = message[:297].rpartition(" ")[0] + "..."
@@ -969,7 +1017,7 @@ def _show_text(
         if backend.get("device_name"):
             print(f"  device       {backend['device_name']}")
         print(f"  framework    {backend.get('framework')}")
-        caps = backend.get("capabilities") or {}
+        caps = _object(backend.get("capabilities"))
         shown = [
             f"{k}{' (emulated)' if k == 'bf16' and v and caps.get('bf16_native') is False else ''}="
             f"{'yes' if v else 'no'}"
@@ -982,13 +1030,13 @@ def _show_text(
         print("  no device registration in this session")
 
     print("\nprovenance")
-    commit = (code.get("commit") or "no commits")[:12]
+    commit = str(code.get("commit") or "no commits")[:12]
     print(f"  code         {commit}{' +uncommitted changes' if code.get('dirty') else ''}")
     print(f"  environment  {environment.get('kind')}:{environment.get('name')} "
           f"python {environment.get('python')} [{environment.get('fingerprint')}]")  # fmt: skip
     print(f"  hardware     {hardware.get('gpu')} driver {hardware.get('gpu_driver')} "
           f"[{hardware.get('fingerprint')}]")  # fmt: skip
-    for alias, fingerprint in (provenance.get("datasets") or {}).items():
+    for alias, fingerprint in provenance_section(provenance, "datasets").items():
         fingerprint = fingerprint if isinstance(fingerprint, dict) else {}
         print(f"  dataset      {alias}: {fingerprint.get('files')} files, "
               f"{str(fingerprint.get('sha256') or '')[:12]}")  # fmt: skip
@@ -1012,10 +1060,11 @@ def _show_text(
     if info["peaks"]:
         from ..probes.metrics import metric_unit
 
+        # A whole number too large for a float cannot be shown as one.
         numeric_peaks = [
             (key, value)
             for key, value in info["peaks"].items()
-            if isinstance(value, (int, float)) and not isinstance(value, bool)
+            if isinstance(value, float) or _number(value) is not None
         ]
         non_gpu = [(k, v) for k, v in numeric_peaks if not k.startswith("gpu/")]
         gpu = [(k, v) for k, v in numeric_peaks if k.startswith("gpu/")]
@@ -1043,7 +1092,8 @@ def _show_text(
         print("\nevents")
         from itertools import groupby
 
-        preflight_events = {"preflight", "preflight_refused", "preflight_comparison"}
+        # A tuple, not a set: an event's type can be a list in someone else's bundle.
+        preflight_events = ("preflight", "preflight_refused", "preflight_comparison")
         groups = []
         for kind, group in groupby(notable, key=lambda e: e.get("type")):
             events = list(group)
@@ -1053,18 +1103,19 @@ def _show_text(
             kind = event.get("type")
             if kind in preflight_events:
                 if kind == "preflight":
-                    report = event.get("report", {})
+                    report = _object(event.get("report"))
                     summary = "; ".join(
-                        f"{key}: {value.get('status')}"
-                        for key, value in report.get("resources", {}).items()
+                        f"{key}: {_object(value).get('status')}"
+                        for key, value in _object(report.get("resources")).items()
                     )
                 elif kind == "preflight_refused":
                     summary = "stopped before moving the model to the GPU; " + "; ".join(
-                        event.get("resources", {})
+                        _object(event.get("resources"))
                     )
                 else:
 
                     def size(value):
+                        value = _number(value)
                         if value is None:
                             return "unknown"
                         for unit, scale in (("GiB", 1024**3), ("MiB", 1024**2), ("KiB", 1024)):
@@ -1083,14 +1134,15 @@ def _show_text(
                             f"low estimate predicted {size(predicted)}; "
                             f"measured {size(event.get('measured_peak_bytes'))}"
                         )
-                    ratio = event.get(
-                        "allocator_measured_to_estimated_ratio",
-                        event.get("measured_to_estimated_ratio"),
+                    ratio = _number(
+                        event.get(
+                            "allocator_measured_to_estimated_ratio",
+                            event.get("measured_to_estimated_ratio"),
+                        )
                     )
                     if ratio is not None:
                         summary += f" ({ratio:.2f} times)"
-                    if event.get("card"):
-                        card = event["card"]
+                    if card := _object(event.get("card")):
                         summary += (
                             f"; the card showed {size(card.get('measured_peak_bytes'))} "
                             f"against {size(card.get('estimated_low_bytes'))} to "
@@ -1112,8 +1164,8 @@ def _show_text(
     if checkpoints:
         print("\ncheckpoints")
         for entry in checkpoints:
-            size = entry.get("size")
-            size = f"{size / 1e6:.1f}" if isinstance(size, (int, float)) else "-"
+            size = _number(entry.get("size"))
+            size = f"{size / 1e6:.1f}" if size is not None else "-"
             print(f"  step {entry.get('step')!s:<8} {entry['file']}  {size} MB")
     usage = run_usage(reader)
     parts = ", ".join(f"{part} {usage[part] / 1e6:.1f}" for part in PARTS if usage[part] >= 5e4)
@@ -1123,7 +1175,8 @@ def _show_text(
         print("\nartifacts")
         by_kind: dict[str, list[str]] = {}
         for entry in artifacts:
-            by_kind.setdefault(entry.get("kind", "file"), []).append(entry["file"])
+            kind = entry.get("kind")
+            by_kind.setdefault(kind if isinstance(kind, str) else "file", []).append(entry["file"])
         for kind, names in by_kind.items():
             print(f"  {kind:<7} {len(names)} files, latest {names[-1]}")
             for name in names[-5:]:
@@ -1454,7 +1507,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
         ]
         print(_table(["key", *ids], rows))
     _print_declared(result, ids)
-    _print_timings(readers)
+    _print_timings(readers, result)
     if matched:
         # The Compare page draws the same set, one line for each run on every metric.
         runs = ",".join(r["id"] for r in result["runs"])
@@ -1562,8 +1615,11 @@ def _fit_timing_table(
     return fitted_headers, fitted_rows
 
 
-def _print_timings(readers: list[RunReader]) -> None:
-    timings = timing_rows(readers)
+def _print_timings(readers: list[RunReader], comparison: dict[str, Any] | None = None) -> None:
+    # Here, not at the top: the report package is not needed to start tt.
+    from ..report.common import timing_ms, timing_rows
+
+    timings = timing_rows(readers, comparison)
     if not timings:
         return
     names = sorted({p for _, t in timings for p in t["phases"]})
@@ -2502,8 +2558,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.set_defaults(func=cmd_log_entry)
 
-    # `tt queue`, `tt sweep`, `tt promote`, `tt models`, `tt env` and `tt project` live in
-    # their own modules.
+    # The other commands live in their own modules.
     from . import (
         agent_cli,
         config_cli,
@@ -2512,10 +2567,13 @@ def build_parser() -> argparse.ArgumentParser:
         energy_cli,
         env_cli,
         gc_cli,
+        grid_cli,
         preflight_cli,
+        price_cli,
         project_cli,
         queue_cli,
         read_cli,
+        region_cli,
         registry_cli,
         remote_cli,
         storage_cli,
@@ -2527,14 +2585,8 @@ def build_parser() -> argparse.ArgumentParser:
     config_cli.register(sub)
     demo_cli.register(sub)
     energy_cli.register(sub)
-    from . import price_cli
-
     price_cli.register(sub)
-    from . import grid_cli
-
     grid_cli.register(sub)
-    from . import region_cli
-
     region_cli.register(sub)
     env_cli.register(sub)
     gc_cli.register(sub)
@@ -2547,9 +2599,6 @@ def build_parser() -> argparse.ArgumentParser:
     registry_cli.register(sub)
     trace_cli.register(sub)
     preflight_cli.register(sub)
-    for action in getattr(sub, "_choices_actions", ()):
-        if action.dest == "analyses":
-            action.help = "results of model analyses, if any were run"
     remote_cli.register(sub)
     return parser
 

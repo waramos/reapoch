@@ -35,7 +35,6 @@ it cannot lead out of the run directory.
 
 from __future__ import annotations
 
-import math
 import re
 import struct
 import zlib
@@ -53,6 +52,7 @@ from .._util import (
     safe_join,
 )
 from .layout import RunPaths
+from .reader import _number
 
 SCHEMA = 1
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
@@ -176,10 +176,7 @@ def save_result(
 
 
 def _created(entry: dict[str, Any]) -> float:
-    value = entry.get("created")
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-        return 0.0
-    return float(value)
+    return _number(entry.get("created")) or 0.0
 
 
 def list_results(run_dir: Path) -> list[dict[str, Any]]:
@@ -187,11 +184,12 @@ def list_results(run_dir: Path) -> list[dict[str, Any]]:
 
     A manifest line is skipped if it is not an object, or if its `name` is not
     a result name: the manifest of an imported run was written by someone
-    else, and no path is built from, or looked for under, such a name.
+    else, and no path is built from, or looked for under, such a name. So is
+    one whose `kind` is not text, which every reader shows and selects by.
     """
     latest: dict[str, dict[str, Any]] = {}
     for entry in read_jsonl(analysis_dir(run_dir) / "manifest.jsonl"):
-        if not isinstance(entry, dict):
+        if not isinstance(entry, dict) or not isinstance(entry.get("kind"), str):
             continue
         path = _result_path(run_dir, entry.get("name"))
         if path is not None and path.is_file():

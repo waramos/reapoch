@@ -9,6 +9,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sys
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +32,18 @@ def resolve_alias(alias: str) -> Path:
     return Path(str(datasets[alias])).expanduser()
 
 
+def _files(
+    path: Path, onerror: Callable[[OSError], None] | None = None
+) -> Iterator[tuple[str, str]]:
+    """Each file below a directory: its name relative to it, with `/`, and its full path."""
+    for directory, _, names in os.walk(path, onerror=onerror):
+        # Path objects for each of a million files cost more than their stat calls.
+        prefix = Path(directory).relative_to(path).as_posix()
+        prefix = "" if prefix == "." else prefix + "/"
+        for name in names:
+            yield prefix + name, os.path.join(directory, name)
+
+
 def fingerprint_path(path: Path, method: str = "stat") -> dict[str, Any]:
     """Hash relative paths plus metadata (`stat`) or chunked file bytes (`content`).
 
@@ -46,18 +60,14 @@ def fingerprint_path(path: Path, method: str = "stat") -> dict[str, Any]:
             raise error
 
         if path.is_file():
-            files = [(path.name, path)]
+            files = [(path.name, os.fspath(path))]
         elif path.is_dir():
-            files = [
-                ((Path(directory) / name).relative_to(path).as_posix(), Path(directory) / name)
-                for directory, _, names in os.walk(path, onerror=failed)
-                for name in names
-            ]
+            files = list(_files(path, failed))
         else:
             raise FileNotFoundError("dataset path is not a file or directory")
         for relative, full in sorted(files):
             content = hashlib.sha256()
-            with full.open("rb") as handle:
+            with open(full, "rb") as handle:
                 while chunk := handle.read(1024 * 1024):
                     content.update(chunk)
                     total += len(chunk)
@@ -66,22 +76,26 @@ def fingerprint_path(path: Path, method: str = "stat") -> dict[str, Any]:
             digest.update(json.dumps([relative, content.hexdigest()], ensure_ascii=True).encode())
             count += 1
         return {"sha256": digest.hexdigest(), "files": count, "bytes": total, "method": method}
+    # A Linux name can be any bytes, and Python keeps those that are not UTF-8 as lone
+    # surrogates; a Windows name can hold a lone surrogate itself. Strict UTF-8 refuses both.
+    # The error handler Python reads file names with here gives back what the file system
+    # holds, and every other name is encoded as before.
+    errors = sys.getfilesystemencodeerrors()
     if path.is_file():
         stat = path.stat()
-        digest.update(f"{path.name}|{stat.st_size}|{stat.st_mtime_ns}\n".encode())
+        line = f"{path.name}|{stat.st_size}|{stat.st_mtime_ns}\n"
+        digest.update(line.encode("utf-8", errors))
         count, total = 1, stat.st_size
     else:
         entries = []
-        for directory, _, files in os.walk(path):
-            for name in files:
-                full = Path(directory) / name
-                try:
-                    stat = full.stat()
-                except OSError:
-                    continue
-                entries.append((full.relative_to(path).as_posix(), stat.st_size, stat.st_mtime_ns))
+        for relative, full in _files(path):
+            try:
+                stat = os.stat(full)
+            except OSError:
+                continue
+            entries.append((relative, stat.st_size, stat.st_mtime_ns))
         for rel, size, mtime in sorted(entries):
-            digest.update(f"{rel}|{size}|{mtime}\n".encode())
+            digest.update(f"{rel}|{size}|{mtime}\n".encode("utf-8", errors))
             count += 1
             total += size
     return {"sha256": digest.hexdigest(), "files": count, "bytes": total, "method": "stat"}

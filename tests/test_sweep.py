@@ -395,6 +395,48 @@ def test_the_command_runs_a_search_and_reports_it(script, capsys):
         cli(["sweep", "report", "nope"])
 
 
+def damaged_noise(name: str, **fields) -> None:
+    """A noise measurement's file as tt writes it, with some of its fields changed."""
+    record = {"schema": 1, "kind": "noise", "id": name, "created": 1.0e9, "metric": "val/score"}
+    record.update(runs=[], evaluations=[], **fields)
+    (sweeps_dir() / f"{name}.json").write_text(json.dumps(record), encoding="utf-8")
+
+
+def test_a_record_whose_id_is_not_text_matches_no_name(store):
+    sweep.save_noise("noise-a", {"metric": "val/score", "runs": [], "evaluations": []})
+    damaged_noise("7", id=7)
+    with pytest.raises(SystemExit, match="no search or noise measurement matches '7'"):
+        cli(["sweep", "report", "7"])
+    assert sweep.load("noise")["id"] == "noise-a", "a part of a name still finds the other"
+
+
+@pytest.mark.parametrize("created", ["yesterday", float("nan"), float("inf"), True])
+def test_a_record_whose_time_is_not_a_number_is_listed_with_an_unknown_time(store, capsys, created):
+    sweep.save_noise("noise-a", {"metric": "val/score", "runs": [], "evaluations": []})
+    damaged_noise("noise-b", created=created)
+    assert cli(["sweep", "ls"]) == 0
+    rows = {line.split()[0]: line.split() for line in capsys.readouterr().out.splitlines()[2:]}
+    # NAME, KIND, STATE, then CREATED: a dash where the time is not known.
+    assert rows["noise-b"][:4] == ["noise-b", "noise", "-", "-"]
+    assert rows["noise-a"][3] != "-"
+    assert [r["id"] for r in sweep.list_records()] == ["noise-b", "noise-a"]
+    assert sweep.load("noise-a")["id"] == "noise-a" and sweep.load("noise-b")["created"] is None
+
+
+@pytest.mark.parametrize("created", [1e20, 10**30], ids=["1e20", "10**30"])
+def test_a_record_whose_time_no_date_can_be_made_of_is_listed_with_an_unknown_time(
+    store, capsys, created
+):
+    # A finite number, so the record keeps it and sorts by it; no date can be made of it.
+    sweep.save_noise("noise-a", {"metric": "val/score", "runs": [], "evaluations": []})
+    damaged_noise("noise-b", created=created)
+    assert cli(["sweep", "ls"]) == 0
+    rows = {line.split()[0]: line.split() for line in capsys.readouterr().out.splitlines()[2:]}
+    assert rows["noise-b"][:4] == ["noise-b", "noise", "-", "-"]
+    assert rows["noise-a"][3] != "-"
+    assert [r["id"] for r in sweep.list_records()] == ["noise-a", "noise-b"]
+
+
 def test_the_command_pauses_with_exit_code_2_and_continue_finishes_the_search(script, capsys):
     argv = ["sweep", "--grid", "lr=0.2,0.3", "--cuts", "2", "--keep", "1", "--quiet"]
     argv += ["--metric", "val/score", "--mode", "max", "--confirm-seeds", "0", "--group", "s3"]

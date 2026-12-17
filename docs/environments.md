@@ -58,9 +58,9 @@ A tool is looked for in the directories of `PATH` and nowhere else. It is asked 
 
 ```
 tt env create NAME --tool {uv,pixi,venv,conda,mamba} [--path DIR | --in-store] [--python VERSION]
-              [--torch {none,cpu,cuda,rocm,directml}] [--gpu-target gfxNNNN] [--with PACKAGE ...]
+              [--torch {none,cpu,cuda,rocm,xpu,directml}] [--gpu-target gfxNNNN] [--with PACKAGE ...]
               [--set {analysis}] [--index-url URL] [--register-as BACKEND] [--global | --local]
-              [--dry-run]
+              [--dry-run] [--yes]
 ```
 
 | Option | What it does |
@@ -283,7 +283,7 @@ Run the smoke test before you trust the environment: an install that succeeds sa
 - Run `tt doctor --smoke --backend rocm -e amd-env` before training. It trains a small convolutional model with batch normalisation for this reason, and fails on a build with the fault.
 - A nightly build changes from day to day. When one passes, keep that environment and do not recreate it without need. If one fails the smoke test, try again a day or two later, or keep using the environment that passed.
 - To try the stable release, for example after AMD publishes a new one, name it: `--index-url https://stable.repo.amd.com/rocm/whl-next/`. If its smoke test passes on your card, the entry for gfx1010 in `envs/gpu_targets.py` can go: please report it.
-- On Windows the stable release stays the default for these cards: whether it has the same fault there is not known ([windows-check.md](windows-check.md)).
+- On Windows the stable release stays the default for these cards, although it has the same fault there: on an RX 5700 XT the nuclei example's `train.py` failed with `miopenStatusUnknownError`, and `train_native_bn.py`, which uses PyTorch's own batch normalisation, trained ([the example](../examples/nuclei_unet/README.md)). A nightly build for Windows trained on that card before this project began (ARCHITECTURE.md, section 2); whether today's nightly passes the current smoke test there is not known ([windows-check.md](windows-check.md)). Until it has, run the smoke test, and train models with batch normalisation the way `train_native_bn.py` does.
 
 Never set `HSA_OVERRIDE_GFX_VERSION` to make a build accept a card it has no code for: on a card that also drives the screen, that can freeze the desktop.
 
@@ -303,7 +303,7 @@ Without `--gpu-target`, the command uses the GPU name reported by the hardware p
 
 An unknown name is refused, with the lookup link and instructions to give `--gpu-target gfxNNNN`. Explicit targets must appear in AMD's Windows tables. `gfx117x` is a family without a concrete target in the lookup table, so it is refused rather than turned into an invented extra. A listed target without AMD's **Sanity Tested** mark is allowed with AMD's warning: installation may succeed while device enumeration, kernel launch or library loads fail. A successful install is not proof that GPU computation works.
 
-This Windows preset supports **uv and venv**. uv uses `uv pip install --python ... --default-index ...` (older uv uses `--index-url`); venv uses its own interpreter's `-m pip install --index-url ...`. Both receive `torch[device-TARGET]`, `torchvision[device-TARGET]` and `torchaudio` as separate arguments. Pixi, conda and mamba refuse this combination and name `--tool uv` and `--tool venv` as alternatives. Pixi's package-specific `--index` does not establish the aggregate index for the ROCm dependency tree; conda and mamba are not enabled for this new row. Other presets keep their existing tool support.
+This Windows preset supports **uv and venv**. uv uses `uv pip install --python ... --default-index ...` (older uv uses `--index-url`); venv uses its own interpreter's `-m pip install --index-url ...`. Both receive `torch[device-TARGET]`, `torchvision[device-TARGET]` and `torchaudio` as separate arguments. Pixi, conda and mamba refuse this combination and name `--tool uv` and `--tool venv` as alternatives. Pixi's package-specific `--index` does not establish the aggregate index for the ROCm dependency tree.
 
 Python 3.10 has Windows wheels, but the tracker itself requires 3.11 or newer. Use 3.12 for an environment that also imports the tracker. To choose AMD's nightly channel explicitly, add `--index-url https://nightly.repo.amd.com/rocm/whl-next/`; the GPU extras are retained. Nightly packages may be unstable.
 
@@ -351,7 +351,7 @@ Creating an environment runs package managers, which download other people's cod
 
 The dashboard has an Environments page: the environments the tracker knows, a form for a new one, and a preview of the steps that would run. What it may do depends on how the dashboard was started.
 
-The API accepts an optional `gpu_target` for ROCm on Windows and Linux and returns the resolved target in the plan's `request`. Presets expose `needs_gpu_target`. The form still needs a target input tied to that field, with blank meaning automatic recognition, and should display the plan's detection and sanity-test notes. The API's copied command already includes the resolved `--gpu-target`. Automatic recognition in API validation uses cached hardware; it starts no hardware probe in response to a plan request.
+The API accepts an optional `gpu_target` for ROCm on Windows and Linux, returns the resolved target in the plan's `request`, and says in `needs_gpu_target` which presets need one ([api.md](api.md#environments)). The form has no field for it yet, so a ROCm request from the page takes the default. On Windows that is the target recognised from the cached GPU name, and a name that is not recognised is refused; on Linux it is PyTorch's own build. For another target, or AMD's build on Linux, use the command line. The page shows the plan's warnings, which say what was recognised and give AMD's warning for a target it has not marked Sanity Tested, and the command to copy includes the resolved `--gpu-target`. Recognition reads the cached hardware description; a plan request starts no hardware probe.
 
 ```
 > tt serve                    # the page shows the plan and the command to copy; it starts nothing

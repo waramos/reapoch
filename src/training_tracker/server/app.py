@@ -54,7 +54,7 @@ from ..probes.metrics import metric_metadata
 from ..store import analysis as analysis_store
 from ..store import grid, lineage, prices, regions, registry
 from ..store._daycache import cache_only
-from ..store.compare import SUMMARY_VERSION, compare, timing_breakdown
+from ..store.compare import SUMMARY_VERSION, _object, compare, timing_breakdown
 from ..store.control import cancel_stop, request_stop
 from ..store.energy import (
     account_payload,
@@ -65,7 +65,7 @@ from ..store.energy import (
     used_gpu,
 )
 from ..store.layout import valid_run_id
-from ..store.reader import RunReader, is_run_dir
+from ..store.reader import RunReader, _number, _texts, is_run_dir
 from ..store.shareable import (
     is_absolute_path,
     shareable_argv,
@@ -77,7 +77,7 @@ from ..store.shareable import (
     shareable_text,
 )
 from ..store.summary import summarize
-from . import envs_api
+from . import dashboard, envs_api
 from .indexer import Indexer
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -260,7 +260,7 @@ class _Redactor:
 
 def _public_provenance(provenance: Any) -> dict[str, Any]:
     """Provenance as an export would share it, with a package count for the package list."""
-    public = shareable_provenance(provenance)
+    public = shareable_provenance(dashboard.provenance(provenance))
     environment = public.get("environment")
     if isinstance(environment, dict):
         environment.setdefault("package_count", len(environment.pop("packages", None) or []))
@@ -270,7 +270,7 @@ def _public_provenance(provenance: Any) -> dict[str, Any]:
 def _public_status(status: Any) -> dict[str, Any]:
     # The end of stderr stays: the dashboard shows the log itself, and both go
     # through the redactor like any other free text.
-    return shareable_status(status, keep_log_excerpt=True)
+    return dashboard.status(shareable_status(status, keep_log_excerpt=True))
 
 
 def _public_row(row: Any) -> Any:
@@ -278,7 +278,7 @@ def _public_row(row: Any) -> Any:
     message has no directory in it either."""
     if not isinstance(row, dict):
         return row
-    shown = dict(row)
+    shown = dashboard.row(row)
     if "environment" in shown:
         shown["environment"] = shareable_name(shown["environment"])
     failure = shown.get("failure")
@@ -289,7 +289,8 @@ def _public_row(row: Any) -> Any:
 
 def _public_version(version: dict[str, Any]) -> dict[str, Any]:
     """A registered model version without where it is kept or where its environment is."""
-    shown = {key: value for key, value in version.items() if key != "path"}
+    shown = dashboard.model(version)
+    shown.pop("path", None)
     lineage_block = shown.get("lineage")
     if isinstance(lineage_block, dict) and isinstance(lineage_block.get("environment"), dict):
         shown["lineage"] = {
@@ -329,6 +330,18 @@ def _public_events(events: list[Any]) -> list[Any]:
     return [_public_event(event) for event in events]
 
 
+def _dashboard_events(events: list[Any]) -> list[dict[str, Any]]:
+    return _public_events(
+        [
+            event
+            for event in events
+            if isinstance(event, dict)
+            and isinstance(event.get("type"), str)
+            and _number(event.get("t")) is not None
+        ]
+    )
+
+
 def _host_name(host: str) -> str | None:
     """The name in a `Host` header without its port, or None when it is not well formed.
 
@@ -358,7 +371,9 @@ def _public_job(job: dict[str, Any]) -> dict[str, Any]:
     The file of a waiting job keeps the real command and sweep values, because
     the worker has to run them. They are replaced here, on the way out.
     """
-    public = {k: v for k, v in job_queue.without_credentials(job).items() if k != "cwd"}
+    public = {
+        k: v for k, v in job_queue.without_credentials(dashboard.job(job)).items() if k != "cwd"
+    }
     if "request" in public:
         public["request"] = shareable_launch(public["request"])
     return public
@@ -369,7 +384,7 @@ def _public_message(message: dict[str, Any]) -> dict[str, Any]:
     if message.get("type") == "run" and "row" in message:
         return {**message, "row": _public_row(message["row"])}
     if message.get("type") == "events" and isinstance(message.get("records"), list):
-        return {**message, "records": _public_events(message["records"])}
+        return {**message, "records": _dashboard_events(message["records"])}
     return message
 
 
@@ -728,7 +743,7 @@ def create_app(
         root = safe_join(runs_dir(home), run_id) if valid_run_id(run_id) else None
         if root is None or not is_run_dir(root):
             raise HTTPException(404, "no such run")
-        return RunReader(root)
+        return dashboard.DashboardReader(root)
 
     @app.get("/api/meta")
     def meta() -> dict[str, Any]:
@@ -886,7 +901,7 @@ def create_app(
     @app.get("/api/runs/{run_id}")
     def run_detail(run_id: str) -> dict[str, Any]:
         reader = reader_for(run_id)
-        system_keys = sorted({k for r in reader.system()[-50:] for k in (r.get("m") or {})})
+        system_keys = sorted({k for r in reader.system()[-50:] for k in _object(r.get("m"))})
         return {
             "run": _public_row({**(indexer.row(run_id) or {}), **summarize(reader)}),
             "config": reader.config(),
@@ -894,9 +909,11 @@ def create_app(
             "provenance": _public_provenance(reader.provenance()),
             "status": _public_status(reader.status()),
             "timing": timing_breakdown(reader),
-            "checkpoints": reader.checkpoints(),
-            "artifacts": reader.artifacts(),
-            "events": _public_events(reader.events()[-500:]),
+            "checkpoints": dashboard.files(reader.checkpoints(), checkpoints=True),
+            "artifacts": dashboard.files(reader.artifacts(), checkpoints=False),
+            # The artifact manifest never lists the patch, and a dirty run need not have one.
+            "patch_saved": lineage.patch_saved(reader),
+            "events": _dashboard_events(reader.events()[-500:]),
             "metric_keys": indexer.metric_keys(run_id),
             "system_keys": system_keys,
             "system_metadata": metric_metadata(system_keys),
@@ -954,14 +971,14 @@ def create_app(
 
     @app.get("/api/runs/{run_id}/analysis")
     def run_analyses(run_id: str) -> list[dict[str, Any]]:
-        return analysis_store.list_results(reader_for(run_id).paths.root)
+        return dashboard.analyses(analysis_store.list_results(reader_for(run_id).paths.root))
 
     @app.get("/api/runs/{run_id}/analysis/{name}")
     def run_analysis(run_id: str, name: str) -> dict[str, Any]:
         record = analysis_store.load_result(reader_for(run_id).paths.root, name)
         if record is None:
             raise HTTPException(404, "no such analysis result")
-        return record
+        return dashboard.analysis(record, name)
 
     @app.get("/api/runs/{run_id}/lineage")
     def run_lineage(run_id: str) -> dict[str, Any]:
@@ -971,7 +988,7 @@ def create_app(
         if isinstance(inputs, dict) and "environment" in inputs:
             environment = shareable_environment(inputs["environment"])
             graph["inputs"] = {**inputs, "environment": environment}
-        return {**graph, "ancestry": lineage.ancestry(reader, home)}
+        return dashboard.lineage({**graph, "ancestry": lineage.ancestry(reader, home)})
 
     @app.get("/api/runs/{run_id}/verify")
     def run_verify(run_id: str) -> dict[str, Any]:
@@ -980,7 +997,7 @@ def create_app(
     @app.get("/api/runs/{run_id}/repro")
     def run_repro(run_id: str) -> dict[str, Any]:
         result = lineage.reproduce(reader_for(run_id))
-        return {**result, "command": shareable_argv(result.get("command"))}
+        return {**result, "command": shareable_argv(_texts(result.get("command")))}
 
     @app.get("/api/compare")
     @cache_only()
@@ -990,6 +1007,17 @@ def create_app(
             raise HTTPException(400, "give at least two run ids")
         result = compare([reader_for(run_id) for run_id in ids])
         result["runs"] = [_public_row(row) for row in result["runs"]]
+        for metric in result["metrics"]:
+            metric["values"] = [
+                dashboard.metric(v) if v is not None else None for v in metric["values"]
+            ]
+        for entry in result["declared"]["metrics"].values():
+            entry["best"] = [
+                best
+                if best is None or _number(best.get("step")) is not None
+                else {**best, "step": None}
+                for best in entry["best"]
+            ]
         for row in result["provenance"].get("environment", []):
             if row.get("key") == "name":
                 row["values"] = [shareable_name(value) for value in row["values"]]
@@ -1021,22 +1049,30 @@ def create_app(
     def annotate(run_id: str, change: dict[str, Any] = Body(...)) -> dict[str, Any]:  # noqa: B008
         reader = reader_for(run_id)
         record: dict[str, Any] = {"t": now()}
+        # Each type is checked, never converted: bool("false") is True, and str() of
+        # anything else writes its Python text as a tag or a note.
         for key in ("tags", "add_tags", "remove_tags"):
             if key in change:
-                if not isinstance(change[key], list):
-                    raise HTTPException(400, f"{key} must be a list")
-                record[key] = [str(tag)[:64] for tag in change[key]]
+                tags = change[key]
+                if not isinstance(tags, list) or not all(isinstance(tag, str) for tag in tags):
+                    raise HTTPException(400, f"{key} must be a list of strings")
+                record[key] = [tag[:64] for tag in tags]
         if "note" in change:
-            record["note"] = str(change["note"])[:20000]
+            if not isinstance(change["note"], str):
+                raise HTTPException(400, "note must be a string")
+            record["note"] = change["note"][:20000]
         if "archived" in change:
-            record["archived"] = bool(change["archived"])
+            if not isinstance(change["archived"], bool):
+                raise HTTPException(400, "archived must be a boolean")
+            record["archived"] = change["archived"]
         if len(record) == 1:
             raise HTTPException(400, "nothing to change")
         with open(reader.paths.annotations, "a", encoding="utf-8", newline="\n") as handle:
             handle.write(json_line(record) + "\n")
         for message in indexer.poll(full=True):
             broadcaster.publish(_public_message(message))
-        return reader.annotations()
+        annotations = reader.annotations()
+        return {**annotations, "tags": _texts(annotations["tags"])}
 
     @app.get("/api/queue")
     def queue_state() -> dict[str, Any]:
@@ -1044,9 +1080,15 @@ def create_app(
         worker = None
         # As the queue itself judges it: this machine's, and still the process that took it.
         if job_queue._holder_alive(lock, socket.gethostname()):
-            worker = {"started": lock.get("started")}  # its process id and host stay here
+            worker = {"started": _number(lock.get("started"))}  # its process id and host stay here
         # The working directory is a local path; it stays out of the browser.
-        return {"jobs": [_public_job(job) for job in job_queue.list_jobs()], "worker": worker}
+        jobs = [
+            _public_job(job)
+            for job in job_queue.list_jobs()
+            if isinstance(job["id"], str)
+            and job["state"] in ("queued", "running", "done", "failed", "stopped", "cancelled")
+        ]
+        return {"jobs": jobs, "worker": worker}
 
     @app.post("/api/queue/{job_id}/cancel")
     def queue_cancel(job_id: str) -> dict[str, Any]:
@@ -1073,7 +1115,11 @@ def create_app(
             listed.append(
                 {
                     "name": model["name"],
-                    "versions": [_public_version(ver) for ver in versions],
+                    "versions": [
+                        _public_version(ver)
+                        for ver in versions
+                        if _number(ver.get("step")) is not None
+                    ],
                 }
             )
         return listed

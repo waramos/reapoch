@@ -7,13 +7,14 @@ import math
 from typing import Any
 
 from ..store.compare import (
+    _object,
     backend_label,
     compare,
     current_backend,
     summarize,
     timing_breakdown,
 )
-from ..store.reader import RunReader
+from ..store.reader import RunReader, _number
 
 # Events that the notable-events section leaves out.
 QUIET_EVENTS = ("run_start", "run_end", "checkpoint")
@@ -29,12 +30,20 @@ def run_label(summary: dict[str, Any]) -> str:
     return f"{short_id(summary['id'])} {summary.get('name') or ''}".strip()
 
 
-def timing_rows(readers: list[RunReader]) -> list[tuple[str, dict[str, Any]]]:
-    """One labelled row per backend/framework stretch, never a mixed mean."""
+def timing_rows(
+    readers: list[RunReader], comparison: dict[str, Any] | None = None
+) -> list[tuple[str, dict[str, Any]]]:
+    """One labelled row per backend/framework stretch, never a mixed mean.
+
+    `comparison`, the result of `compare(readers)`, saves reading the runs again.
+    """
+    if comparison is None:
+        summaries = [summarize(r) for r in readers]
+        timings = [timing_breakdown(r) for r in readers]
+    else:
+        summaries, timings = comparison["runs"], comparison["timing"]
     rows = []
-    for reader in readers:
-        summary = summarize(reader)
-        timing = timing_breakdown(reader)
+    for summary, timing in zip(summaries, timings, strict=True):
         for index, segment in enumerate(timing.get("segments", [])):
             backend = segment.get("backend") or "backend not verified"
             framework = segment.get("framework") or "framework not recorded"
@@ -72,6 +81,11 @@ def fmt_num(value: float) -> str:
     return text
 
 
+def fmt_peak(value: Any) -> str:
+    """A recorded peak as `fmt_num` shows it, or a dash for one that is not a number."""
+    return fmt_num(value) if isinstance(value, float) or _number(value) is not None else DASH
+
+
 def fmt_value(value: Any) -> str:
     """Display a config or provenance value as short text."""
     if value is None:
@@ -89,7 +103,8 @@ def fmt_value(value: Any) -> str:
 
 
 def fmt_duration(seconds: float | None) -> str:
-    if seconds is None:
+    # Two finite times can be further apart than a float holds, as a crafted run's are.
+    if _number(seconds) is None:
         return DASH
     if seconds < 60:
         return f"{seconds:.1f} s"
@@ -108,7 +123,10 @@ def nice_ticks(low: float, high: float, target: int = 5) -> list[float]:
         pad = abs(low) * 0.1 or 1.0
         low, high = low - pad, high + pad
     raw = (high - low) / max(target - 1, 1)
-    power = 10 ** math.floor(math.log10(raw))
+    # Values can span more than a float holds, or less than it can divide: no round steps.
+    power = 10 ** math.floor(math.log10(raw)) if 0 < raw < math.inf else 0
+    if not power:
+        return [0.0, 1.0]
     fraction = raw / power
     step = next(f for f in (1, 2, 2.5, 5, 10) if fraction <= f) * power
     first = math.ceil(low / step - 1e-9) * step
@@ -140,7 +158,7 @@ def event_fields(event: dict) -> str:
 
 
 def capability_rows(readers: list[RunReader]) -> list[dict[str, Any]]:
-    caps = [current_backend(r.provenance()).get("capabilities") or {} for r in readers]
+    caps = [_object(current_backend(r.provenance()).get("capabilities")) for r in readers]
     names = sorted({k for c in caps for k in c if k != "errors"})
     rows = []
     for name in names:

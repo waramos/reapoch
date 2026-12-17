@@ -19,11 +19,11 @@ from datetime import UTC, datetime
 from typing import Any
 
 from .._util import read_jsonl, unreadable_jsonl_tail
-from .compare import timing_breakdown
+from .compare import _object, timing_breakdown
 from .declarations import best as best_declared
 from .declarations import load as load_declarations
 from .read_output import frame_info, read_logs, recorded_traceback, traceback_info
-from .reader import RunReader, run_process_alive
+from .reader import RunReader, _number, run_process_alive
 from .retention import saves
 from .summary import stale_duration_text, summarize
 
@@ -168,6 +168,8 @@ def _nul_log_tail(path) -> int:
 
 
 def _memory_size(value):
+    # Someone else's bundle can hold text, or a number too large for a float, here.
+    value = _number(value)
     if value is None:
         return "unknown"
     for unit, scale in (("GiB", 1024**3), ("MiB", 1024**2), ("KiB", 1024)):
@@ -181,11 +183,15 @@ def _preflight_facts(reader, failure):
     checks = [event for event in events if event.get("type") == "preflight"]
     if not checks:
         return []
-    report = checks[-1].get("report", {})
+    # An event from someone else's bundle can hold anything where an object or a list belongs.
+    report = _object(checks[-1].get("report"))
+    resources = _object(report.get("resources"))
     facts = []
-    for key, resource in report.get("resources", {}).items():
+    for key, resource in resources.items():
+        resource = _object(resource)
         verdict = resource.get("status")
-        if verdict not in {"fits", "tight", "does not fit"}:
+        # A tuple, not a set: a crafted status can be a list, which a set cannot be searched for.
+        if verdict not in ("fits", "tight", "does not fit"):
             continue
         text = (
             f"Pre-flight {key}: {verdict}; needed "
@@ -193,11 +199,14 @@ def _preflight_facts(reader, failure):
             f"{_memory_size(resource.get('needed_high_bytes'))}, "
             f"{_memory_size(resource.get('free_bytes'))} free."
         )
-        facts.append(_fact("preflight", text, "events.jsonl", resource=key, **resource))
+        # A key such as `text` or `source` in the resource must not replace the fact's own.
+        fact = _fact("preflight", text, "events.jsonl", resource=key)
+        facts.append({**fact, **{k: v for k, v in resource.items() if k not in fact}})
     refused = [event for event in events if event.get("type") == "preflight_refused"]
     legacy_refusal = isinstance(failure, dict) and failure.get("type") == "PreflightError"
     if refused or legacy_refusal:
-        suggestions = (refused[-1] if refused else report).get("suggestions", [])
+        suggestions = (refused[-1] if refused else report).get("suggestions")
+        suggestions = suggestions if isinstance(suggestions, list) else []
         facts.append(
             _fact(
                 "preflight_refused",
@@ -211,11 +220,10 @@ def _preflight_facts(reader, failure):
         message = (str(failure.get("type", "")) + " " + str(failure.get("message", ""))).lower()
         # The word, not the letters: `bedroom/001.png not found` is not out of memory.
         oom = bool(re.search(r"outofmemory|out of memory|\boom\b", message))
-        tight = any(
-            resource.get("status") == "tight" for resource in report.get("resources", {}).values()
-        )
+        tight = any(_object(resource).get("status") == "tight" for resource in resources.values())
         if oom and (tight or report.get("mode") == "warn"):
-            suggestions = report.get("suggestions", [])
+            suggestions = report.get("suggestions")
+            suggestions = suggestions if isinstance(suggestions, list) else []
             facts.append(
                 _fact(
                     "preflight_oom",
@@ -879,6 +887,79 @@ def last_quarter(points: list[tuple[int, float, float]]) -> dict[str, Any] | Non
     }
 
 
+# A declared metric that logged one exact value over a long stretch. A model that marks
+# nothing scores a Dice of exactly 0 at every evaluation, and its first, best and last values
+# hide how long it took to start. The limits keep it silent where it would be noise:
+# - ten points at least: shorter runs are smoke tests or the first epochs of one, where a metric
+#   that has not moved yet is expected;
+# - a stretch of five points and at least a quarter of them: a rounded, counted or thresholded
+#   metric is often equal for two or three evaluations, and over a hundred it may be for twenty;
+# - exact equality of finite values: a value that changed in its ninth digit moved, and
+#   non-finite ones are reported under numbers;
+# - a stretch where the finite values begin, or at the metric's worst value: a model that marks
+#   nothing after one lucky first evaluation is at a Dice's worst. Other values held later in a
+#   run are how an accuracy over a few validation examples looks once the learning rate has
+#   decayed, or a best-so-far metric between improvements, and last minus best shows one held
+#   under the best to the end; an accuracy of 1 or a count of 0 held to the end got there.
+# Only metrics with a declared direction are looked at, so a learning rate or an epoch count
+# that stays put is never reported.
+CONSTANT_MIN_POINTS = 10
+CONSTANT_MIN_STRETCH = 5
+
+
+def _constant(
+    name: str, points: list[tuple[int, float, float]], direction: str
+) -> tuple[dict[str, Any], str] | None:
+    """The longest stretch at one exact finite value worth reporting (see above), and its text."""
+    n = len(points)
+    finite = [p[2] for p in points if math.isfinite(p[2])]
+    if n < CONSTANT_MIN_POINTS or not finite:
+        return None
+    worst = min(finite) if direction == "max" else max(finite)
+    first = next(i for i, p in enumerate(points) if math.isfinite(p[2]))
+    found: tuple[int, int] | None = None
+    start = 0
+    for end in range(1, n + 1):
+        value = points[start][2]
+        if end < n and points[end][2] == value:
+            continue
+        if (
+            math.isfinite(value)
+            and end - start >= CONSTANT_MIN_STRETCH
+            and 4 * (end - start) >= n
+            and (start == first or value == worst)
+            and (found is None or end - start > found[1] - found[0])
+        ):
+            found = (start, end)
+        start = end
+    if found is None:
+        return None
+    start, end = found
+    # -0.0 equals 0.0, so either may begin the stretch, and the sign of the first is an accident.
+    count, value = end - start, points[start][2] + 0.0
+    record = {
+        "metric": name,
+        "value": value,
+        "count": count,
+        "of": n,
+        "from_step": points[start][0],
+        "to_step": points[end - 1][0],
+    }
+    if count == n:
+        where = f"at all {n} points"
+    elif start == 0:
+        where = f"for the first {count} of {n} points"
+    elif end == n:
+        where = f"for the last {count} of {n} points"
+    else:
+        where = f"for {count} consecutive points of {n}"
+    text = (
+        f"{data(name)} was exactly {num(value)} {where}, "
+        f"steps {record['from_step']} to {record['to_step']}."
+    )
+    return record, text
+
+
 def _base(name: str, split: str) -> str:
     """A metric's name without its own declared split as a prefix (`val/loss` is `loss`)."""
     for prefix in (f"{split}/", f"{split}_"):
@@ -899,7 +980,13 @@ def _curves(
     if not metrics:
         skipped.append(_skip("curves.last_quarter", NOTHING_DECLARED))
         skipped.append(_skip("curves.split_gap", NOTHING_DECLARED))
-        return _section(facts, skipped, last_quarter={}, split_gaps=[])
+        return _section(facts, skipped, constant=[], last_quarter={}, split_gaps=[])
+    constant = []
+    for name in sorted(metrics, key=lambda name: name != declared["primary"]):
+        stretch = _constant(name, series.get(name, []), metrics[name]["direction"])
+        if stretch is not None:
+            constant.append(stretch[0])
+            facts.append(_fact("constant", stretch[1], SCALARS, **stretch[0]))
     partial = []
     for name in metrics:
         points = series.get(name, [])
@@ -1022,7 +1109,7 @@ def _curves(
                 "(for example train/loss with split train and val/loss with split val)",
             )
         )
-    return _section(facts, skipped, last_quarter=quarter, split_gaps=gaps)
+    return _section(facts, skipped, constant=constant, last_quarter=quarter, split_gaps=gaps)
 
 
 # --- step time --------------------------------------------------------------

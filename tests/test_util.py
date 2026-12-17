@@ -30,3 +30,22 @@ def test_a_test_that_undoes_its_patches_stays_in_its_temporary_store(store, monk
     monkeypatch.undo()
     assert "TT_BACKEND" not in os.environ
     assert os.environ["TT_HOME"] == str(store) and os.environ["TT_CONFIG_DIR"] == settings_dir
+
+
+def test_a_warning_to_a_stderr_nobody_reads_is_not_raised_into_training(monkeypatch):
+    from training_tracker import _util
+
+    class Gone:
+        def __init__(self, error):
+            self.error = error
+
+        def write(self, text):
+            raise self.error
+
+        def flush(self):
+            raise self.error
+
+    # A killed supervisor leaves the pipe without a reader; a closed stream raises ValueError.
+    for error in (BrokenPipeError(32, "Broken pipe"), ValueError("I/O operation on closed file")):
+        monkeypatch.setattr(_util.sys, "stderr", Gone(error))
+        _util.warn("the checkpoint could not be written")

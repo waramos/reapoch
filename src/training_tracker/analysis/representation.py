@@ -18,14 +18,13 @@ References: linear CKA (Kornblith et al. 2019), effective rank (Roy & Vetterli
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any
 
 import torch
 
 from . import Context, Sink, Skip, call_model, require, timer, to_device
-from .hooks import select_output
+from .hooks import preserved, select_output
 
 __all__ = [
     "ANALYSES",
@@ -55,19 +54,6 @@ _COLLAPSE_FRACTION = 0.05  # effective rank below this share of the dimension me
 
 
 # --- extraction --------------------------------------------------------------
-
-
-@contextmanager
-def _inference(model: torch.nn.Module) -> Iterator[None]:
-    """Eval mode and no gradients; every submodule's own mode is restored afterwards."""
-    modes = [(module, module.training) for module in model.modules()]
-    model.eval()
-    try:
-        with torch.no_grad():
-            yield
-    finally:
-        for module, training in modes:
-            module.training = training
 
 
 def _inputs_of(batch: Any) -> Any:
@@ -134,7 +120,7 @@ def extract(
 
             handles.append(modules[name.partition(":")[0]].register_forward_hook(hook))
         label_chunks: list[torch.Tensor] = []
-        with _inference(model):
+        with preserved(model), torch.no_grad():
             for index, batch in enumerate(loader):
                 if max_batches is not None and index >= max_batches:
                     break
@@ -206,29 +192,73 @@ def participation_ratio(x: torch.Tensor) -> float:
 # --- similarity ------------------------------------------------------------------
 
 
+def _gram(xc: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    gram = xc @ xc.T
+    return gram, gram.pow(2).sum().sqrt()
+
+
+class _Layer:
+    """One layer's features, and what linear CKA needs from them alone, each made once.
+
+    A layer at most N wide keeps its centred features. A wider one is only ever compared in
+    the Gram form, so it keeps its N x N Gram matrix instead, made from the same centring.
+    """
+
+    def __init__(self, x: torch.Tensor) -> None:
+        self.x = x.flatten(1)
+        self.n, self.d = self.x.shape
+        self.centred: torch.Tensor | None = None
+        self._constant: bool | None = None
+        self._norm: torch.Tensor | None = None
+        self._gram: tuple[torch.Tensor, torch.Tensor] | None = None
+
+    def constant(self) -> bool:
+        """Whether every example has the same features. The first call centres them."""
+        if self._constant is None:
+            xc = _centered(self.x)
+            self._constant = bool(xc.abs().max() < 1e-12)
+            if self.d <= self.n:
+                self.centred = xc
+            elif not self._constant:
+                self._gram = _gram(xc)
+        return self._constant
+
+    def norm(self) -> torch.Tensor:
+        if self._norm is None:
+            self._norm = (self.centred.T @ self.centred).pow(2).sum().sqrt()
+        return self._norm
+
+    def gram(self) -> tuple[torch.Tensor, torch.Tensor]:
+        if self._gram is None:
+            self._gram = _gram(self.centred)
+        return self._gram
+
+
+def _cka(a: _Layer, b: _Layer) -> float:
+    if a.n != b.n:
+        raise ValueError("x and y need the same number of examples")
+    # Past this test both layers are centred, so what is asked of them below exists.
+    if a.constant() or b.constant():
+        return 0.0
+    if max(a.d, b.d) <= a.n:
+        cross = (b.centred.T @ a.centred).pow(2).sum()
+        norm_x, norm_y = a.norm(), b.norm()
+    else:
+        (gram_x, norm_x), (gram_y, norm_y) = a.gram(), b.gram()
+        cross = (gram_x * gram_y).sum()
+    denominator = norm_x * norm_y
+    if denominator < 1e-300:
+        return 0.0
+    return float((cross / denominator).clamp(0.0, 1.0))
+
+
 def linear_cka(x: torch.Tensor, y: torch.Tensor) -> float:
     """Centred linear CKA between `(N, D1)` and `(N, D2)` features, in [0, 1].
 
     Uses the feature-space form when both dimensions are at most N and the Gram
     form otherwise, so the matrices it builds are always the smaller ones.
     """
-    xc, yc = _centered(x.flatten(1)), _centered(y.flatten(1))
-    if xc.shape[0] != yc.shape[0]:
-        raise ValueError("x and y need the same number of examples")
-    if xc.abs().max() < 1e-12 or yc.abs().max() < 1e-12:
-        return 0.0
-    if max(xc.shape[1], yc.shape[1]) <= xc.shape[0]:
-        cross = (yc.T @ xc).pow(2).sum()
-        norm_x = (xc.T @ xc).pow(2).sum().sqrt()
-        norm_y = (yc.T @ yc).pow(2).sum().sqrt()
-    else:
-        gram_x, gram_y = xc @ xc.T, yc @ yc.T
-        cross = (gram_x * gram_y).sum()
-        norm_x, norm_y = gram_x.pow(2).sum().sqrt(), gram_y.pow(2).sum().sqrt()
-    denominator = norm_x * norm_y
-    if denominator < 1e-300:
-        return 0.0
-    return float((cross / denominator).clamp(0.0, 1.0))
+    return _cka(_Layer(x), _Layer(y))
 
 
 def cka_matrix(
@@ -241,18 +271,21 @@ def cka_matrix(
     where `matrix` is a float64 `(len(rows), len(cols))` tensor.
     """
     rows = list(features_a)
+    # Each layer is centred, and its norm or Gram matrix made, once for the whole matrix.
+    layers_a = {name: _Layer(x) for name, x in features_a.items()}
     if features_b is None:
         matrix = torch.zeros(len(rows), len(rows), dtype=torch.float64)
         for i, a in enumerate(rows):
             for j in range(i, len(rows)):
-                value = linear_cka(features_a[a], features_a[rows[j]])
+                value = _cka(layers_a[a], layers_a[rows[j]])
                 matrix[i, j] = matrix[j, i] = value
         return rows, list(rows), matrix
     cols = list(features_b)
+    layers_b = {name: _Layer(x) for name, x in features_b.items()}
     matrix = torch.zeros(len(rows), len(cols), dtype=torch.float64)
     for i, a in enumerate(rows):
         for j, b in enumerate(cols):
-            matrix[i, j] = linear_cka(features_a[a], features_b[b])
+            matrix[i, j] = _cka(layers_a[a], layers_b[b])
     return rows, cols, matrix
 
 
@@ -794,7 +827,7 @@ def _run_ssl(ctx: Context, sink: Sink, opts: dict) -> None:
     max_batches = _opt_int(opts, "max_batches", 8)
     first: list[torch.Tensor] = []
     second: list[torch.Tensor] = []
-    with _inference(ctx.model):
+    with preserved(ctx.model), torch.no_grad():
         for index, (view1, view2) in enumerate(pairs):
             if max_batches is not None and index >= max_batches:
                 break
@@ -811,7 +844,7 @@ def _run_latent(ctx: Context, sink: Sink, opts: dict) -> None:
     max_batches = _opt_int(opts, "max_batches", 8)
     mus: list[torch.Tensor] = []
     log_vars: list[torch.Tensor] = []
-    with _inference(ctx.model):
+    with preserved(ctx.model), torch.no_grad():
         for index, batch in enumerate(ctx.loader):
             if max_batches is not None and index >= max_batches:
                 break
@@ -827,7 +860,7 @@ def _run_latent(ctx: Context, sink: Sink, opts: dict) -> None:
         return decode_on_device(z.to(ctx.device))
 
     shape = ctx.extra.get("image_shape")
-    with _inference(ctx.model):
+    with preserved(ctx.model), torch.no_grad():
         latent_report(
             sink,
             torch.cat(mus),

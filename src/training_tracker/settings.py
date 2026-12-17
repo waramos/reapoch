@@ -340,15 +340,29 @@ def _path(value: Any, base: Path | None) -> str | None:
         return None
 
 
+def _range(spec: _Key) -> str:
+    """The range a number must be in, naming only the bounds the setting has."""
+    if spec.high is None:
+        return f"must be at least {spec.low:g}"
+    if spec.low is None:
+        return f"must be at most {spec.high:g}"
+    return f"must be between {spec.low:g} and {spec.high:g}"
+
+
 def _number(value: Any, spec: _Key, whole: bool) -> tuple[Any, str | None]:
     if isinstance(value, bool) or not isinstance(value, int if whole else (int, float)):
         return None, "must be a whole number" if whole else "must be a number"
-    if not whole:
-        value = float(value)
-        if not math.isfinite(value):
-            return None, "must be a finite number"
+    if isinstance(value, float) and not math.isfinite(value):
+        return None, "must be a finite number"
+    # Compared before it becomes a float: an integer too large for one, such as 1
+    # followed by 400 zeros, is then refused for its range like any other.
     if (spec.low is not None and value < spec.low) or (spec.high is not None and value > spec.high):
-        return None, f"must be between {spec.low:g} and {spec.high:g}"
+        return None, _range(spec)
+    if not whole:
+        try:
+            value = float(value)
+        except OverflowError:  # too large for a float, and no bound on that side
+            return None, "must be a finite number"
     return value, None
 
 

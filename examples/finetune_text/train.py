@@ -165,12 +165,10 @@ def record_dataset_hash(
     is what `tt compare` reads to say whether two runs saw the same data.
     """
     path = Path(cache_path)
-    digest = hashlib.sha256()
     with path.open("rb") as handle:
-        while block := handle.read(1 << 20):
-            digest.update(block)
+        sha256 = hashlib.file_digest(handle, "sha256").hexdigest()
     fingerprint: dict[str, Any] = {
-        "sha256": digest.hexdigest(),
+        "sha256": sha256,
         "files": 1,
         "bytes": path.stat().st_size,
         "method": "content",

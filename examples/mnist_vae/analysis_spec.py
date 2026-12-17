@@ -17,10 +17,8 @@ All reconstructions decode the posterior mean, so latent sampling adds no noise.
 
 from __future__ import annotations
 
-import struct
-
 import torch
-from train import VAE, read_idx_images, vae_loss
+from train import VAE, read_idx_images, read_idx_labels, vae_loss
 
 from training_tracker.analysis import Context
 from training_tracker.sdk.datasets import resolve_alias
@@ -33,14 +31,6 @@ class AnalysisVAE(VAE):
         hidden = self.encoder(x)
         mu, log_var = self.mu(hidden), self.log_var(hidden)
         return self.decoder(mu), mu, log_var
-
-
-def read_idx_labels(path) -> torch.Tensor:  # noqa: ANN001
-    data = path.read_bytes()
-    magic, _count = struct.unpack(">II", data[:8])
-    if magic != 2049:
-        raise ValueError(f"{path} is not an IDX label file")
-    return torch.frombuffer(bytearray(data[8:]), dtype=torch.uint8).long()
 
 
 def build(request) -> Context:  # noqa: ANN001

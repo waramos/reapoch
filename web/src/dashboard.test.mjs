@@ -12,12 +12,13 @@ const result = await build({
       export { RegionMap, RegionPanel } from "./Region";
       export { SettingsProvider } from "./settings";
       export { RunResult, defaultColumns, rowUpdate, rowRemoved, runsFooter, streamUpdate } from "./Runs";
-      export { chartShape } from "./Chart";
-      export { LoggedOnce, MetricsTab } from "./RunDetail";
+      export { Chart, chartShape } from "./Chart";
+      export { LoggedOnce, MetricsTab, ProvenanceTab, appendScalars, appendSystem } from "./RunDetail";
       export { keysWithCurves, DiffTable } from "./Compare";
       export { default as worldmap } from "./worldmap.json";
       export { categoricalPalette, DEFAULT_OKABE_ITO, ELECTRICITY_COLORS } from "./colors";
-      export { createElement } from "react";
+      export { fmtWhen } from "./format";
+      export { createElement, __SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED as reactInternals } from "react";
       export { renderToStaticMarkup } from "react-dom/server";`,
     // As a file path: on Windows the URL's own path begins with a slash before the drive.
     resolveDir: fileURLToPath(new URL(".", import.meta.url)),
@@ -29,7 +30,7 @@ const result = await build({
   format: "esm",
   write: false,
 });
-const { SettingsProvider, chartShape, RunResult, defaultColumns, rowUpdate, rowRemoved, runsFooter, streamUpdate, Result, Scatter, MetricsTab, EnergyView, EnergyCharts, MixBar, RegionMap, RegionPanel, LoggedOnce, keysWithCurves, DiffTable, worldmap, ELECTRICITY_COLORS, BarsBlock, GalleryBlock, TableBlock, ReportSection, ScatterLegend, categoricalPalette, DEFAULT_OKABE_ITO, createElement, renderToStaticMarkup, plain, energyText, carbonText } = await import(
+const { Chart, reactInternals, SettingsProvider, chartShape, RunResult, defaultColumns, rowUpdate, rowRemoved, runsFooter, streamUpdate, Result, Scatter, MetricsTab, ProvenanceTab, EnergyView, EnergyCharts, MixBar, RegionMap, RegionPanel, LoggedOnce, appendScalars, appendSystem, fmtWhen, keysWithCurves, DiffTable, worldmap, ELECTRICITY_COLORS, BarsBlock, GalleryBlock, TableBlock, ReportSection, ScatterLegend, categoricalPalette, DEFAULT_OKABE_ITO, createElement, renderToStaticMarkup, plain, energyText, carbonText } = await import(
   `data:text/javascript;base64,${Buffer.from(result.outputFiles[0].text).toString("base64")}`
 );
 const render = (component, props) => renderToStaticMarkup(createElement(component, props));
@@ -432,4 +433,123 @@ test("a list that is cut leaves its count to the server", () => {
 test("a list that holds only part of the runs says so under the table", () => {
   assert.equal(runsFooter(3, 3), "3 run(s)");
   assert.match(runsFooter(501, 500), /500 newest of 501 runs.*sorting orders only these/);
+});
+
+
+test("secondary routes stay outside the initial JavaScript bundle", async () => {
+  const built = await build({
+    entryPoints: [fileURLToPath(new URL("main.tsx", import.meta.url))],
+    outdir: "dashboard-test-build", bundle: true, splitting: true, format: "esm",
+    loader: { ".css": "empty" }, write: false, metafile: true,
+  });
+  const entry = Object.values(built.metafile.outputs).find((output) => output.entryPoint?.endsWith("main.tsx"));
+  assert.ok(entry);
+  for (const name of ["RunDetail", "Compare", "Environments", "Hardware", "Queue"]) {
+    assert.ok(!Object.keys(entry.inputs).some((path) => path.endsWith(`/${name}.tsx`)), name);
+  }
+  assert.ok(entry.imports.filter((item) => item.kind === "dynamic-import").length >= 5);
+});
+
+test("metric chart inputs survive unrelated updates and refresh for data, axes and colours", () => {
+  // A small hook driver checks reference reuse; static markup alone cannot observe it.
+  const dispatcher = reactInternals.ReactCurrentDispatcher;
+  const previous = dispatcher.current;
+  const slots = [];
+  let cursor = 0;
+  let colour = () => "#0072b2";
+  dispatcher.current = {
+    useContext: () => ({ seriesColor: colour }),
+    useMemo: (make, deps) => {
+      const index = cursor++;
+      const old = slots[index];
+      if (!old || deps.some((value, i) => !Object.is(value, old.deps[i]))) {
+        slots[index] = { deps, value: make() };
+      }
+      return slots[index].value;
+    },
+  };
+  const findChart = (node) => {
+    if (!node || typeof node !== "object") return null;
+    if (node.type === Chart) return node;
+    return [node.props?.children].flat(Infinity).map(findChart).find(Boolean);
+  };
+  const props = {
+    metrics: { loss: { step: [1, 2, 3], t: [10, 20, 30], value: [0.5, 0.2, null] } },
+    startedAt: 5, xMode: "step", smooth: 0, logY: false, theme: "light", running: true,
+  };
+  const draw = (changes = {}) => {
+    cursor = 0;
+    return findChart(MetricsTab({ ...props, ...changes })).props;
+  };
+  try {
+    const first = draw();
+    assert.strictEqual(draw({ running: false }).lines, first.lines);
+    assert.strictEqual(draw({ smooth: 0.5, logY: true, theme: "dark" }).lines, first.lines);
+    assert.deepEqual(first.lines[0].x, [1, 2, 3]);
+    assert.strictEqual(first.lines[0].y, props.metrics.loss.value);
+    assert.deepEqual(draw({ xMode: "time" }).lines[0].x, [5, 15, 25]);
+    assert.deepEqual(draw({ xMode: "time", startedAt: 10 }).lines[0].x, [0, 10, 20]);
+    assert.deepEqual(draw({ xMode: "time", startedAt: null }).lines[0].x, [0, 10, 20]);
+    const metrics = { loss: { step: [1, 2], t: [10, 20], value: [0.8, 0.4] } };
+    assert.strictEqual(draw({ metrics }).lines[0].y, metrics.loss.value);
+    colour = () => "#d55e00";
+    assert.equal(draw().lines[0].color, "#d55e00");
+  } finally {
+    dispatcher.current = previous;
+  }
+});
+
+test("a live burst appends to each series once and gives what record-by-record appending gave", () => {
+  // The way records were appended before: a fresh copy of the series for every record.
+  const oneByOne = (current, records, fields) => {
+    const next = { ...current };
+    for (const record of records) {
+      for (const [key, value] of Object.entries(record.m)) {
+        const old = next[key] ?? Object.fromEntries(fields.map((f) => [f, []]));
+        next[key] = Object.fromEntries(fields.map((f) => [f, [...old[f], f === "value" ? value : record[f]]]));
+      }
+    }
+    return next;
+  };
+  const scalars = {
+    "train/loss": { step: [0, 1], t: [10, 11], value: [0.9, null] },
+    "val/score": { step: [1], t: [11], value: [0.2] },
+  };
+  const frozen = JSON.stringify(scalars);
+  const burst = [
+    { step: 2, t: 12, m: { "train/loss": 0.7, "lr": 0.001 } },
+    { step: 3, t: 13, m: { "train/loss": null } },
+    { step: 4, t: 14, m: { "train/loss": 0.5, "lr": 0.0005 } },
+  ];
+  const next = appendScalars(scalars, burst);
+  assert.deepEqual(next, oneByOne(scalars, burst, ["step", "t", "value"]));
+  assert.equal(JSON.stringify(scalars), frozen, "the state it was given is not changed");
+  assert.equal(next["val/score"], scalars["val/score"], "a series the burst did not touch is kept as it was");
+  assert.notEqual(next["train/loss"], scalars["train/loss"]);
+  const system = { "gpu/util": { t: [1], value: [50] } };
+  const sysBurst = [{ t: 2, m: { "gpu/util": 60, "cpu/util": 5 } }, { t: 3, m: { "gpu/util": 70 } }];
+  assert.deepEqual(appendSystem(system, sysBurst), oneByOne(system, sysBurst, ["t", "value"]));
+  assert.deepEqual(system, { "gpu/util": { t: [1], value: [50] } });
+  assert.deepEqual(appendScalars(scalars, []), scalars);
+});
+
+test("a run's start is shown as the time today, the day this year, and the date before", () => {
+  const at = (...parts) => new Date(...parts).getTime() / 1000;
+  const now = at(2026, 11, 15, 18, 30);
+  assert.equal(fmtWhen(at(2026, 11, 15, 9, 5, 59), now), "09:05");
+  assert.equal(fmtWhen(at(2026, 0, 2, 23, 0), now), "01-02 23:00");
+  assert.equal(fmtWhen(at(2025, 11, 31, 23, 59), now), "2025-12-31");
+  assert.equal(fmtWhen(null, now), "–");
+});
+
+test("a run's Code section names artifacts/dirty.patch only where the server found it", () => {
+  const changes = (code, patch_saved) => {
+    const html = render(ProvenanceTab, { detail: { run: null, provenance: { code }, patch_saved } });
+    return html.match(/uncommitted changes<\/th><td>([^<]*)</)[1];
+  };
+  assert.equal(changes({ dirty: true }, true), "yes (saved as artifacts/dirty.patch)");
+  // Untracked files only, a patch over 5 MB, capture.git_patch off, or imported without it.
+  assert.equal(changes({ dirty: true }, false), "yes (no patch saved)");
+  assert.equal(changes({ dirty: true, source: "launcher" }, false), "yes, as the launching machine reported (no patch saved)");
+  assert.equal(changes({ dirty: false }, false), "no");
 });

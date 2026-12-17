@@ -83,6 +83,15 @@ def read_idx_images(path: Path) -> torch.Tensor:
     return images.view(count, 1, rows, cols).float() / 255.0
 
 
+def read_idx_labels(path: Path) -> torch.Tensor:
+    """Read an MNIST IDX label file into a long tensor."""
+    data = path.read_bytes()
+    magic, _count = struct.unpack(">II", data[:8])
+    if magic != 2049:
+        raise ValueError(f"{path} is not an IDX label file")
+    return torch.frombuffer(bytearray(data[8:]), dtype=torch.uint8).long()
+
+
 def load_data(run, cfg) -> tuple[torch.Tensor, torch.Tensor, str]:  # noqa: ANN001
     if cfg.data != "synthetic":
         try:

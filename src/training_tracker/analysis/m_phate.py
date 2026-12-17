@@ -42,6 +42,7 @@ import torch
 
 from . import Context, Sink, Skip, timer
 from .activations import comparable, layer_activations, read_history, spread
+from .hooks import _unshared
 
 __all__ = ["ANALYSES", "embed", "m_phate"]
 
@@ -153,11 +154,13 @@ def _from_checkpoints(
     if len(states) < 3 or ctx.inputs is None or not ctx.layers:
         return None
     layers = list(dict.fromkeys(ctx.layers))
+    chosen = [states[index] for index in spread(len(states), max_timepoints)]
+    # A state that is the model's own would be overwritten by those loaded before it.
+    chosen = [(step, _unshared(ctx.model, state)) for step, state in chosen]
     original = copy.deepcopy(ctx.model.state_dict())
     steps, snapshots = [], []
     try:
-        for index in spread(len(states), max_timepoints):
-            step, state = states[index]
+        for step, state in chosen:
             ctx.model.load_state_dict(state)
             snapshots.append(layer_activations(ctx.model, layers, ctx.inputs[:128]))
             steps.append(step)

@@ -27,6 +27,7 @@ from .._util import read_jsonl, safe_join, sha256_file, unreadable_jsonl_tail
 from ..paths import models_dir, runs_dir
 from . import registry
 from .analysis import list_results
+from .compare import _object, provenance_section
 from .reader import RunReader, find_run, is_run_dir, list_runs
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -39,8 +40,8 @@ _MODEL_REF = re.compile(r"model:([a-z0-9][a-z0-9._-]*)(?::v?(\d+))?")
 def run_node(reader: RunReader) -> dict[str, Any]:
     meta = reader.meta()
     provenance = reader.provenance()
-    backend = provenance.get("backend") or {}
-    code = provenance.get("code") or {}
+    backend = provenance_section(provenance, "backend")
+    code = provenance_section(provenance, "code")
     return {
         "type": "run",
         "id": reader.id,
@@ -64,6 +65,17 @@ def model_node(version: dict[str, Any]) -> dict[str, Any]:
         "step": version.get("step"),
         "run_id": version.get("run_id"),
     }
+
+
+def _used_model(name: Any, version: Any, home: Path | None = None) -> dict[str, Any]:
+    """`registry.get_model` for the name and version a lineage record gives.
+
+    A record from someone else's bundle can give a version that is not a whole number,
+    such as a list, which the registry cannot look up: it names no version.
+    """
+    if version is not None and (isinstance(version, bool) or not isinstance(version, int)):
+        raise LookupError("a model version is a whole number")
+    return registry.get_model(name, version, home)
 
 
 def _all_model_versions(home: Path | None) -> list[dict[str, Any]]:
@@ -93,21 +105,20 @@ def _run_root(run_id: Any, home: Path | None) -> Path | None:
 
 def declared_inputs(reader: RunReader) -> list[dict[str, Any]]:
     """Inputs the run declared through `use_checkpoint`, `use_model` and `use_run`."""
-    return [r for r in read_jsonl(reader.paths.lineage) if r.get("type")]
+    return [r for r in read_jsonl(reader.paths.lineage) if isinstance(r, dict) and r.get("type")]
 
 
 def inputs(reader: RunReader) -> dict[str, Any]:
     provenance = reader.provenance()
+    environment = provenance_section(provenance, "environment")
     return {
         "datasets": [
-            {"alias": alias, **fingerprint}
-            for alias, fingerprint in (provenance.get("datasets") or {}).items()
+            {"alias": alias, **_object(fingerprint)}
+            for alias, fingerprint in provenance_section(provenance, "datasets").items()
         ],
         "declared": declared_inputs(reader),
-        "code": provenance.get("code") or {},
-        "environment": {
-            k: v for k, v in (provenance.get("environment") or {}).items() if k != "packages"
-        },
+        "code": provenance_section(provenance, "code"),
+        "environment": {k: v for k, v in environment.items() if k != "packages"},
     }
 
 
@@ -124,18 +135,19 @@ def outputs(reader: RunReader, home: Path | None = None) -> dict[str, Any]:
 def parents(reader: RunReader, home: Path | None = None) -> list[dict[str, Any]]:
     """Runs and models this run was built from, resolved to nodes where they still exist."""
     found: list[dict[str, Any]] = []
-    seen: set[tuple[Any, ...]] = set()
+    # A list, not a set: a record from someone else's bundle can name a model with a list.
+    seen: list[tuple[Any, ...]] = []
 
     def add(node: dict[str, Any], via: str) -> None:
         key = (node["type"], node.get("id") or (node.get("name"), node.get("version")))
         if key not in seen:
-            seen.add(key)
+            seen.append(key)
             found.append({**node, "via": via})
 
     for record in declared_inputs(reader):
         if record["type"] == "model" and record.get("name"):
             try:
-                add(model_node(registry.get_model(record["name"], record.get("version"), home)),
+                add(model_node(_used_model(record["name"], record.get("version"), home)),
                     "used model")  # fmt: skip
             except LookupError:
                 add({"type": "model", "name": record["name"], "version": record.get("version"),
@@ -156,9 +168,10 @@ def parents(reader: RunReader, home: Path | None = None) -> list[dict[str, Any]]
 
 def children(reader: RunReader, home: Path | None = None) -> list[dict[str, Any]]:
     """Runs that declared this run, one of its checkpoints, or one of its models as an input."""
-    my_models = {
+    # A list, not a set: another run's record, from someone else's bundle, can name a list.
+    my_models = [
         (v["name"], v["version"]) for v in _all_model_versions(home) if v.get("run_id") == reader.id
-    }
+    ]
     found = []
     for other in list_runs(home):
         if other.id == reader.id:
@@ -379,6 +392,17 @@ def verify(reader: RunReader, home: Path | None = None) -> dict[str, Any]:
 # --- reproduction -----------------------------------------------------------
 
 
+def patch_saved(reader: RunReader) -> bool:
+    """Whether the run holds `artifacts/dirty.patch`, which a dirty run need not.
+
+    There is none when the only changes were untracked files, the patch was over 5 MB,
+    `capture.git_patch` was off, the run was imported without `--include-patch`, or the
+    launcher reported the changes.
+    """
+    path = safe_join(reader.paths.artifacts_dir, "dirty.patch")
+    return path is not None and path.is_file()
+
+
 def reproduce(reader: RunReader, cwd: Path | None = None) -> dict[str, Any]:
     """Compare what a run recorded with the present state of code, hardware and data.
 
@@ -392,8 +416,8 @@ def reproduce(reader: RunReader, cwd: Path | None = None) -> dict[str, Any]:
 
     provenance = reader.provenance()
     launch = reader.launch()
-    code = provenance.get("code") or {}
-    environment = provenance.get("environment") or {}
+    code = provenance_section(provenance, "code")
+    environment = provenance_section(provenance, "environment")
     checks: list[dict[str, Any]] = []
     # The directory and environment an imported run recorded were written by
     # someone else. Following them would run git in, or read a lock file from,
@@ -409,13 +433,21 @@ def reproduce(reader: RunReader, cwd: Path | None = None) -> dict[str, Any]:
         checks.append({"name": name, "recorded": recorded, "current": current, "status": status,
                        "note": note})  # fmt: skip
 
-    now_code, _ = git_info(cwd or (Path(recorded_cwd) if recorded_cwd else None))
+    if cwd is None and isinstance(recorded_cwd, str) and recorded_cwd:
+        cwd = Path(recorded_cwd)
+    now_code, _ = git_info(cwd)
     check("commit", code.get("commit"), now_code.get("commit"))
     if code.get("dirty"):
+        if patch_saved(reader):
+            note = "the run had uncommitted changes; they are saved as artifacts/dirty.patch"
+        elif code.get("source") == "launcher":
+            note = "the launching machine reported uncommitted changes; no patch of them was saved"
+        else:
+            note = "the run had uncommitted changes; no patch of them was saved"
         checks.append({
             "name": "uncommitted changes", "recorded": True, "current": now_code.get("dirty"),
             "status": "differs" if not now_code.get("dirty") else "unknown",
-            "note": "the run had uncommitted changes; they are saved as artifacts/dirty.patch",
+            "note": note,
         })  # fmt: skip
     else:
         check(
@@ -424,7 +456,7 @@ def reproduce(reader: RunReader, cwd: Path | None = None) -> dict[str, Any]:
             not now_code.get("dirty") if now_code.get("available") else None,
         )  # noqa: E501
 
-    hardware = provenance.get("hardware") or {}
+    hardware = provenance_section(provenance, "hardware")
     current_hardware = system_info()
     check("hardware fingerprint", hardware.get("fingerprint"), current_hardware.get("fingerprint"))
     check("gpu driver", hardware.get("gpu_driver"), current_hardware.get("gpu_driver"))
@@ -432,15 +464,15 @@ def reproduce(reader: RunReader, cwd: Path | None = None) -> dict[str, Any]:
     spec = (
         {}
         if imported
-        else (
-            (provenance.get("local") or {}).get("launched_as")
+        else _object(
+            provenance_section(provenance, "local").get("launched_as")
             or environment.get("launched_as")
             or launch.get("environment")
-            or {}
         )
     )
-    if environment.get("kind") == "pixi" and spec.get("manifest"):
-        lock = Path(spec["manifest"]).parent / "pixi.lock"
+    manifest = spec.get("manifest")
+    if environment.get("kind") == "pixi" and isinstance(manifest, str) and manifest:
+        lock = Path(manifest).parent / "pixi.lock"
         check("environment lockfile", environment.get("lock_sha256"),
               sha256_file(lock) if lock.is_file() else None)  # fmt: skip
     else:
@@ -448,7 +480,8 @@ def reproduce(reader: RunReader, cwd: Path | None = None) -> dict[str, Any]:
               "not inspected: compare `pip freeze` inside the environment with the recorded "
               "package list")  # fmt: skip
 
-    for alias, recorded in (provenance.get("datasets") or {}).items():
+    for alias, recorded in provenance_section(provenance, "datasets").items():
+        recorded = _object(recorded)
         try:
             current = fingerprint_path(
                 resolve_alias(alias),
@@ -462,7 +495,7 @@ def reproduce(reader: RunReader, cwd: Path | None = None) -> dict[str, Any]:
         if record["type"] == "model" and record.get("name"):
             name, used = record["name"], record.get("version")
             try:
-                current_hash = registry.get_model(name, used).get("sha256")
+                current_hash = _used_model(name, used).get("sha256")
             except LookupError:
                 current_hash = None
             check(f"model {name} v{used}", record.get("sha256"), current_hash)
@@ -475,22 +508,23 @@ def reproduce(reader: RunReader, cwd: Path | None = None) -> dict[str, Any]:
                       f"a command naming {name} without a version would now load v{latest}; "
                       f"pin it with model:{name}:v{used}")  # fmt: skip
         elif record["type"] == "checkpoint" and record.get("sha256"):
-            still_known = bool(find_hash(record["sha256"]))
+            # A hash that is not text, as someone else's bundle can hold, names no file.
+            still_known = isinstance(record["sha256"], str) and bool(find_hash(record["sha256"]))
             note = None if still_known else "no file with this hash is recorded in the store"
             check(f"checkpoint {record.get('file')}", True, still_known or None, note)
 
     command = (
         launch.get("command")
         or launch.get("recorded_command")  # where `tt import` moves it
-        or (provenance.get("command") or {}).get("argv")
-        or []
+        or provenance_section(provenance, "command").get("argv")
     )
-    command = redact_argv(list(command))
+    # A bundle can hold anything where the command belongs; only a list is a command line.
+    command = redact_argv(command if isinstance(command, list) else [])
     command_note = None
     if any(REDACTED in arg for arg in command if isinstance(arg, str)):
         command_note = "This command contains <redacted> and cannot be rerun as printed."
-    backend = (provenance.get("backend") or {}).get("backend") or launch.get("backend")
-    seed = (provenance.get("seed") or {}).get("value")
+    backend = provenance_section(provenance, "backend").get("backend") or launch.get("backend")
+    seed = provenance_section(provenance, "seed").get("value")
     rerun = ["tt", "run"] + (["--backend", backend] if backend else []) + ["--"] + list(command)
     return {
         "run_id": reader.id,

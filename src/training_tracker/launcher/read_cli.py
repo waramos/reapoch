@@ -5,13 +5,13 @@ from __future__ import annotations
 import argparse
 import difflib
 import fnmatch
+import heapq
 import json
 import math
 import re
 import socket
 import sys
 import time
-from datetime import datetime
 from typing import Any
 
 from .._util import read_json
@@ -23,6 +23,7 @@ from ..store.reader import (
     MetricNotFound,
     RunAmbiguous,
     RunNotFound,
+    _number,
     find_run,
     list_runs,
     run_process_alive,
@@ -191,6 +192,12 @@ def lookup_error(exc: LookupError) -> ReadError | None:
 
 def json_document(value: Any) -> str:
     """Replace non-finite numbers, recording their paths in their containing object."""
+    try:
+        # Most documents hold no non-finite number and are written as they are. json.dumps
+        # refuses one that does, and the walk below replaces it and records where it was.
+        return json.dumps(value, ensure_ascii=False, allow_nan=False, default=str)
+    except ValueError:
+        pass
 
     def clean(item: Any, paths: list[str], path: str) -> Any:
         if isinstance(item, float) and not math.isfinite(item):
@@ -279,7 +286,6 @@ def metric_table(summary: dict[str, dict]) -> str:
 def cmd_metrics(args: argparse.Namespace) -> int:
     reader = find_run(args.run)
     source = reader.untrusted_source()
-    series = reader.series()
     if not args.names:
         summary = reader.summary()
         if args.json:
@@ -300,6 +306,7 @@ def cmd_metrics(args: argparse.Namespace) -> int:
         else:
             print(metric_table(summary))
         return 0
+    series = reader.series()
     selected = []
     for pattern in args.names:
         matches = (
@@ -362,13 +369,17 @@ def thin(points: list, limit: int) -> list:
         )
     if len(keep) > limit:
         raise ReadError("--points is too small to retain the first, last, minimum and maximum")
-    # Fill the largest gaps first so anchors do not crowd out the rest of the curve.
+    # Fill the largest gaps first, the leftmost of equal ones first, so anchors do not
+    # crowd out the rest of the curve. A heap gives the next gap without sorting again.
+    ordered = sorted(keep)
+    gaps = [(left - right, left, right) for left, right in zip(ordered, ordered[1:], strict=False)]
+    heapq.heapify(gaps)
     while len(keep) < limit:
-        ordered = sorted(keep)
-        left, right = max(
-            zip(ordered, ordered[1:], strict=False), key=lambda pair: pair[1] - pair[0]
-        )
-        keep.add((left + right) // 2)
+        _, left, right = heapq.heappop(gaps)
+        middle = (left + right) // 2
+        keep.add(middle)
+        heapq.heappush(gaps, (left - middle, left, middle))
+        heapq.heappush(gaps, (middle - right, middle, right))
     return [points[i] for i in sorted(keep)]
 
 
@@ -430,7 +441,7 @@ def process_alive(status: dict) -> bool | None:
 
 def _duration_text(seconds: float | None) -> str:
     """`12s`, `3m 05s` or `1h 02m`; `-` when there is no value."""
-    if seconds is None:
+    if _number(seconds) is None:
         return "-"
     seconds = int(seconds)
     if seconds < 60:
@@ -442,6 +453,8 @@ def _duration_text(seconds: float | None) -> str:
 
 def _status_cells(row: dict) -> list[str]:
     """One run of `tt status` in words: local time, durations, `alive` or `gone`."""
+    from .cli import _fmt_time
+
     started = row["started_at"]
     alive = row["alive"]
     cells = [
@@ -449,7 +462,7 @@ def _status_cells(row: dict) -> list[str]:
         row["name"],
         row["project"],
         row["state"],
-        datetime.fromtimestamp(started).strftime("%Y-%m-%d %H:%M:%S") if started else "-",
+        _fmt_time(started, "%Y-%m-%d %H:%M:%S"),
         stale_duration_text(row, _duration_text, short=True) or _duration_text(row["elapsed_s"]),
         row["last_step"],
         # How long ago the run last wrote a metric; a long time means it is stuck.

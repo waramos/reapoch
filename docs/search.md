@@ -89,7 +89,7 @@ When it does not fit, the plan says how many candidates would. The disk figure i
 | Option | Meaning |
 |---|---|
 | `--grid KEY=V1,V2` | Values to try, every combination; `--random N` samples N of them |
-| `--space KEY=KIND:...` | A range to draw from: `float:LOW:HIGH`, `log:LOW:HIGH` (uniform in the logarithm, for rates), `int:LOW:HIGH`, `choice:A,B`. With `--random N`, or `--sampler optuna` |
+| `--space KEY=KIND:...` | A range to draw from: `float:LOW:HIGH`, `log:LOW:HIGH` (uniform in the logarithm, for rates), `int:LOW:HIGH`, `choice:A,B`. LOW and HIGH are finite numbers, LOW below HIGH (and above 0 for `log`), and HIGH - LOW is a finite number too. With `--random N`, or `--sampler optuna` |
 | `--cuts E1,E2` | The epochs at which candidates are compared. This is what makes the sweep a search |
 | `--keep K1,K2` | How many continue after each cut. Default: the best third each time, rounded up |
 | `--cut-window N` | Rank a cut on the mean of each candidate's last N values; default 3. `1` ranks on the epoch of the cut alone |
@@ -184,7 +184,7 @@ The record stays in this store. `tt export` and `tt pull` carry a search's runs 
 
 ## What has been tested
 
-See [limits.md](limits.md) for the full statement. In short: the arithmetic is unit-tested; the search is tested end to end by starting real processes of a small script (cuts, resumes, failures, the time allowance, the audit, Optuna through a stand-in); the Trainer and the nuclei example are tested under a budget on the CPU; and one real search of the nuclei U-Net ran on a CPU. The GPU search described above was supplied as evidence; Windows searches have run only in automated tests.
+See [limits.md](limits.md) for the full statement. In short: the arithmetic is unit-tested; the search is tested end to end by starting real processes of a small script (cuts, resumes, failures, the time allowance, the audit, Optuna through a stand-in); the Trainer and the nuclei example are tested under a budget on the CPU; and one real search of the nuclei U-Net ran on a CPU. The GPU search described below ran on a hosted GPU; Windows searches have run only in automated tests.
 
 `--cut-window N` ranks each cut by the mean of the last N recorded metric values up to that cut (fewer if unavailable); N must be at least 1 and defaults to 3: one epoch's validation score moves more than candidates differ, and the comparison below found a single epoch never the better rule. `--cut-window 1` ranks on the epoch of the cut alone, as a search recorded before the window existed did. The plan accepts and shows it without changing the forecast. With noise, the spread is computed over each seed's mean over the same window, rather than averaging epoch spreads. The report names that choice. A gap described as “clear of seed noise at this epoch” says nothing about whether the order holds at the end; noise was measured at one configuration. The report identifies the first cut as the audit's scope and says when nothing dropped at a cut was trained on.
 

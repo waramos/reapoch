@@ -58,7 +58,7 @@ This document specifies the architecture. Section 20 defines the build order, re
 
 ### Constraints that drive the design
 
-1. **The development GPU is outside ROCm's official support list, and there are two ways to train on it anyway.** The first is a nightly ROCm build of PyTorch for Windows, the preferred GPU backend for now: a torch 2.15 pre-release with the `gfx1010` device package, in a plain Python 3.12 virtual environment rather than a pixi environment. In the authors' measurements on a convolutional vision workload it ran at about 12x the speed of the CPU and 33x that of `torch-directml`. This was measured on the author's machine before this project existed; the repository holds no script or stored result that reproduces it, and a reproducible benchmark is planned. It is unofficial for this card, nightlies are dated rather than versioned, and a later nightly may drop the device package. The second is `torch-directml`, pinned in its pixi environment to torch 2.4.1 on Python 3.11. Microsoft describes DirectML as being in maintenance mode (section 22), so that backend is frozen but stable. The two builds both install as `torch` and cannot share an environment. Neither can be assumed, so **the backend must be swappable per run** (section 8).
+1. **The development GPU is outside ROCm's official support list, and there are two ways to train on it anyway.** The first is a nightly ROCm build of PyTorch for Windows, the preferred GPU backend for now: a torch 2.15 pre-release with the `gfx1010` device package, in a plain Python 3.12 virtual environment rather than a pixi environment. In the authors' measurements on a convolutional vision workload it ran at about 12x the speed of the CPU and 33x that of `torch-directml`. This was measured on the author's machine before this project existed; the repository holds no script or stored result that reproduces it. The repository's own benchmark, `examples/nuclei_unet`, has run this card on Linux only: at 16 base channels, 52 to 65 images/s under AMD's nightly ROCm build against 9.6 on the CPU, at the same validation Dice of 0.893 ([docs/limits.md](docs/limits.md)); DirectML has not run it. The nightly build is unofficial for this card, nightlies are dated rather than versioned, and a later nightly may drop the device package. The second is `torch-directml`, pinned in its pixi environment to torch 2.4.1 on Python 3.11. Microsoft describes DirectML as being in maintenance mode (section 22), so that backend is frozen but stable. The two builds both install as `torch` and cannot share an environment. Neither can be assumed, so **the backend must be swappable per run** (section 8).
 2. **Training environments do not share a Python version.** The DirectML environment is Python 3.11, ROCm builds target their own Python version, and Kaggle has its own. Anything imported by a training script must install everywhere.
 3. **8 GB of VRAM.** Out-of-memory failures, effective batch size under gradient accumulation, and peak VRAM are routine concerns, and DirectML exposes no `torch.cuda` memory API to read them from.
 4. **One GPU.** Jobs run one at a time. Sweeps are a queue, not a scheduler.
@@ -86,7 +86,7 @@ These are the reasons to build rather than adopt. They describe the tools as the
 
 1. **Backend truth.** None of the tools we used recorded which compute backend actually executed a run, or flagged a "GPU" run that had silently fallen back to the CPU. We have had that failure happen.
 2. **AMD telemetry on Windows.** The GPU metrics we saw in these tools came from NVIDIA's management library. We found nothing that reports GPU load and VRAM for an AMD card running under DirectML on Windows.
-3. **Where the time goes.** The tools we used log step time as one number. In our own benchmarking, a naive end-to-end GPU timing understated compute throughput by about 10x, because it was mostly measuring host-to-device transfer. This was measured on the author's machine before this project existed; the repository holds no script or stored result that reproduces it, and a reproducible benchmark is planned. Training needs the same separation.
+3. **Where the time goes.** The tools we used log step time as one number. In our own benchmarking, a naive end-to-end GPU timing understated compute throughput by about 10x, because it was mostly measuring host-to-device transfer. This was measured on the author's machine before this project existed; the repository holds no script or stored result that reproduces it. Training needs the same separation.
 4. **Environment as data.** Lockfile hash, environment name, driver version, and exact torch build were not first-class in any of them, yet they are what differs between a run that works and one that does not.
 5. **Portable offline runs.** A run made on Kaggle should land in the same store as a local run, with no account or sync service.
 6. **Research discipline.** None of them asked for a prediction before the result exists, or tied a run to a declared baseline.
@@ -107,7 +107,7 @@ Another general experiment tracker is not a contribution. The defensible positio
 6. **Platform differences live behind probes.** Core code uses `pathlib`, stores no drive letters, and uses no POSIX-only or Windows-only mechanism without a counterpart.
 7. **Human-readable first.** JSON and JSONL, inspectable with a text editor. Binary formats only where size forces it.
 8. **Append, do not rewrite.** Append-only files survive crashes and avoid Windows file-locking problems.
-9. **Works offline.** No CDN, no telemetry, no network calls.
+9. **Works offline.** No CDN and no telemetry. A network call happens only where the user turned one on (an electricity price, a live generation mix) or asked for one (`tt pull` over the user's own `ssh` or `colab ssh`, and the package tool that `tt env create` runs).
 
 ---
 
@@ -214,7 +214,7 @@ The store holds command lines, uncommitted diffs, logs and checkpoints. On Linux
 | `metrics/system.jsonl` | Appended | Telemetry samples; also serves as the heartbeat |
 | `metrics/timing.jsonl` | Appended | Step phase breakdown for profiled steps |
 | `events.jsonl` | Appended | Lifecycle, warnings, fallback detections, OOM, resume markers |
-| `annotations.jsonl` | Appended | Edits made later from the dashboard or CLI: tags, the note, archive flag |
+| `annotations.jsonl` | Appended | Edits made later from the dashboard or CLI: tags, the note, archive flag. Readers take only lists of strings as tags and only `true` or `false` as the flag, as those two write them |
 | `lineage.jsonl` | Appended | Inputs the run declared: a registered model, a checkpoint file, another run (section 20) |
 | `stdout.log`, `stderr.log` | Appended | Captured by the launcher |
 | `supervisor.log` | Appended, optional | The supervisor's own `[tt]` messages, written only for a run started with `tt run --detach` (it has no terminal to print them to). Older runs and foreground runs lack it |
@@ -224,16 +224,9 @@ The store holds command lines, uncommitted diffs, logs and checkpoints. On Linux
 | `analysis/` | By `tt analyze` | One JSON record per analysis result and `manifest.jsonl`; images go under `artifacts/analysis/` |
 | `control/stop` | Atomically replaced to request stop; removed to cancel | JSON `{"kind":"step"}` or `{"kind":"epoch"}`; an empty legacy file means `step` |
 
-Electricity prices use a validated static daily mirror before allowed provider
-requests. The default `energy.mirror` is
-`https://raw.githubusercontent.com/waramos/reapoch-energy-data/main`, scoped by
-`DEFAULT_MIRROR_SOURCES` to Energinet DK1 and DK2. Settings provenance distinguishes
-this default from an explicit URL (all sources); an empty string disables it.
-The existing price-selection, cache, retry, offline and cache-only gates apply;
-`energy.live` controls generation separately. Invalid or unreachable mirrors
-fail without provider fallback; only HTTP 404 permits fallback, never for
-Energinet. The builder is maintained in
-[reapoch-energy-data](https://github.com/waramos/reapoch-energy-data).
+The default electricity-price mirror (`energy.mirror`, for Energinet DK1 and DK2
+only: `DEFAULT_MIRROR_SOURCES` in `store/prices.py`) and its rules are in
+[docs/energy.md](docs/energy.md#an-optional-static-mirror).
 
 
 `config.json` is JSON rather than YAML because the standard library cannot write YAML and the SDK takes no dependencies. Hand-written configuration files may be TOML, read with `tomllib`.
@@ -272,7 +265,7 @@ new text readers still accept legacy comparisons. See docs/json.md for details.
 - `t` is Unix time in seconds.
 - Metric keys use `/` for grouping, which the dashboard turns into chart sections.
 - NaN and infinities are written as the strings `"NaN"`, `"Infinity"`, `"-Infinity"`, since JSON has no literals for them. The first occurrence per key also writes a `nonfinite_metric` event.
-- Writers buffer and flush at most once per second. Readers ignore a trailing partial line, which is what a crash leaves behind.
+- Writers buffer and flush at most once per second. Readers ignore a trailing partial line, which is what a crash leaves behind, and skip any other line that does not parse, as a crafted file's can be, and any line nested more than 100 levels deep, except in `metrics/scalars.jsonl`, whose readers keep only a point's step, time and numbers. A JSON file nested more than 100 levels deep is read as unreadable. The SDK keeps what it writes within that: in a config, an event field, an artifact or input record, a provenance amendment or a backend descriptor, containers nested more than 64 levels deep are replaced by `[nested too deeply]`, with one warning per run, and `tt promote` bounds a model's record at 100 levels the same way. Scalars and step timings, which hold only numbers, are not checked.
 
 ### Machine stops and checkpoint durability
 
@@ -291,11 +284,6 @@ without a size remain eligible. The optional `checkpoint_damaged` event has
 `file`, `step`, `recorded_size` and `size_found`; old readers ignore this event.
 The manager's `damaged()` entries retain the original manifest fields and add
 `size_found`. Equal-size corruption still needs `tt verify`'s hash check.
-
-Linux AMD telemetry reads labelled edge, junction and memory sensors as
-`gpu/temp_c`, `gpu/temp_hotspot_c` and `gpu/temp_mem_c` (degrees Celsius), matching
-Windows. Without labels, `temp1_input` supplies `gpu/temp_c`. Unreadable sensors
-are omitted. These optional sample keys require no schema version change.
 
 ### Single writer rule
 
@@ -318,6 +306,9 @@ processes preserve each other's declarations; scalar logs still require one writ
         metrics/scalars.jsonl, status.json, or stdout.log has been modified
         within STALE_AFTER_S (60 seconds), and either status.json names a
         different host or neither pid nor supervisor_pid is alive on this host.
+
+ unknown: derived when status.json holds a state that is not text, which only a
+          crafted file does.
 ```
 
 `queued` is a state of a queue entry, not of a run. A run directory is created only when a job starts.
@@ -328,15 +319,11 @@ processes preserve each other's declarations; scalar logs still require one writ
 
 `tt resume` refuses two kinds of run. An imported run is never relaunched, because its command, environment and directory were written on another machine. A run whose command held a credential cannot be relaunched from its record, because the record holds `<redacted>` in its place (section 19).
 
-Representation and SSL analysis results now use analysis schema 2: rank data
-includes the attainable rank and a nullable collapse verdict with its reason.
-The analysis reader continues to accept schema 1 records unchanged; the dashboard
-accepts their boolean verdict and missing attainable rank. Other analysis kinds
-retain schema 1.
-
 ### Schema versioning
 
 `run.json` carries `schema_version`, currently 1, and `tt validate` reports a run whose version is different. No migration command has been built; one will be needed the first time the format changes.
+
+Analysis records carry their own schema: representation and SSL results are at 2 (rank data with the attainable rank, and a collapse verdict that may be null, with its reason), other kinds at 1. The reader and the dashboard accept schema 1 records, with their boolean verdict and no attainable rank.
 
 ---
 
@@ -561,9 +548,9 @@ Training code can branch on these, and every run records the flags it ran with.
 
 | Target | GPU | OS | Torch backend | Python | Status and notes |
 |---|---|---|---|---|---|
-| Older AMD GPU, preferred path | RX 5700 XT (RDNA1) | Windows 11, Linux (Ubuntu kernel 7.0) | ROCm nightly (Windows; on Linux AMD's TheRock nightly, installed by `tt env create --torch rocm --gpu-target gfx1010`, which takes AMD's nightly index for this series) | 3.12 | Tested on Windows and Linux ([docs/limits.md](docs/limits.md)). Unofficial for this card; PyTorch's Linux `rocm10.0` wheel lacks `gfx1010`. Validate each nightly with `tt doctor --smoke`. |
+| Older AMD GPU, preferred path | RX 5700 XT (RDNA1) | Windows 11, Linux (Ubuntu kernel 7.0) | ROCm nightly (Windows; on Linux AMD's TheRock nightly, installed by `tt env create --torch rocm --gpu-target gfx1010`, which takes AMD's nightly index for this series) | 3.12 | Tested on Linux ([docs/limits.md](docs/limits.md)). On Windows it was the GPU backend before this project and when it began; today's nightly has not run the current smoke test there ([docs/windows-check.md](docs/windows-check.md)). Unofficial for this card; PyTorch's Linux `rocm10.0` wheel lacks `gfx1010`. Validate each nightly with `tt doctor --smoke`. |
 | Older AMD GPU, fallback | RX 5700 XT (RDNA1) | Windows 11 | `torch-directml`, torch 2.4.1 pinned | 3.11 | Tested. Frozen but stable. CPU for small models. |
-| Hosted notebooks | NVIDIA, as provided by the service | Linux | CUDA | The service's | Tested on one Google Colab Tesla T4 (driver 580.82.07, torch 2.14.1+cu130; 3 seeds × 20 epochs of nuclei U-Net, 10 of 10 check steps passed) and imported as bundles (section 11). Other services and GPUs remain untested. |
+| Hosted notebooks | NVIDIA, as provided by the service | Linux | CUDA | The service's | Tested on Google Colab's Tesla T4, L4 and A100 (driver 580.82.07, torch 2.14.1+cu130; 3 seeds × 20 epochs of the nuclei U-Net on each, 10 of 10 check steps passed); runs came home live with `tt pull` and as imported bundles (section 11). Other services and GPUs remain untested. |
 | Apple Silicon | The chip's integrated GPU | macOS | MPS | 3.12 in the check kit | Written, untested. The backend and the macOS probes have run against fakes only; `scripts/remote_check/mac.sh` is the kit that checks them on a Mac. |
 | Newer AMD GPUs on Windows | RDNA3 and RDNA4 cards on AMD's support list | Windows 11 | AMD's PyTorch on Windows | 3.12 | Planned, untested. When this was written, AMD's matrix for ROCm 7.2.1 listed PyTorch 2.9 and said the entire ROCm stack is not yet supported on Windows (section 22). |
 | Newer AMD GPUs on Linux | The same cards | Linux | PyTorch ROCm | Per ROCm release | Planned, untested. Full stack. Target of the Linux port. |
@@ -583,7 +570,7 @@ A probe is a small class with `available()` and `sample()`. Probes are selected 
 | CPU and RAM | Both | OS calls through the standard library: `ctypes` on Windows, `/proc` on Linux | Utilisation, process RSS, system memory |
 | GPU, Windows | Windows | Performance counters through `pdh.dll` via `ctypes` | Engine utilisation, adapter dedicated and shared memory, per-process dedicated memory |
 | GPU, Windows AMD | Windows | ADL PMLog through `atiadlxx.dll` via `ctypes` | Edge, hotspot, memory and regulator temperatures; whole-chip power; fan RPM and percent; graphics/memory clocks; voltages |
-| GPU, Linux AMD | Linux | `amdgpu` sysfs and hwmon | `gpu_busy_percent`, VRAM used and total, temperature, power |
+| GPU, Linux AMD | Linux | `amdgpu` sysfs and hwmon | `gpu_busy_percent`, VRAM used and total, edge, junction and memory temperature (`gpu/temp_c`, `gpu/temp_hotspot_c`, `gpu/temp_mem_c`, the same keys as on Windows) from labelled sensors, with `temp1_input` as the edge when unlabelled, power, fan RPM |
 | GPU, NVIDIA | Windows and Linux | NVML through `nvml.dll` / `libnvidia-ml.so.1` via `ctypes` | Utilisation, VRAM used/total, temperature, power, fan percent, graphics/memory clocks, reported per-process VRAM |
 | GPU, torch | Both | `torch.cuda` memory statistics when `memory_api` is true | Allocated and reserved, peak |
 
@@ -597,7 +584,7 @@ Notes:
 - ADL uses the first answering display entry. PCI location groups entries into physical cards; if multiple cards answer, the hardware probe's GPU name is preferred. `adapter_index`, `selection_rule` and `ambiguous` expose the choice. Identical names or missing PCI identities cannot identify the training card reliably. Only supported PMLog sensors are emitted, including reported zero values.
 - NVML defaults to index 0. The first `CUDA_VISIBLE_DEVICES` UUID (including a unique prefix), a single-GPU ordinal, or a numeric ordinal under `CUDA_DEVICE_ORDER=PCI_BUS_ID` can narrow it. Ambiguous numeric ordering, empty/invalid masks and MIG selectors disable the probe. `device_index` and `selection_rule` expose the choice. This reads the sampler's environment, not the child's CUDA state. Per-process memory is omitted when absent or unavailable (including WDDM's sentinel).
 - When NVML is active, it owns vendor GPU telemetry as a group: AMD values do not fill missing NVIDIA readings on mixed-card systems. Otherwise AMD supplies it. Windows counters run last and win shared utilisation/memory keys; their adapter selection remains independent. The flat keys cannot represent multiple GPUs separately.
-- `tt doctor` lists active and unavailable platform probes, keys actually read, selection details, and a merged sample. Temperature (`gpu/temp_c`, `gpu/temp_hotspot_c`) and power (`gpu/power_w`) peaks join the memory peaks in status, `tt show`, and HTML/Markdown reports. For a run that used the CPU only, the summary leaves the `gpu/` peaks out: the status file keeps them, and they are the machine's, not the run's. Labels and units live in `probes/metrics.py` and are exposed by the dashboard API. Memory keys use bytes / 1024² with the existing MB label.
+- `tt doctor` lists active and unavailable platform probes, keys actually read, selection details, and a merged sample. Temperature (`gpu/temp_c`, `gpu/temp_hotspot_c`, `gpu/temp_mem_c`) and power (`gpu/power_w`) peaks join the memory peaks in status, `tt show`, and HTML/Markdown reports. For a run that used the CPU only, the summary leaves the `gpu/` peaks out: the status file keeps them, and they are the machine's, not the run's. Labels and units live in `probes/metrics.py` and are exposed by the dashboard API. Memory keys use bytes / 1024², labelled MB.
 - AMD `gpu/power_w` is ASIC power; NVML includes associated circuitry and may average over a second, depending on GPU generation. These are vendor readings, not interchangeable board-power estimates. The dashboard charts temperature, power, clocks and fan with units and labels peak tiles by key suffix (`MB`, `°C`, `W`), though it still uses fixed chart groups rather than API `system_metadata` and omits less common keys such as voltages and regulator temperatures.
 
 ### Who samples
@@ -639,7 +626,7 @@ Written once to `provenance.json` at init:
 
 | Group | Fields |
 |---|---|
-| Code | Git commit, branch, dirty flag, the SHA-256 of the uncommitted diff, the number of untracked files with a hash over their names and sizes (never the names or the contents), and the diff itself saved as `artifacts/dirty.patch` |
+| Code | Git commit, branch, dirty flag, the SHA-256 of the uncommitted diff, the number of untracked files with a hash over their names and sizes (never the names or the contents), and the diff itself saved as `artifacts/dirty.patch` when it is not empty, it is at most 5 MB and `capture.git_patch` is on; on a machine with no checkout, the commit and dirty flag a launcher passes in `REAPOCH_LAUNCH_GIT_COMMIT` and `REAPOCH_LAUNCH_GIT_DIRTY`, recorded with `source: "launcher"` and with no branch, diff or patch |
 | Command | Argument vector with credential values replaced (section 19), working directory relative to the repo root, entry script |
 | Environment | Environment kind (`pixi`, `venv`, `python`), its name without a directory, SHA-256 of `pixi.lock` or of the installed-package list, Python version, installed package list with versions |
 | Hardware | CPU model and core counts, RAM size and speed, GPU name, driver version, VRAM, OS build |
@@ -680,7 +667,7 @@ A fingerprint describes the dataset, not how much of it a run used. A run that t
 
 - `question` and `prediction` are recorded at init, before any result exists. `tt run` accepts them as `--question` and `--predict`.
 - A run names its baseline, the id or name of a reference run, with `tt run --baseline` or `baseline=` in `tt.init()`. A project can require the question and the prediction: with `[run] require_question` or `require_prediction` set, `tt run`, `tt queue add`, and `tt sweep` refuse to proceed without them. Baselines given as fixed metric values were planned and are not built.
-- `tt log-entry <run>` drafts an experiment-log entry in Markdown, with the commit, environment, seed, command, question, prediction, and a metric table already filled in, set against `--baseline <run>` if one is given. The human writes the interpretation. The draft is written to `docs/log/<date>-<run name>.md` under the current directory, or to the place given with `-o`.
+- `tt log-entry <run>` drafts an experiment-log entry in Markdown, with the commit, environment, seed, command, question, prediction, and a metric table already filled in, set against `--baseline <run>` if one is given. The human writes the interpretation. The draft is written to `docs/log/<date>-<run name>.md` under the current directory, with the run id in place of a name that is not text or would make the file name longer than 255 characters, or to the place given with `-o`.
 
 ---
 
@@ -702,7 +689,7 @@ tt run [--backend B[,B...]] [-e ENV] [--project P] [--name N] [--group G] [--tag
 
 ### Detached runs
 
-`tt run --detach` starts a second copy of `tt run` (`python -m training_tracker.launcher.cli run --detached FILE ...`) that is the ordinary supervisor, in a session of its own (POSIX `start_new_session`; Windows a new process group and a hidden console), with null standard input and its standard output and error in `supervisor.log` in the run directory. It is safe because nothing the copy uses is tied to the terminal: a closing terminal sends no hang-up to another session, and the run is controlled only through the files of its directory. The foreground command chooses the run id and waits up to 60 seconds for the copy to write a small handshake file (in a temporary directory) after the command has started, or an error if it could not; on an error, a timeout or an interrupt it asks the copy to stop (SIGTERM, repeated until heard; the supervisor treats the second as the order to kill) so that the training process below it, which has a session of its own, ends too, and only then removes the run directory if the run never got past "created"; it prints no id. If the copy itself is killed, the training process is not told (see section on supervision limits in docs/commands.md). A launch that fails inside the copy leaves the same failed record a foreground launch leaves. One backend only.
+`tt run --detach` starts a second copy of `tt run` (`python -m training_tracker.launcher.cli run --detached FILE ...`) that is the ordinary supervisor, in a session of its own (POSIX `start_new_session`; Windows a new process group and a hidden console), with null standard input and its standard output and error in `supervisor.log` in the run directory. It is safe because nothing the copy uses is tied to the terminal: a closing terminal sends no hang-up to another session, and the run is controlled only through the files of its directory. The foreground command chooses the run id and waits up to 60 seconds for the copy to write a small handshake file (in a temporary directory that is removed on every exit and that a late report cannot recreate) after the command has started, or an error if it could not; on an error, a timeout or an interrupt it asks the copy to stop (SIGTERM, repeated until heard; the supervisor treats the second as the order to kill) so that the training process below it, which has a session of its own, ends too, and only then removes the run directory if the run never got past "created"; it prints no id. If the copy itself is killed, the training process is not told (see section on supervision limits in docs/commands.md). A launch that fails inside the copy leaves the same failed record a foreground launch leaves. One backend only.
 
 ### Graceful stop
 
@@ -924,14 +911,14 @@ Linux CI is set up from the first milestone for everything that needs no GPU, so
 
 ## 18. Repository layout and packaging
 
-`torch/preflight.py` performs CPU-only training memory accounts;
-`launcher/preflight_cli.py` launches `analysis/preflight_runner.py` in the project
-environment through the analysis-spec standard. Reports use existing events only.
-
 ```
-training-tracker/
+reapoch/
+  AGENTS.md                 for coding agents that change this repository
   ARCHITECTURE.md
+  CHANGELOG.md
+  CONTRIBUTING.md
   README.md
+  SECURITY.md
   LICENSE                   Apache License 2.0
   NOTICE                    the copyright holder; the name and symbol are not licensed with the code
   THIRD_PARTY_NOTICES.md    what the package redistributes from others, and its terms
@@ -953,13 +940,13 @@ training-tracker/
     remote/                 `tt pull` transport, pull client and remote agent (docs/remote.md)
     backends/               registry and base class; cuda (also rocm), directml, mps, cpu
       xpu.py                native Intel GPU backend (tested against fakes only)
-    torch/                  select_device, capability probes, smoke test, checkpoint I/O,
-                            ONNX export; data: a share of the data each epoch, a recorded
-                            subset, a schedule that can be cut
+    torch/                  select_device, capability probes, smoke test, pre-flight memory
+                            account, checkpoint I/O, ONNX export; data: a share of the data
+                            each epoch, a recorded subset, a schedule that can be cut
     launcher/               cli, supervisor, detach (`tt run --detach`), envspec, queue, sweeps and searches with cuts
                             (sweep, sweep_cli, sweep_optuna), registry, lineage and remote
                             commands, `tt config`, `tt gc`, `tt storage`, `tt env`,
-                            `tt project`
+                            `tt project`, `tt preflight`
       read_cli.py           `tt metrics`, `tt logs`, `tt wait`, `tt status`, JSON errors
       diagnose_cli.py       `tt diagnose`
       energy_cli.py         `tt energy` CLI and JSON output
@@ -973,17 +960,27 @@ training-tracker/
       transformers.py       Transformers Trainer callback
       lightning.py          Lightning callback (`lightning.pytorch` / `pytorch_lightning`)
     analysis/               loss-landscape, attribution, representation and
-                            interpretability analyses; spec: ready-made specs for
-                            classification, segmentation and regression
+                            interpretability analyses and the pre-flight runner; spec:
+                            ready-made specs for classification, segmentation and regression
+  skills/                   the two coding-agent skills (reapoch-read, reapoch-run), shipped
+                            in the wheel as training_tracker/skills
   web/                      dashboard source
-  examples/                 mnist_vae/, nuclei_unet/
-  scripts/scan_secrets.py   the secret scanner
+  examples/                 mnist_vae/, nuclei_unet/, vessel_3d/, lausanne_mra/,
+                            experiment_loop/, finetune_text/
+  assets/                   brand files and README screenshots
+  scripts/                  scan_secrets.py (the secret scanner); build_grid_tables.py and
+                            build_world_map.py (rebuild the bundled grid tables and the
+                            dashboard's world map); remote_check/ (Colab, Intel and Mac
+                            check kits)
   .githooks/pre-push        runs the scanner before a push
-  .github/workflows/ci.yml
+  .github/workflows/        ci.yml, publish.yml
   tests/
-  docs/                     analysis-spec.md, api.md, commands.md, configuration.md,
-                            environments.md, limits.md, privacy.md, remote.md,
-                            remote-check.md, search.md, windows-check.md
+  docs/                     agents.md, analysis-spec.md, api.md, commands.md,
+                            compatibility.md, configuration.md, energy.md,
+                            environments.md, integrations.md, json.md, limits.md,
+                            preflight.md, privacy.md, pypi.md, releasing.md, remote.md,
+                            remote-check.md, search.md, stability.md, tutorial.md,
+                            windows-check.md
 ```
 
 ### Packaging
@@ -1004,7 +1001,7 @@ pixi with both platforms, ruff, pytest, a secret scanner with a pre-push hook, a
 
 ### What is recorded
 
-- No network calls of any kind from the SDK, launcher, or server.
+- The SDK makes no network calls, and the server fetches no prices or mixes: it reads them from the cache only. A network call happens only where the user turned one on (an electricity price or a live generation mix, fetched by `tt`: [docs/privacy.md](docs/privacy.md)) or asked for one (`tt pull`, and the package tool that `tt env create` runs, or that the dashboard's environment page runs when actions are on).
 - Environment variables are captured by allow-list only (section 10).
 - What names the machine or the user is kept apart from what describes the run: in the `local` block of `provenance.json`, in `status.json` (host, process ids) and in `launch.json` (working directory, environment paths). Section 10 lists the block.
 - On Linux and macOS every directory the tracker creates in the store has mode 0700. Existing directories are left as they are, and on Windows a new directory inherits from its parent.
@@ -1065,7 +1062,7 @@ M1 and M2 deliver a usable command-line tracker. M3 is the largest single piece 
 | M3 | Done | Runs, Run detail, Compare and Hardware views. Checked in a headless browser in both themes, including a live run. |
 | M4 | Mostly done | Compare, static reports, `tt log-entry`, bundles, and artifact display are implemented, and Colab T4 runs were imported as bundles. Nothing logs audio yet. |
 | M5 | Done, with gaps | Queue and sweeps (a 12-run sweep ran unattended on ROCm), the registry, the Trainer (same final loss as the hand-written loop on ROCm and DirectML), and ONNX export with the fidelity check. Queue and Models pages in the dashboard. Gaps: ONNX export and Trainer mixed precision are tested on CPU only; no Bayesian search. |
-| M6 | Mostly done | Linux CPU, Linux ROCm (TheRock nightly on RX 5700 XT, in a venv made by hand and in one made by `tt env create`), Linux CUDA (Colab T4), and Linux AMD (`sysfs`/`hwmon`) and NVIDIA (`NVML`) probes have run on real hardware. See [docs/limits.md](docs/limits.md) for exact scope and remaining untested targets (MPS, Windows CUDA). |
+| M6 | Mostly done | Linux CPU, Linux ROCm (TheRock nightly on RX 5700 XT, in a venv made by hand and in one made by `tt env create`), Linux CUDA (Colab T4, L4 and A100), and Linux AMD (`sysfs`/`hwmon`) and NVIDIA (`NVML`) probes have run on real hardware. See [docs/limits.md](docs/limits.md) for exact scope and remaining untested targets (MPS, Windows CUDA). |
 
 Added after the original plan:
 

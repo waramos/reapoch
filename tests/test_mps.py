@@ -2,12 +2,29 @@
 
 import importlib.util
 import json
+import os
+import signal
+import subprocess
 import sys
+import time
 import warnings
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from kit_support import (
+    FAILING_JOB,
+    FAKE_CAT,
+    FAKE_RM,
+    FAKE_TEE,
+    INTERRUPTIBLE_JOB,
+    REMOTE_CHECK,
+    SHELLS,
+    check_results_after_ctrl_c,
+    press_ctrl_c_during_job,
+    write_tool,
+)
 
 from training_tracker import backends
 from training_tracker.backends.mps import MpsBackend
@@ -172,6 +189,195 @@ def test_job_without_mps_records_failure_and_skips(tmp_path, monkeypatch):
     assert not steps["9_export_bundles"]["passed"]
     assert (tmp_path / "results.zip").is_file()
     assert (tmp_path / "work/results/smoke.txt").read_text() == "MPS unavailable\n"
+
+
+STEP_NAMES = [
+    "1_machine_info",
+    "2_install_and_version",
+    "3_probes_and_nvml",
+    "4_smoke_test",
+    "5_benchmark_data",
+    "6_benchmark_runs",
+    "7_epoch_stop",
+    "8_read_results",
+    "9_export_bundles",
+    "10_pack_results",
+]
+
+
+def test_job_ctrl_c_ends_the_step_skips_the_rest_and_still_packs(tmp_path, monkeypatch, capsys):
+    job = load_job()
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"quick": True, "work": str(tmp_path / "work")}), encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["job.py", "--config", str(config)])
+    monkeypatch.setattr(job, "_step_machine_info", lambda *a: ("fake machine", False))
+    monkeypatch.setattr(job, "_step_install_wheel", lambda *a: ("fake installed", False))
+
+    def ctrl_c(*args):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(job, "_step_probes", ctrl_c)
+    later = []
+    for name in (
+        "_step_smoke",
+        "_locate_nuclei_dir",
+        "_step_prepare_data",
+        "_step_benchmark_runs",
+        "_step_stop_epoch",
+        "_query_show_json",
+        "_step_read_results",
+        "_step_export_bundles",
+    ):
+        monkeypatch.setattr(job, name, lambda *a, name=name: later.append(name))
+
+    try:
+        status = job.main()
+    except KeyboardInterrupt:
+        # Let out, it would stop the whole test session rather than fail this test.
+        pytest.fail("the Ctrl+C ended job.main() before it packed anything")
+    assert status == 130
+    assert later == []
+    summary = json.loads((tmp_path / "work/results/summary.json").read_text(encoding="utf-8"))
+    assert summary["interrupted"] and not summary["passed"]
+    # Every step is listed, so that the summary says how far the job got.
+    assert [step["name"] for step in summary["steps"]] == STEP_NAMES
+    steps = {step["name"]: step for step in summary["steps"]}
+    assert steps["1_machine_info"]["passed"] and steps["2_install_and_version"]["passed"]
+    stopped = steps["3_probes_and_nvml"]
+    assert stopped["interrupted"] and not stopped["passed"] and "Ctrl+C" in stopped["failure"]
+    for name in STEP_NAMES[3:9]:
+        assert steps[name]["skipped"] and not steps[name]["passed"], name
+        assert not steps[name]["interrupted"] and "interrupted" in steps[name]["detail"], name
+    assert steps["10_pack_results"]["passed"]
+    with zipfile.ZipFile(tmp_path / "results.zip") as archive:
+        assert json.loads(archive.read("summary.json")) == summary
+    out = capsys.readouterr().out
+    assert "INTERRUPTED 3_probes_and_nvml" in out
+    assert out.rstrip().endswith("VERDICT: INTERRUPTED (3/10 steps passed)")
+
+
+def _hang_up_as_by_default():
+    # As in a terminal; a test run under nohup would otherwise pass SIGHUP on ignored.
+    signal.signal(signal.SIGHUP, signal.SIG_DFL)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="sends POSIX signals, which Windows lacks")
+@pytest.mark.parametrize("signal_name", ["SIGINT", "SIGHUP"], ids=["ctrl-c", "terminal-closed"])
+def test_job_packs_after_ctrl_c_when_its_reader_has_gone(tmp_path, signal_name):
+    """The Ctrl+C can end the program reading job.py's output, tee in the kits, as well.
+
+    job.py's prints then fail, and that must not stop it packing or change its status.
+    Closing the terminal sends SIGHUP instead, which used to end job.py at once: nothing
+    was packed, and the epoch-stop run, in a session of its own, went on training.
+    """
+    config = {"work": str(tmp_path / "work"), "out": str(tmp_path / "results.zip")}
+    (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    (tmp_path / "job.py").write_text(INTERRUPTIBLE_JOB, encoding="utf-8")
+    proc = subprocess.Popen(
+        [sys.executable, "job.py", "--config", "config.json"],
+        cwd=tmp_path,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        preexec_fn=_hang_up_as_by_default,
+    )
+    try:
+        deadline = time.monotonic() + 60
+        while not (tmp_path / "job-started").exists():
+            assert proc.poll() is None, "job.py ended before its first step"
+            assert time.monotonic() < deadline, "job.py never reached its first step"
+            time.sleep(0.05)
+        proc.stdout.close()
+        proc.send_signal(getattr(signal, signal_name))
+        status = proc.wait(timeout=60)
+        errors = proc.stderr.read().decode("utf-8", errors="replace")
+    finally:
+        proc.kill()
+        proc.wait()
+    assert status == 130, errors
+    assert "Traceback" not in errors and "BrokenPipeError" not in errors, errors
+    with zipfile.ZipFile(tmp_path / "results.zip") as archive:
+        summary = json.loads(archive.read("summary.json"))
+    assert summary["interrupted"] and summary["steps"][0]["interrupted"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no SIGHUP")
+def test_job_leaves_an_ignored_hang_up_ignored():
+    """A job started under nohup goes on when its terminal closes, as nohup means."""
+    job = load_job()
+    before = signal.getsignal(signal.SIGHUP)
+    try:
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        with job._hang_up_as_ctrl_c():
+            assert signal.getsignal(signal.SIGHUP) == signal.SIG_IGN
+        signal.signal(signal.SIGHUP, signal.SIG_DFL)
+        with job._hang_up_as_ctrl_c():
+            assert signal.getsignal(signal.SIGHUP) is signal.default_int_handler
+        assert signal.getsignal(signal.SIGHUP) == signal.SIG_DFL
+    finally:
+        signal.signal(signal.SIGHUP, before)
+
+
+def test_job_ignores_a_second_ctrl_c_while_it_packs(tmp_path, monkeypatch):
+    """A second Ctrl+C in the seconds the archive takes would leave no archive at all."""
+    job = load_job()
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"quick": True, "work": str(tmp_path / "work")}), encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["job.py", "--config", str(config)])
+    monkeypatch.setattr(job, "_step_machine_info", lambda *a: ("fake machine", False))
+
+    def ctrl_c(*args):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(job, "_step_install_wheel", ctrl_c)
+    pack = job._step_pack
+
+    def second_ctrl_c_then_pack(*args):
+        signal.raise_signal(signal.SIGINT)
+        return pack(*args)
+
+    monkeypatch.setattr(job, "_step_pack", second_ctrl_c_then_pack)
+    before = signal.getsignal(signal.SIGINT)
+    try:
+        status = job.main()
+    except KeyboardInterrupt:
+        pytest.fail("the second Ctrl+C stopped job.main() while it packed")
+    assert status == 130
+    with zipfile.ZipFile(tmp_path / "results.zip") as archive:
+        assert json.loads(archive.read("summary.json"))["interrupted"]
+    # Ctrl+C works again afterwards, for a notebook that ran the job in its own process.
+    assert signal.getsignal(signal.SIGINT) == before
+
+
+def test_stream_command_ends_its_command_after_ctrl_c(monkeypatch):
+    """A command that has not stopped by itself soon after a Ctrl+C is ended, not left running."""
+    job = load_job()
+    monkeypatch.setattr(job, "CHILD_STOP_WAIT_S", 0.2)
+    started = []
+
+    class RecordingPopen(subprocess.Popen):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            started.append(self)
+
+    monkeypatch.setattr(job.subprocess, "Popen", RecordingPopen)
+    say = job._say
+
+    def ctrl_c_at_the_first_line(text):
+        if text == "command running":
+            raise KeyboardInterrupt
+        say(text)
+
+    monkeypatch.setattr(job, "_say", ctrl_c_at_the_first_line)
+    # The Ctrl+C here reaches job.py alone, so the command goes on as if it had missed it.
+    command = "import time\nprint('command running', flush=True)\ntime.sleep(60)\n"
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            job._stream_command([sys.executable, "-c", command], env=dict(os.environ))
+        assert len(started) == 1 and started[0].poll() is not None
+    finally:
+        for proc in started:
+            proc.kill()
+            proc.wait()
 
 
 def test_macos_never_invokes_nvidia(monkeypatch, tmp_path):
@@ -360,22 +566,7 @@ def test_darwin_host_statistics_releases_port_on_failure():
     assert freed == [(7, 9)]
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell bootstrap uses sh")
-@pytest.mark.parametrize("with_uv", [False, True])
-def test_mac_bootstrap_with_fake_tools(tmp_path, monkeypatch, with_uv):
-    import os
-    import subprocess
-
-    tools = tmp_path / "tools"
-    tools.mkdir()
-
-    def executable(name, source):
-        path = tools / name
-        path.write_text(f"#!{sys.executable}\n" + source, encoding="utf-8")
-        path.chmod(0o755)
-
-    executable("uname", 'import sys\nprint("Darwin" if sys.argv[1] == "-s" else "arm64")\n')
-    fake_python = """import os, pathlib, shutil, subprocess, sys
+_FAKE_MAC_PYTHON = """import os, pathlib, shutil, subprocess, sys
 kit = pathlib.Path.cwd()
 if sys.argv[1] == '-c':
     raise SystemExit(0)
@@ -391,45 +582,49 @@ elif sys.argv[1] == '-':
     result = subprocess.run([sys.executable, '-'], input=sys.stdin.read(), text=True)
     raise SystemExit(result.returncode)
 elif sys.argv[1] == 'job.py':
-    (kit / 'results.zip').write_bytes(b'fake archive')
-    print('fake job failure recorded')
-    raise SystemExit(1)
+    # The job.py the test put in the kit, run by a real interpreter.
+    os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
 """
-    executable("python3", fake_python)
-    if with_uv:
-        executable(
-            "uv",
-            """import pathlib, shutil
+
+_FAKE_MAC_UV = """import pathlib, shutil
 path = pathlib.Path('.venv/bin/python')
 path.parent.mkdir(parents=True)
 shutil.copyfile('tools/python3', path)
 path.chmod(0o755)
-""",
-        )
+"""
+
+
+def fake_mac_kit(kit: Path, job_source: str, with_uv: bool = False) -> dict[str, str]:
+    """The Mac kit's files in `kit`, and an environment whose `PATH` holds stand-ins only."""
+    tools = kit / "tools"
+    tools.mkdir()
+    write_tool(tools, "uname", 'import sys\nprint("Darwin" if sys.argv[1] == "-s" else "arm64")\n')
+    write_tool(tools, "python3", _FAKE_MAC_PYTHON)
+    if with_uv:
+        write_tool(tools, "uv", _FAKE_MAC_UV)
+    write_tool(tools, "cat", FAKE_CAT)
+    write_tool(tools, "tee", FAKE_TEE)
+    write_tool(tools, "rm", FAKE_RM)
+    (kit / "reapoch-0.0.0-py3-none-any.whl").write_bytes(b"fake")
+    (kit / "examples.zip").write_bytes(b"fake")
+    (kit / "job.py").write_text(job_source, encoding="utf-8")
     # A private PATH ensures this cannot reach a real installer or accelerator.
-    executable("cat", "import pathlib, sys\nprint(pathlib.Path(sys.argv[1]).read_text())\n")
-    executable(
-        "tee",
-        "import pathlib, sys\ndata = sys.stdin.read()\n"
-        "pathlib.Path(sys.argv[1]).write_text(data)\nsys.stdout.write(data)\n",
-    )
-    executable(
-        "rm",
-        "import pathlib, sys\n[pathlib.Path(p).unlink(missing_ok=True) for p in sys.argv[2:]]\n",
-    )
-    monkeypatch.setenv("PATH", str(tools))
-    (tmp_path / "reapoch-0.0.0-py3-none-any.whl").write_bytes(b"fake")
-    (tmp_path / "examples.zip").write_bytes(b"fake")
-    (tmp_path / "job.py").write_text("# fake", encoding="utf-8")
-    script = Path(__file__).resolve().parents[1] / "scripts/remote_check/mac.sh"
+    return {**os.environ, "PATH": str(tools)}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell bootstrap uses sh")
+@pytest.mark.parametrize("with_uv", [False, True])
+def test_mac_bootstrap_with_fake_tools(tmp_path, with_uv):
+    env = fake_mac_kit(tmp_path, FAILING_JOB, with_uv)
     result = subprocess.run(
-        ["/bin/sh", str(script)],
+        ["/bin/sh", str(REMOTE_CHECK / "mac.sh")],
         cwd=tmp_path,
         capture_output=True,
         text=True,
-        env=os.environ.copy(),
+        env=env,
     )
-    assert result.returncode == 1, result.stderr
+    # job.py's own status: not tee's, and not a 1 that stands in for every failure.
+    assert result.returncode == 3, result.stderr
     assert "fake job failure recorded" in result.stdout
     assert "Done. Results:" in result.stdout
     assert "fake job failure recorded" in (tmp_path / "job.log").read_text()
@@ -439,6 +634,18 @@ path.chmod(0o755)
     assert Path(config["work"]).parent == tmp_path
     installed = (tmp_path / "installed.txt").read_text()
     assert installed.startswith("install") and "torch torchvision" in installed
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell bootstrap uses sh")
+@pytest.mark.parametrize("shell", SHELLS)
+def test_mac_bootstrap_keeps_results_and_status_after_ctrl_c(tmp_path, shell):
+    """A Ctrl+C in the terminal reaches the script, job.py and tee at once.
+
+    job.py packs what it has, and the script and tee wait for it instead of ending first.
+    """
+    env = fake_mac_kit(tmp_path, INTERRUPTIBLE_JOB)
+    status, out, err = press_ctrl_c_during_job(shell, REMOTE_CHECK / "mac.sh", tmp_path, env)
+    check_results_after_ctrl_c(tmp_path, status, out, err)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell bootstrap uses sh")

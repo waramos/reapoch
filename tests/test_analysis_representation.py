@@ -62,6 +62,27 @@ def test_cka_matrix_self_is_symmetric_with_unit_diagonal():
     assert (rows, cols, tuple(cross.shape)) == (["a"], ["b", "c"], (1, 2))
 
 
+def test_cka_matrix_centres_each_layer_once_and_matches_linear_cka(monkeypatch):
+    # Narrower and wider than N, so pairs take both forms, and a constant layer.
+    feats = {
+        "narrow": randn(12, 3),
+        "square": randn(12, 12, seed=1),
+        "wide": randn(12, 30, seed=2),
+        "constant": torch.ones(12, 5),
+    }
+    pairs = torch.tensor(
+        [[rep.linear_cka(feats[a], feats[b]) for b in feats] for a in feats], dtype=torch.float64
+    )
+    centred = []
+    real = rep._centered
+    monkeypatch.setattr(rep, "_centered", lambda x: centred.append(x.shape) or real(x))
+    assert torch.equal(rep.cka_matrix(feats)[2], pairs)
+    assert len(centred) == len(feats)
+    centred.clear()
+    assert torch.equal(rep.cka_matrix(feats, {"wide": feats["wide"]})[2], pairs[:, 2:3])
+    assert len(centred) == len(feats) + 1
+
+
 # --- rank and spectrum ---------------------------------------------------------
 
 

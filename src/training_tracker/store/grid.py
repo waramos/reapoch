@@ -8,6 +8,7 @@ import json
 import math
 import re
 import time
+from bisect import bisect_left, bisect_right
 from datetime import UTC, date, datetime, timedelta
 from functools import lru_cache
 from importlib import resources
@@ -231,6 +232,13 @@ def describe(grid: dict[str, Any], *, brief: bool = False) -> str:
     return "\n".join(lines)
 
 
+def _kinds(emissions: dict[str, Any]) -> str:
+    """How many intervals were measured, forecast and estimated, leaving out the absent."""
+    counts = emissions.get("intervals", {})
+    words = (("actual", "measured"), ("forecast", "forecast"), ("estimated", "estimated"))
+    return ", ".join(f"{counts[kind]} {word}" for kind, word in words if counts.get(kind))
+
+
 def sentence(grid: dict[str, Any]) -> str:
     """One or two sentences that say what the mix is: for a page that draws the rest."""
     from .regions import find
@@ -243,16 +251,7 @@ def sentence(grid: dict[str, Any]) -> str:
             text += f": {region['name']} has no yearly figures of its own"
         return text + "."
     emissions = grid["emissions"]
-    counts = emissions.get("intervals", {})
-    kinds = ", ".join(
-        f"{counts[kind]} {word}"
-        for kind, word in (
-            ("actual", "measured"),
-            ("forecast", "forecast"),
-            ("estimated", "estimated"),
-        )
-        if counts.get(kind)
-    )
+    kinds = _kinds(emissions)
     text = (
         f"Live mix from {mix['provider']} for {', '.join(mix['period'])}, at the level of the "
         f"{mix['level']}; {mix['live_fraction']:.0%} of this run's energy fell in a published "
@@ -268,8 +267,6 @@ def sentence(grid: dict[str, Any]) -> str:
 
 def describe_runs(accounts: list[tuple[str, dict[str, Any] | None]]) -> list[str]:
     """Group equal grid accounts, naming the runs when more than one differs."""
-    import json
-
     grouped: dict[str, tuple[dict, list[str]]] = {}
     for run_id, grid in accounts:
         if grid:
@@ -691,29 +688,18 @@ def get_day(
 ) -> dict[str, Any] | None:
     """Read or fetch a daily mix, sharing price retry and request limits."""
     provider, _ = source_parts(source)
-    entry = _daycache.get_day(
-        source,
-        day,
+    shared = dict(
         directory=grid_dir,
         providers=PROVIDERS,
         validate=source_parts,
         fetch=fetch_day,
         label="grid",
-        cache_only=True,
     )
+    entry = _daycache.get_day(source, day, cache_only=True, **shared)
     if entry and entry.get("complete"):
         return entry
     return _daycache.get_day(
-        source,
-        day,
-        directory=grid_dir,
-        providers=PROVIDERS,
-        validate=source_parts,
-        fetch=fetch_day,
-        label="grid",
-        refresh=refresh,
-        required=required,
-        cache_only=cache_only,
+        source, day, refresh=refresh, required=required, cache_only=cache_only, **shared
     )
 
 
@@ -801,6 +787,11 @@ def _live_account(result: dict, plan: dict, pieces: list, kwh: float | None) -> 
             day += timedelta(days=1)
     intervals = [r for entry in days.values() if entry for r in entry["intervals"]]
     intervals.sort(key=lambda r: r[0])
+    # `fetch_day` takes a day's intervals only when they are sorted and apart, so the one
+    # that holds a moment is found by bisection, and so are the boundaries in a stretch.
+    starts = [r[0] for r in intervals]
+    bounds = sorted({t for r in intervals for t in r[:2]})
+    infos: dict[int, dict] = {}
     energies, emissions_by_source = {}, {}
     unknown = set()
     live_kwh, grams = 0.0, 0.0
@@ -809,15 +800,23 @@ def _live_account(result: dict, plan: dict, pieces: list, kwh: float | None) -> 
     fallback = 0.0
     yearly_rows = {r["source"]: r for r in yearly["by_source"]}
     yearly_intensity = breakdown(1, yearly_mix(plan["mix"]["yearly"]["from"]))["g_co2e_per_kwh"]
+    yearly_shares = {name: r["share"] for name, r in yearly_rows.items()}
+    yearly_factors = {
+        r["source"]: r["g_co2e_per_kwh"]
+        for r in yearly_mix(plan["mix"]["yearly"]["from"])["sources"]
+    }
     for a, b, p0, p1 in pieces:
-        cuts = sorted({a, b, *(t for r in intervals for t in r[:2] if a < t < b)})
+        cuts = sorted({a, b, *bounds[bisect_right(bounds, a) : bisect_left(bounds, b)]})
         for start, end in zip(cuts, cuts[1:], strict=False):
             w0 = p0 + (p1 - p0) * (start - a) / (b - a)
             w1 = p0 + (p1 - p0) * (end - a) / (b - a)
             amount = (w0 + w1) * (end - start) / 2 / 3_600_000
-            row = next((r for r in intervals if r[0] <= start < r[1]), None)
+            index = bisect_right(starts, start) - 1
+            row = intervals[index] if index >= 0 and start < intervals[index][1] else None
             if row:
-                info = interval_intensity(row, plan)
+                info = infos.get(index)
+                if info is None:
+                    info = infos[index] = interval_intensity(row, plan)
                 shares = row[2]
                 live_kwh += amount
                 kinds[info["kind"] or "estimated"].add(row[0])
@@ -828,12 +827,7 @@ def _live_account(result: dict, plan: dict, pieces: list, kwh: float | None) -> 
                 factors = info["by_source"]
             else:
                 fallback += amount
-                shares = {name: r["share"] for name, r in yearly_rows.items()}
-                factors = {
-                    r["source"]: r["g_co2e_per_kwh"]
-                    for r in yearly_mix(plan["mix"]["yearly"]["from"])["sources"]
-                }
-                intensity = yearly_intensity
+                shares, factors, intensity = yearly_shares, yearly_factors, yearly_intensity
             grams += amount * intensity
             for name, share in shares.items():
                 energy = amount * share
@@ -912,16 +906,7 @@ def _describe_live(grid: dict, *, brief: bool = False) -> str:
         return f"Region: {region['name']} ({region['code']}); {what}\n" + _sources(
             grid["by_source"][:3], amounts=False
         )
-    counts = emissions.get("intervals", {})
-    kinds = ", ".join(
-        f"{counts.get(kind, 0)} {word}"
-        for kind, word in (
-            ("actual", "measured"),
-            ("forecast", "forecast"),
-            ("estimated", "estimated"),
-        )
-        if counts.get(kind, 0)
-    )
+    kinds = _kinds(emissions)
     lines = [
         f"Where the electricity came from: {region['name']} ({region['code']}); {what}.",
         f"  {mix['live_fraction']:.1%} of this run's energy fell in a published interval"

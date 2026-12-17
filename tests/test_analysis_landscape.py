@@ -89,6 +89,9 @@ def mlp_trajectory(model: torch.nn.Module, count: int = 4) -> list:
     for i in range(count):
         state = {}
         for key, value in model.state_dict().items():
+            if not isinstance(value, torch.Tensor):
+                state[key] = copy.deepcopy(value)  # a module's extra state
+                continue
             value = value.detach().clone()
             if key in names:
                 value = value + 0.05 * (count - 1 - i) * torch.randn(value.shape, generator=g)
@@ -125,7 +128,10 @@ def counting(inner):
 
 def snapshot(model: torch.nn.Module) -> dict:
     return {
-        "state": {k: v.clone() for k, v in model.state_dict().items()},
+        "state": {
+            k: v.clone() if isinstance(v, torch.Tensor) else copy.deepcopy(v)
+            for k, v in model.state_dict().items()
+        },
         "requires_grad": [p.requires_grad for p in model.parameters()],
         "grads": [None if p.grad is None else p.grad.clone() for p in model.parameters()],
         "modes": [m.training for m in model.modules()],
@@ -136,6 +142,9 @@ def assert_unchanged(model: torch.nn.Module, before: dict) -> None:
     after = snapshot(model)
     assert after["state"].keys() == before["state"].keys()
     for key, value in before["state"].items():
+        if not isinstance(value, torch.Tensor):
+            assert after["state"][key] == value, key
+            continue
         assert after["state"][key].dtype == value.dtype
         assert torch.equal(after["state"][key], value), key
     assert after["requires_grad"] == before["requires_grad"]
@@ -301,6 +310,22 @@ def test_interpolation_handles_batchnorm_buffers():
     assert model[1].num_batches_tracked.dtype == torch.long
 
 
+@pytest.mark.parametrize("live", ["state_a", "state_b"])
+def test_interpolation_from_the_model_s_own_state_dict(live):
+    # `model.state_dict()` hands out the tensors each point is written into: they must be
+    # read as they were, not as the points before left them.
+    model = make_mlp(False)
+    other = mlp_trajectory(model, 2)[0][1]
+    copied = {key: value.clone() for key, value in model.state_dict().items()}
+    states = (copied, other) if live == "state_a" else (other, copied)
+    expected = ls.interpolate(None, model, mse, LOADER, DEVICE, *states, points=5, extend=0.0)
+    states = (model.state_dict(), other) if live == "state_a" else (other, model.state_dict())
+    before = snapshot(model)
+    data = ls.interpolate(None, model, mse, LOADER, DEVICE, *states, points=5, extend=0.0)
+    assert data["loss"] == expected["loss"]
+    assert_unchanged(model, before)
+
+
 # --- state preservation ------
 
 
@@ -326,6 +351,247 @@ def test_model_unchanged_when_loss_fn_raises(tmp_path, name, training):
         RUNNERS[name](model, plain_sink(tmp_path), failing(after=2))
     assert_unchanged(model, before)
     assert list_results(tmp_path / "run") == []
+
+
+class Counted(torch.nn.Linear):
+    """A layer with extra state: a dict, not a tensor, that each call changes in place."""
+
+    def __init__(self) -> None:
+        super().__init__(3, 1)
+        self.seen = {"calls": 0}
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        self.seen["calls"] += 1
+        return super().forward(x)
+
+    def get_extra_state(self) -> dict:
+        return self.seen
+
+    def set_extra_state(self, state: dict) -> None:
+        self.seen = state
+
+
+# The analyses that write other weights into the model and then put its own back.
+@pytest.mark.parametrize("name", [name for name in RUNNERS if name != "sharpness"])
+def test_a_module_s_extra_state_is_kept_and_put_back(tmp_path, name):
+    model = torch.nn.Sequential(Counted())
+    before = snapshot(model)
+    RUNNERS[name](model, plain_sink(tmp_path), mse)
+    assert_unchanged(model, before)
+    assert model[0].seen == {"calls": 0}
+
+
+def test_extra_state_loaded_from_the_states_given_is_a_copy():
+    model = torch.nn.Sequential(Counted())
+    trajectory = mlp_trajectory(model)
+    first, last = trajectory[0][1], trajectory[-1][1]
+    ls.interpolate(None, model, mse, LOADER, DEVICE, first, last, points=3, max_batches=1)
+    ls.trajectory_pca(None, model, mse, LOADER, DEVICE, trajectory, points=3, max_batches=1)
+    assert [state["0._extra_state"] for _, state in trajectory] == [{"calls": 0}] * 4
+    assert model[0].seen == {"calls": 0}
+
+
+class TensorCounted(torch.nn.Linear):
+    """A layer whose extra state is a tensor that `forward` reads and updates in place."""
+
+    def __init__(self, kind: str) -> None:
+        super().__init__(3, 1)
+        self.kind = kind
+        self.state = self._encode(1.0, 0)
+        self.loads = 0
+        self.scales_seen: list[float] = []
+        self.register_buffer("visits", torch.zeros(()))
+
+    def _encode(self, scale: float, calls: int) -> torch.Tensor:
+        if self.kind == "bytes":
+            return torch.tensor(list(f"{scale}".encode("ascii")) + [calls], dtype=torch.uint8)
+        return torch.tensor([scale, float(calls)])
+
+    @property
+    def scale(self) -> float:
+        if self.kind == "bytes":
+            return float(bytes(self.state[:-1].tolist()).decode("ascii"))
+        return float(self.state[0])
+
+    @property
+    def calls(self) -> int:
+        if self.kind == "bytes":
+            return int(self.state[-1])
+        return int(self.state[1])
+
+    def set_scale(self, scale: float) -> None:
+        encoded = self._encode(scale, self.calls)
+        if self.kind == "live":
+            self.state.copy_(encoded)
+        else:
+            self.state = encoded
+
+    def get_extra_state(self) -> torch.Tensor:
+        return self.state if self.kind == "live" else self.state.clone()
+
+    def set_extra_state(self, state: torch.Tensor) -> None:
+        self.loads += 1
+        if self.kind == "live":
+            self.state.copy_(state)
+        else:
+            self.state = state
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        scale = self.scale
+        self.scales_seen.append(scale)
+        if self.kind == "bytes":
+            self.state[-1].add_(1)
+        else:
+            self.state[1].add_(1)
+        self.visits.add_(1)
+        return scale * super().forward(x)
+
+
+@pytest.mark.parametrize("kind", ["fresh", "live", "bytes"])
+@pytest.mark.parametrize("chunk", [1, 3])
+@pytest.mark.parametrize("analysis", ["line_1d", "interpolate", "trajectory_pca"])
+@pytest.mark.parametrize("fail_on", [None, 1, 2], ids=["success", "raises-first", "raises-later"])
+def test_tensor_extra_state_is_loaded_and_restored(
+    tmp_path, monkeypatch, kind, chunk, analysis, fail_on
+):
+    model = torch.nn.Sequential(TensorCounted(kind), torch.nn.Identity())
+    model[1].eval()
+    model[0].bias.requires_grad_(False)
+    before = snapshot(model)
+    before_tensor = model[0].state
+    source = copy.deepcopy(model)
+    trajectory = []
+    for index, scale in enumerate([20.0, 30.0, 300.0]):
+        source[0].set_scale(scale)
+        with torch.no_grad():
+            source[0].weight.fill_(index + 1)
+        trajectory.append((index, copy.deepcopy(source.state_dict())))
+    saved = copy.deepcopy(trajectory)
+    first, last = trajectory[0][1], trajectory[-1][1]
+    # PyTorch accepts the checkpoint even when the byte representation changes length.
+    source.load_state_dict(first)
+    assert source[0].scale == 20.0
+    if kind == "bytes":
+        assert first["0._extra_state"].numel() != before["state"]["0._extra_state"].numel()
+
+    expected_scale = {"line_1d": 1.0, "interpolate": 20.0, "trajectory_pca": 300.0}[analysis]
+    expected_loads = 1 if analysis == "line_1d" else 2
+    points = 3 if analysis == "trajectory_pca" else 5
+
+    real_stacked = ls._stacked_losses
+    stacked_calls: list[int] = []
+
+    def track_stacked(m, fn, loader, device, stacked, count, max_batches):
+        stacked_calls.append(count)
+        return real_stacked(m, fn, loader, device, stacked, count, max_batches)
+
+    monkeypatch.setattr(ls, "_stacked_losses", track_stacked)
+
+    loss_calls = 0
+
+    def loss_fn(m, batch):
+        nonlocal loss_calls
+        loss_calls += 1
+        loss = mse(m, batch)
+        if fail_on is not None and loss_calls >= fail_on:
+            raise Boom("loss_fn failed")
+        return loss
+
+    sink = plain_sink(tmp_path)
+
+    def run(evaluation_chunk=chunk):
+        options = dict(points=points, max_batches=1, chunk=evaluation_chunk)
+        if analysis == "interpolate":
+            return ls.interpolate(sink, model, loss_fn, LOADER, DEVICE, first, last, **options)
+        if analysis == "trajectory_pca":
+            return ls.trajectory_pca(sink, model, loss_fn, LOADER, DEVICE, trajectory, **options)
+        return ls.line_1d(sink, model, loss_fn, LOADER, DEVICE, **options)
+
+    if fail_on is not None:
+        with pytest.raises(Boom, match="loss_fn failed"):
+            run()
+        assert model[0].loads == expected_loads
+        if chunk > 1 and fail_on == 2:
+            # The first chunk succeeded, so the error came from the chunked path without fallback.
+            assert stacked_calls == [3, 3 if analysis == "trajectory_pca" else 2]
+            assert loss_calls == 2
+    else:
+        data = run()
+        result = load_result(tmp_path / "run", list_results(tmp_path / "run")[0]["name"])
+        assert result["params"]["chunk"] == chunk
+        assert model[0].loads == expected_loads
+        if chunk > 1:
+            expected = run(1)
+            torch.testing.assert_close(torch.tensor(data["loss"]), torch.tensor(expected["loss"]))
+    assert set(model[0].scales_seen) == {expected_scale}
+    assert_unchanged(model, before)
+    assert model[0].scale == 1.0 and model[0].calls == 0
+    assert (model[0].state is before_tensor) == (kind == "live")
+    for (_, state), (_, original) in zip(trajectory, saved, strict=True):
+        for key, value in state.items():
+            assert torch.equal(value, original[key]), key
+
+
+class DerivedExtraState(torch.nn.Linear):
+    """A layer whose extra state is a non-leaf tensor computed from a parameter."""
+
+    def __init__(self) -> None:
+        super().__init__(3, 1)
+        self.loaded: list[torch.Tensor] = []
+
+    def get_extra_state(self) -> torch.Tensor:
+        return self.weight.norm()
+
+    def set_extra_state(self, state: torch.Tensor) -> None:
+        self.loaded.append(state)
+
+
+def test_non_leaf_tensor_extra_state_is_copied_without_deepcopy():
+    model = torch.nn.Sequential(DerivedExtraState())
+    other = copy.deepcopy(model)
+    with torch.no_grad():
+        other[0].weight.fill_(2.0)
+    # Taken with grad enabled, the derived extra state is not a graph leaf and refuses deepcopy.
+    state_a = other.state_dict()
+    state_b = model.state_dict()
+    assert state_a["0._extra_state"].requires_grad and not state_a["0._extra_state"].is_leaf
+    before = snapshot(model)
+
+    ls.interpolate(None, model, mse, LOADER, DEVICE, state_a, state_b, points=3, max_batches=1)
+    assert_unchanged(model, before)
+    assert len(model[0].loaded) == 2
+    assert torch.equal(model[0].loaded[0], state_a["0._extra_state"])
+    assert torch.equal(model[0].loaded[1], before["state"]["0._extra_state"])
+    assert all(not t.requires_grad for t in model[0].loaded)
+
+    model[0].loaded.clear()
+    ls.line_1d(None, model, mse, LOADER, DEVICE, points=3, max_batches=1)
+    assert_unchanged(model, before)
+    assert len(model[0].loaded) == 1
+    assert torch.equal(model[0].loaded[0], before["state"]["0._extra_state"])
+    assert not model[0].loaded[0].requires_grad
+
+
+@pytest.mark.parametrize(
+    "measure",
+    [
+        lambda m, f: sh.top_eigenvalue(m, f, LOADER, DEVICE, iterations=2, max_batches=1),
+        lambda m, f: sh.hessian_trace(m, f, LOADER, DEVICE, samples=2, max_batches=1),
+        lambda m, f: sh.sam_sharpness(m, f, LOADER, DEVICE, max_batches=1),
+    ],
+    ids=["top_eigenvalue", "hessian_trace", "sam_sharpness"],
+)
+def test_sharpness_clears_gradients_a_loss_fn_leaves(measure):
+    def loss_fn(model, batch):
+        loss = mse(model, batch)
+        if torch.is_grad_enabled():
+            loss.backward(retain_graph=True)  # as a training step's loss function might
+        return loss
+
+    model = make_mlp(True)
+    before = snapshot(model)
+    measure(model, loss_fn)
+    assert_unchanged(model, before)
 
 
 # --- random_direction ------

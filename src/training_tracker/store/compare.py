@@ -12,7 +12,7 @@ from .declarations import best as best_declared
 from .declarations import load as load_declarations
 from .declarations import primary_result
 from .energy import configured_energy_settings, run_energy
-from .reader import RunReader
+from .reader import RunReader, _number
 from .shareable import shareable_name
 
 _MISSING = None
@@ -26,14 +26,43 @@ _MISSING = None
 SUMMARY_VERSION = 6
 
 
+def _latest_session(provenance: dict[str, Any]) -> dict[str, Any] | None:
+    """The last backend session a run recorded, or None if it recorded none.
+
+    A bundle can hold anything here: a value that is not a list counts as no
+    sessions, and a last session that is not an object as one that registered nothing.
+    """
+    sessions = provenance.get("backend_sessions")
+    if not isinstance(sessions, list) or not sessions:
+        return None
+    return sessions[-1] if isinstance(sessions[-1], dict) else {}
+
+
+def provenance_section(provenance: dict[str, Any], name: str) -> dict[str, Any]:
+    """One part of a run's provenance, or `{}` if it is missing or not an object."""
+    value = provenance.get(name)
+    return value if isinstance(value, dict) else {}
+
+
+def _object(value: Any) -> dict[str, Any]:
+    """The value if it is an object, else `{}`: a bundle can hold anything where one belongs."""
+    return value if isinstance(value, dict) else {}
+
+
+def _session_number(value: Any) -> int | None:
+    """A session's number, a whole number as the SDK writes it; None for anything else."""
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
 def current_backend(provenance: dict[str, Any]) -> dict[str, Any]:
     """The backend the run's latest session registered, or `{}` if it registered none.
 
     A run that was resumed by a script which never reported a device has no
     current backend, whatever an earlier session recorded.
     """
-    sessions = provenance.get("backend_sessions") or []
-    return (sessions[-1].get("backend") if sessions else provenance.get("backend")) or {}
+    session = _latest_session(provenance)
+    backend = provenance.get("backend") if session is None else session.get("backend")
+    return (backend if isinstance(backend, dict) else None) or {}
 
 
 def _backend_status(provenance: dict[str, Any], backend: dict[str, Any]) -> str:
@@ -43,7 +72,7 @@ def _backend_status(provenance: dict[str, Any], backend: dict[str, Any]) -> str:
         return "unverified"
     if backend.get("fallback_from"):
         return "fallback"
-    caps = backend.get("capabilities") or {}
+    caps = _object(backend.get("capabilities"))
     # The probe ran and its FP32 check did not pass: the operation raised, or
     # its result did not match the CPU. A missing flag means no probe ran.
     if caps.get("fp32") is False:
@@ -113,15 +142,17 @@ def summarize(reader: RunReader) -> dict[str, Any]:
     status = reader.status()
     provenance = reader.provenance()
     backend = current_backend(provenance)
-    sessions = provenance.get("backend_sessions") or []
-    requested = sessions[-1].get("requested") if sessions else None
-    hardware = provenance.get("hardware") or {}
-    environment = provenance.get("environment") or {}
-    code = provenance.get("code") or {}
+    session = _latest_session(provenance)
+    requested = session.get("requested") if session else None
+    hardware = provenance_section(provenance, "hardware")
+    environment = provenance_section(provenance, "environment")
+    code = provenance_section(provenance, "code")
     annotations = reader.annotations()
-    started, ended = status.get("started_at"), status.get("ended_at")
+    # A time that is not a finite number cannot be shown or subtracted: it counts as not recorded.
+    started, ended = _number(status.get("started_at")), _number(status.get("ended_at"))
     events = reader.events()
-    peaks = status.get("peaks") or {}
+    # Peaks that are not an object, as a bundle's can be, are not recorded.
+    peaks = _object(status.get("peaks"))
     if backend.get("backend") == "cpu" and not provenance.get("backend_history"):
         # The GPU's readings are the machine's, such as a desktop drawing on the
         # card. Listed as this run's peaks they read as its own use.
@@ -206,24 +237,36 @@ def timing_breakdown(reader: RunReader) -> dict[str, Any]:
         return {}
     provenance = reader.provenance()
     current = current_backend(provenance)
-    history = provenance.get("backend_history") or []
-    sessions = provenance.get("backend_sessions") or []
+    # A bundle can bring any JSON. A history or sessions that are not a list count as none,
+    # an entry or a backend that is not an object as one that recorded nothing, and a
+    # session number that is not a whole number or a time that is not a number as not recorded.
+    history = provenance.get("backend_history")
+    history = [_object(b) for b in history] if isinstance(history, list) else []
+    sessions = provenance.get("backend_sessions")
+    sessions = [_object(s) for s in sessions] if isinstance(sessions, list) else []
+    untils = [_number(b.get("until")) or 0.0 for b in history]
     legacy = [dict(backend=b, sessions=[], records=[]) for b in [*history, current]]
-    modern = [
-        dict(backend=s.get("backend") or {}, sessions=[s["session"]], records=[]) for s in sessions
-    ]
-    by_session = {s["sessions"][0]: s for s in modern}
-    for record in records:
-        if record.get("session") in by_session:
-            by_session[record["session"]]["records"].append(record)
-        else:
-            index = next(
-                (i for i, b in enumerate(history) if record.get("t", 0) < b.get("until", 0)),
-                len(history),
+    modern = []
+    for s in sessions:
+        number = _session_number(s.get("session"))
+        modern.append(
+            dict(
+                backend=_object(s.get("backend")),
+                sessions=[] if number is None else [number],
+                records=[],
             )
+        )
+    by_session = {s["sessions"][0]: s for s in modern if s["sessions"]}
+    for record in records:
+        number = _session_number(record.get("session"))
+        if number in by_session:
+            by_session[number]["records"].append(record)
+        else:
+            t = _number(record.get("t")) or 0.0
+            index = next((i for i, until in enumerate(untils) if t < until), len(untils))
             legacy[index]["records"].append(record)
-            if "session" in record and record["session"] not in legacy[index]["sessions"]:
-                legacy[index]["sessions"].append(record["session"])
+            if number is not None and number not in legacy[index]["sessions"]:
+                legacy[index]["sessions"].append(number)
 
     def identity(backend: dict[str, Any]) -> tuple[Any, Any]:
         return backend.get("backend"), backend.get("framework")
@@ -251,7 +294,33 @@ def timing_breakdown(reader: RunReader) -> dict[str, Any]:
     return {**_timing_figures(selected), "segments": segments, "mixed_backends": len(segments) > 1}
 
 
+def _figures(record: dict[str, Any]) -> dict[str, Any]:
+    """The figures of one timing record, leaving out those that are not what they should be.
+
+    A bundle can bring any JSON: a time that is not a finite number, phases that are not
+    an object and a count of steps that is not a whole number count as not recorded.
+    """
+    figures = {key: record.get(key) for key in ("warmup", "synced")}
+    for key in ("total", "data", "other", "mean_total"):
+        if (value := _number(record.get(key))) is not None:
+            figures[key] = value
+    n = record.get("n")
+    # No run takes 2**53 steps, and the sum of the counts, which the mean is divided by,
+    # must stay small enough to become a float.
+    if isinstance(n, int) and not isinstance(n, bool) and n < 2**53:
+        figures["n"] = n
+    for key in ("phases", "inclusive"):
+        times = record.get(key)
+        figures[key] = {
+            name: value
+            for name, seconds in (times.items() if isinstance(times, dict) else ())
+            if (value := _number(seconds)) is not None
+        }
+    return figures
+
+
 def _timing_figures(records: list[dict[str, Any]]) -> dict[str, Any]:
+    records = [_figures(r) for r in records]
     plain = [r for r in records if r.get("n", 0) > 0 and r.get("mean_total") is not None]
     unprofiled_steps = sum(r["n"] for r in plain)
     unprofiled = (
@@ -363,7 +432,7 @@ def _code_identity(code: dict[str, Any]) -> dict[str, Any]:
 def _provenance_cautions(readers: list[RunReader], provenances: list[dict]) -> list[dict]:
     cautions = []
     for reader, provenance in zip(readers, provenances, strict=True):
-        code = provenance.get("code") or {}
+        code = provenance_section(provenance, "code")
         found = []
         if code.get("available") is False:
             # Every field of the code is empty for such a run, and two runs with nothing
@@ -395,8 +464,8 @@ def _provenance_cautions(readers: list[RunReader], provenances: list[dict]) -> l
                     "so it cannot be shown to have run the same code as another run.",
                 )
             )
-        datasets = provenance.get("datasets") or {}
-        if any((record or {}).get("method", "stat") == "stat" for record in datasets.values()):
+        datasets = provenance_section(provenance, "datasets")
+        if any(_object(record).get("method", "stat") == "stat" for record in datasets.values()):
             found.append(
                 (
                     "data",
@@ -421,10 +490,10 @@ def _history_cautions(readers: list[RunReader]) -> list[dict[str, str]]:
         for event in reader.events():
             if event.get("type") == "config_changed_on_resume":
                 config_changed = True
-                changed.update(event.get("changes") or {})
+                changed.update(_object(event.get("changes")))
             elif event.get("type") == "nonfinite_metric":
-                key = event.get("key", "unknown")
-                nonfinite.setdefault(key, event.get("step"))
+                key = event.get("key")
+                nonfinite.setdefault(key if isinstance(key, str) else "unknown", event.get("step"))
         if config_changed:
             keys = ", ".join(sorted(changed)) or "keys not recorded"
             cautions.append(
@@ -468,31 +537,31 @@ def _difference_rows(
         values = [c.get(key, _MISSING) for c in configs]
         config_rows.append({"key": key, "values": values, "differs": _differing(values)})
 
-    datasets = [p.get("datasets") or {} for p in provenances]
+    datasets = [provenance_section(p, "datasets") for p in provenances]
     aliases = sorted({alias for records in datasets for alias in records})
     data_fields = {}
     for alias in aliases:
         data_fields[f"{alias}.present"] = [alias in records for records in datasets]
         data_fields[f"{alias}.sha256"] = [
-            (records.get(alias) or {}).get("sha256") for records in datasets
+            _object(records.get(alias)).get("sha256") for records in datasets
         ]
         data_fields[f"{alias}.method"] = [
-            (records.get(alias) or {}).get("method", "stat") if alias in records else None
+            _object(records.get(alias)).get("method", "stat") if alias in records else None
             for records in datasets
         ]
 
     # A run that trained on a part of its data recorded which (`Run.data_selection`). The
     # dataset's own fingerprint cannot tell: it is the same for a tenth as for the whole.
-    selections = [p.get("data_selection") or {} for p in provenances]
+    selections = [provenance_section(p, "data_selection") for p in provenances]
     for name in sorted({name for records in selections for name in records}):
         data_fields[f"{name}.selection"] = [
             _selection_text(records[name]) if name in records else None for records in selections
         ]
 
     def field(section: str, name: str) -> list[Any]:
-        return [(p.get(section) or {}).get(name) for p in provenances]
+        return [provenance_section(p, section).get(name) for p in provenances]
 
-    identities = [_code_identity(p.get("code") or {}) for p in provenances]
+    identities = [_code_identity(provenance_section(p, "code")) for p in provenances]
     backends = [current_backend(p) for p in provenances]
     sections = {
         "code": {
@@ -524,7 +593,7 @@ def _difference_rows(
     # is decided by what the hardware fingerprint hashes: on Linux the PCI ID
     # and kernel release, which older records stored in `gpu` and
     # `gpu_driver` themselves. A readable name alone is not a new GPU.
-    hardwares = [p.get("hardware") or {} for p in provenances]
+    hardwares = [provenance_section(p, "hardware") for p in provenances]
     hardware_identity = {
         "gpu": [h.get("gpu_pci_id") or h.get("gpu") for h in hardwares],
         "gpu_driver": [h.get("gpu_driver_fingerprint") or h.get("gpu_driver") for h in hardwares],

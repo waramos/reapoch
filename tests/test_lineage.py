@@ -5,11 +5,13 @@ from __future__ import annotations
 import argparse
 import json
 import shutil
+import types
 from pathlib import Path
 
 import pytest
 
 import training_tracker as tt
+from training_tracker._util import atomic_write_json
 from training_tracker.launcher import trace_cli
 from training_tracker.settings import global_config_path
 from training_tracker.store import RunReader, lineage, registry
@@ -194,6 +196,87 @@ def test_reproduce_reports_same_differs_and_unknown(store, tmp_path, monkeypatch
     assert newer["status"] == "differs" and (newer["recorded"], newer["current"]) == (1, 2)
     assert "model:m:v1" in newer["note"]
     assert result["reproducible"] is False
+
+
+def test_reproducing_names_the_patch_only_where_the_run_holds_it(store, tmp_path):
+    def dirty_run(suffix, **code):
+        root = tmp_path / f"20260101-000000-{suffix}"
+        atomic_write_json(root / "run.json", {"name": suffix, "project": "p"})
+        atomic_write_json(root / "status.json", {"state": "finished"})
+        code = {"available": True, "commit": "a" * 40, "dirty": True, **code}
+        atomic_write_json(root / "provenance.json", {"code": code})
+        return RunReader(root)
+
+    def note(reader):
+        checks = lineage.reproduce(reader, cwd=tmp_path)["checks"]
+        return next(check["note"] for check in checks if check["name"] == "uncommitted changes")
+
+    saved = dirty_run("aaaa")
+    saved.paths.artifacts_dir.mkdir()
+    (saved.paths.artifacts_dir / "dirty.patch").write_text("diff\n", encoding="utf-8")
+    # Untracked files only, a patch over 5 MB, capture.git_patch off or an import without
+    # --include-patch: dirty, and no patch.
+    unsaved = dirty_run("bbbb", patch_omitted="larger than 5 MB")
+    reported = dirty_run("cccc", source="launcher")
+    assert note(saved) == "the run had uncommitted changes; they are saved as artifacts/dirty.patch"
+    assert note(unsaved) == "the run had uncommitted changes; no patch of them was saved"
+    assert note(reported) == (
+        "the launching machine reported uncommitted changes; no patch of them was saved"
+    )
+    assert [lineage.patch_saved(r) for r in (saved, unsaved, reported)] == [True, False, False]
+
+
+@pytest.mark.parametrize(
+    ("launch", "provenance"),
+    [
+        ({"cwd": 7}, {}),
+        ({"environment": "x"}, {"environment": {"kind": "pixi"}}),
+        ({}, {"local": "x"}),
+        ({}, {"environment": {"kind": "pixi", "launched_as": {"manifest": 7}}}),
+    ],
+    ids=["cwd_number", "launched_as_text", "local_text", "manifest_number"],
+)
+def test_reproducing_reads_a_directory_and_environment_of_other_types(
+    store, tmp_path, monkeypatch, launch, provenance
+):
+    """A run of this machine's own is reproduced where it recorded, if that can be read."""
+    root = tmp_path / "20260101-000000-aaaa"
+    atomic_write_json(root / "run.json", {"name": "local", "project": "p"})
+    atomic_write_json(root / "status.json", {"state": "finished"})
+    atomic_write_json(root / "launch.json", launch)
+    atomic_write_json(root / "provenance.json", provenance)
+    monkeypatch.chdir(tmp_path)  # where git is asked when no directory can be read
+    checks = {check["name"]: check for check in lineage.reproduce(RunReader(root))["checks"]}
+    assert checks["environment"]["status"] == "unknown"
+
+
+@pytest.mark.parametrize(
+    ("launch", "backend"),
+    [({"cwd": 7}, None), ({}, "x"), ({}, {"backend": 7})],
+    ids=["cwd_number", "backend_text", "backend_name_number"],
+)
+def test_analyzing_reads_a_directory_and_backend_of_other_types(
+    store, tmp_path, monkeypatch, launch, backend
+):
+    """A spec is looked for where the run recorded, and the run's backend used, if readable."""
+    run = _run("local")
+    run.finish()
+    reader = RunReader(run.dir)
+    atomic_write_json(reader.paths.launch_json, launch)
+    if backend is not None:
+        atomic_write_json(reader.paths.provenance_json, {**reader.provenance(), "backend": backend})
+    monkeypatch.chdir(tmp_path)
+    started = []
+    monkeypatch.setattr(
+        trace_cli.subprocess,
+        "run",
+        lambda argv, **kwargs: started.append(kwargs) or types.SimpleNamespace(returncode=0),
+    )
+    with pytest.raises(SystemExit, match="no spec file"):
+        _cli("analyze", reader.id, "--spec", "spec.py", "--yes")
+    Path("spec.py").write_text("def build(request):\n    return None\n", encoding="utf-8")
+    assert _cli("analyze", reader.id, "--spec", "spec.py", "--yes") == 0
+    assert started[-1]["env"].get("TT_BACKEND") is None
 
 
 # --- analysis result storage (stdlib part) -----------------------------------

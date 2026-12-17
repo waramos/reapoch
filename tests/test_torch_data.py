@@ -93,6 +93,29 @@ def test_a_stratified_subset_keeps_each_label_in_proportion(store):
     assert recorded["stratified"] is True and len(recorded["indices_sha256"]) == 16
 
 
+def _one_label_at_a_time(labels, share: float, seed: int) -> list[int]:
+    values = torch.as_tensor(labels).flatten()
+    generator = torch.Generator().manual_seed(seed)
+    chosen: list[int] = []
+    for label in values.unique(sorted=True):
+        members = torch.nonzero(values == label).flatten()
+        order = members[torch.randperm(len(members), generator=generator)]
+        chosen += order[: max(1, round(len(members) * share))].tolist()
+    return sorted(chosen)
+
+
+def test_a_stratified_subset_is_the_one_each_label_compared_in_turn_gave():
+    """Runs compare the digest of the indices, so how the labels are grouped must not change
+    which examples are chosen: NaN, which equals no label, and -0.0 beside 0.0 included."""
+    many = torch.randint(0, 300, (5000,), generator=torch.Generator().manual_seed(5))
+    odd = torch.tensor([float("nan"), -0.0, 0.0, 1.5, float("inf"), 1.5, -0.0] * 30)
+    for labels in (many, many.tolist(), odd, odd.reshape(10, 21), [2, 0, 2, 1]):
+        for share in (1.0, 0.3, 0.01):
+            for seed in (0, 7):
+                expected = _one_label_at_a_time(labels, share, seed)
+                assert stratified_subset(labels, share, seed, record=False) == expected
+
+
 # --- a schedule that can be cut ------
 
 

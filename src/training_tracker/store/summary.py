@@ -7,7 +7,7 @@ from typing import Any
 
 from .compare import summarize as stored_summary
 from .layout import TERMINAL_STATES
-from .reader import RunReader, without_aborted_resumes
+from .reader import RunReader, _number, without_aborted_resumes
 
 
 def summarize(reader: RunReader) -> dict[str, Any]:
@@ -33,7 +33,7 @@ def training_duration(reader: RunReader, wall_seconds: float | None) -> float | 
         stamp = event.get("t")
         if event.get("type") not in ("run_start", "resume", "run_end"):
             continue
-        if not isinstance(stamp, (int, float)):
+        if _number(stamp) is None:
             return wall_seconds
         if event["type"] in ("run_start", "resume"):
             if start is not None:
@@ -51,6 +51,45 @@ def training_duration(reader: RunReader, wall_seconds: float | None) -> float | 
         total += max(0.0, time.time() - start)
         stretches += 1
     return total if stretches else wall_seconds
+
+
+def remaining_estimate(reader: RunReader, info: dict[str, Any]) -> dict[str, float | int] | None:
+    """A rough time left for a running run: training time per epoch done, times epochs to go.
+
+    None whenever it cannot be known: the run is not running, the config holds no whole
+    number of epochs, no `epoch` metric was logged, or the epochs are already done.
+    """
+    if info["state"] != "running":
+        return None
+    total = reader.config().get("epochs")
+    if isinstance(total, bool) or not isinstance(total, int) or total < 1:
+        return None
+    points = reader.series(["epoch"]).get("epoch")
+    if not points:
+        return None
+    done = points[-1][2]
+    if done != done or done < 1 or done >= total or done != int(done):
+        return None
+    # The tracker's own training time, not wall time since the start: a run that was paused
+    # and resumed would otherwise count the pause as slow epochs.
+    trained = training_duration(reader, info["duration_s"])
+    if trained is None or trained <= 0:
+        return None
+    # The run is partway through a later epoch, whose time is not an epoch's cost. Take the
+    # pace from the moment the last epoch was first logged and subtract what the current epoch
+    # has already used.
+    logged_at = next(t for _, t, value in points if value == done)
+    into_epoch = max(0.0, min(trained, time.time() - logged_at)) if logged_at else 0.0
+    done = int(done)
+    per_epoch = (trained - into_epoch) / done
+    if per_epoch <= 0:
+        return None
+    return {
+        "seconds": max(0.0, per_epoch * (total - done) - into_epoch),
+        "epochs_done": done,
+        "epochs_total": total,
+        "training_s": per_epoch * done,
+    }
 
 
 def stale_duration_text(info: dict[str, Any], formatter, short: bool = False) -> str | None:

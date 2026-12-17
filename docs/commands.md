@@ -30,11 +30,7 @@ the same `DEFAULTS` mapping as the demo.
 
 When a foreground `tt run` or `tt demo` ends, a line after `[tt] run ID finished (exit code N)` names the next commands, `tt show ID`, `tt metrics ID` and `tt serve`. `tt run` prints it only when standard output is a terminal, so scripts that read its output see no change; `tt demo` always prints it, preceded by one line showing the primary metric's best and last value. `tt run --detach` prints its own hints. Both lines go to standard error.
 
-A failure after launching training ends its process tree and records failure,
-including a failed startup callback. Detached startup removes its temporary
-handshake directory on every exit, and late reports cannot recreate it.
-
-`key=value` arguments after the script override its config. `tt run` captures output, samples GPU and CPU telemetry from outside the training process, and records the final state even if the script crashes.
+`key=value` arguments after the script override its config. `tt run` captures output, samples GPU and CPU telemetry from outside the training process, and records the final state even if the script crashes. If `tt run` itself fails after the training has started, a failed startup callback included, it ends the training's process tree and records the run as failed.
 
 ### Run in the background
 
@@ -56,17 +52,17 @@ If the run cannot start (the command does not exist, the environment is not conf
 
 A detached run is stopped by `tt stop`, not by Ctrl+C. It does not survive a reboot or a logout that ends all of a user's processes (some systems do this; `loginctl enable-linger` turns it off on systemd systems).
 
-If the supervisor itself is killed (`kill -9`, or the machine's out-of-memory killer), the training process is not told: it goes on with its output pipes closed, nothing enforces the stop grace period on it, and the run still reads as running while that process lives, so `tt wait` times out instead of reporting a death. A script that calls `run.should_stop()` still ends on `tt stop`; one that does not can be ended with `tt stop <run> --kill`. This holds for every supervised run, not only detached ones.
+If the supervisor itself is killed (`kill -9`, or the machine's out-of-memory killer), the training process is not told, and nothing reads its output any more. The next line its code or a library writes to stdout or stderr fails with `BrokenPipeError`, so a script that goes on printing ends as failed; the tracker's own warnings are dropped instead. A script that writes nothing more goes on, nothing enforces the stop grace period on it, and the run still reads as running while that process lives, so `tt wait` times out instead of reporting a death. Such a script still ends on `tt stop` if it calls `run.should_stop()`; one that does not can be ended with `tt stop <run> --kill`. This holds for every supervised run, not only detached ones.
 
 Use `tt stop <run>` first, to give the script a chance to finish its step and save its work. A step stop gets 60 seconds of grace under the supervisor; an epoch stop waits without a deadline. When a step request is older than that grace period and the process is still alive, `tt status` and the text of `tt show` name `tt stop <run> --kill` as the last resort. Killing can lose work since the last checkpoint.
 
-`--kill` ends the process tree and waits for the final state, which it prints. With a live supervisor, the supervisor performs the termination and writes the final record. Without one, including a script started directly with the SDK, the command ends the recorded process and its descendants itself, then records `state: stopped`, `forced_stop: true`, an end time and no failure. These are the existing forced-stop fields; a requested kill is not recorded as an unexplained failure or left as a stale run. A run that already ended is reported without changes and exits successfully. `--kill` cannot be combined with `--at` or `--cancel`.
+`--kill` ends the process tree and waits for the final state, which it prints. With a live supervisor, the supervisor performs the termination and writes the final record. Without one, including a script started directly with the SDK, the command ends the recorded process and its descendants itself, then records `state: stopped`, `forced_stop: true`, an end time and no failure. A requested kill is recorded as a stop, not as a failure or a stale run. A run that already ended is reported without changes and exits successfully. `--kill` cannot be combined with `--at` or `--cancel`.
 
 The command refuses a record from another host and refuses a live PID which the reader's start-time comparison identifies as belonging to a later process. That comparison is available on Linux and Windows; on macOS, when start time cannot be read, and for a run resumed before `session_started_at` was recorded, it has the reader's existing limitation of checking process existence only. It cannot recover a process identity missing from an older record.
 
 The dashboard has a Settings page for its appearance: the theme, the colours of plots, and which tabs and pages are shown. It can change nothing else.
 
-Other commands: `tt config` (settings, listed below and in [configuration.md](configuration.md)), `tt env` and `tt project` (environments and new projects, listed below and in [environments.md](environments.md)), `tt agent` (locate or install coding-agent skills, [below](#coding-agent-skills)), `tt gc` (free disk space, [below](#free-disk-space)), `tt doctor` (reports version, Python, platform, installed ML package versions without importing them, hardware, probes and configured backends; `--smoke` tests them), `tt validate`, `tt tag`, `tt rm` and `tt restore` ([below](#remove-a-run-and-bring-it-back)), `tt export`, `tt import`, `tt report`, `tt log-entry` (writes a draft to `docs/log/` in the working directory), `tt reindex`, `tt home` (`--path` prints the full path alone, for scripts). Each has `--help`. Every `tt` command prints plain text with no ANSI colour or cursor control, so `--no-color` is not accepted anywhere.
+Other commands: `tt config` (settings, listed below and in [configuration.md](configuration.md)), `tt env` and `tt project` (environments and new projects, listed below and in [environments.md](environments.md)), `tt agent` (locate or install coding-agent skills, [below](#coding-agent-skills)), `tt gc` (free disk space, [below](#free-disk-space)), `tt doctor` (reports version, Python, platform, installed ML package versions without importing them, hardware, probes and configured backends; `--smoke` tests them), `tt validate` (checks a run's files against [the run directory format](../ARCHITECTURE.md#6-run-directory-specification) and lists each problem with its file and, in a JSON-lines file, its line; it exits with 1 when there is one), `tt tag`, `tt rm` and `tt restore` ([below](#remove-a-run-and-bring-it-back)), `tt export`, `tt import`, `tt report`, `tt log-entry` (writes a draft to `docs/log/` in the working directory), `tt reindex`, `tt home` (`--path` prints the full path alone, for scripts). Each has `--help`. Every `tt` command prints plain text with no ANSI colour or cursor control, so `--no-color` is not accepted anywhere.
 
 Configuration commands ([configuration.md](configuration.md)):
 
@@ -95,14 +91,15 @@ Environment commands ([environments.md](environments.md)):
 A script that declares its metrics (`run.declare_metric`, `run.declare_task`; [api.md](api.md#metric-and-task-declarations)) gets that used where metrics are shown. Nothing is guessed for a run that declares nothing.
 
 - `tt ls`: the METRIC column shows the best value of the run's primary metric, written `best val/loss=0.31`, when one is declared and has a finite value. The word `best` is how to tell it from a last value. Otherwise the column shows what it always did: the last value of the first metric with `loss` in its name, or of the first metric. `--json` adds a `headline` object to each run (`metric`, `value`, `step`, and `kind`, which is `best` or `last`) and keeps every other key.
+- `tt show` of a running run whose config holds a whole number of `epochs` and which has logged an `epoch` metric prints an `estimate` line, such as `about 39 min left (1 of 40 epochs took 1m03s; a rough guess)`. It takes the training time up to the last logged epoch (pauses excluded) per epoch and multiplies by the epochs to go, less what the current epoch has already used. It assumes every epoch costs the same, and it does not know of an epoch budget that stops the run early. It reads the last logged `epoch` as the number of epochs done, so a script that logs a 0-based index at the end of each epoch gets no estimate until its second epoch ends, and too long an estimate after that. `--json` has it in a `remaining` key.
 - `tt show`: a `result` line in the summary block gives the primary metric's best value and step and its last value when declared; a `declared metrics` block follows the config, with the declared task and, for each declared metric, its direction, split, best value and the step of it, and whether it is the primary. A metric that comes only from the run's checkpoint policy is marked so. A run that declares nothing gets one line: `no metric has a declared direction; declare one with run.declare_metric(...)`. `--json` has the same in a `declarations` key.
 - `tt compare`: when every compared run declares the same primary metric and direction (without differing splits or reductions), the output begins with one line naming the best run on it and the margin to the next (or says so when every run was left out); when each side is a single run (no two runs share every non-seed config setting), `cautions` notes seed noise and names `tt sweep noise`. A `declared metrics (best value and step)` table follows the metric table. It shows the declared task and primary metric of each run, and for each declared metric every run's best value and step with its direction, and which run is best. Only runs that ended as `finished` or `stopped` are eligible to be named best; runs that failed, crashed or have no live process are left out (with a line naming them and why), though their own best value stays in their column. A run stopped on request stays eligible, with a caution in `cautions` that it did not run to its end. No best run is chosen when runs declare different directions, different splits (such as `val` and `test`), or different reductions where more than one declares one; disagreements are in `cautions` at the top, as before.
 
 The best value is the best finite value by the declared direction; the first step is used when two values tie.
 
-`tt report <run...>` writes a self-contained HTML page and a Markdown companion, `tt-report_<timestamp>.html` and `.md`, into the current directory or the place given with `-o`.
+`tt report <run...>` writes a self-contained HTML page and a Markdown companion, `tt-report_<timestamp>.html` and `.md`, into the current directory or the place given with `-o`. A value it cannot read, as an imported run's can hold, shows as a dash, and a chart whose values are further apart than a float holds is left out.
 
-`tt log-entry <run>` drafts an experiment-log entry in Markdown. It fills in what the run recorded: the question and the prediction written before the result existed, the commit, environment, seed and command, and a metric table, set against `--baseline <run>` if one is given. It leaves headed blanks for the interpretation. The draft goes to `docs/log/<date>-<run name>.md` under the current directory, or to the file or directory given with `-o`, and an existing entry is never overwritten.
+`tt log-entry <run>` drafts an experiment-log entry in Markdown. It fills in what the run recorded: the question and the prediction written before the result existed, the commit, environment, seed and command, and a metric table, set against `--baseline <run>` if one is given. It leaves headed blanks for the interpretation. The draft goes to `docs/log/<date>-<run name>.md` under the current directory, or to the file or directory given with `-o`, and an existing entry is never overwritten. The run's id stands in for a name that is not text, as an imported run's can be, or that would make the file name longer than 255 characters, and today's date for a creation time that names no date.
 
 ## Compare runs
 
@@ -340,6 +337,25 @@ tt repro <run>                 # what would differ if this run were repeated now
 
 A run declares what it starts from with `run.use_model("name")`, `run.use_checkpoint(path)` or `run.use_run(other, role="teacher")`. Outputs need no declaration: every checkpoint and artifact is already recorded with its hash. `tt repro` compares the recorded code, hardware, datasets and input models with their present state, and warns when an unpinned model reference would now load a newer version.
 
+### Records after a machine stop
+
+`tt verify` reports each JSON-lines record file with an unreadable end, including
+its byte count and that a machine stopping while writing leaves this evidence.
+A complete last line is not such an end, however deeply it nests: `tt validate`
+reports a line nested more than 100 levels deep.
+If the checkpoint manifest has such a tail, a recorded but missing checkpoint
+may have been removed by retention with its deletion line lost. Unrecorded
+checkpoint files are listed with their sizes. Size mismatches show the actual
+and recorded sizes before hashing; equal-size changes still fail the hash check.
+Each of these is one entry in `problems`, so the run does not verify and the
+command exits 1, as for any other problem.
+
+`tt diagnose` adds sourced completion facts for stale runs (or failed runs with
+no exit code) whose record tails contain NUL bytes: the machine itself stopped
+through power loss, freeze or reset. A partial JSON line alone is not described
+as a machine stop. Its declared-metric checkpoint fact identifies size-damaged
+files and names the nearest intact checkpoint. It loads no checkpoint.
+
 ## Follow runs on another machine
 
 ```bash
@@ -355,6 +371,24 @@ tt remote rm lab                 # forget the remote; runs already pulled stay
 A pull copies run directories from the remote store into this one, so remote runs sit in `tt ls` (marked `@lab`), `tt compare` and the dashboard beside local runs. While a remote run trains, `--follow` keeps the local copy a few seconds behind. Only what changed crosses the network: metric, event and log files are append-only, so each pull sends only the bytes they gained. A pulled run is marked like an imported one, and nothing it recorded is ever run here. A local run, or one from another remote, is never overwritten. A pulled run that you delete here is not pulled again.
 
 The remote needs Python 3.8 or newer, and nothing of Reapoch: a pull sends a small program on the ssh connection's standard input. `ssh://` uses your own `ssh` client and keys with `BatchMode=yes`. `colab://SESSION/PATH` uses `colab ssh -s SESSION`, which needs an SSH key. `?identity=PATH` names the key, and `?python=NAME` the remote interpreter. Remotes are machine settings, `[remotes]` in the global file or `tt.local.toml`, never `tt.toml`. [remote.md](remote.md) has the design and its security rules.
+
+One pull brings at most 256 MiB of one file and 512 MiB in all ([remote.md](remote.md#step-2-pull-runs-from-a-remote-store-built)). Without `--checkpoints`, a pull ends with a line such as
+
+```
+[tt] 2 checkpoint file(s) (1.3 GB) stayed on the remote and were not copied; `tt pull --checkpoints` copies them.
+```
+
+and, for checkpoints larger than 256 MiB, a second line saying that `tt pull` cannot copy them. With `--follow` these lines are printed when the count changes and once at the end.
+
+### A pulled run's checkpoints
+
+`tt pull` copies checkpoints only with `--checkpoints`. For a run that was pulled,
+`tt verify` therefore does not call a recorded checkpoint missing when it is not here:
+it says how many were not copied and that they are on the machine the run was pulled
+from if it still exists, and the run verifies as ok if nothing else is wrong. With `--json` the names are under `not_pulled`, beside
+`pulled_from`. For a run recorded on this machine, a missing checkpoint is still a problem.
+`tt diagnose` also distinguishes checkpoints not copied by a pull from missing local
+files, gives the recorded count absent from this copy and suggests `tt pull --checkpoints`.
 
 ## Install for development
 
@@ -406,7 +440,7 @@ must match. Repeated matches are returned once. `--points N`, `--all` and `--tai
 are mutually exclusive; N must be positive. Thinning preserves first, last and finite
 extrema, then fills the largest index gaps evenly. A limit too small for the distinct
 anchors is a usage error. A bound matching no points returns an empty history.
-Without names, selection options do not change the whole-run summaries in JSON; in text, when a run has more than 50 metrics, the summary table shows the first 50 and states how many were left out (`--all` shows all of them). `tt ls` shows the 20 newest non-archived runs by default (`-n` / `--limit` changes the limit, `--all` includes archived runs, and text output ends with how many are shown of the total when runs are left out).
+Without names, selection options do not change the whole-run summaries in JSON; in text, when a run has more than 50 metrics, the summary table shows the first 50 and states how many were left out (`--all` shows all of them). `tt ls` shows the 20 newest non-archived runs by default (`-n` / `--limit` changes the limit, `--all` includes archived runs, and text output ends with how many are shown of the total when runs are left out). Its TIME column leaves out the time between training stretches when the run's events record every stretch completely; otherwise it is wall-clock time, as JSON `duration_s` always is. A run whose files cannot be read, as a crafted bundle's can be, is left out with one line on stderr naming it and the error, is not counted in that total, and the other runs are still listed.
 
 Logs default to 65,536 UTF-8 bytes of text across the selected streams, divided between them with unused space passed forward, and 4,096 bytes per logical line. Labels and JSON syntax are outside that budget.
 `--max-bytes` changes the total, not the per-line limit. Truncation is marked with
@@ -471,12 +505,20 @@ A stop request is refused when the recorded local processes are gone, with no
 control file written. `show`, `status` and `diagnose` derive the same immediate
 `stale` state.
 
+For a stale run (recorded as running, with its process gone), the duration shown is
+from its start to its last write, not to now. `tt show` and `tt diagnose` also say how
+long ago that write was; the tables of `tt ls` and `tt status` show the duration alone.
+The last write is read from the same files as the staleness check. Only stale runs
+are timed this way. If no activity file remains, the duration runs from the start to
+now. With no recorded start, the approximate duration is unknown. Future timestamps
+give a zero age. (Tested with synthetic run files.)
+
 `status RUN [RUN ...]` selects only those runs, including ended runs, and refuses an
 unknown reference with the usual not-found error. With no references, `status`
 includes created and running runs, including derived stale states, with
 identity, project, start time, elapsed time, last step, age of the scalar file,
 process liveness and recorded backend. In text the start is local time, the durations
-read `12s`, `3m 05s` or `1h 02m`, a missing value is `-`, the process is `alive` or
+read `12s`, `3m 05s` or `1h 02m`, a missing value or a time that names no date is `-`, the process is `alive` or
 `gone` (`-` when unknown), and the queue is a sentence such as `queue (tt queue): nothing waiting,
 no worker running`. The JSON output has the raw values: epoch seconds, `pid` and `alive`. Liveness considers the training and
 supervisor PIDs; foreign-host or missing PIDs are unknown. It reports queued jobs and
@@ -509,12 +551,17 @@ tt diagnose latest --json                 # the same, one strict JSON document
 4. **declared metrics**: for each metric with a declared direction, its first value, its best value and step, its last value and step, and the last minus the best. For the primary metric, whether a checkpoint exists at the step of the best value; when retention removed it, it explains retention (by default only the newest few are kept; `checkpoints.best_metric` keeps the best) and names the nearest kept checkpoint and the primary metric's value at that step. A run that declares nothing is told so, with the SDK call that declares a metric.
 5. **validation**: missing metrics mean no validation metric was recorded, without
 claiming that evaluation did not happen. It reports whether any metric declared with split `val` or `test` was logged, and how many evaluation steps there were. With no split declared it says it cannot tell which metrics are validation metrics.
-6. **curve facts**: numbers, not conclusions. For each declared metric with at least four finite points, the change over the last quarter of them. With n finite points and k = max(1, n // 4), that is the last value minus the value k points earlier. When a training and a validation metric are declared with the same name apart from the split prefix (`train/loss` with split `train` and `val/loss` with split `val`), the same direction and the same reduction, the validation value minus the training value at the last values and at the step of the validation metric's best value.
+6. **curve facts**: numbers, not conclusions. For each declared metric with at least ten points, the primary first, the longest stretch at one exact finite value, when it covers at least five points and at least a quarter of them, and either begins at the metric's first finite value or holds its worst one: `val/dice was exactly 0 for the first 16 of 40 points, steps 0 to 15.` Other values held later in a run are left out: a metric that reached its best (an accuracy of 1, a count of 0) and stayed there has moved, one held under its best to the end shows in last minus best, and an accuracy over a few validation examples often holds one value once the learning rate has decayed. Nothing is said when no stretch qualifies. For each declared metric with at least four finite points, the change over the last quarter of them. With n finite points and k = max(1, n // 4), that is the last value minus the value k points earlier. When a training and a validation metric are declared with the same name apart from the split prefix (`train/loss` with split `train` and `val/loss` with split `val`), the same direction and the same reduction, the validation value minus the training value at the last values and at the step of the validation metric's best value.
 7. **step time**: the share of the step spent loading data, in transfer and in compute, when the run recorded the breakdown for its current backend; otherwise `not recorded`.
 8. **not assessed**: a best-value check counts as run only when at least one
 declared metric has a finite best value. It lists every check that could not run (described in plain words in text output, with internal check names preserved in JSON) and why, then `N of M checks could run`, followed by the next commands to run (`tt metrics RUN NAME` and `tt compare RUN OTHER`). The two failure checks count only for a run that failed.
 
 Text that came from training (messages, metric names, operator names, paths in a traceback) is printed as data: control characters are escaped and a long message is cut at 300 characters. The text is wrapped to 80 columns and the home directory is written as `~`. In `tt show` and `tt logs`, a run imported from a bundle or pulled from another machine also begins with a one-line note stating where it came from and that its text is data. The command exits 0 whenever it produced a report, whatever the run's state. Errors and exit codes are those of the read commands, below, and the keys of `--json` are in [json.md](json.md#diagnose).
+
+For an imported failed run without captured logs or a recorded traceback,
+`tt diagnose` explains that the bundle lacks output: export with
+`tt export --include-logs` on the original machine to include it. The recorded
+failure type and message are still shown. (Tested with synthetic run files.)
 
 ### Read-command exit codes
 
@@ -564,7 +611,7 @@ tt energy <run...> --other-watts 120 --price 0.25 --currency GBP --country GBR
 tt energy <run...> --intensity 180 --json
 ```
 
-`tt energy` integrates recorded `gpu/power_w` telemetry over time for each named run (`RUN`, a run id, unique part of one, or name). `tt show` displays the run's energy account (and `energy: not measured (no gpu/power_w samples)` when none were recorded), and `tt compare` adds GPU energy, total energy and cost rows (when `[energy]` settings allow) plus GPU energy per unit of improvement when all runs share the same primary metric and direction. See [energy.md](energy.md) and `[energy]` in [configuration.md](configuration.md#energy) for the integration rules, the bundled carbon table, and the defaults.
+`tt energy` integrates recorded `gpu/power_w` telemetry over time for each named run (`RUN`, a run id, unique part of one, or name). `tt show` displays the run's energy account (and `energy: not measured (no gpu/power_w samples)` when none were recorded), and `tt compare` adds GPU energy, total energy and cost rows (when `[energy]` settings allow) plus GPU energy per unit of improvement when all runs share the same primary metric and direction. See [energy.md](energy.md) and `[energy]` in [configuration.md](configuration.md#energy) for the integration rules, the bundled carbon table, and the defaults. Measured energy is the GPU's alone, not wall power, and each account names the sensor it was read from; `tt energy` also lists a continued run's training stages, and `tt sweep report` adds the energy of a search ([search.md](search.md#energy-in-the-report)).
 
 | Option | Argument | What it does |
 |---|---|---|
@@ -610,52 +657,6 @@ Pre-flight also accepts `--like RUN`, using the recorded configuration before
 `key=value` overrides. Capacities are read before hiding the GPU from the CPU spec.
 Missing settings and invalid options use exit 2 (a usage error document with `--json`).
 
-### A pulled run's checkpoints
-
-`tt pull` copies checkpoints only with `--checkpoints`. For a run that was pulled,
-`tt verify` therefore does not call a recorded checkpoint missing when it is not here:
-it says how many were not copied and that they are on the machine the run was pulled
-from if it still exists, and the run verifies as ok if nothing else is wrong. With `--json` the names are under `not_pulled`, beside
-`pulled_from`. For a run recorded on this machine, a missing checkpoint is still a problem.
-`tt diagnose` also distinguishes checkpoints not copied by a pull from missing local
-files, gives the recorded count absent from this copy and suggests `tt pull --checkpoints`.
-
-### Records after a machine stop
-
-`tt verify` reports each JSON-lines record file with an unreadable end, including
-its byte count and that a machine stopping while writing leaves this evidence.
-If the checkpoint manifest has such a tail, a recorded but missing checkpoint
-may have been removed by retention with its deletion line lost. Unrecorded
-checkpoint files are listed with their sizes. Size mismatches show the actual
-and recorded sizes before hashing; equal-size changes still fail the hash check.
-The JSON result shape and exit codes remain unchanged.
-
-`tt diagnose` adds sourced completion facts for stale runs (or failed runs with
-no exit code) whose record tails contain NUL bytes: the machine itself stopped
-through power loss, freeze or reset. A partial JSON line alone is not described
-as a machine stop. Its declared-metric checkpoint fact identifies size-damaged
-files and names the nearest intact checkpoint. It loads no checkpoint.
-Linux AMD samples include junction (`gpu/temp_hotspot_c`) and memory
-(`gpu/temp_mem_c`) temperatures when labelled sensors can be read.
-
-`tt sweep` and `tt sweep plan` accept `--cut-window N` (positive integer, default 3): rank cuts on the mean of the last N recorded metric values. The plan accepts `--audit N` and includes the epochs needed to continue candidates dropped at the first cut. Its pace comes from the named reference run; changes to model or data size can change it. `tt ls` TIME excludes pauses when complete training-stretch events exist; JSON `duration_s` remains wall-clock time.
-
-For a stale run (recorded as running, with its process gone), the duration shown is
-from its start to its last write, not to now. `tt show` and `tt diagnose` also say how
-long ago that write was; the tables of `tt ls` and `tt status` show the duration alone.
-The last write is read from the same files as the staleness check. Running, finished,
-failed and stopped runs are unchanged.
-If no activity file remains, the existing duration is shown. With no recorded
-start, the approximate duration is unknown. Future timestamps give a zero age.
-For an imported failed run without captured logs or a recorded traceback,
-`tt diagnose` explains that the bundle lacks output: export with
-`tt export --include-logs` on the original machine to include it. The recorded
-failure type and message are still shown. Linux AMD fan RPM is read from
-`fan1_input`; missing or unreadable readings are omitted and a reported zero is kept.
-These changes are covered with synthetic run files and fake sysfs, without hardware.
-
-Energy output (`tt energy`, and energy lines in `tt show` and `tt compare`) names its recorded sensor and remains GPU only, not wall power. `tt energy` lists continued training stages. `tt sweep report NAME [--json]` includes candidate energy, training/audit/confirmation totals, reusable noise separately, configured electricity cost and carbon, and an explicitly labelled estimate of energy saved by cuts. See [energy.md](energy.md) and [search.md](search.md).
-
 ## The day's electricity price
 
 ```sh
@@ -666,20 +667,15 @@ tt price --refresh                            # fetch again now
 tt price --json
 ```
 
-`tt price` shows each source’s licence, commercial reuse, personal-only service,
-key requirement and direct-call guidance, with the date checked. With no source
-it lists these terms for every provider. `--json` includes `terms` (or a
-`providers` map). The default `energy.mirror` reads public daily files from
-`raw.githubusercontent.com/waramos/reapoch-energy-data/main` only for
-`energinet:DK1` and `energinet:DK2`, when a price fetch is already due.
-An explicit mirror URL applies to every source; an empty string disables it.
-Energinet requires an effective mirror for enterprise installations. A missing
-Energinet file or failed mirror validation/request never triggers a direct
-provider call; without cached prices, `tt price` reports the error and exits 1.
-The builder lives in [reapoch-energy-data](https://github.com/waramos/reapoch-energy-data).
-See [energy.md](energy.md).
-
 `tt price` shows a day of the price that costs are worked out with: its mean, lowest and highest, the price in force now, what kind of price it is, where it came from and when it was fetched. It fetches nothing unless a source is named, fetches a day once and keeps it, and changes nothing but that cache, so it needs no `--yes`. With no source set it says how to set one and exits 0. An unknown provider, a malformed zone or a malformed date is a usage error (exit 2); a day for which no price can be had is an error (exit 1) that says why. With `TT_OFFLINE=1` nothing is fetched, `--refresh` included. [energy.md](energy.md#a-live-price) has the sources, what each price is and is not, and how a run is priced.
+
+`tt price` also shows each source's terms (licence, commercial reuse, personal-only
+service, whether a key is needed, and guidance on direct calls) and when they were
+checked, or every provider's terms when no source is named; `--json` has them in
+`terms` (or a `providers` map). For `energinet:DK1` and `DK2` a due fetch reads a
+public mirror by default, and a missing file or a failed mirror never leads to a
+direct request to Energinet: [energy.md](energy.md#an-optional-static-mirror) has the
+mirror's rules.
 
 ## Choose a grid region
 
@@ -697,7 +693,7 @@ Each region command accepts `--json`. Unknown regions exit 2 with up to five clo
 matches. These commands never fetch data. Setting writes through the same checked
 helper as `tt config set`; in agent mode it needs `--yes` for a machine setting.
 Outside agent mode it needs no confirmation. Subsequent energy accounts may fetch
-a daily price for the chosen zone; no live mix is used by this version.
+a daily price for the chosen zone, and the region's live mix when `energy.live` is on.
 See [energy.md](energy.md#a-region).
 
 

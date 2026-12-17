@@ -16,6 +16,7 @@ from .._util import json_safe
 from ..paths import tt_home
 from ..store import lineage
 from ..store.analysis import list_results, load_result
+from ..store.compare import provenance_section
 from ..store.reader import RunReader
 from . import envspec
 from .guard import AGENT_REFUSAL_CODE, agent_mode, require_yes
@@ -25,10 +26,18 @@ def _short(run_id: str | None) -> str:
     return run_id[-9:] if run_id else "-"
 
 
+def _start(value: Any, length: int) -> str:
+    """The start of a recorded hash or commit, or nothing for one that is not text.
+
+    The value can come from someone else's bundle, where it can be any JSON value.
+    """
+    return value[:length] if isinstance(value, str) else ""
+
+
 def _run_line(node: dict[str, Any]) -> str:
     if node.get("missing"):
         return f"run {node.get('id')} (no longer in the store)"
-    commit = (node.get("commit") or "no commit")[:10] + ("+" if node.get("dirty") else "")
+    commit = (_start(node.get("commit"), 10) or "no commit") + ("+" if node.get("dirty") else "")
     return (
         f"run {_short(node['id'])} {node.get('name')}  [{node.get('state')}]  "
         f"{node.get('backend') or '-'}  {commit}"
@@ -58,21 +67,25 @@ def _print_run_trace(reader: RunReader) -> None:
     inputs = graph["inputs"]
     for dataset in inputs["datasets"]:
         print(f"  dataset {dataset['alias']}: {dataset.get('files')} files, "
-              f"{(dataset.get('sha256') or '')[:12]}")  # fmt: skip
+              f"{_start(dataset.get('sha256'), 12)}")  # fmt: skip
     for record in inputs["declared"]:
         if record["type"] == "checkpoint":
-            print(f"  checkpoint {record.get('file')}  sha256 {(record.get('sha256') or '')[:12]}")
+            print(f"  checkpoint {record.get('file')}  sha256 {_start(record.get('sha256'), 12)}")
     environment = inputs["environment"]
     print(f"  environment {environment.get('kind')}:{environment.get('name')} "
           f"[{environment.get('fingerprint')}]")  # fmt: skip
 
     outputs = graph["outputs"]
     print("\nproduced")
+    # A manifest from someone else's bundle can leave out a step, a kind or a hash.
     for entry in outputs["checkpoints"]:
-        print(f"  checkpoint step {entry['step']}  {entry['file']}  {entry['sha256'][:12]}")
+        sha256 = _start(entry.get("sha256"), 12)
+        print(f"  checkpoint step {entry.get('step', '-')}  {entry['file']}  {sha256}")
     for entry in outputs["artifacts"]:
         if not entry["file"].startswith("analysis/"):
-            print(f"  artifact {entry['kind']}  {entry['file']}  {entry['sha256'][:12]}")
+            # As `tt show` counts it: an artifact without a kind in text is a file.
+            kind = entry.get("kind") if isinstance(entry.get("kind"), str) else "file"
+            print(f"  artifact {kind}  {entry['file']}  {_start(entry.get('sha256'), 12)}")
     for entry in outputs["analyses"]:
         print(f"  analysis {entry['kind']}  {entry['name']}")
     for model in outputs["models"]:
@@ -234,7 +247,7 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     tried = [spec_path.resolve()]
     if not spec_path.is_file() and not reader.is_imported():
         cwd = reader.launch().get("cwd")
-        if cwd and not spec_path.is_absolute():
+        if isinstance(cwd, str) and cwd and not spec_path.is_absolute():
             tried.append(Path(cwd) / spec_path)
             if tried[-1].is_file():
                 spec_path = tried[-1]
@@ -267,7 +280,9 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     recorded = launch_info.get("environment") if usable else None
     backend = args.backend
     if not backend and not imported:
-        backend = (reader.provenance().get("backend") or {}).get("backend")
+        # A hand-edited provenance.json can hold anything here; only a name is a backend.
+        backend = provenance_section(reader.provenance(), "backend").get("backend")
+        backend = backend if isinstance(backend, str) else None
     if args.env:
         spec = envspec.from_flag(args.env)
     else:
@@ -330,11 +345,24 @@ def _analysis_text(record: dict[str, Any]) -> str:
     """One analysis in words: its summary sentence, its numbers and its tables."""
     from .cli import _fmt_number, _table
 
-    def table(columns: list[str], rows: list[list[Any]]) -> str:
-        cells = [[_fmt_number(cell) for cell in row] for row in rows]
+    # A result imported in a bundle was written by someone else: what is not of the shape a
+    # result has is left out, and the rest is printed.
+    def listed(value: Any) -> list[Any]:
+        return value if isinstance(value, list) else []
+
+    def table(columns: Any, rows: Any) -> str:
+        # A row of another length than the columns is padded with `-` or cut to fit them.
+        columns = [str(column) for column in listed(columns)]
+        width = len(columns)
+        cells = [
+            [_fmt_number(cell) for cell in (row + [None] * width)[:width]]
+            for row in listed(rows)
+            if isinstance(row, list)
+        ]
         return "  " + _table(columns, cells).replace("\n", "\n  ")
 
-    data = record.get("data") or {}
+    data = record.get("data")
+    data = data if isinstance(data, dict) else {}
     lines = [f"{record.get('name')}  ({record.get('title')}, step {record.get('step')})"]
     for key, value in data.items():
         if key == "blocks":
@@ -344,14 +372,17 @@ def _analysis_text(record: dict[str, Any]) -> str:
         elif isinstance(value, list) and value and all(isinstance(row, dict) for row in value):
             columns = [k for k, v in value[0].items() if not isinstance(v, (list, dict))]
             lines.append(table(columns, [[row.get(c) for c in columns] for row in value]))
-    for block in data.get("blocks") or []:
+    for block in listed(data.get("blocks")):
+        if not isinstance(block, dict):
+            continue
         if block.get("type") == "tiles":
             lines += [
                 f"  {item.get('label')} = {_fmt_number(item.get('value'))}"
-                for item in block.get("items") or []
+                for item in listed(block.get("items"))
+                if isinstance(item, dict)
             ]
         elif block.get("type") == "table":
-            lines.append(table(block.get("columns") or [], block.get("rows") or []))
+            lines.append(table(block.get("columns"), block.get("rows")))
     return "\n".join(lines)
 
 
@@ -463,7 +494,7 @@ def register(sub: Any) -> None:
 
     p = sub.add_parser(
         "analyses",
-        help="list a run's analysis results, or print the numbers of some",
+        help="results of model analyses, if any were run",
         epilog="examples:\n  tt analyses latest\n  tt analyses latest ablation dead_units",
     )
     p.add_argument("run", nargs="?", default="latest")

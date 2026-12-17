@@ -35,7 +35,9 @@ def steps(manager: CheckpointManager) -> list[int]:
 
 def save_all(manager: CheckpointManager, losses: dict[int, float] = LOSSES) -> None:
     for step, loss in losses.items():
-        manager.save({"step": step}, step=step, metrics={"val": loss})
+        # The suffix the names are checked against. Left to the default, it is .pt once any
+        # collected test file has imported torch, as under `pixi run -e torch`.
+        manager.save({"step": step}, step=step, metrics={"val": loss}, suffix=".pkl")
 
 
 def run_tt(monkeypatch, capsys, *argv: str) -> str:

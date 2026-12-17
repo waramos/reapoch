@@ -20,7 +20,7 @@ Run the checks below locally before opening a pull request:
 - `pixi run --frozen lint`: check ruff lint rules across the repository.
 - `pixi run --frozen fmt-check`: check formatting with ruff (`pixi run --frozen fmt` applies formatting fixes).
 - `pixi run --frozen test`: run the main test suite (non-PyTorch tests).
-- `pixi run --frozen -e torch test-torch`: run PyTorch, Trainer, ONNX, and analysis tests against a CPU-only build.
+- `pixi run --frozen -e torch test-torch`: run PyTorch, Trainer, ONNX, and analysis tests against a CPU-only build. A new test file that needs PyTorch goes in that task's list in `pixi.toml`: `tests/test_pixi_tasks.py` fails when one is missing.
 - `pixi run --frozen -e py311 test-sdk` (and `-e py312`, `-e py313`): verify the SDK, search, and environment tests with no third-party runtime dependencies.
 - `pixi run --frozen secrets`: scan tracked, staged, and untracked non-ignored files for secrets (`pixi run --frozen secrets-history` scans commit history).
 - `pixi run --frozen -e web web-test`: run the dashboard's render tests.

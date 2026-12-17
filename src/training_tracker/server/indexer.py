@@ -23,6 +23,7 @@ from ..store.compare import SUMMARY_VERSION
 from ..store.layout import TERMINAL_STATES
 from ..store.reader import RunReader, drop_superseded, is_run_dir
 from ..store.summary import summarize
+from .dashboard import DashboardReader
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
@@ -57,6 +58,8 @@ def _records_before(path: Path, end: int) -> list[Any]:
 
     `end` is an offset that `read_jsonl_from` returned, so it falls on a line
     boundary. Lines that do not parse are skipped, as that function skips them.
+    Only the scalars file is read here, at any depth, as `RunReader.scalars()`
+    reads it: a point's numbers are all that is kept.
     """
     if end <= 0:
         return []
@@ -72,7 +75,7 @@ def _records_before(path: Path, end: int) -> list[Any]:
             continue
         try:
             records.append(json.loads(raw))
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
     return records
 
@@ -119,20 +122,17 @@ def downsample(xs: list[float], ys: list[float | None], max_points: int) -> tupl
 _MAX_STEP = 2**62
 
 
-def _step_time_metrics(record: Any) -> tuple[int, float, dict] | None:
+def _step_time_metrics(record: Any, *, system: bool = False) -> tuple[int, float, dict] | None:
     """A scalar or system record as (step, time, metrics), or None if it is not one."""
     if not isinstance(record, dict):
         return None
     metrics = record.get("m")
-    if metrics is None:
-        metrics = {}
     if not isinstance(metrics, dict):
         return None
-    try:
-        step, t = int(record.get("step", 0)), float(record.get("t", 0.0))
-    except (TypeError, ValueError, OverflowError):
-        return None
-    if abs(step) > _MAX_STEP or not math.isfinite(t):
+    step = 0 if system else record.get("step")
+    t = _json_safe(_number(record.get("t")))
+    # int(True) and float("1") would turn unrecorded coordinates into real points.
+    if type(step) is not int or abs(step) > _MAX_STEP or t is None:
         return None
     return step, t, metrics
 
@@ -245,7 +245,7 @@ class Indexer:
             messages.append({"type": "events", "run": run_id, "records": events})
 
         scalar_offset = self._offset(run_id, "scalars")
-        scalars, offset = read_jsonl_from(reader.paths.scalars, scalar_offset)
+        scalars, offset = read_jsonl_from(reader.paths.scalars, scalar_offset, any_depth=True)
         self._set_offset(run_id, "scalars", offset)
         # Live clients are sent only what this ingest read for the first time.
         fresh = {id(record) for record in scalars}
@@ -289,7 +289,7 @@ class Indexer:
         if system:
             rows, clean = [], []
             for record in system:
-                shaped = _step_time_metrics(record)
+                shaped = _step_time_metrics(record, system=True)
                 if shaped is None:
                     continue
                 _, t, metrics = shaped
@@ -304,6 +304,12 @@ class Indexer:
             messages.append({"type": "system", "run": run_id, "records": clean})
 
         row = self._build_row(reader, state)
+        # SQLite cannot hold a list or a whole number of 400 digits, and a bundle's run.json can
+        # put either where the project or the name belongs: the index keeps text or nothing.
+        project, name = (
+            value if isinstance(value, str) else None
+            for value in (row.get("project"), row.get("name"))
+        )
         self._db.execute(
             "INSERT INTO runs(id, project, name, state, created, archived, signature, row_json) "
             "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET project=excluded.project, "
@@ -311,8 +317,8 @@ class Indexer:
             "archived=excluded.archived, signature=excluded.signature, row_json=excluded.row_json",
             (
                 run_id,
-                row.get("project"),
-                row.get("name"),
+                project,
+                name,
                 state,
                 # Runs are listed in this order; anything but a finite number sorts last.
                 _json_safe(_number(row.get("created"))),
@@ -373,7 +379,7 @@ class Indexer:
                     # file offsets would otherwise move past points that were never stored.
                     self._db.execute("SAVEPOINT one_run")
                     try:
-                        messages += self._ingest(RunReader(entry), previous)
+                        messages += self._ingest(DashboardReader(entry), previous)
                         self._db.execute("RELEASE one_run")
                     except (
                         OSError,
@@ -381,11 +387,14 @@ class Indexer:
                         TypeError,
                         AttributeError,
                         OverflowError,
+                        LookupError,
+                        RecursionError,
                         sqlite3.Error,
                     ) as exc:
                         # One run's files were not written by this program alone: a bundle or
-                        # a pull can bring any JSON. A run that cannot be read is reported and
-                        # the rest are still indexed, so the server always starts.
+                        # a pull can bring any JSON, nested as deep as it likes. A run that
+                        # cannot be read is reported and the rest are still indexed, so the
+                        # server always starts.
                         self._db.execute("ROLLBACK TO one_run")
                         self._db.execute("RELEASE one_run")
                         messages.append({"type": "error", "run": entry.name, "error": repr(exc)})

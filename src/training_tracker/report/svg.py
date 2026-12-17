@@ -102,6 +102,8 @@ def line_chart(
         x_low, x_high = x_low - 1, x_high + 1
     if y_high == y_low:
         y_low, y_high = y_low - 1, y_high + 1
+    if math.isinf(x_high - x_low) or math.isinf(y_high - y_low):
+        return ""  # values further apart than a float holds cannot be scaled to the page
 
     left, right, top = 64, 14, 30
     legend_h = 18 * len(series) + 6
@@ -173,7 +175,7 @@ def stacked_bars(
         (label, [(n, v) for n, v in segs if v > 0 and math.isfinite(v)]) for label, segs in rows
     ]
     longest = max((sum(v for _, v in segs) for _, segs in rows), default=0.0)
-    if longest <= 0:
+    if not 0 < longest < math.inf:  # finite parts can add up to more than a float holds
         return ""
     names: list[str] = []
     for _, segs in rows:

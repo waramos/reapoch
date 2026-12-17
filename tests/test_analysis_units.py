@@ -448,6 +448,28 @@ def test_dead_unit_ranges_and_rare_alive_limit():
     assert all(item["value"] == 0.5 for item in bars["items"])
 
 
+def test_units_are_ranked_in_a_stable_order_and_only_living_ones_are_listed():
+    # Ties keep the order of the units. NaN, zero and negative zero are not activity.
+    activity = torch.tensor([0.5, 0.0, 2.0, 0.5, float("nan"), 2.0, -0.0, 1.0])
+    assert units._chosen(None, activity, max_units=200)[:2] == ([2, 5, 7, 0, 3], False)
+    assert units._chosen(None, activity, max_units=4)[:2] == ([2, 5, 7, 0], True)
+    # Fractions of examples: 0, 3/4, 1/4, 1, 1/4 and 1/2. The least active living units come
+    # first, and a unit active on every example is not shown.
+    inputs = torch.tensor(
+        [
+            [0.0, 1.0, 1.0, 1.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0, 1.0, 1.0, 1.0],
+            [0.0, 1.0, 0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        ]
+    )
+    net = torch.nn.Sequential(torch.nn.Identity())
+    for limit, shown in ((200, [2, 4, 5, 1]), (3, [2, 4, 5])):
+        report = units.dead_units(None, net, [inputs], "0", max_units=limit)
+        labels = [item["label"] for item in block(report, "bars")["items"]]
+        assert labels == [f"unit {unit} of layer 0" for unit in shown]
+
+
 def test_feature_selection_uses_analysis_inputs_and_explicit_override(tmp_path):
     net = torch.nn.Sequential(torch.nn.Identity())
     inputs = torch.ones(2, 3, 2, 2)

@@ -13,6 +13,7 @@ alone.
 from __future__ import annotations
 
 import json
+import math
 import ntpath
 import os
 import posixpath
@@ -101,6 +102,8 @@ def _load(path: Path) -> tuple[dict[str, Any], str | None]:
         data = json.loads(text)
     except ValueError:
         return {}, "is not valid JSON"
+    except RecursionError:
+        return {}, "is nested too deeply to read"
     if (
         not isinstance(data, dict)
         or data.get("version") != 1
@@ -115,6 +118,9 @@ def _valid(name: Any, record: Any) -> bool:
         return False
     created = record.get("created")
     if isinstance(created, bool) or not isinstance(created, (int, float)):
+        return False
+    # JSON's NaN and Infinity read as floats, and `tt env list` cannot make a date of them.
+    if isinstance(created, float) and not math.isfinite(created):
         return False
     if not all(isinstance(record.get(key), str) for key in ("tool", "path", "python", "torch")):
         return False

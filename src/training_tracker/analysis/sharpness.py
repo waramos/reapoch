@@ -20,12 +20,12 @@ from __future__ import annotations
 import itertools
 import math
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from contextlib import contextmanager
 from typing import Any
 
 import torch
 
 from . import Context, LossFn, Sink, batch_size, require, timer, to_device
+from .hooks import preserved
 
 __all__ = ["ANALYSES", "hessian_trace", "hvp", "sam_sharpness", "sharpness", "top_eigenvalue"]
 
@@ -35,17 +35,6 @@ def _trainable(model: torch.nn.Module) -> list[torch.nn.Parameter]:
     if not params:
         raise ValueError("the model has no parameters that require gradients")
     return params
-
-
-@contextmanager
-def _eval_mode(model: torch.nn.Module) -> Iterator[None]:
-    modes = [(module, module.training) for module in model.modules()]
-    model.eval()
-    try:
-        yield
-    finally:
-        for module, training in modes:
-            module.training = training
 
 
 def _prepare(loader: Iterable[Any], max_batches: int | None) -> Iterable[Any]:
@@ -161,7 +150,7 @@ def top_eigenvalue(
     if iterations < 1:
         raise ValueError("iterations must be at least 1")
     params = _trainable(model)
-    with _eval_mode(model):
+    with preserved(model):
         batches = _prepare(loader, max_batches)
         vector = _gaussian_like(params, _generator(seed))
         norm = _norm(vector)
@@ -205,7 +194,7 @@ def hessian_trace(
     params = _trainable(model)
     generator = _generator(seed)
     estimates = []
-    with _eval_mode(model):
+    with preserved(model):
         batches = _prepare(loader, max_batches)
         for _ in range(samples):
             vector = _rademacher_like(params, generator)
@@ -234,7 +223,7 @@ def sam_sharpness(
     """
     params = _trainable(model)
     total_gap, total_loss, weight = 0.0, 0.0, 0
-    with _eval_mode(model):
+    with preserved(model):
         for batch, size in _stream(_prepare(loader, max_batches), device):
             with torch.enable_grad():
                 loss = loss_fn(model, batch)

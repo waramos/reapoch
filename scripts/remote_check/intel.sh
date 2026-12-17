@@ -28,7 +28,11 @@ export XDG_CACHE_HOME="$kit/.cache"
 export PYTHONNOUSERSITE=1
 export TT_HOME="$kit/.tt-home"
 export TT_CONFIG_DIR="$kit/.tt-config"
-export TT_PROJECT_DIR=""
+# Removed, not set empty. tt reads an empty TT_PROJECT_DIR as "no project settings" and a
+# missing one as "the tt.toml in this folder, or above it up to the top of a git checkout",
+# and Windows PowerShell 5.1 cannot set a variable empty, so intel.ps1 removes it too, and
+# the two scripts agree. job.py turns project settings off for everything it runs.
+unset TT_PROJECT_DIR
 
 sysfs_root=${REAPOCH_SYSFS_ROOT:-/sys}
 
@@ -54,6 +58,54 @@ has_intel_gpu() {
 if ! has_intel_gpu; then
     echo "No Intel GPU found in sysfs (expected PCI vendor 0x8086 with a display class 0x03*)." >&2
     exit 2
+fi
+
+# Intel's discrete and data-centre GPUs, by the names lspci gives them (pci.ids): Arc, DG2,
+# Battlemage, and Data Center GPU Flex and Max. Arc also covers the integrated Arc graphics
+# of Core Ultra processors. Turning UHD and Iris graphics away here saves downloading
+# several GB of PyTorch before finding out that they are not supported. intel.ps1 accepts
+# the same names, and REAPOCH_ANY_INTEL_GPU=1 lets through a GPU that they miss.
+supported_intel_gpu() {
+    case " $1 " in
+        *[![:alnum:]]Arc[![:alnum:]]* | *[![:alnum:]]DG2[![:alnum:]]*) return 0 ;;
+        *Battlemage* | *"Data Center GPU"* | *"Ponte Vecchio"*) return 0 ;;
+    esac
+    return 1
+}
+
+if [ "${REAPOCH_ANY_INTEL_GPU:-}" != 1 ]; then
+    if ! command -v lspci >/dev/null 2>&1; then
+        echo "This check reads the GPU's name with lspci, which is not installed (it comes with pciutils)." >&2
+        echo "Install pciutils and run it again, or for an Arc or Data Center GPU:  REAPOCH_ANY_INTEL_GPU=1 sh intel.sh" >&2
+        exit 2
+    fi
+    pci_list=$(lspci -nn -d 8086: 2>/dev/null) || pci_list=""
+    gpu_names=""
+    gpu_supported=""
+    while IFS= read -r line; do
+        # 00:02.0 VGA compatible controller [0300]: Intel Corporation NAME [8086:xxxx] (rev xx)
+        case $line in
+            *" [03"??"]: "*) name=${line#*"]: "} ;;
+            *) continue ;;
+        esac
+        name=${name%" [8086:"*}
+        gpu_names="${gpu_names:+$gpu_names; }$name"
+        if supported_intel_gpu "$name"; then
+            gpu_supported=1
+        fi
+    done <<PCI_LIST
+$pci_list
+PCI_LIST
+    if [ -z "$gpu_names" ]; then
+        echo "lspci lists no Intel display controller, so this check cannot tell which Intel GPU this is." >&2
+        echo "If it is an Arc or Data Center GPU, run:  REAPOCH_ANY_INTEL_GPU=1 sh intel.sh" >&2
+        exit 2
+    fi
+    if [ -z "$gpu_supported" ]; then
+        echo "Found $gpu_names, which this check does not support: it needs an Intel Arc or Data Center GPU, and integrated UHD and Iris graphics are not supported." >&2
+        echo "If this is an Arc or Data Center GPU that lspci names otherwise, run:  REAPOCH_ANY_INTEL_GPU=1 sh intel.sh" >&2
+        exit 2
+    fi
 fi
 
 has_lib() {
@@ -163,10 +215,18 @@ PYCONFIG
 
 echo "Running the check. It trains a small model and takes several minutes..."
 rm -f .job-status
+# A pipeline's status is tee's, so job.py's own goes through a file, and `|| job_status=$?`
+# stops set -e ending the group before it is written. A Ctrl+C reaches job.py, which packs
+# what it has into results.zip and exits 130: until it has, the traps keep this shell and the
+# one that writes the status from ending, and tee -i keeps writing job.log.
+trap : INT
 {
-    .venv/bin/python job.py --config config.json 2>&1
-    echo "$?" > .job-status
-} | tee job.log
+    trap : INT
+    job_status=0
+    .venv/bin/python job.py --config config.json 2>&1 || job_status=$?
+    echo "$job_status" > .job-status
+} | tee -i job.log
+trap - INT
 status=$(cat .job-status 2>/dev/null || echo 1)
 rm -f .job-status
 

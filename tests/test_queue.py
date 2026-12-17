@@ -195,6 +195,52 @@ def test_list_skips_unreadable_files_and_filters(store):
     assert jobs.list_jobs({"done"}) == []
 
 
+@pytest.mark.parametrize("created", ["yesterday", float("nan"), float("inf"), True])
+def test_a_job_whose_time_is_not_a_number_is_listed_with_an_unknown_time(store, capsys, created):
+    first = jobs.add(_request(["echo", "first"]))
+    damaged = jobs.add(_request(["echo", "damaged"]))
+    last = jobs.add(_request(["echo", "last"]))
+    path = queue_dir() / f"{damaged['id']}.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    path.write_text(json.dumps({**data, "created": created}), encoding="utf-8")
+
+    assert _run_cli(["queue", "ls"]) == 0
+    rows = {line.split()[0]: line.split() for line in capsys.readouterr().out.splitlines()[2:]}
+    # ID, STATE, BACKEND, RUN, then CREATED: a dash where the time is not known.
+    assert rows[damaged["id"]][:5] == [damaged["id"], "queued", "-", "-", "-"]
+    assert rows[first["id"]][4] != "-" and rows[last["id"]][4] != "-"
+    # Sorted as a job with no time is, and the others keep their order.
+    listed = jobs.list_jobs()
+    assert [j["id"] for j in listed] == [damaged["id"], first["id"], last["id"]]
+    assert listed[0]["created"] is None
+    assert jobs.get(damaged["id"])["request"]["command"] == ["echo", "damaged"]
+    assert _run_cli(["queue", "ls", "--json"]) == 0
+    shown = json.loads(capsys.readouterr().out)
+    assert [(j["id"], j["created"] is None) for j in shown] == [
+        (damaged["id"], True),
+        (first["id"], False),
+        (last["id"], False),
+    ]
+
+
+@pytest.mark.parametrize("created", [1e20, 10**30], ids=["1e20", "10**30"])
+def test_a_job_whose_time_no_date_can_be_made_of_is_listed_with_an_unknown_time(
+    store, capsys, created
+):
+    # A finite number, so the job keeps it and sorts by it; no date can be made of it.
+    first = jobs.add(_request(["echo", "first"]))
+    damaged = jobs.add(_request(["echo", "damaged"]))
+    path = queue_dir() / f"{damaged['id']}.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    path.write_text(json.dumps({**data, "created": created}), encoding="utf-8")
+
+    assert _run_cli(["queue", "ls"]) == 0
+    rows = {line.split()[0]: line.split() for line in capsys.readouterr().out.splitlines()[2:]}
+    assert rows[damaged["id"]][:5] == [damaged["id"], "queued", "-", "-", "-"]
+    assert rows[first["id"]][4] != "-"
+    assert [j["id"] for j in jobs.list_jobs()] == [first["id"], damaged["id"]]
+
+
 def test_get_by_suffix(store):
     job = jobs.add(_request(["echo"]))
     assert jobs.get(job["id"][-6:])["id"] == job["id"]
@@ -522,6 +568,14 @@ def test_cli_sweep_group_name_and_errors(store, tmp_path, monkeypatch):
         _run_cli(["sweep", "--", "x"])
     with pytest.raises(SystemExit, match="bad --grid"):
         _run_cli(["sweep", "--grid", "oops", "--", "x"])
+
+
+def test_cli_sweep_queues_no_trial_from_a_range_with_an_infinite_end(store, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    message = r"bad --space: 'lr=log:1e-4:inf': LOW and HIGH must be finite numbers"
+    with pytest.raises(SystemExit, match=message):
+        _run_cli(["sweep", "--space", "lr=log:1e-4:inf", "--random", "2", "--", "x"])
+    assert jobs.list_jobs() == [], "no job was queued with lr=inf"
 
 
 def test_cli_sweep_run_executes_the_jobs(store, tmp_path, monkeypatch):

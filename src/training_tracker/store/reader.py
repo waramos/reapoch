@@ -39,7 +39,8 @@ def listed_checkpoints(records: list[Any], directory: Path) -> list[dict]:
     """The checkpoints a manifest's records leave standing, oldest first.
 
     An entry whose `file` would lead outside the checkpoint directory is
-    left out: a manifest can come from someone else's bundle.
+    left out: a manifest can come from someone else's bundle. So is one
+    whose step or time is not a number, which has no place in the order.
     """
     entries: dict[str, dict] = {}
     for record in records:
@@ -50,7 +51,13 @@ def listed_checkpoints(records: list[Any], directory: Path) -> list[dict]:
                 entries.pop(record["deleted"], None)
         elif isinstance(record.get("file"), str):
             entries[record["file"]] = record
-    safe = [r for r in entries.values() if safe_join(directory, r["file"]) is not None]
+    safe = [
+        r
+        for r in entries.values()
+        if safe_join(directory, r["file"]) is not None
+        and _number(r.get("step", 0)) is not None
+        and _number(r.get("t", 0.0)) is not None
+    ]
     return sorted(safe, key=lambda r: (r.get("step", 0), r.get("t", 0.0)))
 
 
@@ -240,9 +247,14 @@ def _object(path: Path) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
-def _records(path: Path) -> list[dict]:
+def _records(path: Path, *, any_depth: bool = False) -> list[dict]:
     """The JSON lines of a file that are objects; any other line is skipped."""
-    return [r for r in read_jsonl(path) if isinstance(r, dict)]
+    return [r for r in read_jsonl(path, any_depth=any_depth) if isinstance(r, dict)]
+
+
+def _texts(value: Any) -> list[str]:
+    """The strings of a list a record holds, or none if it holds something else."""
+    return [item for item in value if isinstance(item, str)] if isinstance(value, list) else []
 
 
 class RunReader:
@@ -343,9 +355,15 @@ class RunReader:
         return latest
 
     def state(self) -> str:
-        """The stored state, or `stale` if a running run has clearly died."""
+        """The stored state, or `stale` if a running run has clearly died.
+
+        A state that is not text, which only a crafted file holds, is `unknown`.
+        """
         status = self.status()
         state = status.get("state", "created")
+        if not isinstance(state, str):
+            # The index stores the state as text, and every listing shows it as a word.
+            return "unknown"
         if state not in ("running", "created"):
             return state
         host = status.get("host")
@@ -381,7 +399,8 @@ class RunReader:
 
     def scalars(self) -> list[dict]:
         """Scalar records in file order, with superseded points removed."""
-        return drop_superseded(_records(self.paths.scalars), self.events())
+        # Their readers keep a point's step, time and numbers, so no depth limit is needed.
+        return drop_superseded(_records(self.paths.scalars, any_depth=True), self.events())
 
     def series(self, keys: list[str] | None = None) -> dict[str, list[tuple[int, float, float]]]:
         """`{key: [(step, t, value), ...]}` with non-finite values decoded."""
@@ -396,8 +415,13 @@ class RunReader:
                 if wanted is not None and key not in wanted:
                     continue
                 value = decode_number(raw)
-                if isinstance(value, (int, float)) and not isinstance(value, bool):
-                    out.setdefault(key, []).append((step, t, float(value)))
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    continue
+                try:
+                    value = float(value)
+                except OverflowError:  # a whole number too large to be a float
+                    continue
+                out.setdefault(key, []).append((step, t, value))
         return out
 
     def summary(self) -> dict[str, dict[str, float]]:
@@ -405,19 +429,20 @@ class RunReader:
         out: dict[str, dict[str, float]] = {}
         for key, points in self.series().items():
             finite = [p for p in points if math.isfinite(p[2])]
+            count, finite_count = len(points), len(finite)
             entry: dict[str, float] = {
                 "first": points[0][2],
                 "first_step": points[0][0],
-                "nonfinite": len(points) - len(finite),
+                "nonfinite": count - finite_count,
                 "last": points[-1][2],
                 "last_step": points[-1][0],
-                "count": len(points),
+                "count": count,
             }
             if finite:
                 low = min(finite, key=lambda p: p[2])
                 high = max(finite, key=lambda p: p[2])
                 entry.update(min=low[2], min_step=low[0], max=high[2], max_step=high[0])
-                entry["mean"] = sum(p[2] / len(finite) for p in finite)
+                entry["mean"] = sum(p[2] / finite_count for p in finite)
             out[key] = entry
         return out
 
@@ -464,21 +489,24 @@ class RunReader:
     def annotations(self) -> dict[str, Any]:
         """Tags, note and archive flag after applying every later edit in order."""
         meta = self.meta()
-        tags = list(meta.get("tags") or [])
+        # The same rule as for the edits below: tags that are not a list are not read.
+        tags = list(meta["tags"]) if isinstance(meta.get("tags"), list) else []
         note, archived = "", False
+        # Only what `tt tag` and the server write is read: a bundle's or a hand-edited file
+        # can hold anything, and "false" must not archive a run or a number become a tag.
         for record in _records(self.paths.annotations):
             if isinstance(record.get("tags"), list):
-                tags = list(record["tags"])
-            for tag in record.get("add_tags") or []:
+                tags = _texts(record["tags"])
+            for tag in _texts(record.get("add_tags")):
                 if tag not in tags:
                     tags.append(tag)
-            for tag in record.get("remove_tags") or []:
+            for tag in _texts(record.get("remove_tags")):
                 if tag in tags:
                     tags.remove(tag)
             if isinstance(record.get("note"), str):
                 note = record["note"]
-            if "archived" in record:
-                archived = bool(record["archived"])
+            if isinstance(record.get("archived"), bool):
+                archived = record["archived"]
         return {"tags": tags, "note": note, "archived": archived}
 
     def log_tail(self, stream: str = "stdout", max_bytes: int = 16384) -> str:

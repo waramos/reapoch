@@ -1,6 +1,6 @@
 # Checking Reapoch on another machine
 
-Reapoch was built on one Windows machine with one AMD card. Its tests cover NVIDIA cards, Linux and the CUDA backend with stand-ins only. `scripts/remote_check/` is a kit that runs the real thing on another machine in one go and brings the evidence back as one zip file.
+Reapoch was built on one Windows machine with one AMD card. Its automated tests cover NVIDIA cards and the CUDA backend with stand-ins; this kit has since run the real thing on hosted Tesla T4, L4 and A100 cards ([limits.md](limits.md)). `scripts/remote_check/` is a kit that runs the real thing on another machine in one go and brings the evidence back as one zip file.
 
 It has two parts:
 
@@ -46,6 +46,8 @@ Then a quick pass to see that everything is wired up (one seed, two epochs, a sm
 While the job runs, the driver also follows the session with `tt pull --follow` over `colab ssh`. The check's runs then appear in the local store and dashboard as they train, marked `@colab`, and a last pull after the job copies their final state. `colab ssh` needs an SSH key: pass one with `--identity KEY` or `REAPOCH_COLAB_KEY`, or let `colab` use `~/.ssh/id_ed25519.pub`. Without a key, or with `--no-follow`, the runs come home as bundles as before. The follower's output goes to `remote-check-results-<date>-follow.log`.
 
 The driver builds a wheel of this checkout, creates the runtime, uploads the wheel, a zip of `examples/` and a settings file, runs the job, downloads `remote-check-results-<date>.zip` and **always releases the runtime at the end**, also when a step fails. A runtime that is left running uses up your account's compute allowance, so if the driver itself is killed, run `colab stop -s reapoch-check`.
+
+The driver exits with 0 only when the job's `summary.json` says every step passed. `colab exec` ends with 0 even for a job that failed, so the driver reads the summary in the downloaded archive, and an archive without a readable summary counts as a failure. When the follower ran but the last pull failed, some runs are in the store already, partly copied: the driver then gives `tt import --force` for the bundles, which replaces those copies.
 
 Most of the time goes on preparing the data (a download of 83 MB, then a few minutes reading mask files) and then on training.
 
@@ -104,6 +106,8 @@ tt compare cuda-seed0 cuda-seed1 cuda-seed2
 - `summarize.txt`, `compare.txt`, `report.html`, `report.md`: the benchmark runs.
 - `bundles/`: one file per run. After `tt import` they sit in your store beside your local runs, so `tt compare` can put a remote run next to a local one.
 
+A Ctrl+C during `job.py` ends the step that is running and marks it `interrupted` in `summary.json`; the steps after it are listed as not run. A command the step started gets 30 s to stop by itself before it is ended, and a second Ctrl+C ends that wait at once. The exception is the training run that step 7 starts in the background: it is asked to stop at once (`tt run` takes that as a request to stop at the end of the step) and is ended 10 s later if it is still running. `results.zip` is still packed, with `"interrupted": true` in its `summary.json`, and a Ctrl+C while it packs is ignored. The job then prints `VERDICT: INTERRUPTED` and exits with 130; otherwise it exits with 0 when every step passed and 1 when one did not. On Linux and macOS, closing the terminal ends the job the same way, unless it was started under `nohup`.
+
 ## What it does not prove
 
 One card model, one session, and a PyTorch build the machine came with. A pass says these parts work there; it says nothing about another card or about behaviour under a different driver.
@@ -159,6 +163,8 @@ Check the backend's `mps_fallback_env` field and any `op_cpu_fallback` events:
 warnings does not prove every operator ran on MPS. Review the raw machine and
 doctor output for identifying details before sharing. If setup fails before the
 job starts, send its terminal output; no results archive is guaranteed then.
+`mac.sh` exits with `job.py`'s status, and a Ctrl+C during the job still leaves
+`results.zip` and a complete `job.log`.
 
 MPS memory is shared with the CPU. `mps_recommended_max_memory_mb` is PyTorch's
 recommended working-set limit, not dedicated VRAM. The allocated tensor and driver
@@ -169,7 +175,9 @@ dashboard leaves dedicated VRAM blank for MPS.
 
 This kit checks Reapoch on a Linux x86-64 or Windows AMD64 PC with a supported
 Intel Arc GPU (Arc A-series, Arc B-series, or Core Ultra integrated Arc
-graphics; older UHD and Iris graphics are not listed as supported by PyTorch).
+graphics) or an Intel Data Center GPU Flex or Max. The scripts turn away older
+UHD and Iris graphics, which PyTorch does not list as supported, before
+downloading anything.
 It uses no administrator rights, never runs `sudo`, never installs drivers, and
 keeps every file, cache and environment inside the folder it is run from. The
 kit itself has only been run against fake tools, not on real Intel GPU hardware.
@@ -201,11 +209,20 @@ kit unpacks them into a new folder, opens a terminal in that folder, and runs:
 
 The script checks the OS and CPU architecture, checks that an Intel GPU is
 present (PCI vendor `0x8086` with a `0x03*` display class in sysfs on Linux;
-`Win32_VideoController` name on Windows), warns with the driver packages needed
+`Win32_VideoController` name on Windows) and that its name is one the check
+accepts (Arc, DG2, Battlemage, Data Center GPU or Ponte Vecchio; on Linux read
+with `lspci -nn`, from pciutils; `REAPOCH_ANY_INTEL_GPU=1` skips the name check
+for a supported GPU named otherwise), warns with the driver packages needed
 if the Level Zero runtime is not found, installs the kit's wheel into
 `.kit-venv`, runs `tt env create` with `--torch xpu` to create `.venv` (with
-`TT_HOME` and `TT_CONFIG_DIR` inside the kit folder), writes `config.json` with
-`"backend": "xpu"`, and runs `job.py`.
+`TT_HOME` and `TT_CONFIG_DIR` inside the kit folder and `TT_PROJECT_DIR`
+removed), writes `config.json` with `"backend": "xpu"` (on Windows through a
+small `write-config.py` left in the folder, never `python -c`), and runs
+`job.py`. `intel.sh` exits with `job.py`'s status, and a Ctrl+C during the job
+still leaves `results.zip`. Do not press Ctrl+C under `intel.ps1`: its
+`Tee-Object` pipeline is likely to end `job.py` before it packs (seen with
+PowerShell 7.7 on Linux, not tried on Windows), and under Windows PowerShell
+5.1 it writes `job.log` as UTF-16.
 
 Before passing results on, read `job.log` and unzip `results.zip`. Start with
 `summary.json`, then check:

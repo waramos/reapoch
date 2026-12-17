@@ -111,6 +111,29 @@ def test_nothing_is_left_changed(name: str, stand_in_captum: None) -> None:
     )
 
 
+@pytest.mark.parametrize("name", ["gradient_shap", "kernel_shap", "deep_shap"])
+def test_the_background_is_scored_in_one_pass_for_every_input(
+    name: str, stand_in_captum: None
+) -> None:
+    # No value here is also an input's, so only a pass over the background is made of its rows.
+    background = torch.tensor([[0.5, -0.5, 0.25], [1.5, 2.5, -1.5], [-2.5, -1.25, 0.75]])
+    rows = {tuple(row) for row in background.tolist()}
+    passes = []
+
+    def classifier(x: torch.Tensor) -> torch.Tensor:
+        if all(tuple(row) in rows for row in x.tolist()):
+            passes.append(len(x))
+        return torch.stack((linear(x), -linear(x)), dim=1)
+
+    targets = torch.tensor([0, 1, 1, 0])
+    inputs = torch.cat((X, X + 1))
+    _, _, expected = getattr(attr, name)(classifier, inputs, background, targets, batch=2)
+    assert passes == [2, 1]
+    # Each input's expected score is read from that pass for its own target.
+    sign = torch.tensor([1.0, -1.0, -1.0, 1.0])
+    assert torch.allclose(expected, sign * linear(background).mean(), atol=1e-5)
+
+
 def test_max_background_takes_examples_spread_over_the_batch() -> None:
     # A background sorted by kind: the first two alone would leave the third kind out.
     sorted_by_kind = torch.cat((BASE[:1], torch.full((1, 3), 100.0), BASE[1:]))

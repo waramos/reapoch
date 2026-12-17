@@ -26,12 +26,32 @@ if ($arch -ne "AMD64") {
     exit 2
 }
 
-$controllers = @(Get-CimInstance -ClassName Win32_VideoController -ErrorAction SilentlyContinue)
-$intelGpu = $controllers | Where-Object { $_.Name -match "Intel" } | Select-Object -First 1
-if (-not $intelGpu) {
-    $foundNames = ($controllers | ForEach-Object { $_.Name } | Where-Object { $_ }) -join ", "
-    if (-not $foundNames) { $foundNames = "none" }
-    [Console]::Error.WriteLine("No Intel GPU found (Win32_VideoController names: $foundNames).")
+function Get-IntelGpuProblem {
+    # The lines to print when none of the display adapters will do, and nothing otherwise.
+    param([object[]]$Controllers)
+    $intelGpus = @($Controllers | Where-Object { $_.Name -match "Intel" })
+    if ($intelGpus.Count -eq 0) {
+        $foundNames = ($Controllers | ForEach-Object { $_.Name } | Where-Object { $_ }) -join ", "
+        if (-not $foundNames) { $foundNames = "none" }
+        return "No Intel GPU found (Win32_VideoController names: $foundNames)."
+    }
+    # Intel's discrete and data-centre GPUs, by the names Windows gives them: Arc, and Data
+    # Center GPU Flex and Max. Arc also covers the integrated Arc graphics of Core Ultra
+    # processors. Turning UHD and Iris graphics away here saves downloading several GB of
+    # PyTorch before finding out that they are not supported. intel.sh accepts the same
+    # names, and REAPOCH_ANY_INTEL_GPU=1 lets through a GPU that they miss.
+    $supported = @($intelGpus | Where-Object { $_.Name -match '\b(Arc|DG2|Battlemage|Data Center GPU|Ponte Vecchio)\b' })
+    if ($supported.Count -gt 0 -or $env:REAPOCH_ANY_INTEL_GPU -eq "1") {
+        return
+    }
+    $intelNames = ($intelGpus | ForEach-Object { $_.Name }) -join "; "
+    "Found $intelNames, which this check does not support: it needs an Intel Arc or Data Center GPU, and integrated UHD and Iris graphics are not supported."
+    "If this is an Arc or Data Center GPU that Windows names otherwise, run this first, then the script again:  `$env:REAPOCH_ANY_INTEL_GPU = '1'"
+}
+
+$problem = @(Get-IntelGpuProblem @(Get-CimInstance -ClassName Win32_VideoController -ErrorAction SilentlyContinue))
+if ($problem.Count -gt 0) {
+    $problem | ForEach-Object { [Console]::Error.WriteLine($_) }
     exit 2
 }
 
@@ -52,7 +72,12 @@ $env:XDG_CACHE_HOME = Join-Path $kit ".cache"
 $env:PYTHONNOUSERSITE = "1"
 $env:TT_HOME = Join-Path $kit ".tt-home"
 $env:TT_CONFIG_DIR = Join-Path $kit ".tt-config"
-$env:TT_PROJECT_DIR = ""
+# Removed, not set empty. tt reads an empty TT_PROJECT_DIR as "no project settings" and a
+# missing one as "the tt.toml in this folder, or above it up to the top of a git checkout",
+# and Windows PowerShell 5.1 cannot set a variable empty (`$env:X = ''` removes it), so
+# intel.sh removes it too, and the two scripts agree. job.py turns project settings off for
+# everything it runs.
+Remove-Item -LiteralPath Env:TT_PROJECT_DIR -ErrorAction SilentlyContinue
 
 $wheels = @(Get-ChildItem -LiteralPath $kit -Filter "reapoch-*.whl" -File)
 if (
@@ -159,11 +184,17 @@ else {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
-$cfgScript = @'
+function Write-KitConfig {
+    param([string]$Python, [string]$Kit)
+    # Python gets this from a file, never through `python -c`: Windows PowerShell 5.1 passes
+    # the double quotes inside an argument on unescaped, and Python then reads broken code.
+    # The file is written with no byte-order mark, and Python writes config.json, also without
+    # one: job.py reads it as plain UTF-8, and Python's JSON reader rejects the mark.
+    $source = @'
 import json
 from pathlib import Path
 
-kit = Path.cwd()
+kit = Path(__file__).parent
 config = {
     "work": str(kit / "work"),
     "out": str(kit / "results.zip"),
@@ -173,8 +204,13 @@ config = {
 }
 (kit / "config.json").write_text(json.dumps(config) + "\n", encoding="utf-8", newline="\n")
 '@
-& $venvPython -c $cfgScript
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $scriptPath = Join-Path $Kit "write-config.py"
+    [System.IO.File]::WriteAllText($scriptPath, $source, (New-Object System.Text.UTF8Encoding $false))
+    & $Python $scriptPath
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+
+Write-KitConfig -Python $venvPython -Kit $kit
 
 Write-Host "Running the check. It trains a small model and takes several minutes..."
 $logPath = Join-Path $kit "job.log"

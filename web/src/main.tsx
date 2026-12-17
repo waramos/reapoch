@@ -14,19 +14,21 @@ import {
   TaskList,
   WarningTriangle,
 } from "iconoir-react";
-import { StrictMode, useEffect, useState } from "react";
+import { lazy, StrictMode, Suspense, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { useStreamStatus } from "./api";
 import { Brand } from "./Brand";
-import { Compare } from "./Compare";
-import { Environments } from "./Environments";
-import { Hardware } from "./Hardware";
-import { Models, Queue } from "./Queue";
-import { RunDetail } from "./RunDetail";
 import { Runs } from "./Runs";
 import { Settings, SettingsProvider, useSettings } from "./settings";
 import "./style.css";
 import { DisabledViewNotice, ErrorBoundary, Status } from "./ui";
+
+const Compare = lazy(() => import("./Compare").then((module) => ({ default: module.Compare })));
+const Environments = lazy(() => import("./Environments").then((module) => ({ default: module.Environments })));
+const Hardware = lazy(() => import("./Hardware").then((module) => ({ default: module.Hardware })));
+const Queue = lazy(() => import("./Queue").then((module) => ({ default: module.Queue })));
+const Models = lazy(() => import("./Queue").then((module) => ({ default: module.Models })));
+const RunDetail = lazy(() => import("./RunDetail").then((module) => ({ default: module.RunDetail })));
 
 function useHash(): string {
   const [hash, setHash] = useState(window.location.hash);
@@ -201,7 +203,9 @@ function App() {
           built-in defaults.
         </div>
       )}
-      <ErrorBoundary resetKey={hash}>{view}</ErrorBoundary>
+      <ErrorBoundary resetKey={hash}>
+        <Suspense fallback={<main><Status loading error={null} /></main>}>{view}</Suspense>
+      </ErrorBoundary>
     </>
   );
 }

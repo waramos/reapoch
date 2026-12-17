@@ -202,32 +202,10 @@ export function RunDetail({ id, theme }: { id: string; theme: string }) {
         setRow(message.row);
       } else if (message.type === "scalars") {
         if (!metricsLoadedRef.current || !views.metrics) return;
-        setMetrics((current) => {
-          const next = { ...current };
-          for (const record of message.records) {
-            for (const [key, value] of Object.entries(record.m)) {
-              const series = next[key] ?? { step: [], t: [], value: [] };
-              next[key] = {
-                step: [...series.step, record.step],
-                t: [...series.t, record.t],
-                value: [...series.value, value],
-              };
-            }
-          }
-          return next;
-        });
+        setMetrics((current) => appendScalars(current, message.records));
       } else if (message.type === "system") {
         if (!systemLoadedRef.current || !views.system) return;
-        setSystem((current) => {
-          const next = { ...current };
-          for (const record of message.records) {
-            for (const [key, value] of Object.entries(record.m)) {
-              const series = next[key] ?? { t: [], value: [] };
-              next[key] = { t: [...series.t, record.t], value: [...series.value, value] };
-            }
-          }
-          return next;
-        });
+        setSystem((current) => appendSystem(current, message.records));
       } else if (message.type === "events" && data) {
         if (!views.events) return;
         setData({ ...data, events: [...data.events, ...message.records] });
@@ -477,6 +455,54 @@ function Annotations({ run, annotate }: { run: RunRow; annotate: (change: Record
   );
 }
 
+type ScalarRecords = Extract<StreamMessage, { type: "scalars" }>["records"];
+type SystemRecords = Extract<StreamMessage, { type: "system" }>["records"];
+
+// One live message can carry many records. Each series it touches is copied once and then
+// appended to, not copied again for every record: over a long run that was a full copy of
+// the series' history per record. Series it does not touch keep their identity.
+export function appendScalars(
+  current: Record<string, MetricSeries>,
+  records: ScalarRecords,
+): Record<string, MetricSeries> {
+  const next = { ...current };
+  const copied = new Set<string>();
+  for (const record of records) {
+    for (const [key, value] of Object.entries(record.m)) {
+      if (!copied.has(key)) {
+        const old = next[key];
+        next[key] = old ? { step: [...old.step], t: [...old.t], value: [...old.value] } : { step: [], t: [], value: [] };
+        copied.add(key);
+      }
+      const series = next[key];
+      series.step.push(record.step);
+      series.t.push(record.t);
+      series.value.push(value);
+    }
+  }
+  return next;
+}
+
+export function appendSystem(
+  current: Record<string, SystemSeries>,
+  records: SystemRecords,
+): Record<string, SystemSeries> {
+  const next = { ...current };
+  const copied = new Set<string>();
+  for (const record of records) {
+    for (const [key, value] of Object.entries(record.m)) {
+      if (!copied.has(key)) {
+        const old = next[key];
+        next[key] = old ? { t: [...old.t], value: [...old.value] } : { t: [], value: [] };
+        copied.add(key);
+      }
+      next[key].t.push(record.t);
+      next[key].value.push(value);
+    }
+  }
+  return next;
+}
+
 export function MetricsTab(props: {
   metrics: Record<string, MetricSeries>;
   startedAt: number | null;
@@ -490,7 +516,16 @@ export function MetricsTab(props: {
   running: boolean;
 }) {
   const { seriesColor } = useSettings();
-  const keys = Object.keys(props.metrics).sort();
+  const keys = useMemo(() => Object.keys(props.metrics).sort(), [props.metrics]);
+  const origin = props.startedAt ?? Math.min(...keys.map((key) => props.metrics[key].t[0] ?? Infinity));
+  // Stable inputs let Chart keep its sorted and smoothed data during unrelated live updates.
+  const curves = useMemo(() => Object.fromEntries(keys.filter((key) => props.metrics[key].value.length >= 2).map((key) => {
+    const series = props.metrics[key];
+    const x = props.xMode === "step" ? series.step : series.t.map((t) => t - origin);
+    const line: Line = { label: key, color: seriesColor(0), x, y: series.value };
+    const last = [...series.value].reverse().find((v) => v !== null);
+    return [key, { lines: [line], last }];
+  })), [keys, props.metrics, props.xMode, origin, seriesColor]);
   if (keys.length === 0) {
     return (
       <div className="notice">
@@ -500,7 +535,6 @@ export function MetricsTab(props: {
       </div>
     );
   }
-  const origin = props.startedAt ?? Math.min(...keys.map((key) => props.metrics[key].t[0] ?? Infinity));
   return (
     <>
       <ChartControls {...props} />
@@ -508,10 +542,7 @@ export function MetricsTab(props: {
         <Section key={group} title={group}>
           <div className="chart-grid">
             {members.map((key) => {
-              const series = props.metrics[key];
-              const x = props.xMode === "step" ? series.step : series.t.map((t) => t - origin);
-              const line: Line = { label: key, color: seriesColor(0), x, y: series.value };
-              const last = [...series.value].reverse().find((v) => v !== null);
+              const { lines, last } = curves[key];
               return (
                 <figure key={key} className="chart-card">
                   <figcaption>
@@ -519,7 +550,7 @@ export function MetricsTab(props: {
                     <span className="num muted">{fmtNum(last)}</span>
                   </figcaption>
                   <Chart
-                    lines={[line]}
+                    lines={lines}
                     xLabel={props.xMode === "step" ? "step" : "elapsed"}
                     xFormat={props.xMode === "time" ? fmtElapsed : undefined}
                     logY={props.logY}
@@ -885,7 +916,18 @@ function ConfigTab({ detail }: { detail: Detail }) {
   );
 }
 
-function ProvenanceTab({ detail }: { detail: Detail }) {
+// The patch is named only where the server found it: a dirty run has none when its only
+// changes were untracked files, its patch was over 5 MB, capture.git_patch was off, it was
+// imported without --include-patch, or the launcher reported its changes.
+function uncommittedChanges(detail: Detail): string {
+  const code = detail.provenance.code;
+  if (!code?.dirty) return "no";
+  if (detail.patch_saved) return "yes (saved as artifacts/dirty.patch)";
+  if (code.source === "launcher") return "yes, as the launching machine reported (no patch saved)";
+  return "yes (no patch saved)";
+}
+
+export function ProvenanceTab({ detail }: { detail: Detail }) {
   const { code, environment, hardware, backend, datasets, seed, command } = detail.provenance;
   const capabilities = (backend?.capabilities ?? {}) as Record<string, unknown>;
   const errors = (capabilities.errors ?? {}) as Record<string, string>;
@@ -937,7 +979,7 @@ function ProvenanceTab({ detail }: { detail: Detail }) {
           rows={[
             ["commit", <span className="mono">{code?.commit ? show(code.commit) : "no commits"}</span>],
             ["branch", show(code?.branch)],
-            ["uncommitted changes", code?.dirty ? "yes (saved as artifacts/dirty.patch)" : "no"],
+            ["uncommitted changes", uncommittedChanges(detail)],
             ["command", <span className="mono">{(command?.argv ?? []).join(" ")}</span>],
             ["seed", seed ? `${seed.value} (${seed.generators.join(", ")})` : "not recorded"],
           ]}

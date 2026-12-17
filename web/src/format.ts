@@ -24,6 +24,15 @@ export function fmtTime(unix: number | null | undefined): string {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
 }
 
+/** A start time short enough for a table: the time if it was today, the day and time if this year, else the date. */
+export function fmtWhen(unix: number | null | undefined, now = Date.now() / 1000): string {
+  if (!unix) return "–";
+  const full = fmtTime(unix);
+  const today = fmtTime(now);
+  if (full.slice(0, 10) === today.slice(0, 10)) return full.slice(11, 16);
+  return full.slice(0, 4) === today.slice(0, 4) ? full.slice(5, 16) : full.slice(0, 10);
+}
+
 export function fmtMs(seconds: number | null | undefined): string {
   if (seconds === null || seconds === undefined || !Number.isFinite(seconds)) return "–";
   const ms = seconds * 1000;

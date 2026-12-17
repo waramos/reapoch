@@ -65,6 +65,30 @@ def _last_wide_conv(model: torch.nn.Module) -> str | None:
     return found
 
 
+def _check_layers(model: torch.nn.Module, layers: list[Any], cam_layer: Any) -> None:
+    """Refuse a layer given by name that the model has no module for.
+
+    A misspelt name would otherwise pass here and stop each analysis that reads it. Names
+    are looked up as the analyses look them up: a layer may end in `:KEY` to pick an entry
+    of its output, and Grad-CAM's layer may be a module, or empty for no Grad-CAM.
+    """
+    modules = dict(model.named_modules())
+
+    def refused(field: str, wrong: list[Any]) -> ValueError:
+        some = ", ".join([name for name in modules if name][:8]) or "none"
+        return ValueError(
+            f"{field}: the model has no layer named {', '.join(map(repr, wrong))}. "
+            f"Some of its layers: {some}"
+        )
+
+    missing = [n for n in layers if isinstance(n, str) and n.partition(":")[0] not in modules]
+    if missing:
+        raise refused("layers", missing)
+    named = isinstance(cam_layer, str) and cam_layer in modules
+    if cam_layer and not named and not isinstance(cam_layer, torch.nn.Module):
+        raise refused("cam_layer", [cam_layer])
+
+
 def _load(request: Any, model: torch.nn.Module) -> str:
     """Put the checkpoint's weights into the model. Returns a sentence saying which."""
     state = getattr(request, "state", None)
@@ -120,7 +144,7 @@ def supervised(
     example_targets: bool = False,
     layers: Sequence[str] | None = None,
     examples: int = 8,
-    background: int = 16,
+    background: int | torch.Tensor | None = 16,
     batch_size: int = 32,
     corrupt: Callable[[torch.Tensor], torch.Tensor] | None = None,
     contrast: tuple[int, int] | None = None,
@@ -139,6 +163,8 @@ def supervised(
     - `groups` is one integer for each example (a class, a kind of image). Probes learn to tell
       the groups apart, and the examples are taken from each group in turn.
     - `example_targets` gives attribution the examples' targets as the class to explain.
+    - `background` is how many of the other examples the SHAP analyses compare with. A batch
+      of inputs, or None, is the `Context` field of that name instead, as any field may be.
     - `corrupt(examples)` returns the examples damaged in the way patching should undo.
     - `contrast` is two group values; steering uses the direction from the second to the first.
     """
@@ -153,11 +179,26 @@ def supervised(
     model.to(device).eval()
 
     chosen = _by_group(groups, examples, len(inputs))
-    taken = set(chosen)
-    rest = [index for index in range(len(inputs)) if index not in taken]
-    others = [rest[index] for index in spread(len(rest), background)]
+    # A number held in a tensor is still a count.
+    if background is None or (isinstance(background, torch.Tensor) and background.dim() > 0):
+        typical = background
+        typical_said = (
+            "none" if background is None else f"{len(background)} examples given by the spec"
+        )
+    else:
+        taken = set(chosen)
+        rest = [index for index in range(len(inputs)) if index not in taken]
+        others = [rest[index] for index in spread(len(rest), int(background))]
+        typical = inputs[others] if others else None
+        typical_said = f"{len(others)} other examples, spread evenly"
     picked = inputs[chosen]
-    names = list(layers) if layers is not None else default_layers(model)
+    if layers is None:
+        names = default_layers(model)
+    else:
+        # A name given alone is one layer, not a list of its letters.
+        names = [layers] if isinstance(layers, str) else list(layers)
+    # The factory's own choices are names the model has; the caller's are looked up.
+    _check_layers(model, [] if layers is None else names, fields.get("cam_layer"))
 
     def loss_fn(model: torch.nn.Module, batch: Any) -> torch.Tensor:
         x, y = batch
@@ -170,7 +211,7 @@ def supervised(
         "loss": getattr(loss, "__name__", type(loss).__name__),
         "examples": f"{len(chosen)} examples"
         + (", taken from each group in turn" if groups is not None else ", spread evenly"),
-        "background": f"{len(others)} other examples, spread evenly",
+        "background": typical_said,
         "attribution explains": explains,
         "interventions are judged by": judged_by
         or ("the explained score of each example's target" if example_targets else "the loss"),
@@ -185,7 +226,7 @@ def supervised(
         "inputs": picked,
         "targets": targets[chosen] if example_targets or task == "segmentation" else None,
         "intervention_targets": targets[chosen],
-        "background": inputs[others] if others else None,
+        "background": typical,
         "metric": metric,
         "layers": names,
         "cam_layer": _last_wide_conv(model),
@@ -215,8 +256,8 @@ def supervised(
         made["positive_inputs"], made["negative_inputs"] = sides
         label = [group_names[v] if group_names else str(v) for v in contrast]
         about["steering direction"] = f"from {label[1]} towards {label[0]}"
-    extra = {**made.pop("extra", {}), **fields.pop("extra", {})}
-    about.update(fields.pop("about", {}))
+    extra = {**made.pop("extra", {}), **(fields.pop("extra", None) or {})}
+    about.update(fields.pop("about", None) or {})
     unknown = sorted(set(fields) - set(Context.__dataclass_fields__))
     if unknown:
         raise TypeError(f"not fields of an analysis Context: {', '.join(unknown)}")

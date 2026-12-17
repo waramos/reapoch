@@ -59,6 +59,54 @@ def strict(capsys):
 
 
 @pytest.mark.parametrize(
+    "status",
+    [
+        {"state": "running", "started_at": 1e20},
+        {"state": "running", "started_at": 1e12},
+        {"state": "running", "started_at": -1e308},
+        {"state": "running", "started_at": 10**30},
+        {"state": "running", "started_at": -1},
+        {"state": "finished", "started_at": -1e308, "ended_at": 1e308},
+    ],
+)
+@pytest.mark.parametrize("selected", [True, False], ids=["one-run", "active-runs"])
+def test_status_shows_a_time_no_date_can_hold_as_unknown(
+    runs, monkeypatch, capsys, status, selected
+):
+    from datetime import datetime
+
+    class Windows(datetime):
+        @classmethod
+        def fromtimestamp(cls, stamp, tz=None):
+            if stamp < 0:
+                raise OSError(22, "Invalid argument")
+            return super().fromtimestamp(stamp, tz)
+
+    monkeypatch.setattr(cli, "datetime", Windows)
+    # Plain `tt status` lists only active runs, so check the same timestamps in a running state.
+    alpha = status if selected else {**status, "state": "running"}
+    for reader, record in zip(runs, [alpha, {"state": "running", "started_at": 1e9}], strict=True):
+        reader.paths.status_json.write_text(json.dumps(record), encoding="utf-8")
+    assert cli.main(["status", *(["alpha"] if selected else [])]) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    rows = {line.split()[0]: line.split() for line in captured.out.splitlines()[2:]}
+    assert rows["alpha"][4] == "-"
+    if alpha["state"] == "finished":
+        assert rows["alpha"][5] == "-"
+    if not selected:
+        assert rows["beta"][4] != "-"
+    assert not list(runs[0].paths.root.parent.parent.rglob("*crash*"))
+
+
+@pytest.mark.parametrize(
+    "value", [None, float("nan"), float("inf"), float("-inf"), "12", True, 10**400]
+)
+def test_duration_text_shows_nonfinite_and_non_numbers_as_unknown(value):
+    assert read_cli._duration_text(value) == "-"
+
+
+@pytest.mark.parametrize(
     "command", ["ls", "show", "compare", "metrics", "logs", "wait", "status", "home"]
 )
 def test_json_contract(command, runs, capsys):
@@ -154,6 +202,34 @@ def test_show_and_ls_nonfinite_metadata(runs, capsys):
     assert strict(capsys)[1]["nonfinite_fields"] == ["/peaks/bad"]
 
 
+@pytest.mark.parametrize("datasets", [[{"files": 3}], "mnist", 5])
+def test_show_lists_no_datasets_from_a_provenance_entry_that_is_not_an_object(
+    runs, capsys, datasets
+):
+    # A run imported in a bundle holds files that someone else wrote.
+    provenance = runs[0].paths.provenance_json
+    provenance.write_text(json.dumps({"datasets": datasets}), encoding="utf-8")
+    assert cli.main(["show", "alpha"]) == 0
+    out = capsys.readouterr().out
+    assert "\nprovenance\n" in out and "  dataset " not in out
+    datasets = {"train": {"files": 3, "sha256": "ab" * 32}}
+    provenance.write_text(json.dumps({"datasets": datasets}), encoding="utf-8")
+    assert cli.main(["show", "alpha"]) == 0
+    assert "  dataset      train: 3 files, abababababab\n" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("name", [5, ["alpha"], True])
+def test_ls_lists_a_run_whose_name_is_not_text(runs, capsys, name):
+    meta = {"name": name, "project": "demo", "created": 1}
+    runs[0].paths.run_json.write_text(json.dumps(meta), encoding="utf-8")
+    assert cli.main(["ls"]) == 0
+    captured = capsys.readouterr()
+    assert "left out" not in captured.err
+    rows = {line.split()[0]: line.split() for line in captured.out.splitlines()[2:]}
+    assert rows["alpha"][:3] == ["alpha", "-", "demo"]
+    assert rows["beta"][:3] == ["beta", "beta", "demo"]
+
+
 def test_thinning_bounds_tail_and_empty_range(runs, capsys):
     points = [(i, i, -100 if i == 17 else 1000 if i == 73 else i) for i in range(1000)]
     kept = read_cli.thin(points, 200)
@@ -182,6 +258,25 @@ def test_thinning_bounds_tail_and_empty_range(runs, capsys):
     assert strict(capsys)["metrics"]["loss"]["points"] == []
     with pytest.raises(read_cli.ReadError):
         read_cli.thin(points, 2)
+
+
+def test_thinning_splits_the_widest_gap_first_and_the_leftmost_of_equal_ones():
+    def plainly(points, limit):
+        """The rule as it reads: the anchors, then the middle of the widest gap, and again."""
+        values = {i: p[2] for i, p in enumerate(points) if p[2] == p[2]}
+        keep = {0, len(points) - 1, min(values, key=values.get), max(values, key=values.get)}
+        while len(keep) < limit:
+            ordered = sorted(keep)
+            pairs = zip(ordered, ordered[1:], strict=False)
+            left, right = max(pairs, key=lambda pair: pair[1] - pair[0])
+            keep.add((left + right) // 2)
+        return [points[i] for i in sorted(keep)]
+
+    for count in (5, 16, 61, 100):
+        # Ties, and a value that is not a number, which is never the minimum or maximum.
+        points = [(i, i, float("nan") if i == 3 else float(i * 7 % 5)) for i in range(count)]
+        for limit in range(4, count):
+            assert read_cli.thin(points, limit) == plainly(points, limit), (count, limit)
 
 
 @pytest.mark.parametrize(
@@ -738,3 +833,136 @@ def test_stale_duration_ends_at_last_activity(command, runs, monkeypatch, capsys
         row = row["run"]
     assert row["last_write_at"] == 300
     assert row["elapsed_s" if command == "status" else "duration_s"] == 900
+
+
+T0 = 1_000_000  # an arbitrary start; the tests freeze the clock relative to it
+
+
+def _live_run(tmp_path, *, epochs=40, logged=(1,), state="running", events=None, first_at=63):
+    """A run that started at T0 and trained 63 s by the frozen clock (T0 + 63)."""
+    root = tmp_path / "runs" / "live"
+    (root / "metrics").mkdir(parents=True)
+    (root / "run.json").write_text(json.dumps({"name": "live", "created": T0}), encoding="utf-8")
+    (root / "config.json").write_text(
+        json.dumps({} if epochs is None else {"epochs": epochs}), encoding="utf-8"
+    )
+    (root / "status.json").write_text(
+        json.dumps({"state": state, "started_at": T0, "last_step": 5}), encoding="utf-8"
+    )
+    stored = events or [{"type": "run_start", "t": T0}]
+    (root / "events.jsonl").write_text(
+        "".join(json.dumps(event) + "\n" for event in stored), encoding="utf-8"
+    )
+    (root / "metrics" / "scalars.jsonl").write_text(
+        "".join(
+            json.dumps({"step": i, "t": T0 + first_at + i, "m": {"epoch": n}}) + "\n"
+            for i, n in enumerate(logged)
+        ),
+        encoding="utf-8",
+    )
+    for path in root.rglob("*"):
+        os.utime(path, (T0 + 60, T0 + 60))
+    return RunReader(root)
+
+
+@pytest.fixture
+def frozen(tmp_path, monkeypatch):
+    monkeypatch.setenv("TT_HOME", str(tmp_path))
+    monkeypatch.setattr(cli.Path, "home", classmethod(lambda cls: tmp_path / "fake-home"))
+    monkeypatch.setattr("training_tracker.store.summary.time.time", lambda: T0 + 63)
+
+
+def test_show_estimates_time_left_from_epochs_done(frozen, tmp_path, capsys):
+    _live_run(tmp_path)
+    assert cli.main(["show", "live"]) == 0
+    # 63 s for one epoch, 39 to go: 2457 s, which rounds to 41 minutes.
+    assert "about 41 min left (1 of 40 epochs took 1m03s; a rough guess)" in capsys.readouterr().out
+    assert cli.main(["show", "live", "--json"]) == 0
+    assert strict(capsys)["remaining"] == {
+        "seconds": 2457.0,
+        "epochs_done": 1,
+        "epochs_total": 40,
+        "training_s": 63.0,
+    }
+
+
+def test_estimate_ignores_a_pause_before_a_resume(frozen, tmp_path, capsys):
+    # A 300 s pause before the resume: training time is 100 s before it and 63 s since, 163 s in
+    # all, however long the run has been alive on the wall clock.
+    events = [
+        {"type": "run_start", "t": T0 - 400},
+        {"type": "run_end", "t": T0 - 300},
+        {"type": "resume", "t": T0},
+    ]
+    _live_run(tmp_path, logged=(1, 2), events=events)
+    assert cli.main(["show", "live", "--json"]) == 0
+    remaining = strict(capsys)["remaining"]
+    assert remaining["training_s"] == 163.0
+    assert remaining["seconds"] == pytest.approx(163 / 2 * 38)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"state": "finished"},
+        {"state": "failed"},
+        {"epochs": None},
+        {"logged": ()},
+        {"logged": (40,)},
+        {"logged": (1, 41)},
+    ],
+)
+def test_no_estimate_when_it_cannot_be_known(options, frozen, tmp_path, capsys):
+    _live_run(tmp_path, **options)
+    assert cli.main(["show", "live"]) == 0
+    assert "left (" not in capsys.readouterr().out
+    assert cli.main(["show", "live", "--json"]) == 0
+    assert strict(capsys)["remaining"] is None
+
+
+def test_no_estimate_for_a_stale_run(frozen, tmp_path, monkeypatch, capsys):
+    _live_run(tmp_path)
+    # Now far past the stale limit with no process to vouch for it.
+    monkeypatch.setattr("training_tracker.store.reader.time.time", lambda: T0 + 10**6)
+    assert cli.main(["show", "live", "--json"]) == 0
+    assert strict(capsys)["remaining"] is None
+
+
+def test_estimate_discounts_the_epoch_in_progress(frozen, tmp_path, monkeypatch, capsys):
+    # Epoch 1 closed at 63 s; the look comes 62 s into epoch 2, so 125 s have been trained.
+    _live_run(tmp_path)
+    monkeypatch.setattr("training_tracker.store.summary.time.time", lambda: T0 + 125)
+    for path in (tmp_path / "runs" / "live").rglob("*"):
+        os.utime(path, (T0 + 120, T0 + 120))  # recent enough not to read as stale
+    assert cli.main(["show", "live", "--json"]) == 0
+    remaining = strict(capsys)["remaining"]
+    assert remaining["training_s"] == 63.0
+    assert remaining["seconds"] == 39 * 63 - 62
+
+
+def test_no_estimate_when_the_clock_gives_no_training_time(frozen, tmp_path, capsys):
+    # A run_start later than the local clock (another machine, clock ahead) clamps to zero.
+    _live_run(tmp_path, events=[{"type": "run_start", "t": T0 + 500}])
+    assert cli.main(["show", "live", "--json"]) == 0
+    assert strict(capsys)["remaining"] is None
+
+
+@pytest.mark.parametrize("json_output", [False, True])
+def test_metric_summary_reads_series_once(runs, monkeypatch, capsys, json_output):
+    original = RunReader.series
+    calls = []
+
+    def series(self, *args, **kwargs):
+        calls.append(self.id)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(RunReader, "series", series)
+    words = ["metrics", "alpha", *(["--json"] if json_output else [])]
+    assert cli.main(words) == 0
+    assert calls == ["alpha"]
+    if json_output:
+        summary = strict(capsys)["summary"]["loss"]
+        assert summary["count"] == 4 and summary["nonfinite"] == 1
+        assert summary["min"] == -2 and summary["max"] == 9
+    else:
+        assert "loss" in capsys.readouterr().out

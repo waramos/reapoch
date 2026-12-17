@@ -12,7 +12,7 @@ from importlib import resources
 from typing import Any
 
 from .._util import decode_number
-from .reader import RunReader, without_aborted_resumes
+from .reader import RunReader, _number, without_aborted_resumes
 
 _JOULES_PER_KWH = 3_600_000.0
 # Samples further apart than this (or 5x the run's median interval) are treated
@@ -107,11 +107,7 @@ def _training_stages(reader: RunReader) -> list[tuple[float, float]]:
         if kind not in ("run_start", "resume", "run_end"):
             continue
         stamp = event.get("t")
-        if (
-            isinstance(stamp, bool)
-            or not isinstance(stamp, (int, float))
-            or not math.isfinite(stamp)
-        ):
+        if _number(stamp) is None:
             return []
         if kind in ("run_start", "resume"):
             if start is not None:
@@ -169,18 +165,12 @@ def gpu_energy(reader: RunReader) -> dict[str, Any]:
     for record in records:
         if not isinstance(record, dict):
             continue
-        raw_t = decode_number(record.get("t"))
-        if isinstance(raw_t, bool) or not isinstance(raw_t, (int, float)):
-            continue
-        t = float(raw_t)
+        t = _number(decode_number(record.get("t")))
         metrics = record.get("m")
-        if not math.isfinite(t) or not isinstance(metrics, dict):
+        if t is None or not isinstance(metrics, dict):
             continue
-        raw_w = decode_number(metrics.get("gpu/power_w"))
-        if isinstance(raw_w, bool) or not isinstance(raw_w, (int, float)):
-            continue
-        w = float(raw_w)
-        if not math.isfinite(w) or w < 0.0:
+        w = _number(decode_number(metrics.get("gpu/power_w")))
+        if w is None or w < 0.0:
             continue
         samples.append((t, w))
         source = record.get("sensor", "not recorded")
@@ -390,6 +380,9 @@ def energy_account(
         ):
             stored = recorded["settings"]
             region, country = stored.get("region"), stored.get("country")
+            # A bundle can hold anything here, and what is not text names no place.
+            region = region if isinstance(region, str) else None
+            country = country if isinstance(country, str) else None
             settings_from = "option" if intensity_override else "run"
     plan = None
     region_problem = None
@@ -611,8 +604,8 @@ def _backend_uses_gpu(backend: dict[str, Any] | None) -> bool | None:
         return None
     if name == "cpu":
         return False
-    caps = backend.get("capabilities") or {}
-    if caps.get("fp32") is False:
+    caps = backend.get("capabilities")
+    if isinstance(caps, dict) and caps.get("fp32") is False:
         return None
     return True
 
@@ -622,36 +615,33 @@ def used_gpu(provenance: dict[str, Any]) -> bool | None:
     if not isinstance(provenance, dict):
         return None
     history = provenance.get("backend_history") or []
-    sessions = provenance.get("backend_sessions") or []
+    # A bundle can hold anything here. Read as `compare.current_backend` reads them (that
+    # module imports this one): sessions that are not a list count as none, and a session
+    # that is not an object as one that registered nothing. A history that is not a list
+    # cannot say what the earlier sessions used.
+    sessions = provenance.get("backend_sessions")
+    sessions = sessions if isinstance(sessions, list) else []
+    backends = [s.get("backend") if isinstance(s, dict) else None for s in sessions]
     if history:
-        records = (
-            [s.get("backend") for s in sessions]
-            if sessions
-            else [*history, provenance.get("backend")]
-        )
+        earlier = history if isinstance(history, list) else [None]
+        records = backends or [*earlier, provenance.get("backend")]
         verdicts = [_backend_uses_gpu(item) for item in records]
         if verdicts and all(v is False for v in verdicts):
             return False
         if verdicts and all(v is True for v in verdicts):
             return True
         return None
-    current = (sessions[-1].get("backend") if sessions else provenance.get("backend")) or {}
-    return _backend_uses_gpu(current)
+    return _backend_uses_gpu(backends[-1] if backends else provenance.get("backend"))
 
 
 def coverage(reader: RunReader, gpu: dict[str, Any]) -> tuple[float | None, float | None]:
     """Return `(run_duration_s, coverage_ratio)` for a run and its `gpu_energy` result."""
     status = reader.status()
-    started = status.get("started_at")
-    ended = status.get("ended_at")
+    started = _number(status.get("started_at"))
+    ended = _number(status.get("ended_at"))
     duration_s: float | None = None
-    if (
-        not isinstance(started, bool)
-        and isinstance(started, (int, float))
-        and not isinstance(ended, bool)
-        and isinstance(ended, (int, float))
-    ):
-        diff = float(ended) - float(started)
+    if started is not None and ended is not None:
+        diff = ended - started
         if math.isfinite(diff) and diff >= 0.0:
             duration_s = diff
 
@@ -753,36 +743,23 @@ def run_energy(
 ) -> dict[str, Any]:
     """Compute a run's unrounded energy account, reading `metrics/system.jsonl` once."""
     gpu = gpu_energy(reader)
+    options = dict(
+        reader=reader,
+        region=region,
+        live=live,
+        price_source=price_source,
+        price_adder_per_kwh=price_adder_per_kwh,
+        other_watts=other_watts,
+        price_per_kwh=price_per_kwh,
+        currency=currency,
+        g_co2e_per_kwh=g_co2e_per_kwh,
+    )
     try:
-        account = energy_account(
-            gpu,
-            reader=reader,
-            region=region,
-            live=live,
-            price_source=price_source,
-            price_adder_per_kwh=price_adder_per_kwh,
-            other_watts=other_watts,
-            price_per_kwh=price_per_kwh,
-            currency=currency,
-            country=country,
-            g_co2e_per_kwh=g_co2e_per_kwh,
-        )
+        account = energy_account(gpu, country=country, **options)
     except ValueError:
         if strict_country:
             raise
-        account = energy_account(
-            gpu,
-            reader=reader,
-            region=region,
-            live=live,
-            price_source=price_source,
-            price_adder_per_kwh=price_adder_per_kwh,
-            other_watts=other_watts,
-            price_per_kwh=price_per_kwh,
-            currency=currency,
-            country=None,
-            g_co2e_per_kwh=g_co2e_per_kwh,
-        )
+        account = energy_account(gpu, country=None, **options)
     duration_s, coverage_ratio = coverage(reader, gpu)
     gpu_used = used_gpu(reader.provenance())
     return account_payload(gpu, account, duration_s, coverage_ratio, gpu_used)

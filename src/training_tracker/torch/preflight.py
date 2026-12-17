@@ -125,6 +125,14 @@ def _verdict(low, high, free):
     }
 
 
+def _largest_fitting(free, fixed, each, context=0, resident=0):
+    """The largest batch whose high estimate gets the verdict "fits", or None."""
+    if free is None or each <= 0:
+        return None
+    room = (math.floor(FITS_SHARE * free) - context) / HIGH_FACTOR - fixed - resident
+    return max(0, math.floor(room / each))
+
+
 CONFIDENCE = (
     "an estimate, compared with a handful of real runs (docs/preflight.md); not a guarantee"
 )
@@ -502,11 +510,7 @@ def estimate(
     resource = resources["system" if target == "cpu" else "gpu"]
 
     def largest_fitting(numbers):
-        """The largest batch whose high estimate gets the verdict "fits"."""
-        if free is None or numbers["each"] <= 0:
-            return None
-        room = (math.floor(FITS_SHARE * free) - context) / HIGH_FACTOR - numbers["fixed"]
-        return max(0, math.floor(room / numbers["each"]))
+        return _largest_fitting(free, numbers["fixed"], numbers["each"], context)
 
     largest = largest_fitting(chosen)
     largest_eval = largest_fitting(evaluation) if evaluation is not None else None
@@ -795,36 +799,15 @@ def include_data(report, loader, batch, *, held=False):
         needed, math.ceil(needed * HIGH_FACTOR), resource["free_bytes"]
     )
     if report.get("target") == "cpu":
-        free, each = resource["free_bytes"], report["bytes_per_example"]
-        resident = counted
-        largest = (
-            None
-            if free is None or each <= 0
-            else max(
-                0,
-                math.floor(
-                    (math.floor(FITS_SHARE * free) / HIGH_FACTOR - report["fixed_bytes"] - resident)
-                    / each
-                ),
-            )
+        free = resource["free_bytes"]
+        largest = _largest_fitting(
+            free, report["fixed_bytes"], report["bytes_per_example"], resident=counted
         )
         report["largest_batch_size"] = largest
         evaluation = report.get("evaluation")
         if evaluation is not None:
-            report["largest_eval_batch_size"] = (
-                None
-                if free is None or evaluation["each"] <= 0
-                else max(
-                    0,
-                    math.floor(
-                        (
-                            math.floor(FITS_SHARE * free) / HIGH_FACTOR
-                            - evaluation["fixed"]
-                            - resident
-                        )
-                        / evaluation["each"]
-                    ),
-                )
+            report["largest_eval_batch_size"] = _largest_fitting(
+                free, evaluation["fixed"], evaluation["each"], resident=counted
             )
         report["suggestions"] = []
         if report["deciding_phase"] == "evaluation" and report["resources"]["system"]["status"] in {

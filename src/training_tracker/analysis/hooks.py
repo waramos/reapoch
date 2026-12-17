@@ -10,6 +10,7 @@ where a unit is a hidden dimension.
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from typing import Any
@@ -192,9 +193,9 @@ def capture(
                     tensor = tensor.detach()
                     if reduce is not None:
                         tensor = reduce(tensor)
-                    # `.cpu()` on a CPU tensor and `.detach()` both share
-                    # storage with the original, so copy explicitly.
-                    seen[name] = tensor.to("cpu" if to_cpu else tensor.device).clone()
+                    # `.detach()`, and `.to()` to where the tensor already is, share its
+                    # storage. `copy=True` always makes a copy, and only one, from any device.
+                    seen[name] = tensor.to("cpu" if to_cpu else tensor.device, copy=True)
                     return None
                 seen[name] = tensor
                 return _replace_output(output, name, tensor.clone())
@@ -255,3 +256,32 @@ def preserved(model: torch.nn.Module, eval_mode: bool = True) -> Iterator[None]:
             parameter.requires_grad_(flag)
             if id(parameter) not in had_grad:
                 parameter.grad = None
+
+
+def _address(value: Any) -> int | None:
+    """Where a tensor's memory starts, or None for anything without dense memory."""
+    if not isinstance(value, torch.Tensor):
+        return None  # a module's extra state can be any object
+    try:
+        return value.untyped_storage().data_ptr() or None
+    except (RuntimeError, NotImplementedError):
+        return None  # sparse and other specialised tensors expose no dense storage
+
+
+def _unshared(model: torch.nn.Module, state: Any) -> Any:
+    """`state`, with a copy of each tensor in it that shares memory with the model's own state.
+
+    `model.state_dict()` hands out the model's live tensors, so a state taken that way changes
+    as soon as other weights are written into the model.
+    """
+    if not isinstance(state, Mapping):
+        return state  # load_state_dict says what is wrong with it
+    own = {_address(value) for value in model.state_dict().values()} - {None}
+    shared = [key for key, value in state.items() if _address(value) in own]
+    if not shared:
+        return state
+    # A shallow copy keeps what load_state_dict reads besides the tensors (`_metadata`).
+    state = copy.copy(state)
+    for key in shared:
+        state[key] = state[key].detach().clone()
+    return state

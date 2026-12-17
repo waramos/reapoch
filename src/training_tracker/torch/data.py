@@ -90,8 +90,14 @@ def stratified_subset(
     values = torch.as_tensor(labels).flatten()
     generator = torch.Generator().manual_seed(int(seed))
     chosen: list[int] = []
-    for label in values.unique(sorted=True):
-        members = torch.nonzero(values == label).flatten()
+    # One sort lists each label's examples in index order, as comparing every example with
+    # each label in turn would. It is done on the CPU, where `stable=True` is known to be
+    # honoured, whatever device holds the labels. NaN equals no label: it has no members.
+    unique, inverse, counts = values.unique(sorted=True, return_inverse=True, return_counts=True)
+    groups = torch.sort(inverse.cpu(), stable=True).indices.split(counts.tolist())
+    for members, nan in zip(groups, unique.isnan().tolist(), strict=True):
+        if nan:
+            continue
         order = members[torch.randperm(len(members), generator=generator)]
         chosen += order[: max(1, round(len(members) * share))].tolist()
     chosen.sort()

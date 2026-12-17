@@ -101,7 +101,7 @@ $RECYCLE.BIN/
 graphify-out/
 .graphifyignore
 
-# --- training-tracker ---
+# --- reapoch ---
 # Frontend toolchain; built assets are committed under src/training_tracker/server/static
 node_modules/
 /web/dist/
@@ -129,3 +129,7 @@ tt-report_*.md
 # raw output from another machine, to read before passing on.
 remote-check-results-*.zip
 remote-check-results-*/
+
+# Previous Lausanne results should not mark the next launch as dirty.
+lausanne-results-*.zip
+lausanne-results-*/

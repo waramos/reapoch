@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -14,6 +15,18 @@ from types import SimpleNamespace
 
 import pytest
 from envs_support import commands, host_platform, make_machine, make_request, tools_for
+from kit_support import (
+    FAILING_JOB,
+    FAKE_CAT,
+    FAKE_RM,
+    FAKE_TEE,
+    INTERRUPTIBLE_JOB,
+    REMOTE_CHECK,
+    SHELLS,
+    check_results_after_ctrl_c,
+    press_ctrl_c_during_job,
+    write_tool,
+)
 
 from training_tracker import backends
 from training_tracker.backends.xpu import XpuBackend
@@ -344,20 +357,23 @@ def _write_text(path: Path, text: str) -> None:
     path.write_text(text, encoding="utf-8")
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell bootstrap uses sh")
-@pytest.mark.parametrize("with_uv", [False, True])
-@pytest.mark.parametrize("with_level_zero", [False, True])
-def test_intel_bootstrap_with_fake_tools(tmp_path, monkeypatch, with_uv, with_level_zero):
-    tools = tmp_path / "tools"
-    tools.mkdir()
+VGA = "VGA compatible controller [0300]"
+DISPLAY = "Display controller [0380]"
 
-    def executable(name, source):
-        path = tools / name
-        path.write_text(f"#!{sys.executable}\n" + source, encoding="utf-8")
-        path.chmod(0o755)
 
-    executable("uname", 'import sys\nprint("Linux" if sys.argv[1] == "-s" else "x86_64")\n')
-    fake_python = """import os, pathlib, shutil, subprocess, sys
+def _lspci_line(name: str, kind: str = VGA) -> str:
+    """A line of `lspci -nn -d 8086:` for an Intel device, with made-up numbers."""
+    return f"03:00.0 {kind}: Intel Corporation {name} [8086:ffff] (rev 01)"
+
+
+def _fake_lspci(lines: list[str]) -> str:
+    """A stand-in for lspci that prints `lines` after a device that is no display controller."""
+    usb = _lspci_line("USB 3.2 xHCI Host Controller", "USB controller [0c03]")
+    text = "".join(line + "\n" for line in [usb, *lines])
+    return f"import sys\nsys.stdout.write({text!r})\n"
+
+
+_FAKE_INTEL_PYTHON = """import os, pathlib, shutil, subprocess, sys
 kit = pathlib.Path.cwd()
 if sys.argv[1] == '-c':
     raise SystemExit(0)
@@ -376,31 +392,26 @@ elif sys.argv[1] == '-':
     result = subprocess.run([sys.executable, '-'], input=sys.stdin.read(), text=True)
     raise SystemExit(result.returncode)
 elif sys.argv[1] == 'job.py':
-    (kit / 'results.zip').write_bytes(b'fake archive')
-    print('fake job failure recorded')
-    raise SystemExit(1)
+    # The job.py the test put in the kit, run by a real interpreter.
+    os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
 """
-    executable("python3", fake_python)
-    executable(
-        "tt",
-        """import os, pathlib, shutil, sys
+
+_FAKE_INTEL_TT = """import os, pathlib, shutil, sys
 kit = pathlib.Path.cwd()
 assert pathlib.Path(os.environ['TT_HOME']).parent == kit
 assert pathlib.Path(os.environ['TT_CONFIG_DIR']).parent == kit
 with (kit / 'tt_calls.txt').open('a', encoding='utf-8') as handle:
     handle.write(' '.join(sys.argv[1:]) + '\\n')
+(kit / 'tt_project_dir.txt').write_text(repr(os.environ.get('TT_PROJECT_DIR')), encoding='utf-8')
 if sys.argv[1:3] == ['env', 'create']:
     target = pathlib.Path(sys.argv[sys.argv.index('--path') + 1])
     path = target / 'bin/python'
     path.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(kit / 'tools/python3', path)
     path.chmod(0o755)
-""",
-    )
-    if with_uv:
-        executable(
-            "uv",
-            """import pathlib, shutil, sys
+"""
+
+_FAKE_INTEL_UV = """import pathlib, shutil, sys
 kit = pathlib.Path.cwd()
 if sys.argv[1] == 'venv':
     path = pathlib.Path(sys.argv[-1]) / 'bin/python'
@@ -410,51 +421,60 @@ if sys.argv[1] == 'venv':
 elif sys.argv[1:3] == ['pip', 'install']:
     with (kit / 'uv_pip_calls.txt').open('a', encoding='utf-8') as handle:
         handle.write(' '.join(sys.argv[3:]) + '\\n')
-""",
-        )
-    # The script prints its messages with `cat <<EOF`, so the stand-in must read standard input too.
-    executable(
-        "cat",
-        "import pathlib, sys\n"
-        "text = pathlib.Path(sys.argv[1]).read_text() if sys.argv[1:] else sys.stdin.read()\n"
-        "sys.stdout.write(text)\n",
-    )
-    executable(
-        "tee",
-        "import pathlib, sys\ndata = sys.stdin.read()\n"
-        "pathlib.Path(sys.argv[1]).write_text(data)\nsys.stdout.write(data)\n",
-    )
-    executable(
-        "rm",
-        "import pathlib, sys\n[pathlib.Path(p).unlink(missing_ok=True) for p in sys.argv[2:]]\n",
-    )
+"""
 
-    sysfs = tmp_path / "sys"
+
+def fake_intel_kit(
+    kit: Path, job_source: str, *, with_uv: bool = False, with_level_zero: bool = True
+) -> dict[str, str]:
+    """The Intel kit's files in `kit` on a stand-in Arc GPU, and a `PATH` of stand-ins only."""
+    tools = kit / "tools"
+    tools.mkdir()
+    write_tool(tools, "uname", 'import sys\nprint("Linux" if sys.argv[1] == "-s" else "x86_64")\n')
+    write_tool(tools, "python3", _FAKE_INTEL_PYTHON)
+    write_tool(tools, "tt", _FAKE_INTEL_TT)
+    if with_uv:
+        write_tool(tools, "uv", _FAKE_INTEL_UV)
+    write_tool(tools, "lspci", _fake_lspci([_lspci_line("DG2 [Arc A770]")]))
+    write_tool(tools, "cat", FAKE_CAT)
+    write_tool(tools, "tee", FAKE_TEE)
+    write_tool(tools, "rm", FAKE_RM)
+
+    sysfs = kit / "sys"
     _write_text(sysfs / "class/drm/card0/device/vendor", "0x8086\n")
     _write_text(sysfs / "class/drm/card0/device/class", "0x030000\n")
-
-    lib_dir = tmp_path / "lib"
+    lib_dir = kit / "lib"
     lib_dir.mkdir()
     if with_level_zero:
         (lib_dir / "libze_loader.so.1").write_bytes(b"")
         (lib_dir / "libze_intel_gpu.so.1").write_bytes(b"")
 
-    monkeypatch.setenv("PATH", str(tools))
-    monkeypatch.setenv("REAPOCH_SYSFS_ROOT", str(sysfs))
-    monkeypatch.setenv("REAPOCH_LIB_DIRS", str(lib_dir))
-    (tmp_path / "reapoch-0.0.0-py3-none-any.whl").write_bytes(b"fake")
-    (tmp_path / "examples.zip").write_bytes(b"fake")
-    (tmp_path / "job.py").write_text("# fake", encoding="utf-8")
+    (kit / "reapoch-0.0.0-py3-none-any.whl").write_bytes(b"fake")
+    (kit / "examples.zip").write_bytes(b"fake")
+    (kit / "job.py").write_text(job_source, encoding="utf-8")
+    # A private PATH ensures this cannot reach a real installer, driver or accelerator.
+    return {
+        **os.environ,
+        "PATH": str(tools),
+        "REAPOCH_SYSFS_ROOT": str(sysfs),
+        "REAPOCH_LIB_DIRS": str(lib_dir),
+    }
 
-    script = Path(__file__).resolve().parents[1] / "scripts/remote_check/intel.sh"
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell bootstrap uses sh")
+@pytest.mark.parametrize("with_uv", [False, True])
+@pytest.mark.parametrize("with_level_zero", [False, True])
+def test_intel_bootstrap_with_fake_tools(tmp_path, with_uv, with_level_zero):
+    env = fake_intel_kit(tmp_path, FAILING_JOB, with_uv=with_uv, with_level_zero=with_level_zero)
     result = subprocess.run(
-        ["/bin/sh", str(script)],
+        ["/bin/sh", str(REMOTE_CHECK / "intel.sh")],
         cwd=tmp_path,
         capture_output=True,
         text=True,
-        env=os.environ.copy(),
+        env=env,
     )
-    assert result.returncode == 1, result.stderr
+    # job.py's own status: not tee's, and not a 1 that stands in for every failure.
+    assert result.returncode == 3, result.stderr
     assert "fake job failure recorded" in result.stdout
     assert "Done. Results:" in result.stdout
     assert "fake job failure recorded" in (tmp_path / "job.log").read_text(encoding="utf-8")
@@ -476,6 +496,19 @@ elif sys.argv[1:3] == ['pip', 'install']:
     assert f"--tool {expected_tool}" in tt_calls
     assert "--torch xpu" in tt_calls
     assert str(tmp_path / ".venv") in tt_calls
+    # The tests run with TT_PROJECT_DIR empty. The script removes it rather than keep it
+    # empty, as intel.ps1 does: to tt the two differ, and Windows PowerShell 5.1 cannot
+    # set a variable empty.
+    assert (tmp_path / "tt_project_dir.txt").read_text(encoding="utf-8") == "None"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell bootstrap uses sh")
+@pytest.mark.parametrize("shell", SHELLS)
+def test_intel_bootstrap_keeps_results_and_status_after_ctrl_c(tmp_path, shell):
+    """As with the Mac kit: job.py packs what it has, and the script and tee wait for it."""
+    env = fake_intel_kit(tmp_path, INTERRUPTIBLE_JOB)
+    status, out, err = press_ctrl_c_during_job(shell, REMOTE_CHECK / "intel.sh", tmp_path, env)
+    check_results_after_ctrl_c(tmp_path, status, out, err)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell bootstrap uses sh")
@@ -529,6 +562,82 @@ def test_intel_bootstrap_rejects_wrong_platform_and_missing_gpu(tmp_path):
         assert sorted(p.name for p in tmp_path.iterdir()) == ["sys", "tools"]
 
 
+# What intel.sh says once its checks pass, in a folder that lacks the kit's files.
+PAST_THE_CHECKS = "Put exactly one reapoch wheel"
+
+
+def _intel_checks_only(kit: Path, lspci_lines: list[str] | None, **env: str):
+    """Run intel.sh on a stand-in Intel display device, in a folder without the kit's files."""
+    tools = kit / "tools"
+    tools.mkdir(parents=True)
+    write_tool(tools, "uname", 'import sys\nprint("Linux" if sys.argv[1] == "-s" else "x86_64")\n')
+    write_tool(tools, "cat", FAKE_CAT)
+    if lspci_lines is not None:
+        write_tool(tools, "lspci", _fake_lspci(lspci_lines))
+    _write_text(kit / "sys/class/drm/card0/device/vendor", "0x8086\n")
+    _write_text(kit / "sys/class/drm/card0/device/class", "0x030000\n")
+    (kit / "lib").mkdir()
+    return subprocess.run(
+        ["/bin/sh", str(REMOTE_CHECK / "intel.sh")],
+        cwd=kit,
+        env={
+            "PATH": str(tools),
+            "REAPOCH_SYSFS_ROOT": str(kit / "sys"),
+            "REAPOCH_LIB_DIRS": str(kit / "lib"),
+            **env,
+        },
+        capture_output=True,
+        text=True,
+    )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell bootstrap uses sh")
+@pytest.mark.parametrize(
+    ("devices", "accepted"),
+    [
+        ([("Alder Lake-S GT1 [UHD Graphics 770]", VGA)], False),
+        ([("TigerLake-LP GT2 [Iris Xe Graphics]", VGA)], False),
+        ([("DG1 [Iris Xe MAX Graphics]", VGA)], False),
+        ([("DG2 [Arc A770]", VGA)], True),
+        ([("Battlemage G21 [Intel Graphics]", VGA)], True),
+        ([("Meteor Lake-P [Intel Arc Graphics]", VGA)], True),
+        ([("ATS-M [Data Center GPU Flex 170]", DISPLAY)], True),
+        ([("Ponte Vecchio XL (2 Tile)", DISPLAY)], True),
+        ([("Raptor Lake-S GT1 [UHD Graphics 770]", VGA), ("DG2 [Arc A380]", VGA)], True),
+    ],
+)
+def test_intel_bootstrap_takes_only_discrete_and_data_centre_gpus(tmp_path, devices, accepted):
+    """UHD and Iris graphics are turned away by name before anything is downloaded."""
+    result = _intel_checks_only(tmp_path, [_lspci_line(name, kind) for name, kind in devices])
+    assert result.returncode == 2
+    if accepted:
+        assert PAST_THE_CHECKS in result.stderr, result.stderr
+    else:
+        assert PAST_THE_CHECKS not in result.stderr
+        found = f"Found Intel Corporation {devices[0][0]}, which this check does not support"
+        assert found in result.stderr, result.stderr
+        assert "integrated UHD and Iris graphics are not supported" in result.stderr
+        assert "REAPOCH_ANY_INTEL_GPU=1 sh intel.sh" in result.stderr
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["lib", "sys", "tools"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell bootstrap uses sh")
+def test_intel_bootstrap_lets_a_gpu_past_the_name_check_when_asked(tmp_path):
+    uhd = [_lspci_line("Alder Lake-S GT1 [UHD Graphics 770]")]
+    asked = _intel_checks_only(tmp_path / "asked", uhd, REAPOCH_ANY_INTEL_GPU="1")
+    assert PAST_THE_CHECKS in asked.stderr, asked.stderr
+    # Without lspci the GPU's name is not known: the script says what to install, or how past.
+    no_lspci = _intel_checks_only(tmp_path / "no-lspci", None)
+    assert no_lspci.returncode == 2 and "pciutils" in no_lspci.stderr
+    assert "REAPOCH_ANY_INTEL_GPU=1 sh intel.sh" in no_lspci.stderr
+    no_lspci = _intel_checks_only(tmp_path / "no-lspci-asked", None, REAPOCH_ANY_INTEL_GPU="1")
+    assert PAST_THE_CHECKS in no_lspci.stderr, no_lspci.stderr
+    # sysfs has an Intel display device that lspci does not list.
+    unlisted = _intel_checks_only(tmp_path / "unlisted", [])
+    assert unlisted.returncode == 2 and "lspci lists no Intel display controller" in unlisted.stderr
+    assert PAST_THE_CHECKS not in unlisted.stderr
+
+
 def test_intel_powershell_syntax():
     ps_exe = shutil.which("pwsh") or shutil.which("powershell")
     if ps_exe is None:
@@ -550,6 +659,124 @@ def test_intel_powershell_syntax():
         text=True,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_intel_powershell_avoids_what_windows_powershell_5_1_does_differently():
+    """Checked by reading the script, so that it is checked where no PowerShell is installed.
+
+    Windows PowerShell 5.1 passes the double quotes inside an argument on unescaped, so no
+    Python source may go to `python -c`; and `$env:X = ''` removes X there, so the script
+    removes TT_PROJECT_DIR outright, as intel.sh does.
+    """
+    script = (REMOTE_CHECK / "intel.ps1").read_text(encoding="utf-8")
+    assert re.search(r"-c\s+\$", script) is None
+    assert "Remove-Item -LiteralPath Env:TT_PROJECT_DIR" in script
+    assert re.search(r"\$env:TT_PROJECT_DIR\s*=", script) is None
+
+
+# PowerShell 7, and Windows PowerShell 5.1, which the kit's usage line names.
+POWERSHELLS = ["pwsh", "powershell"]
+
+
+def _intel_ps1_function(shell: str, function: str, call: str, **env: str):
+    """Define one function of intel.ps1 in `shell`, then run `call`.
+
+    The script as a whole stops anywhere but on 64-bit Windows, so its parts are run alone.
+    """
+    exe = shutil.which(shell)
+    if exe is None:
+        pytest.skip(f"{shell} is not on PATH")
+    define = (
+        "$errors = $null; "
+        "$ast = [System.Management.Automation.Language.Parser]::ParseFile("
+        "$env:REAPOCH_PS1_PATH, [ref]$null, [ref]$errors); "
+        "$found = $ast.Find({ param($node) "
+        "$node -is [System.Management.Automation.Language.FunctionDefinitionAst] "
+        "-and $node.Name -eq $env:REAPOCH_PS1_FUNCTION }, $true); "
+        ". ([scriptblock]::Create($found.Extent.Text)); "
+    )
+    return subprocess.run(
+        [exe, "-NoProfile", "-NonInteractive", "-Command", define + call],
+        env={
+            **os.environ,
+            "REAPOCH_PS1_PATH": str(REMOTE_CHECK / "intel.ps1"),
+            "REAPOCH_PS1_FUNCTION": function,
+            **env,
+        },
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+
+@pytest.mark.parametrize("shell", POWERSHELLS)
+def test_intel_powershell_takes_only_discrete_and_data_centre_gpus(shell):
+    names = {
+        "Intel(R) Arc(TM) A770 Graphics": True,
+        "Intel(R) Arc(TM) B580 Graphics": True,
+        "Intel(R) Arc(TM) 140V GPU (16GB)": True,
+        "Intel(R) Data Center GPU Flex 170": True,
+        "Intel(R) Data Center GPU Max 1100": True,
+        "Intel(R) UHD Graphics 770": False,
+        "Intel(R) Iris(R) Xe Graphics": False,
+        "Intel(R) Iris(R) Xe MAX Graphics": False,
+    }
+    call = (
+        "foreach ($name in $env:REAPOCH_GPU_NAMES -split ';') { "
+        "$lines = @(Get-IntelGpuProblem @([pscustomobject]@{ Name = $name })); "
+        "'{0}=>{1}' -f $name, ($lines -join ' ') }"
+    )
+    result = _intel_ps1_function(
+        shell, "Get-IntelGpuProblem", call, REAPOCH_GPU_NAMES=";".join(names)
+    )
+    assert result.returncode == 0, result.stderr
+    answers = dict(line.split("=>", 1) for line in result.stdout.splitlines() if "=>" in line)
+    for name, accepted in names.items():
+        if accepted:
+            assert answers[name] == "", name
+        else:
+            assert answers[name].startswith(f"Found {name}, which this check does not support")
+            assert "integrated UHD and Iris graphics are not supported" in answers[name]
+            assert "$env:REAPOCH_ANY_INTEL_GPU = '1'" in answers[name]
+
+    call = (
+        "Get-IntelGpuProblem @([pscustomobject]@{ Name = 'Another Vendor GPU' }); "
+        "$uhd = [pscustomobject]@{ Name = 'Intel(R) UHD Graphics 770' }; "
+        "'lines when asked: ' + @(Get-IntelGpuProblem @($uhd)).Count"
+    )
+    result = _intel_ps1_function(shell, "Get-IntelGpuProblem", call, REAPOCH_ANY_INTEL_GPU="1")
+    assert result.returncode == 0, result.stderr
+    assert "No Intel GPU found (Win32_VideoController names: Another Vendor GPU)." in result.stdout
+    assert "lines when asked: 0" in result.stdout
+
+
+@pytest.mark.parametrize("shell", POWERSHELLS)
+def test_intel_powershell_writes_config_without_python_on_the_command_line(tmp_path, shell):
+    """The source reaches Python in a file, and config.json comes without a byte-order mark.
+
+    job.py reads config.json as plain UTF-8, and Python's JSON reader rejects the mark.
+    """
+    call = (
+        # How Windows PowerShell 5.1 passes arguments, in PowerShell 7.3 and later.
+        "$PSNativeCommandArgumentPassing = 'Legacy'; "
+        "Write-KitConfig -Python $env:REAPOCH_PYTHON -Kit $env:REAPOCH_KIT; exit $LASTEXITCODE"
+    )
+    result = _intel_ps1_function(
+        shell,
+        "Write-KitConfig",
+        call,
+        REAPOCH_PYTHON=sys.executable,
+        REAPOCH_KIT=str(tmp_path),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    raw = (tmp_path / "config.json").read_bytes()
+    assert not raw.startswith(b"\xef\xbb\xbf")
+    config = json.loads(raw.decode("utf-8"))
+    assert (config["backend"], config["quick"]) == ("xpu", True)
+    for key, name in (("work", "work"), ("out", "results.zip"), ("examples_zip", "examples.zip")):
+        assert Path(config[key]).name == name
+        assert Path(config[key]).parent.resolve() == tmp_path.resolve()
+    assert not (tmp_path / "write-config.py").read_bytes().startswith(b"\xef\xbb\xbf")
 
 
 @pytest.mark.parametrize("prop_kind", ["object", "mapping"])

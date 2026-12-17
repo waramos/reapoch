@@ -7,7 +7,7 @@
 
 Reap what you train.
 
-Reapoch runs the same PyTorch training script in different environments on one machine and records each run in plain files under `~/.training-tracker` (the folder keeps its earlier name). It answers three questions about a run: which backend really ran, where the step time went, and whether the model still learned. There is no server to keep running, no account, and nothing leaves the machine.
+Reapoch runs the same PyTorch training script in different environments on one machine and records each run there in plain files. It answers three questions about a run: which backend really ran, where the step time went, and whether the model still learned. There is no server to keep running, no account, and nothing leaves the machine. Three of its [examples](#examples) are imaging models trained on public data: cell nuclei in 2D, aneurysms in 3D MR angiography and vessel segments in 3D.
 
 Installed as `reapoch`, imported as `training_tracker`, run as `tt`.
 
@@ -35,7 +35,16 @@ pip install -e ".[server]"  # adds FastAPI and uvicorn for tt serve
 ```
 
 Three commands give a real result, with no GPU and no download: install as above, then `pixi run tt demo` to train and record a tiny model, then `pixi run tt serve` to see it in the dashboard (without pixi, drop `pixi run`).
-The [tutorial](docs/tutorial.md) walks through the first ten minutes.
+The [tutorial](docs/tutorial.md) walks through the first ten minutes. By default runs are kept under `~/.training-tracker`, a folder that keeps the project's earlier name; `tt home` prints the one in use.
+
+## Examples
+
+| Example | Model and data | What ran |
+|---|---|---|
+| [`nuclei_unet`](examples/nuclei_unet/README.md) | 2D U-Net for cell nuclei (BBBC038: 670 fluorescence and stained-tissue images) | Three seeds on each of three hosted NVIDIA cards (T4, L4, A100) at 32 base channels for 20 epochs: mean final validation Dice 0.901 to 0.905, the cards within seed noise of each other, and lower on bright-background images (0.81 to 0.85) than on dark ones (0.91 to 0.92). One seed at 16 base channels: 0.893 on a Radeon RX 5700 XT (AMD's nightly ROCm build, Linux) and 0.893 on the CPU |
+| [`lausanne_mra`](examples/lausanne_mra/README.md) | 3D U-Net for intracranial aneurysms in TOF-MR angiography (OpenNeuro ds003949, 284 subjects), split by subject and scored per lesion on whole scans | Two trainings of seed 0 on a Colab T4. The second found 28 of 35 validation lesions at 7.64 false positives a subject, short of both bars set before the run: not a usable detector |
+| [`vessel_3d`](examples/vessel_3d/README.md) | ResNet-18 with ACS convolutions on 3D vessel segments (VesselMNIST3D), from random weights and from an ImageNet checkpoint | One seed per arm on a CPU: test AUC 0.917 from random weights and 0.840 from the checkpoint, against the prediction, written before the runs, that the checkpoint would lead |
+| [`mnist_vae`](examples/mnist_vae/), [`finetune_text`](examples/finetune_text/README.md), [`experiment_loop`](examples/experiment_loop/README.md) | A VAE on MNIST; two text fine-tuning tasks; a search that stops when a budget of energy or money is spent | [docs/limits.md](docs/limits.md) |
 
 ## One script, two environments
 
@@ -90,7 +99,7 @@ rocm = { venv = "~/venvs/example" }
 cpu  = { pixi = "cpu", manifest = "~/projects/workspace/pixi.toml" }
 ```
 
-On Windows, a path such as `D:/venvs/example` works the same way, and `directml` (`torch-directml`) is available as a Windows-only backend. Built-in backends support AMD ROCm, NVIDIA CUDA, DirectML, Apple MPS, Intel XPU (untested on hardware) and CPU.
+On Windows, a path such as `D:/venvs/example` works the same way, and `directml` (`torch-directml`) is available as a Windows-only backend. Built-in backends support AMD ROCm, NVIDIA CUDA, DirectML, Apple MPS, Intel XPU and CPU; MPS and XPU have not yet run on their hardware.
 
 Then run the same script on each. `--` separates the launcher's flags from the command:
 
@@ -103,7 +112,7 @@ tt run --backend cpu -- python train.py lr=1e-3   # or --backend cuda; --backend
 
 ## The three questions, answered
 
-The output below is quoted from four demonstration runs (whose device name is a placeholder, `Example Radeon`).
+The output below is quoted from three demonstration runs (whose device name is a placeholder, `Example Radeon`).
 
 ```text
 $ tt compare 20261115-063907-9rnl 20261115-063915-qify 20261115-063913-y0rw
@@ -145,7 +154,7 @@ Read the `backend` row and `backend differences`. Each status means:
 - `changed during the run` (`mixed`): a resumed run continued on another backend or framework.
 - `not verified` (`unverified`): the script never reported a device.
 
-Operators that the framework announced in warnings as running on the CPU are recorded as reported fallbacks (`op_cpu_fallback`). Before trusting a build, run `tt doctor --smoke`: it trains a small model on each backend, compares the numbers with the CPU's, and times mixed precision against full precision. On one Radeon RX 5700 XT with one nightly ROCm build it measured mixed precision at 0.23x the speed of full precision. That is one card and one build, not a general result.
+Operators that the framework announced in warnings as running on the CPU are recorded as reported fallbacks (`op_cpu_fallback`). Before trusting a build, run `tt doctor --smoke`: it trains a small model on each backend, compares the numbers with the CPU's, and times mixed precision against full precision. It measured mixed precision at 0.29 times the speed of full precision on a Radeon RX 5700 XT under one of AMD's nightly ROCm builds for Linux, and at 1.67 times on a hosted T4 ([docs/compatibility.md](docs/compatibility.md)). Each is one card and one build, not a general result.
 
 ### 2. Where the step time went
 
@@ -190,7 +199,7 @@ The dashboard shows the same comparison: what differs in a sentence, the curves 
 
 ## Look inside a trained model
 
-`tt analyze <run>` reads a finished run's checkpoints: probes, attribution, dead units, how representations agree between layers, the loss surface around the weights and the path training took across it. A small file beside the training script, the analysis spec, tells it how to rebuild the model ([docs/analysis-spec.md](docs/analysis-spec.md)). The results are stored with the run and drawn in its Analysis tab.
+`tt analyze <run>` reads a finished run's checkpoints: probes, attribution, dead units, how representations agree between layers, the loss surface around the weights and the path training took across it. A small file beside the training script, the analysis spec, tells it how to rebuild the model ([docs/analysis-spec.md](docs/analysis-spec.md)). The results are stored with the run and drawn in its Analysis tab. On the nuclei U-Net (0.48 million parameters, 256 by 256 images), sixteen analyses took 3.5 minutes on an 8-core CPU with `--option max_batches=2`; on a Radeon RX 5700 XT under AMD's nightly ROCm build for Linux the same, without sharpness, took 18 s.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/analysis-dark.webp">
@@ -213,7 +222,7 @@ The dashboard shows the same comparison: what differs in a sentence, the curves 
 
 ## What does not work yet
 
-Reapoch was built and tested on one Windows 11 machine with a Radeon RX 5700 XT. The short list is below; [docs/limits.md](docs/limits.md) says what was and was not tested for each.
+Reapoch was built on one Windows 11 machine with a Radeon RX 5700 XT. The short list is below; [docs/limits.md](docs/limits.md) says what was and was not tested for each.
 
 - **Linux has run on one local machine and three hosted NVIDIA cards:** Ubuntu with kernel 7.0 and a Radeon RX 5700 XT (CPU training, and GPU training on AMD's TheRock nightly, in a venv made by hand and in one made by `tt env create --torch rocm --gpu-target gfx1010`; AMD's stable release fails on that card), and a Google Colab T4, L4 and A100 under CUDA. CUDA on Windows and on other NVIDIA cards is untested.
 - **`tt env create` has run four real PyTorch installs (and one `--set analysis`)**, all with uv: ROCm on Windows, CPU on Ubuntu, and AMD's ROCm build on Ubuntu twice (stable and nightly). Every other build and tool is planned from its project's documentation and has not been run.
@@ -222,14 +231,14 @@ Reapoch was built and tested on one Windows 11 machine with a Radeon RX 5700 XT.
 - **Intel XPU (`xpu`) is tested against fakes only** and has never run on an Intel GPU. A check kit for someone who owns one is in `scripts/remote_check/`.
 - **Agent mode (`TT_AGENT=1`), its launch lock and its budgets are tested with stand-in commands on Linux**, never with a real GPU job, and not on Windows.
 - **ONNX export and Trainer mixed precision are tested on CPU only.**
-- **Transformers and Lightning callbacks are tested on Linux CPU only** (Transformers 5.23.0 and Lightning 2.6.6); GPU, Windows, macOS, multi-process runs, PEFT and `pytorch_lightning` are untested.
+- **Transformers and Lightning callbacks have run on Linux only**, by hand on the CPU (Transformers 5.23.0 and Lightning 2.6.6) and on hosted NVIDIA cards; Windows, macOS, multi-process runs, PEFT and `pytorch_lightning` are untested.
 - **Read commands (`tt metrics`, `tt logs`, `tt wait`, `tt status`) are tested and run by hand on Linux**, and not yet run by hand on Windows.
 - **`tt energy` measures the GPU only**, checked against five recorded Linux and Colab runs; it has not been used on Intel, Apple or Windows machines.
 - **A search with cuts has run on one model, on a CPU and on a GPU.** `tt sweep --cuts` trains candidates in stages and says how far its answer can be trusted; its sampling is a grid, random, or Optuna when that is installed. In the one GPU search, the one cut it called clear dropped the candidate that was best at the end ([docs/limits.md](docs/limits.md) has the account).
 - **Model analyses are exercised on small models**, and cost scales with model and data size (`--option max_batches=N`, `--option points=N`).
 - **`tt repro` does not start the training environment** to inspect its installed packages.
-- **Not built:** importing TensorBoard or CSV logs, logging images, tables or histograms through the SDK (files can be attached with `log_artifact`), alerts, and a shared or hosted dashboard. Integrations are Transformers and Lightning only.
-- **`tt pull` skips any single file over 256 MiB without saying so**, including a checkpoint asked for with `--checkpoints`. Copy larger files by another route.
+- **Not built:** importing TensorBoard or CSV logs, an image, table or histogram type in the SDK (an image is logged as a file with `run.log_artifact(path, step=N)`, and the dashboard previews it), alerts, and a shared or hosted dashboard. Integrations are Transformers and Lightning only.
+- **`tt pull` brings at most 256 MiB of one file in one pull.** A file with more than that to send, such as a large checkpoint asked for with `--checkpoints`, is named with its size on standard error and stays on the remote: copy it by another route. A log that grows past that size still sends its new lines.
 - **One GPU, one machine to start runs from**: no multi-GPU orchestration or remote authentication. Runs on other machines can be pulled in live with `tt pull` (SSH or Colab); starting them remotely is planned.
 
 ## Stability

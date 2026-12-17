@@ -495,8 +495,15 @@ def test_baseline_is_kept_out_of_the_entropy_layer_only(repo, no_entropy_layer, 
     assert f"{BASELINE}:1  [github-token]" in capsys.readouterr().out
 
 
+def require_detect_secrets() -> None:
+    # The pixi environments have it; tests run from the source archive may not.
+    if shutil.which("detect-secrets") is None:
+        pytest.skip("detect-secrets is not installed")
+
+
 def test_entropy_layer_reads_utf16_and_writes_a_portable_baseline(repo, capsys):
     """One real detect-secrets run: it skips UTF-16 unless the file is transcoded for it."""
+    require_detect_secrets()
     (repo / "sub").mkdir()
     (repo / "sub" / "wide.txt").write_text(FAKE_GITHUB + "\n", encoding="utf-16")
     assert scan_secrets.main(["--update"]) == 0
@@ -535,6 +542,7 @@ def test_entropy_layer_reads_utf16_when_the_temporary_directory_has_a_short_name
     short = _short_name(long_name)
     if short is None:
         pytest.skip("no short names on this system or volume")
+    require_detect_secrets()
     monkeypatch.setattr(scan_secrets.tempfile, "tempdir", short)
     (repo / "wide.txt").write_text(FAKE_GITHUB + "\n", encoding="utf-16")
     report = scan_secrets.entropy_report(["wide.txt"], repo)

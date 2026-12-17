@@ -53,13 +53,10 @@ def clean_text(text: str) -> str:
     return " ".join(text.split())
 
 
-def file_sha256(path: Path, chunk_size: int = 1 << 20) -> str:
+def file_sha256(path: Path) -> str:
     """Return the hexadecimal SHA-256 digest of a file."""
-    digest = hashlib.sha256()
     with Path(path).open("rb") as handle:
-        while block := handle.read(chunk_size):
-            digest.update(block)
-    return digest.hexdigest()
+        return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
 class RateLimiter:

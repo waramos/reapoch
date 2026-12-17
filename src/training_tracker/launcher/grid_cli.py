@@ -8,11 +8,12 @@ from datetime import UTC, date, datetime
 from typing import Any
 
 from .. import settings
-from ..store import grid, regions
 from .read_cli import ReadError, json_document
 
 
 def _summary(rows: list, plan: dict) -> dict | None:
+    from ..store import grid
+
     if not rows:
         return None
     duration = sum(r[1] - r[0] for r in rows)
@@ -38,6 +39,9 @@ def _summary(rows: list, plan: dict) -> dict | None:
 
 
 def cmd_grid(args: argparse.Namespace) -> int:
+    # Here, not at the top: their network code is not needed to start tt.
+    from ..store import grid, regions
+
     cfg = settings.load().section("energy")
     code = args.region if args.region is not None else cfg.get("region") or cfg.get("country")
     try:

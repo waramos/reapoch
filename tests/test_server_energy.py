@@ -6,6 +6,7 @@ import pytest
 from test_energy_dashboard import RUN_ID, configure, make_run
 
 from training_tracker import settings
+from training_tracker._util import atomic_write_json
 from training_tracker.server.app import create_app
 
 fastapi_testclient = pytest.importorskip("fastapi.testclient")
@@ -64,6 +65,19 @@ def test_no_samples_has_reason_and_no_curve(energy_store):
         assert not data["account"]["measured"]
         assert data["account"]["reason"]
         assert data["curve"] is None
+
+
+@pytest.mark.parametrize("sessions", [{"x": {}}, [1]], ids=["object", "number"])
+def test_a_run_whose_sessions_are_of_the_wrong_shape_has_an_account(energy_store, sessions):
+    """A bundle can hold anything there: the route answers, and cannot tell what the run used."""
+    reader = make_run(energy_store, run_id="20260102-120003-abcg")
+    atomic_write_json(reader.paths.provenance_json, {"backend_sessions": sessions})
+    with fastapi_testclient.TestClient(
+        create_app(energy_store), base_url="http://127.0.0.1"
+    ) as client:
+        response = client.get(f"/api/runs/{reader.id}/energy")
+    assert response.status_code == 200
+    assert response.json()["account"]["used_gpu"] is None
 
 
 def test_machine_setting_requires_actions(energy_store):

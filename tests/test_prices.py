@@ -1040,6 +1040,38 @@ def test_energy_is_priced_by_the_time_it_was_used(monkeypatch):
     assert over["missing_days"] == ["2026-11-19"]
 
 
+def test_stretches_are_priced_at_each_interval_they_cross(monkeypatch):
+    """Rows of uneven length on two days, an hour without one, and stretches across all."""
+
+    def rows(first, gap):
+        out = []
+        for hour in range(24):
+            a = first + hour * 3600
+            if hour != gap:
+                out.append([a, a + 900, float(2 * hour), "EUR"])
+                out.append([a + 900, a + 3600, float(2 * hour + 1), "EUR"])
+        return out
+
+    days = {DAY: rows(START, gap=10), date(2026, 11, 19): rows(START + 86400, gap=None)}
+    entries = {
+        day: {"intervals": r, "fetched_at": START, "licence": "test"} for day, r in days.items()
+    }
+    monkeypatch.setattr(prices, "get_day", lambda source, day: entries.get(day))
+    begin, end, kwh = START + 8 * 3600, START + 26 * 3600, 3_600_000
+    pieces = [(a, min(a + 5000, end), kwh, kwh) for a in range(int(begin), int(end), 5000)]
+    result = prices.price_samples(pieces, SOURCE, None, None, None)
+
+    cost = sum(
+        max(0.0, min(row[1], end) - max(row[0], begin)) * row[2]
+        for row in days[DAY] + days[date(2026, 11, 19)]
+    )
+    # The hour without a price is priced at the day's mean.
+    cost += 3600 * prices._mean_rate(days[DAY])
+    assert result["cost"] == pytest.approx(cost)
+    assert result["interval_kwh"] == pytest.approx(17 * 3600)
+    assert result["daily_mean_kwh"] == pytest.approx(3600)
+
+
 def _charts_without(*missing):
     kept = [i for i in range(96) if i not in missing]
     return json.dumps(
