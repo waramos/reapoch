@@ -106,7 +106,7 @@ tt compare cuda-seed0 cuda-seed1 cuda-seed2
 - `summarize.txt`, `compare.txt`, `report.html`, `report.md`: the benchmark runs.
 - `bundles/`: one file per run. After `tt import` they sit in your store beside your local runs, so `tt compare` can put a remote run next to a local one.
 
-A Ctrl+C during `job.py` ends the step that is running and marks it `interrupted` in `summary.json`; the steps after it are listed as not run. A command the step started gets 30 s to stop by itself before it is ended, and a second Ctrl+C ends that wait at once. `results.zip` is still packed, with `"interrupted": true` in its `summary.json`, and a Ctrl+C while it packs is ignored. The job then prints `VERDICT: INTERRUPTED` and exits with 130; otherwise it exits with 0 when every step passed and 1 when one did not. On Linux and macOS, closing the terminal ends the job the same way, unless it was started under `nohup`.
+A Ctrl+C during `job.py` ends the step that is running and marks it `interrupted` in `summary.json`; the steps after it are listed as not run. A command the step started gets 30 s to stop by itself before it is ended, and a second Ctrl+C ends that wait at once. The exception is the training run that step 7 starts in the background: it is asked to stop at once (`tt run` takes that as a request to stop at the end of the step) and is ended 10 s later if it is still running. `results.zip` is still packed, with `"interrupted": true` in its `summary.json`, and a Ctrl+C while it packs is ignored. The job then prints `VERDICT: INTERRUPTED` and exits with 130; otherwise it exits with 0 when every step passed and 1 when one did not. On Linux and macOS, closing the terminal ends the job the same way, unless it was started under `nohup`.
 
 ## What it does not prove
 

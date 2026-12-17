@@ -2,14 +2,14 @@
 
 A run brought in by `tt import` or `tt pull` can hold any JSON, and what reads it must read
 what it can and show the rest as not recorded. `build` records two small runs with the SDK,
-exports one with its checkpoints and imports it back. `run` then writes each of ten kinds of
-wrong value into each of about 450 places in the imported run's files: text, a whole number,
-one too large for a float, 1e309 (read as infinity), a list, an object, null, true, a list
-nested deeper than the JSON parser allows, and nothing (the key, list item, record or file
-taken away). The places are each JSON file whole and every key in it to three levels (four
-in provenance.json), and of a list its first and last item; in a JSON lines file, the same
-in one record of each event type, one checkpoint record of each shape, and the first and
-the last record of the others.
+exports one with its checkpoints and imports it back. `run` then writes each of eleven kinds
+of wrong value into each of about 450 places in the imported run's files: text, a whole
+number, one too large for a float, 1e309 (read as infinity), 1e20 (finite, but no date), a
+list, an object, null, true, a list nested deeper than the JSON parser allows, and nothing
+(the key, list item, record or file taken away). The places are each JSON file whole and
+every key in it to three levels (four in provenance.json), and of a list its first and last
+item; in a JSON lines file, the same in one record of each event type, one checkpoint record
+of each shape, and the first and the last record of the others.
 
 For each case the index is built from nothing, as `tt serve` builds it when it starts, 22
 commands and 13 endpoints read the run, and the file is put back. A crash is:
@@ -30,7 +30,7 @@ that recorded uncommitted changes with no patch of them.
     pixi run --frozen python scripts/crafted_runs.py summary OUT.jsonl
 
 BASE must be a new or empty folder, or one that `build` made, which it replaces. The whole
-run, 4,490 cases, took ten minutes with six workers on a busy 16-core Linux machine.
+run, 4,939 cases, took six minutes with twelve workers on a 16-core Linux machine.
 `--files a,b` and `--values a,b` keep to some (named as in JSON_FILES, JSONL_FILES and VALUES
 below), `--stride K` tries every Kth case, and `--workers N` sets the number of processes;
 with 1 the cases are tried in this one. The first line of OUT.jsonl says what was tried, and
@@ -74,6 +74,8 @@ VALUES: dict[str, str | None] = {
     "int": "7",
     "huge_int": "1" + "0" * 400,
     "inf_float": "1e309",
+    # Finite, so it passes a check for infinity, but too large for any date.
+    "no_date": "1e20",
     "list": "[1]",
     "object": '{"x": 1}',
     "null": "null",
