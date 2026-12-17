@@ -247,9 +247,9 @@ def _object(path: Path) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
-def _records(path: Path) -> list[dict]:
+def _records(path: Path, *, any_depth: bool = False) -> list[dict]:
     """The JSON lines of a file that are objects; any other line is skipped."""
-    return [r for r in read_jsonl(path) if isinstance(r, dict)]
+    return [r for r in read_jsonl(path, any_depth=any_depth) if isinstance(r, dict)]
 
 
 def _texts(value: Any) -> list[str]:
@@ -399,7 +399,8 @@ class RunReader:
 
     def scalars(self) -> list[dict]:
         """Scalar records in file order, with superseded points removed."""
-        return drop_superseded(_records(self.paths.scalars), self.events())
+        # Their readers keep a point's step, time and numbers, so no depth limit is needed.
+        return drop_superseded(_records(self.paths.scalars, any_depth=True), self.events())
 
     def series(self, keys: list[str] | None = None) -> dict[str, list[tuple[int, float, float]]]:
         """`{key: [(step, t, value), ...]}` with non-finite values decoded."""

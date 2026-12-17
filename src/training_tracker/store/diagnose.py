@@ -19,11 +19,11 @@ from datetime import UTC, datetime
 from typing import Any
 
 from .._util import read_jsonl, unreadable_jsonl_tail
-from .compare import timing_breakdown
+from .compare import _object, timing_breakdown
 from .declarations import best as best_declared
 from .declarations import load as load_declarations
 from .read_output import frame_info, read_logs, recorded_traceback, traceback_info
-from .reader import RunReader, run_process_alive
+from .reader import RunReader, _number, run_process_alive
 from .retention import saves
 from .summary import stale_duration_text, summarize
 
@@ -168,6 +168,8 @@ def _nul_log_tail(path) -> int:
 
 
 def _memory_size(value):
+    # Someone else's bundle can hold text, or a number too large for a float, here.
+    value = _number(value)
     if value is None:
         return "unknown"
     for unit, scale in (("GiB", 1024**3), ("MiB", 1024**2), ("KiB", 1024)):
@@ -181,11 +183,15 @@ def _preflight_facts(reader, failure):
     checks = [event for event in events if event.get("type") == "preflight"]
     if not checks:
         return []
-    report = checks[-1].get("report", {})
+    # An event from someone else's bundle can hold anything where an object or a list belongs.
+    report = _object(checks[-1].get("report"))
+    resources = _object(report.get("resources"))
     facts = []
-    for key, resource in report.get("resources", {}).items():
+    for key, resource in resources.items():
+        resource = _object(resource)
         verdict = resource.get("status")
-        if verdict not in {"fits", "tight", "does not fit"}:
+        # A tuple, not a set: a crafted status can be a list, which a set cannot be searched for.
+        if verdict not in ("fits", "tight", "does not fit"):
             continue
         text = (
             f"Pre-flight {key}: {verdict}; needed "
@@ -193,11 +199,14 @@ def _preflight_facts(reader, failure):
             f"{_memory_size(resource.get('needed_high_bytes'))}, "
             f"{_memory_size(resource.get('free_bytes'))} free."
         )
-        facts.append(_fact("preflight", text, "events.jsonl", resource=key, **resource))
+        # A key such as `text` or `source` in the resource must not replace the fact's own.
+        fact = _fact("preflight", text, "events.jsonl", resource=key)
+        facts.append({**fact, **{k: v for k, v in resource.items() if k not in fact}})
     refused = [event for event in events if event.get("type") == "preflight_refused"]
     legacy_refusal = isinstance(failure, dict) and failure.get("type") == "PreflightError"
     if refused or legacy_refusal:
-        suggestions = (refused[-1] if refused else report).get("suggestions", [])
+        suggestions = (refused[-1] if refused else report).get("suggestions")
+        suggestions = suggestions if isinstance(suggestions, list) else []
         facts.append(
             _fact(
                 "preflight_refused",
@@ -211,11 +220,10 @@ def _preflight_facts(reader, failure):
         message = (str(failure.get("type", "")) + " " + str(failure.get("message", ""))).lower()
         # The word, not the letters: `bedroom/001.png not found` is not out of memory.
         oom = bool(re.search(r"outofmemory|out of memory|\boom\b", message))
-        tight = any(
-            resource.get("status") == "tight" for resource in report.get("resources", {}).values()
-        )
+        tight = any(_object(resource).get("status") == "tight" for resource in resources.values())
         if oom and (tight or report.get("mode") == "warn"):
-            suggestions = report.get("suggestions", [])
+            suggestions = report.get("suggestions")
+            suggestions = suggestions if isinstance(suggestions, list) else []
             facts.append(
                 _fact(
                     "preflight_oom",

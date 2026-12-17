@@ -83,12 +83,56 @@ def json_line(obj: Any) -> str:
     return json.dumps(obj, separators=(",", ":"), allow_nan=False, default=str)
 
 
-def read_json(path: Path, default: Any = None) -> Any:
-    """Read a JSON file, returning `default` if it is missing or unreadable."""
+# The deepest a value read from a run's files may nest. The parser itself stops near 50,000
+# levels, but what walks a value afterwards (the export's scrubber, the share filter, the
+# config flattener, the encoders behind `--json` and the dashboard) recurses, and fails a few
+# hundred levels down. Nothing Reapoch writes nests more than a few levels.
+MAX_DEPTH = 100
+
+
+class TooDeep(ValueError):
+    """A JSON value nested deeper than MAX_DEPTH, or than the parser's own stack."""
+
+
+def loads(raw: str | bytes) -> Any:
+    """`json.loads` for a run's files, which a crafted bundle can fill with anything.
+
+    A value nested deeper than MAX_DEPTH raises TooDeep, a ValueError, as one that does not
+    parse raises ValueError.
+    """
     try:
-        return json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, ValueError, RecursionError):
-        # RecursionError: nested deeper than the parser's stack, as a crafted file can be.
+        value = json.loads(raw)
+    except RecursionError:
+        raise TooDeep("nested deeper than the parser's stack") from None
+    # Nesting past MAX_DEPTH takes more than twice as many brackets: most lines are too short
+    # to hold that many, and counting them is quicker than walking the value.
+    if len(raw) > 2 * MAX_DEPTH and _brackets(raw) > MAX_DEPTH:
+        stack = [(value, 1)]
+        while stack:
+            item, depth = stack.pop()
+            if isinstance(item, dict):
+                children = item.values()
+            elif isinstance(item, list):
+                children = item
+            else:
+                continue
+            if depth > MAX_DEPTH:
+                raise TooDeep(f"nested more than {MAX_DEPTH} levels deep")
+            stack.extend((child, depth + 1) for child in children)
+    return value
+
+
+def _brackets(raw: str | bytes) -> int:
+    if isinstance(raw, bytes):
+        return raw.count(b"[") + raw.count(b"{")
+    return raw.count("[") + raw.count("{")
+
+
+def read_json(path: Path, default: Any = None) -> Any:
+    """Read a JSON file, returning `default` if it is missing, unreadable or too deep."""
+    try:
+        return loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
         return default
 
 
@@ -267,13 +311,19 @@ def atomic_write_json(path: Path, obj: Any) -> None:
     atomic_write_text(path, json.dumps(obj, indent=2, default=str) + "\n")
 
 
-def read_jsonl_from(path: Path, offset: int = 0) -> tuple[list[Any], int]:
+def read_jsonl_from(
+    path: Path, offset: int = 0, *, any_depth: bool = False
+) -> tuple[list[Any], int]:
     """Read complete JSON lines starting at a byte offset.
 
     Returns the parsed objects and the offset just past the last complete line.
     A trailing partial line, which is what a crash or an in-progress write
-    leaves behind, is not consumed. Lines that fail to parse are skipped.
+    leaves behind, is not consumed. Lines that fail to parse are skipped, and so
+    are lines nested more than MAX_DEPTH levels deep unless `any_depth` is set.
     """
+    # A reader that keeps only a record's numbers walks nothing, and the check
+    # adds a tenth to the time it takes to read a long line of metrics.
+    parse = json.loads if any_depth else loads
     try:
         with open(path, "rb") as handle:
             handle.seek(offset)
@@ -289,9 +339,8 @@ def read_jsonl_from(path: Path, offset: int = 0) -> tuple[list[Any], int]:
         if not raw:
             continue
         try:
-            records.append(json.loads(raw))
-        except (ValueError, RecursionError):
-            # RecursionError: nested deeper than the parser's stack, as a crafted line can be.
+            records.append(parse(raw))
+        except (ValueError, RecursionError):  # TooDeep is a ValueError
             continue
     return records, offset + end + 1
 
@@ -319,8 +368,8 @@ def unreadable_jsonl_tail(path: Path) -> int:
                     if index == 0 and position:
                         break
                     try:
-                        json.loads(lines[index])
-                    except (ValueError, UnicodeDecodeError, RecursionError):
+                        loads(lines[index])
+                    except (ValueError, UnicodeDecodeError):
                         continue
                     return end - (offset + 1)
                 pending = lines[0] if len(lines) > 1 else pending
@@ -329,8 +378,8 @@ def unreadable_jsonl_tail(path: Path) -> int:
         return 0
 
 
-def read_jsonl(path: Path) -> list[Any]:
-    return read_jsonl_from(path, 0)[0]
+def read_jsonl(path: Path, *, any_depth: bool = False) -> list[Any]:
+    return read_jsonl_from(path, 0, any_depth=any_depth)[0]
 
 
 # --- hashing ---------------------------------------------------------------

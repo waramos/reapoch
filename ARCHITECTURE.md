@@ -265,7 +265,7 @@ new text readers still accept legacy comparisons. See docs/json.md for details.
 - `t` is Unix time in seconds.
 - Metric keys use `/` for grouping, which the dashboard turns into chart sections.
 - NaN and infinities are written as the strings `"NaN"`, `"Infinity"`, `"-Infinity"`, since JSON has no literals for them. The first occurrence per key also writes a `nonfinite_metric` event.
-- Writers buffer and flush at most once per second. Readers ignore a trailing partial line, which is what a crash leaves behind, and skip any other line that does not parse, as a crafted file's can be, including one nested deeper than the JSON parser can follow.
+- Writers buffer and flush at most once per second. Readers ignore a trailing partial line, which is what a crash leaves behind, and skip any other line that does not parse, as a crafted file's can be, and any line nested more than 100 levels deep, except in `metrics/scalars.jsonl`, whose readers keep only a point's step, time and numbers. A JSON file nested more than 100 levels deep is read as unreadable.
 
 ### Machine stops and checkpoint durability
 

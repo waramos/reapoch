@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import shutil
+import types
 from pathlib import Path
 
 import pytest
@@ -223,6 +224,59 @@ def test_reproducing_names_the_patch_only_where_the_run_holds_it(store, tmp_path
         "the launching machine reported uncommitted changes; no patch of them was saved"
     )
     assert [lineage.patch_saved(r) for r in (saved, unsaved, reported)] == [True, False, False]
+
+
+@pytest.mark.parametrize(
+    ("launch", "provenance"),
+    [
+        ({"cwd": 7}, {}),
+        ({"environment": "x"}, {"environment": {"kind": "pixi"}}),
+        ({}, {"local": "x"}),
+        ({}, {"environment": {"kind": "pixi", "launched_as": {"manifest": 7}}}),
+    ],
+    ids=["cwd_number", "launched_as_text", "local_text", "manifest_number"],
+)
+def test_reproducing_reads_a_directory_and_environment_of_other_types(
+    store, tmp_path, monkeypatch, launch, provenance
+):
+    """A run of this machine's own is reproduced where it recorded, if that can be read."""
+    root = tmp_path / "20260101-000000-aaaa"
+    atomic_write_json(root / "run.json", {"name": "local", "project": "p"})
+    atomic_write_json(root / "status.json", {"state": "finished"})
+    atomic_write_json(root / "launch.json", launch)
+    atomic_write_json(root / "provenance.json", provenance)
+    monkeypatch.chdir(tmp_path)  # where git is asked when no directory can be read
+    checks = {check["name"]: check for check in lineage.reproduce(RunReader(root))["checks"]}
+    assert checks["environment"]["status"] == "unknown"
+
+
+@pytest.mark.parametrize(
+    ("launch", "backend"),
+    [({"cwd": 7}, None), ({}, "x"), ({}, {"backend": 7})],
+    ids=["cwd_number", "backend_text", "backend_name_number"],
+)
+def test_analyzing_reads_a_directory_and_backend_of_other_types(
+    store, tmp_path, monkeypatch, launch, backend
+):
+    """A spec is looked for where the run recorded, and the run's backend used, if readable."""
+    run = _run("local")
+    run.finish()
+    reader = RunReader(run.dir)
+    atomic_write_json(reader.paths.launch_json, launch)
+    if backend is not None:
+        atomic_write_json(reader.paths.provenance_json, {**reader.provenance(), "backend": backend})
+    monkeypatch.chdir(tmp_path)
+    started = []
+    monkeypatch.setattr(
+        trace_cli.subprocess,
+        "run",
+        lambda argv, **kwargs: started.append(kwargs) or types.SimpleNamespace(returncode=0),
+    )
+    with pytest.raises(SystemExit, match="no spec file"):
+        _cli("analyze", reader.id, "--spec", "spec.py", "--yes")
+    Path("spec.py").write_text("def build(request):\n    return None\n", encoding="utf-8")
+    assert _cli("analyze", reader.id, "--spec", "spec.py", "--yes") == 0
+    assert started[-1]["env"].get("TT_BACKEND") is None
 
 
 # --- analysis result storage (stdlib part) -----------------------------------

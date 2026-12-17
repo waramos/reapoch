@@ -57,6 +57,8 @@ def _records_before(path: Path, end: int) -> list[Any]:
 
     `end` is an offset that `read_jsonl_from` returned, so it falls on a line
     boundary. Lines that do not parse are skipped, as that function skips them.
+    Only the scalars file is read here, at any depth, as `RunReader.scalars()`
+    reads it: a point's numbers are all that is kept.
     """
     if end <= 0:
         return []
@@ -245,7 +247,7 @@ class Indexer:
             messages.append({"type": "events", "run": run_id, "records": events})
 
         scalar_offset = self._offset(run_id, "scalars")
-        scalars, offset = read_jsonl_from(reader.paths.scalars, scalar_offset)
+        scalars, offset = read_jsonl_from(reader.paths.scalars, scalar_offset, any_depth=True)
         self._set_offset(run_id, "scalars", offset)
         # Live clients are sent only what this ingest read for the first time.
         fresh = {id(record) for record in scalars}

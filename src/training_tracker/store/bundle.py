@@ -29,6 +29,7 @@ from .._util import (
     is_link,
     is_windows_device,
     json_line,
+    json_safe,
     now,
     private_mkdir,
     read_json,
@@ -368,7 +369,8 @@ def export_run(
                 archive.writestr(name, "".join(line + "\n" for line in lines))
             elif rel == "annotations.jsonl":
                 current = scrubber.value({"t": now(), **reader.annotations()})
-                archive.writestr(name, json_line(current) + "\n")
+                # Tags come from run.json, where 1e309 reads as infinity, which JSON cannot hold.
+                archive.writestr(name, json_line(json_safe(current)) + "\n")
             elif rel.startswith("checkpoints/") and rel != "checkpoints/manifest.jsonl":
                 archive.write(path, name)
             elif not _is_text(path):
