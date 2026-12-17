@@ -44,7 +44,7 @@ from ..store.trash import StoreBusy, _try_lock, _unlock, run_lock_if_free, store
 from ..store.writer import JsonlWriter
 from .callbacks import Callback, CallbackList
 from .checkpoints import CheckpointManager
-from .config import Config, flatten, redact, resolve_config
+from .config import Config, flatten, record_value, redact, resolve_config
 from .datasets import dataset_fingerprint, resolve_alias
 from .timing import StepTimer
 
@@ -260,6 +260,9 @@ class Run:
             self._warned.add(key)
             warn(message)
 
+    def _record_value(self, value: Any) -> Any:
+        return record_value(value, self._warned)
+
     # --- logging -------------------------------------------------------------
 
     def _record_timing(self, record: dict[str, Any]) -> None:
@@ -297,7 +300,13 @@ class Run:
         if not self._is_owner():
             return
         try:
-            self._events.write({"t": now(), "type": type, **fields})
+            self._events.write(
+                {
+                    "t": now(),
+                    "type": self._record_value(type),
+                    **{key: self._record_value(value) for key, value in fields.items()},
+                }
+            )
         except Exception as exc:  # noqa: BLE001
             self._warn_once("event", f"event() failed: {exc!r}")
 
@@ -342,14 +351,16 @@ class Run:
             if source.resolve() != target.resolve():
                 shutil.copy2(source, target)
             self._artifacts.write(
-                {
-                    "file": target.relative_to(self.paths.artifacts_dir).as_posix(),
-                    "kind": kind or _ARTIFACT_KINDS.get(target.suffix.lower(), "file"),
-                    "step": step,
-                    "size": target.stat().st_size,
-                    "sha256": sha256_file(target),
-                    "t": now(),
-                }
+                self._record_value(
+                    {
+                        "file": target.relative_to(self.paths.artifacts_dir).as_posix(),
+                        "kind": kind or _ARTIFACT_KINDS.get(target.suffix.lower(), "file"),
+                        "step": step,
+                        "size": target.stat().st_size,
+                        "sha256": sha256_file(target),
+                        "t": now(),
+                    }
+                )
             )
             return target
         except Exception as exc:  # noqa: BLE001
@@ -527,10 +538,10 @@ class Run:
 
     # --- provenance amendments -----------------------------------------------
 
-    def _amend_provenance(self, key: str, value: Any) -> None:
+    def _amend_provenance(self, key: str, value: Any, *, clip: bool = True) -> None:
         try:
             current = read_json(self.paths.provenance_json, {}) or {}
-            current[key] = value
+            current[key] = self._record_value(value) if clip else value
             atomic_write_json(self.paths.provenance_json, current)
         except Exception as exc:  # noqa: BLE001
             warn(f"could not update provenance.{key}: {exc!r}")
@@ -557,7 +568,7 @@ class Run:
     # --- lineage: what this run was built from ---------------------------------
 
     def _record_input(self, record: dict[str, Any]) -> None:
-        JsonlWriter(self.paths.lineage).write({"t": now(), **record})
+        JsonlWriter(self.paths.lineage).write(self._record_value({"t": now(), **record}))
 
     def use_checkpoint(self, path: str | Path) -> Path:
         """Declare that this run starts from a checkpoint file, and return its path.
@@ -627,9 +638,9 @@ class Run:
             "kind": str(kind),
             "examples": int(examples),
             "of": int(of),
-            **details,
+            **{key: self._record_value(value) for key, value in details.items()},
         }
-        self._amend_provenance("data_selection", selections)
+        self._amend_provenance("data_selection", selections, clip=False)
 
     def register_backend(
         self,
@@ -638,6 +649,7 @@ class Run:
         memory_stats: Callable[[], dict[str, float]] | None = None,
     ) -> None:
         """Record the compute backend and hook up its synchronise and memory calls."""
+        descriptor = self._record_value(descriptor)
         provenance = read_json(self.paths.provenance_json, {}) or {}
         previous = provenance.get("backend")
         if previous and (
@@ -1111,14 +1123,17 @@ def _init(
                 },
             )
 
+    warned: set[str] = set()
     default_config = effective.get("run.config")
     if default_config:
         try:
-            config, _ = resolve_config(config, ["--config", default_config])
+            config, _ = resolve_config(config, ["--config", default_config], warned=warned)
         except (OSError, ValueError, TypeError, AttributeError) as exc:
             warn(f"run.config could not be loaded ({type(exc).__name__}); ignored")
             default_config = None
-    resolved, sources = resolve_config(config, sys.argv[1:] if argv is None else argv)
+    resolved, sources = resolve_config(
+        config, sys.argv[1:] if argv is None else argv, warned=warned
+    )
     if default_config:
         sources["project_config"] = prov.bare_name(default_config)
     if not capture_settings["host_details"]:
@@ -1146,6 +1161,7 @@ def _init(
             "instrumented": True,
             "launcher": bool(launch),
         }
+        meta = record_value(meta, warned)
         atomic_write_json(paths.run_json, meta)
         recorded_config = redact(resolved)
         if not capture_settings["host_details"]:
@@ -1196,6 +1212,7 @@ def _init(
         capture=capture_settings,
         checkpoints=effective.section("checkpoints"),
     )
+    run._warned.update(warned)
     # Under the lock a cleanup holds while it reads a run's state and deletes from it: a
     # run that is resumed is either seen as running or not touched until it is.
     with run_lock_if_free(root):
@@ -1263,7 +1280,7 @@ def _init(
             )
             run._amend_provenance("environment_history", history)
             run.event("environment_changed", previous=original.get("name"), current=current["name"])
-        original_config = flatten(read_json(paths.config_json, {}) or {})
+        original_config = read_json(paths.config_json)
         compared = redact(resolved)
         if not capture_settings["host_details"]:
             # As it was stored. Compared with its paths, every path in the config would
@@ -1272,16 +1289,18 @@ def _init(
             from ..store.shareable import without_paths
 
             compared = without_paths(compared)
-        current_config = flatten(compared)
-        changes = {
-            key: {"stored": original_config.get(key), "new": current_config.get(key)}
-            for key in sorted(original_config.keys() | current_config.keys())
-            if key not in original_config
-            or key not in current_config
-            or original_config[key] != current_config[key]
-        }
-        if changes:
-            run.event("config_changed_on_resume", changes=changes, from_step=from_step)
+        if isinstance(original_config, dict):
+            original_config = flatten(original_config)
+            current_config = flatten(compared)
+            changes = {
+                key: {"stored": original_config.get(key), "new": current_config.get(key)}
+                for key in sorted(original_config.keys() | current_config.keys())
+                if key not in original_config
+                or key not in current_config
+                or original_config[key] != current_config[key]
+            }
+            if changes:
+                run.event("config_changed_on_resume", changes=changes, from_step=from_step)
     else:
         run.event("run_start", name=meta["name"], project=meta["project"])
     if sources["unknown_keys"]:

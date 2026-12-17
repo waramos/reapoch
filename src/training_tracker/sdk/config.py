@@ -15,6 +15,8 @@ from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
+from .._util import MAX_SDK_DEPTH, clip_depth, warn
+
 # `lr=3e-4`, `optim.lr=3e-4`. Keys are dotted identifiers.
 _OVERRIDE = re.compile(r"^([A-Za-z_][\w\-]*(?:\.[A-Za-z_][\w\-]*)*)=(.*)$", re.DOTALL)
 
@@ -205,15 +207,37 @@ def load_config_file(path: str | Path) -> dict[str, Any]:
     raise ValueError(f"config file must be .toml or .json, not {path.suffix!r}")
 
 
-def _to_dict(defaults: Any) -> dict[str, Any]:
+def record_value(
+    value: Any,
+    warned: set[str],
+    *,
+    include_dataclasses: bool = False,
+    include_mappings: bool = False,
+) -> Any:
+    """Bound user values before recursive copying, redaction or recording."""
+    clipped = clip_depth(
+        value,
+        MAX_SDK_DEPTH,
+        include_dataclasses=include_dataclasses,
+        include_mappings=include_mappings,
+    )
+    if clipped is not value and "depth" not in warned:
+        warned.add("depth")
+        warn(f"values nested more than {MAX_SDK_DEPTH} levels deep replaced by [nested too deeply]")
+    return clipped
+
+
+def _to_dict(defaults: Any, warned: set[str]) -> dict[str, Any]:
     if defaults is None:
         return {}
-    if dataclasses.is_dataclass(defaults) and not isinstance(defaults, type):
-        return dataclasses.asdict(defaults)
     if isinstance(defaults, Config):
-        return defaults.to_dict()
+        return _to_dict(defaults._data, warned)
+    if dataclasses.is_dataclass(defaults) and not isinstance(defaults, type):
+        defaults = record_value(defaults, warned, include_dataclasses=True, include_mappings=True)
+        if dataclasses.is_dataclass(defaults):
+            return dataclasses.asdict(defaults)
     if isinstance(defaults, Mapping):
-        return copy.deepcopy(dict(defaults))
+        return copy.deepcopy(record_value(dict(defaults), warned, include_mappings=True))
     raise TypeError("config must be a dict, a dataclass instance, or None")
 
 
@@ -241,7 +265,7 @@ def _set_dotted(target: dict[str, Any], dotted: str, value: Any) -> bool:
 
 
 def resolve_config(
-    defaults: Any = None, argv: list[str] | None = None
+    defaults: Any = None, argv: list[str] | None = None, *, warned: set[str] | None = None
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Resolve the configuration. Later sources win.
 
@@ -251,17 +275,19 @@ def resolve_config(
 
     Returns the resolved dict and a record of where values came from.
     """
-    resolved = _to_dict(defaults)
+    warned = warned if warned is not None else set()
+    resolved = _to_dict(defaults, warned)
     overrides, config_file = split_argv(argv or [])
     sources: dict[str, Any] = {"config_file": None, "overrides": {}, "unknown_keys": []}
     if config_file:
-        _merge(resolved, load_config_file(config_file))
+        _merge(resolved, record_value(load_config_file(config_file), warned, include_mappings=True))
         sources["config_file"] = str(config_file)
     for key, value in overrides:
+        value = record_value(value, warned, include_mappings=True)
         if not _set_dotted(resolved, key, value):
             sources["unknown_keys"].append(key)
         sources["overrides"][key] = value
-    return resolved, sources
+    return record_value(resolved, warned, include_mappings=True), sources
 
 
 def redact(data: Any, _key: str = "", _inherited: int = _NOT_SECRET) -> Any:

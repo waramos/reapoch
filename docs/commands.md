@@ -341,6 +341,8 @@ A run declares what it starts from with `run.use_model("name")`, `run.use_checkp
 
 `tt verify` reports each JSON-lines record file with an unreadable end, including
 its byte count and that a machine stopping while writing leaves this evidence.
+A complete last line is not such an end, however deeply it nests: `tt validate`
+reports a line nested more than 100 levels deep.
 If the checkpoint manifest has such a tail, a recorded but missing checkpoint
 may have been removed by retention with its deletion line lost. Unrecorded
 checkpoint files are listed with their sizes. Size mismatches show the actual

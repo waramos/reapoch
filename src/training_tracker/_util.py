@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import errno
 import hashlib
 import json
@@ -14,6 +15,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Mapping
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -86,8 +88,61 @@ def json_line(obj: Any) -> str:
 # The deepest a value read from a run's files may nest. The parser itself stops near 50,000
 # levels, but what walks a value afterwards (the export's scrubber, the share filter, the
 # config flattener, the encoders behind `--json` and the dashboard) recurses, and fails a few
-# hundred levels down. Nothing Reapoch writes nests more than a few levels.
+# hundred levels down. The SDK clips user values lower, leaving room for the records
+# that embed them, such as a registered model's lineage.
 MAX_DEPTH = 100
+MAX_SDK_DEPTH = 64
+
+
+def clip_depth(
+    value: Any,
+    max_depth: int,
+    *,
+    include_dataclasses: bool = False,
+    include_mappings: bool = False,
+) -> Any:
+    """Replace containers beyond max_depth, preserving the original if none are too deep."""
+
+    def shallow(item: Any) -> Any:
+        if isinstance(item, dict):
+            return dict(item)
+        if include_mappings and isinstance(item, Mapping):
+            try:
+                return dict(item.items())
+            except Exception:
+                # A mapping whose items cannot be read (such as Config with a dotted key)
+                # stays a leaf so the caller's own handling runs unchanged.
+                return item
+        if isinstance(item, (list, tuple)):
+            return list(item)
+        if include_dataclasses and dataclasses.is_dataclass(item) and not isinstance(item, type):
+            try:
+                return {field.name: getattr(item, field.name) for field in dataclasses.fields(item)}
+            except AttributeError:
+                return item
+        return item
+
+    result = shallow(value)
+    if result is value:
+        return value
+    if max_depth < 1:
+        return "[nested too deeply]"
+    stack = [(result, 1)]
+    clipped = False
+    while stack:
+        copy, depth = stack.pop()
+        children = copy.items() if isinstance(copy, dict) else enumerate(copy)
+        for key, child in children:
+            child_copy = shallow(child)
+            if child_copy is child:
+                continue
+            if depth == max_depth:
+                copy[key] = "[nested too deeply]"
+                clipped = True
+            else:
+                copy[key] = child_copy
+                stack.append((child_copy, depth + 1))
+    return result if clipped else value
 
 
 class TooDeep(ValueError):
@@ -118,7 +173,9 @@ def loads(raw: str | bytes) -> Any:
                 continue
             if depth > MAX_DEPTH:
                 raise TooDeep(f"nested more than {MAX_DEPTH} levels deep")
-            stack.extend((child, depth + 1) for child in children)
+            stack.extend(
+                (child, depth + 1) for child in children if isinstance(child, (dict, list))
+            )
     return value
 
 
@@ -355,24 +412,37 @@ def unreadable_jsonl_tail(path: Path) -> int:
         with open(path, "rb") as handle:
             handle.seek(0, 2)
             end = position = handle.tell()
-            pending = b""
+            fragments = []
+            line_end = None
             while position:
                 size = min(position, 8192)
                 position -= size
                 handle.seek(position)
-                pending = handle.read(size) + pending
-                lines = pending.split(b"\n")
-                offset = position + len(pending)
-                for index in range(len(lines) - 2, -1, -1):
-                    offset -= len(lines[index + 1]) + 1
-                    if index == 0 and position:
-                        break
-                    try:
-                        loads(lines[index])
-                    except (ValueError, UnicodeDecodeError):
-                        continue
-                    return end - (offset + 1)
-                pending = lines[0] if len(lines) > 1 else pending
+                block = handle.read(size)
+                lines = block.split(b"\n")
+                offset = position + len(block)
+                for piece in reversed(lines[1:]):
+                    if line_end is not None:
+                        fragments.append(piece)
+                        try:
+                            json.loads(b"".join(reversed(fragments)))
+                        except (ValueError, RecursionError):
+                            pass
+                        else:
+                            return end - line_end
+                    fragments.clear()
+                    offset -= len(piece) + 1
+                    line_end = offset + 1
+                # Join only once the whole line is available, even across many blocks.
+                if line_end is not None:
+                    fragments.append(lines[0])
+            if line_end is not None:
+                try:
+                    json.loads(b"".join(reversed(fragments)))
+                except (ValueError, RecursionError):
+                    pass
+                else:
+                    return end - line_end
             return end
     except OSError:
         return 0

@@ -22,7 +22,9 @@ from pathlib import Path
 from typing import Any
 
 from .._util import (
+    MAX_DEPTH,
     atomic_write_json,
+    clip_depth,
     json_line,
     now,
     private_mkdir,
@@ -241,6 +243,10 @@ def promote(
             "selected_by": selected_by,
             "lineage": _lineage(reader),
         }
+        clipped = clip_depth(record, MAX_DEPTH)
+        if clipped is not record:
+            warn(f"values nested more than {MAX_DEPTH} levels deep replaced by [nested too deeply]")
+        record = clipped
         for _ in range(10):
             version = max(_version_dirs(model_dir), default=0) + 1
             record["version"] = version
