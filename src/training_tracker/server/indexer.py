@@ -23,6 +23,7 @@ from ..store.compare import SUMMARY_VERSION
 from ..store.layout import TERMINAL_STATES
 from ..store.reader import RunReader, drop_superseded, is_run_dir
 from ..store.summary import summarize
+from .dashboard import DashboardReader
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
@@ -121,20 +122,17 @@ def downsample(xs: list[float], ys: list[float | None], max_points: int) -> tupl
 _MAX_STEP = 2**62
 
 
-def _step_time_metrics(record: Any) -> tuple[int, float, dict] | None:
+def _step_time_metrics(record: Any, *, system: bool = False) -> tuple[int, float, dict] | None:
     """A scalar or system record as (step, time, metrics), or None if it is not one."""
     if not isinstance(record, dict):
         return None
     metrics = record.get("m")
-    if metrics is None:
-        metrics = {}
     if not isinstance(metrics, dict):
         return None
-    try:
-        step, t = int(record.get("step", 0)), float(record.get("t", 0.0))
-    except (TypeError, ValueError, OverflowError):
-        return None
-    if abs(step) > _MAX_STEP or not math.isfinite(t):
+    step = 0 if system else record.get("step")
+    t = _json_safe(_number(record.get("t")))
+    # int(True) and float("1") would turn unrecorded coordinates into real points.
+    if type(step) is not int or abs(step) > _MAX_STEP or t is None:
         return None
     return step, t, metrics
 
@@ -291,7 +289,7 @@ class Indexer:
         if system:
             rows, clean = [], []
             for record in system:
-                shaped = _step_time_metrics(record)
+                shaped = _step_time_metrics(record, system=True)
                 if shaped is None:
                     continue
                 _, t, metrics = shaped
@@ -381,7 +379,7 @@ class Indexer:
                     # file offsets would otherwise move past points that were never stored.
                     self._db.execute("SAVEPOINT one_run")
                     try:
-                        messages += self._ingest(RunReader(entry), previous)
+                        messages += self._ingest(DashboardReader(entry), previous)
                         self._db.execute("RELEASE one_run")
                     except (
                         OSError,

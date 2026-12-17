@@ -121,14 +121,14 @@ Artifacts and their file names are sent as they are.
 
 ### RunRow
 
-Returned by the run list and embedded in run detail and live `run` messages.
+Returned by the run list and embedded in run detail, comparisons and live `run` messages. A value of the wrong type, as a run brought in with `tt import` can hold, is answered as not recorded (`null`, an empty list or object, or left out), and the rest of the run is kept; the other objects below follow the same rule.
 
 | Field | Type | Notes |
 |---|---|---|
 | `id` | string | `YYYYMMDD-HHMMSS-xxxx`, where `xxxx` is random. Order runs by `created`, not by `id`: an id has a resolution of one second. |
-| `name`, `project` | string | |
+| `name`, `project` | string or null | `null` when the recorded value is not text |
 | `group` | string or null | Runs launched together share a group |
-| `tags` | string[] | |
+| `tags` | string[] | Entries that are not text are left out |
 | `note` | string | |
 | `archived` | boolean | |
 | `created`, `started_at`, `ended_at` | number or null | |
@@ -161,7 +161,7 @@ Returned by the run list and embedded in run detail and live `run` messages.
 Metric series: `{"step": number[], "t": number[], "value": (number|null)[]}`.
 System series: `{"t": number[], "value": number[]}`.
 
-Arrays in one series have equal length. A `null` value is a gap; break the line there.
+Arrays in one series have equal length. A `null` value is a gap; break the line there. A metric point needs a whole-number step and a finite time, and a system sample a finite time; other records are left out, here and in the event stream.
 
 ### Job
 
@@ -169,7 +169,7 @@ Arrays in one series have equal length. A `null` value is a gap; break the line 
 
 ### ModelVersion
 
-`{name, version, created, note, file, size, sha256, run_id, run_name, project, step, metrics, selected_by, lineage: {commit, dirty, environment, backend, framework, hardware_fingerprint, gpu, datasets, config}}`.
+`{name, version, created, note, file, size, sha256, run_id, run_name, project, step, metrics, selected_by, lineage: {commit, dirty, environment, backend, framework, hardware_fingerprint, gpu, datasets, config}}`. A version whose `step` is not a number is left out of `GET /api/models`.
 
 ## Endpoints
 
@@ -258,7 +258,7 @@ The same checks apply to names read from files in a run directory, which may hav
 }
 ```
 
-`provenance` has no `local` block and `status` has no `host`, `pid` or `supervisor_pid`. `env_vars` has no variable that names a local path, `environment.launched_as` has only `kind` and `name`, and paths in `command.argv`, `environment.name` and `config_sources.config_file` are cut down to their final component: see [Privacy](#privacy). `environment.package_count` stands in for the recorded package list.
+`provenance` has no `local` block and `status` has no `host`, `pid` or `supervisor_pid`. `env_vars` has no variable that names a local path, `environment.launched_as` has only `kind` and `name`, and paths in `command.argv`, `environment.name` and `config_sources.config_file` are cut down to their final component: see [Privacy](#privacy). `environment.package_count` stands in for the recorded package list. An event needs a text `type` and a finite `t`, a checkpoint a numeric size and step, and an artifact a numeric size and a text kind; other records are left out.
 
 Artifact `kind` is one of `image`, `audio`, `model`, `report`, `data`, `patch`, `file`. Fetch an artifact at `/api/runs/{id}/artifacts/{file}`. Only PNG, JPEG, GIF and WebP images and WAV, FLAC, MP3 and Ogg audio can be shown in the page; every other file, including an SVG image and an HTML report, is a download.
 
@@ -266,7 +266,7 @@ Artifact `kind` is one of `image`, `audio`, `model`, `report`, `data`, `patch`, 
 
 ### Timing
 
-`TimingRecord`: `{step, t, session?, total, data, phases: {name: seconds}, inclusive?: {name: seconds}, other, synced, warmup?, mean_total?, n?}`. A phase timed inside another is counted once: `phases` holds each phase's own time, and `inclusive` (present only when phases were nested) holds, for a phase that had others inside it, its time with theirs. One record per profiled step. New records always have integer `session` (zero at first init, incremented per resume); it is absent in old runs. `mean_total` is the mean wall time of the `n` unprofiled steps since the previous record. Trailing unprofiled steps without a later sampled record are not included.
+`TimingRecord`: `{step, t, session?, total, data, phases: {name: seconds}, inclusive?: {name: seconds}, other, synced, warmup?, mean_total?, n?}`. A phase timed inside another is counted once: `phases` holds each phase's own time, and `inclusive` (present only when phases were nested) holds, for a phase that had others inside it, its time with theirs. One record per profiled step whose `step`, `t`, `total`, `data` and `other` are finite numbers and whose `synced` is true or false; a phase time that is not a finite number is left out. New records always have integer `session` (zero at first init, incremented per resume); it is absent in old runs. `mean_total` is the mean wall time of the `n` unprofiled steps since the previous record. Trailing unprofiled steps without a later sampled record are not included.
 
 `Breakdown` (mean over profiled steps, warm-up excluded; `{}` if there is no timing):
 ```
