@@ -136,16 +136,19 @@ def test_what_the_caller_gives_wins_and_a_wrong_name_is_refused():
         spec.classification(request(), classifier(), images, labels, layres=["3"])
 
 
-def test_the_background_is_a_field_too_and_none_gives_no_extras():
+@pytest.mark.parametrize("count", [5, torch.tensor(5), (class_data()[1] == 0).sum()])
+def test_the_background_is_a_field_too_and_none_gives_no_extras(count):
     images, labels = class_data()
     typical = torch.zeros(4, 1, 6, 6)
     ctx = spec.classification(request(), classifier(), images, labels, background=typical)
     assert ctx.background is typical
     assert ctx.about["background"] == "4 examples given by the spec"
     # A number is still how many of the other examples to take, and None takes none.
-    counted = spec.classification(request(), classifier(), images, labels, background=5)
-    assert counted.background.shape == (5, 1, 6, 6)
-    assert counted.about["background"] == "5 other examples, spread evenly"
+    counted = spec.classification(request(), classifier(), images, labels, background=count)
+    assert counted.background.shape == (int(count), 1, 6, 6)
+    assert counted.about["background"] == f"{int(count)} other examples, spread evenly"
+    expected = spec.classification(request(), classifier(), images, labels, background=int(count))
+    assert torch.equal(counted.background, expected.background)
     ctx = spec.classification(request(), classifier(), images, labels, background=None)
     assert ctx.background is None and ctx.about["background"] == "none"
     ctx = spec.classification(

@@ -147,6 +147,11 @@ def _entry(state: dict[str, torch.Tensor], name: str, label: str) -> torch.Tenso
 # --- shared machinery -----------------------------------------------------------
 
 
+def _copy_state(value: Any) -> Any:
+    """An unshared copy of a state-dict entry, including non-leaf tensors."""
+    return value.detach().clone() if isinstance(value, torch.Tensor) else copy.deepcopy(value)
+
+
 def _load_state(model: torch.nn.Module, values: dict[str, Any]) -> None:
     """Copy values into the live state-dict tensors (parameters and buffers) in place, and
     hand each module's extra state back through its `set_extra_state`."""
@@ -154,27 +159,21 @@ def _load_state(model: torch.nn.Module, values: dict[str, Any]) -> None:
         for key, ref in model.state_dict().items():
             if key not in values:
                 continue
-            if isinstance(ref, torch.Tensor):
-                ref.copy_(values[key])
-                continue
             path, _, name = key.rpartition(".")
-            if name != "_extra_state":
-                continue  # an entry a state-dict hook adds, say: there is nothing to copy it into
-            module = model.get_submodule(path)
-            # Only to a module that takes it back, as load_state_dict does; and a copy, so that
-            # what the module changes later is neither the snapshot nor the caller's checkpoint.
-            if type(module).set_extra_state is not torch.nn.Module.set_extra_state:
-                module.set_extra_state(copy.deepcopy(values[key]))
+            if name == "_extra_state":
+                module = model.get_submodule(path)
+                # Match load_state_dict, and keep later mutations out of the saved state.
+                if type(module).set_extra_state is not torch.nn.Module.set_extra_state:
+                    module.set_extra_state(_copy_state(values[key]))
+            elif isinstance(ref, torch.Tensor):
+                ref.copy_(values[key])
 
 
 @contextmanager
 def _preserved(model: torch.nn.Module) -> Iterator[dict[str, Any]]:
     """Yield a snapshot of the model's state; restore it and every module's mode on exit."""
     # Extra state can be any object, and may be one the module goes on changing.
-    state = {
-        key: value.detach().clone() if isinstance(value, torch.Tensor) else copy.deepcopy(value)
-        for key, value in model.state_dict().items()
-    }
+    state = {key: _copy_state(value) for key, value in model.state_dict().items()}
     modes = [(module, module.training) for module in model.modules()]
     try:
         yield state
@@ -592,7 +591,7 @@ def interpolate(
         fixed: dict[str, Any] = {}
         for key, ref in model.state_dict().items():
             a = _entry(state_a, key, "state_a")
-            if not isinstance(ref, torch.Tensor):
+            if key.rpartition(".")[2] == "_extra_state" or not isinstance(ref, torch.Tensor):
                 fixed[key] = a  # a module's extra state, which cannot be interpolated
                 continue
             a = a.detach().to(ref.device, ref.dtype)

@@ -188,7 +188,7 @@ def supervised(
     else:
         taken = set(chosen)
         rest = [index for index in range(len(inputs)) if index not in taken]
-        others = [rest[index] for index in spread(len(rest), background)]
+        others = [rest[index] for index in spread(len(rest), int(background))]
         typical = inputs[others] if others else None
         typical_said = f"{len(others)} other examples, spread evenly"
     picked = inputs[chosen]

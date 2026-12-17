@@ -59,6 +59,54 @@ def strict(capsys):
 
 
 @pytest.mark.parametrize(
+    "status",
+    [
+        {"state": "running", "started_at": 1e20},
+        {"state": "running", "started_at": 1e12},
+        {"state": "running", "started_at": -1e308},
+        {"state": "running", "started_at": 10**30},
+        {"state": "running", "started_at": -1},
+        {"state": "finished", "started_at": -1e308, "ended_at": 1e308},
+    ],
+)
+@pytest.mark.parametrize("selected", [True, False], ids=["one-run", "active-runs"])
+def test_status_shows_a_time_no_date_can_hold_as_unknown(
+    runs, monkeypatch, capsys, status, selected
+):
+    from datetime import datetime
+
+    class Windows(datetime):
+        @classmethod
+        def fromtimestamp(cls, stamp, tz=None):
+            if stamp < 0:
+                raise OSError(22, "Invalid argument")
+            return super().fromtimestamp(stamp, tz)
+
+    monkeypatch.setattr(cli, "datetime", Windows)
+    # Plain `tt status` lists only active runs, so check the same timestamps in a running state.
+    alpha = status if selected else {**status, "state": "running"}
+    for reader, record in zip(runs, [alpha, {"state": "running", "started_at": 1e9}], strict=True):
+        reader.paths.status_json.write_text(json.dumps(record), encoding="utf-8")
+    assert cli.main(["status", *(["alpha"] if selected else [])]) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    rows = {line.split()[0]: line.split() for line in captured.out.splitlines()[2:]}
+    assert rows["alpha"][4] == "-"
+    if alpha["state"] == "finished":
+        assert rows["alpha"][5] == "-"
+    if not selected:
+        assert rows["beta"][4] != "-"
+    assert not list(runs[0].paths.root.parent.parent.rglob("*crash*"))
+
+
+@pytest.mark.parametrize(
+    "value", [None, float("nan"), float("inf"), float("-inf"), "12", True, 10**400]
+)
+def test_duration_text_shows_nonfinite_and_non_numbers_as_unknown(value):
+    assert read_cli._duration_text(value) == "-"
+
+
+@pytest.mark.parametrize(
     "command", ["ls", "show", "compare", "metrics", "logs", "wait", "status", "home"]
 )
 def test_json_contract(command, runs, capsys):

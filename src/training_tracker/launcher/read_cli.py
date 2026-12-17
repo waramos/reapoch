@@ -12,7 +12,6 @@ import re
 import socket
 import sys
 import time
-from datetime import datetime
 from typing import Any
 
 from .._util import read_json
@@ -24,6 +23,7 @@ from ..store.reader import (
     MetricNotFound,
     RunAmbiguous,
     RunNotFound,
+    _number,
     find_run,
     list_runs,
     run_process_alive,
@@ -441,7 +441,7 @@ def process_alive(status: dict) -> bool | None:
 
 def _duration_text(seconds: float | None) -> str:
     """`12s`, `3m 05s` or `1h 02m`; `-` when there is no value."""
-    if seconds is None:
+    if _number(seconds) is None:
         return "-"
     seconds = int(seconds)
     if seconds < 60:
@@ -453,6 +453,8 @@ def _duration_text(seconds: float | None) -> str:
 
 def _status_cells(row: dict) -> list[str]:
     """One run of `tt status` in words: local time, durations, `alive` or `gone`."""
+    from .cli import _fmt_time
+
     started = row["started_at"]
     alive = row["alive"]
     cells = [
@@ -460,7 +462,7 @@ def _status_cells(row: dict) -> list[str]:
         row["name"],
         row["project"],
         row["state"],
-        datetime.fromtimestamp(started).strftime("%Y-%m-%d %H:%M:%S") if started else "-",
+        _fmt_time(started, "%Y-%m-%d %H:%M:%S"),
         stale_duration_text(row, _duration_text, short=True) or _duration_text(row["elapsed_s"]),
         row["last_step"],
         # How long ago the run last wrote a metric; a long time means it is stuck.

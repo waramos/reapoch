@@ -518,7 +518,7 @@ unknown reference with the usual not-found error. With no references, `status`
 includes created and running runs, including derived stale states, with
 identity, project, start time, elapsed time, last step, age of the scalar file,
 process liveness and recorded backend. In text the start is local time, the durations
-read `12s`, `3m 05s` or `1h 02m`, a missing value is `-`, the process is `alive` or
+read `12s`, `3m 05s` or `1h 02m`, a missing value or a time that names no date is `-`, the process is `alive` or
 `gone` (`-` when unknown), and the queue is a sentence such as `queue (tt queue): nothing waiting,
 no worker running`. The JSON output has the raw values: epoch seconds, `pid` and `alive`. Liveness considers the training and
 supervisor PIDs; foreign-host or missing PIDs are unknown. It reports queued jobs and
