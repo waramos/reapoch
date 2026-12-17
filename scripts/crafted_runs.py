@@ -5,7 +5,8 @@ what it can and show the rest as not recorded. `build` records two small runs wi
 exports one with its checkpoints and imports it back. `run` then writes each of eleven kinds
 of wrong value into each of about 450 places in the imported run's files: text, a whole
 number, one too large for a float, 1e309 (read as infinity), 1e20 (finite, but no date), a
-list, an object, null, true, a list nested deeper than the JSON parser allows, and nothing
+list, an object, null, true, a list nested 100,000 levels deep (more than the JSON parser
+can take where its stack is small), and nothing
 (the key, list item, record or file taken away). The places are each JSON file whole and
 every key in it to three levels (four in provenance.json), and of a list its first and last
 item; in a JSON lines file, the same in one record of each event type, one checkpoint record

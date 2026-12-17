@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from crafted_support import CRAFTED, DEEP, GOOD, HUGE, lines, two_runs
+from crafted_support import CRAFTED, DEEP, GOOD, HUGE, lines, small_parser_stack, two_runs
 
 from training_tracker._util import read_json, read_jsonl, unreadable_jsonl_tail
 from training_tracker.launcher import cli
@@ -385,7 +385,10 @@ def test_a_record_nested_too_deep_is_skipped_as_any_line_that_does_not_parse(sto
     assert reader.summary()["loss"]["last"] == 0.5
 
 
-def test_a_last_line_nested_too_deep_is_a_tail_that_cannot_be_read(tmp_path):
+def test_a_last_line_nested_too_deep_is_a_tail_that_cannot_be_read(tmp_path, monkeypatch):
+    # Where the parser's stack takes DEEP, the line is a complete record instead: a tail
+    # that parses is never counted, however deep (tests/test_depth_limit.py).
+    small_parser_stack(monkeypatch)
     path = tmp_path / "events.jsonl"
     path.write_bytes(('{"type": "run_start"}\n' + DEEP + "\n").encode("utf-8"))
     assert read_jsonl(path) == [{"type": "run_start"}]

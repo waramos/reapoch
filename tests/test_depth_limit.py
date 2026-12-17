@@ -9,6 +9,7 @@ import json
 from collections import UserDict
 
 import pytest
+from crafted_support import small_parser_stack
 
 import training_tracker as tt
 from training_tracker import _util
@@ -445,7 +446,8 @@ def test_tail_reads_each_byte_once_even_after_many_bad_lines(tmp_path, monkeypat
     [b"", b"{}", b"garbage\n" * 5000, b"[" * 100000 + b"]" * 100000 + b"\n"],
     ids=["empty", "incomplete", "garbage", "parser-depth"],
 )
-def test_tail_without_a_complete_parseable_line_counts_entire_file(tmp_path, data):
+def test_tail_without_a_complete_parseable_line_counts_entire_file(tmp_path, monkeypatch, data):
+    small_parser_stack(monkeypatch)
     path = tmp_path / "events.jsonl"
     path.write_bytes(data)
     assert _util.unreadable_jsonl_tail(path) == len(data)
