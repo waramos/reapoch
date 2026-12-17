@@ -8,7 +8,8 @@ from datetime import date, datetime
 from typing import Any
 
 from ..probes.metrics import metric_unit
-from ..store.reader import RunReader
+from ..store.compare import _object, provenance_section
+from ..store.reader import RunReader, _number
 from ..store.shareable import shareable_argv
 from .common import (
     DASH,
@@ -213,19 +214,38 @@ def slugify(text: str) -> str:
 
 
 def run_date(summary: dict[str, Any]) -> date:
-    created = summary.get("created")
-    if isinstance(created, (int, float)):
-        return datetime.fromtimestamp(created).date()
+    created = _number(summary.get("created"))
+    if created is not None:
+        try:
+            return datetime.fromtimestamp(created).date()
+        except (ValueError, OverflowError, OSError):
+            pass  # a time no calendar date holds; on Windows, also one before 1970
     return date.today()
+
+
+# The longest file name that Linux, macOS and Windows file systems all take.
+MAX_FILENAME = 255
 
 
 def log_filename(reader: RunReader) -> str:
     summary = summarize(reader)
-    return f"{run_date(summary).isoformat()}-{slugify(str(summary.get('name') or reader.id))}.md"
+    day = run_date(summary).isoformat()
+    name = summary.get("name")
+    # A name that is not text, as a crafted run's can be, or too long for a file name gives
+    # way to the run id.
+    slug = slugify(name) if isinstance(name, str) and name else ""
+    if not slug or len(f"{day}-{slug}.md") > MAX_FILENAME:
+        slug = slugify(reader.id)
+    return f"{day}-{slug}.md"
 
 
 def _one_line(text: str) -> str:
     return " ".join(str(text).split())
+
+
+def _text(value: Any) -> str:
+    """The value if it is text, else "": a crafted run can hold anything where text belongs."""
+    return value if isinstance(value, str) else ""
 
 
 def build_log_entry(reader: RunReader, baseline: RunReader | None) -> str:
@@ -233,15 +253,14 @@ def build_log_entry(reader: RunReader, baseline: RunReader | None) -> str:
     meta = reader.meta()
     provenance = reader.provenance()
     day = run_date(summary).isoformat()
-    question = (summary.get("question") or "").strip()
-    prediction = (summary.get("prediction") or "").strip()
-    title = _one_line(question) if question else str(summary.get("name") or reader.id)
+    question = _text(summary.get("question")).strip()
+    prediction = _text(summary.get("prediction")).strip()
+    title = _one_line(question) if question else (_text(summary.get("name")) or reader.id)
 
-    commit = summary.get("commit")
-    commit_text = commit[:12] if commit else "none"
+    commit_text = _text(summary.get("commit"))[:12] or "none"
     if summary.get("dirty"):
         commit_text += " (uncommitted changes)"
-    seed = (provenance.get("seed") or {}).get("value")
+    seed = provenance_section(provenance, "seed").get("value")
     seed_text = "not recorded" if seed is None else str(seed)
     env_kind = summary.get("environment_kind") or "unknown"
     env_name = summary.get("environment") or "unknown"
@@ -257,11 +276,11 @@ def build_log_entry(reader: RunReader, baseline: RunReader | None) -> str:
     duration_text = "an unknown time" if duration == DASH else duration
 
     launch = reader.launch()
-    command = shareable_argv(
-        launch.get("command") or (provenance.get("command") or {}).get("argv") or []
-    )
+    # A command that is not a list, or overrides that are not an object, are not recorded.
+    recorded = (launch.get("command"), provenance_section(provenance, "command").get("argv"))
+    command = shareable_argv(next((c for c in recorded if isinstance(c, list) and c), []))
     command_text = " ".join(str(c) for c in command) or "(command not recorded)"
-    overrides = (provenance.get("config_sources") or {}).get("overrides") or {}
+    overrides = _object(provenance_section(provenance, "config_sources").get("overrides"))
     override_text = ", ".join(f"{k}={cell(v)}" for k, v in overrides.items()) or "none overridden"
 
     lasts = last_values(reader)

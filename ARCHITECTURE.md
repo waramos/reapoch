@@ -667,7 +667,7 @@ A fingerprint describes the dataset, not how much of it a run used. A run that t
 
 - `question` and `prediction` are recorded at init, before any result exists. `tt run` accepts them as `--question` and `--predict`.
 - A run names its baseline, the id or name of a reference run, with `tt run --baseline` or `baseline=` in `tt.init()`. A project can require the question and the prediction: with `[run] require_question` or `require_prediction` set, `tt run`, `tt queue add`, and `tt sweep` refuse to proceed without them. Baselines given as fixed metric values were planned and are not built.
-- `tt log-entry <run>` drafts an experiment-log entry in Markdown, with the commit, environment, seed, command, question, prediction, and a metric table already filled in, set against `--baseline <run>` if one is given. The human writes the interpretation. The draft is written to `docs/log/<date>-<run name>.md` under the current directory, or to the place given with `-o`.
+- `tt log-entry <run>` drafts an experiment-log entry in Markdown, with the commit, environment, seed, command, question, prediction, and a metric table already filled in, set against `--baseline <run>` if one is given. The human writes the interpretation. The draft is written to `docs/log/<date>-<run name>.md` under the current directory, with the run id in place of a name that is not text or would make the file name longer than 255 characters, or to the place given with `-o`.
 
 ---
 

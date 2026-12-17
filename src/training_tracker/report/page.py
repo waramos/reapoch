@@ -6,7 +6,8 @@ from html import escape
 from typing import Any
 
 from ..probes.metrics import METRICS, metric_unit
-from ..store.reader import RunReader
+from ..store.compare import _object
+from ..store.reader import RunReader, _number
 from .common import (
     DASH,
     backend_label,
@@ -179,7 +180,12 @@ def _metric_charts(readers: list[RunReader], summaries: list[dict[str, Any]]) ->
     for key in keys:
         series = []
         for index, run_series in enumerate(all_series):
-            points = [(float(step), value) for step, _, value in run_series.get(key, [])]
+            # A step too large for a float, as a crafted file can hold, has no place on the axis.
+            points = [
+                (x, value)
+                for step, _, value in run_series.get(key, [])
+                if (x := _number(step)) is not None
+            ]
             series.append(Series(run_label(summaries[index]), index, points))
         if not any(plottable(s.points) >= 2 for s in series):
             continue
@@ -240,12 +246,18 @@ def _telemetry(readers: list[RunReader], summaries: list[dict[str, Any]]) -> str
         records = reader.system()
         if not records:
             continue
-        first = records[0].get("t", 0.0)
+        # A crafted file can hold anything: a sample whose time is not a number is left out, and
+        # so is a reading that is not a number or too large for a float. A float that is not
+        # finite stays: it breaks the line.
+        times = [_number(record.get("t", 0.0)) for record in records]
+        first = next((t for t in times if t is not None), 0.0)
         series: dict[str, list[tuple[float, float]]] = {}
-        for record in records:
-            for key, value in (record.get("m") or {}).items():
-                if isinstance(value, (int, float)) and not isinstance(value, bool):
-                    series.setdefault(key, []).append((record.get("t", 0.0) - first, float(value)))
+        for t, record in zip(times, records, strict=True):
+            if t is None:
+                continue
+            for key, value in _object(record.get("m")).items():
+                if isinstance(value, float) or _number(value) is not None:
+                    series.setdefault(key, []).append((t - first, float(value)))
         keys = ["gpu/util"]
         keys.append("proc/vram_mb" if "proc/vram_mb" in series else "gpu/vram_used_mb")
         keys.append("gpu/torch_allocated_mb")
@@ -268,7 +280,7 @@ def _telemetry(readers: list[RunReader], summaries: list[dict[str, Any]]) -> str
                     title, [Series(key, 0, points)], "seconds", metric_unit(key) or key, height=220
                 )
             )
-        if charts:
+        if any(charts):  # a chart of values further apart than a float holds is ""
             blocks.append(f'<div class="charts">{"".join(charts)}</div>')
     if not blocks:
         return ""
@@ -320,17 +332,26 @@ def _provenance(readers: list[RunReader], summaries: list[dict[str, Any]], compa
     return "".join(parts)
 
 
+def _since(event: dict[str, Any], start: float) -> str:
+    """Seconds from `start` to the event, or a dash for a time that is not a number."""
+    seconds = _number(event.get("t", start))
+    if seconds is not None:
+        seconds = _number(seconds - start)  # two times can be further apart than a float holds
+    return DASH if seconds is None else fmt_num(seconds) + " s"
+
+
 def _events(readers: list[RunReader], summaries: list[dict[str, Any]]) -> str:
     parts = []
     for reader, summary in zip(readers, summaries, strict=True):
         shown, total = notable_events(reader)
         if not shown:
             continue
-        events = reader.events()
-        start = events[0].get("t", 0.0) if events else 0.0
+        # Times count from the first one that is a number: a crafted file can hold anything.
+        times = (_number(e.get("t")) for e in reader.events())
+        start = next((t for t in times if t is not None), 0.0)
         rows = [
             [
-                _td(fmt_num(e.get("t", start) - start) + " s", "k"),
+                _td(_since(e, start), "k"),
                 _td(event_label(e.get("type", "")), "k"),
                 _td(event_fields(e), "v"),
             ]

@@ -103,7 +103,8 @@ def fmt_value(value: Any) -> str:
 
 
 def fmt_duration(seconds: float | None) -> str:
-    if seconds is None:
+    # Two finite times can be further apart than a float holds, as a crafted run's are.
+    if _number(seconds) is None:
         return DASH
     if seconds < 60:
         return f"{seconds:.1f} s"
@@ -122,7 +123,10 @@ def nice_ticks(low: float, high: float, target: int = 5) -> list[float]:
         pad = abs(low) * 0.1 or 1.0
         low, high = low - pad, high + pad
     raw = (high - low) / max(target - 1, 1)
-    power = 10 ** math.floor(math.log10(raw))
+    # Values can span more than a float holds, or less than it can divide: no round steps.
+    power = 10 ** math.floor(math.log10(raw)) if 0 < raw < math.inf else 0
+    if not power:
+        return [0.0, 1.0]
     fraction = raw / power
     step = next(f for f in (1, 2, 2.5, 5, 10) if fraction <= f) * power
     first = math.ceil(low / step - 1e-9) * step

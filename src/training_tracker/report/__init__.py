@@ -9,7 +9,7 @@ from ..paths import tt_home
 from ..store.compare import compare
 from ..store.reader import RunReader
 from .page import build_html
-from .text import build_log_entry, build_markdown, log_filename, timestamp
+from .text import MAX_FILENAME, build_log_entry, build_markdown, log_filename, timestamp
 
 __all__ = ["write_log_entry", "write_report"]
 
@@ -19,7 +19,9 @@ def _write(path: Path, text: str) -> None:
         private_mkdir(path.parent)
     else:
         path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", encoding="utf-8", newline="\n") as handle:
+    # JSON text can hold a lone surrogate, which UTF-8 cannot encode: it is written as "?",
+    # as `tt` prints it.
+    with open(path, "w", encoding="utf-8", errors="replace", newline="\n") as handle:
         handle.write(text)
 
 
@@ -50,7 +52,9 @@ def _free_path(path: Path) -> Path:
         return path
     counter = 2
     while True:
-        candidate = path.with_name(f"{path.stem}-{counter}{path.suffix}")
+        end = f"-{counter}{path.suffix}"
+        # A name as long as a file name can be gives the end of its stem to the counter.
+        candidate = path.with_name(path.stem[: MAX_FILENAME - len(end)] + end)
         if not candidate.exists():
             return candidate
         counter += 1

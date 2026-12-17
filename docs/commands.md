@@ -97,9 +97,9 @@ A script that declares its metrics (`run.declare_metric`, `run.declare_task`; [a
 
 The best value is the best finite value by the declared direction; the first step is used when two values tie.
 
-`tt report <run...>` writes a self-contained HTML page and a Markdown companion, `tt-report_<timestamp>.html` and `.md`, into the current directory or the place given with `-o`.
+`tt report <run...>` writes a self-contained HTML page and a Markdown companion, `tt-report_<timestamp>.html` and `.md`, into the current directory or the place given with `-o`. A value it cannot read, as an imported run's can hold, shows as a dash, and a chart whose values are further apart than a float holds is left out.
 
-`tt log-entry <run>` drafts an experiment-log entry in Markdown. It fills in what the run recorded: the question and the prediction written before the result existed, the commit, environment, seed and command, and a metric table, set against `--baseline <run>` if one is given. It leaves headed blanks for the interpretation. The draft goes to `docs/log/<date>-<run name>.md` under the current directory, or to the file or directory given with `-o`, and an existing entry is never overwritten.
+`tt log-entry <run>` drafts an experiment-log entry in Markdown. It fills in what the run recorded: the question and the prediction written before the result existed, the commit, environment, seed and command, and a metric table, set against `--baseline <run>` if one is given. It leaves headed blanks for the interpretation. The draft goes to `docs/log/<date>-<run name>.md` under the current directory, or to the file or directory given with `-o`, and an existing entry is never overwritten. The run's id stands in for a name that is not text, as an imported run's can be, or that would make the file name longer than 255 characters, and today's date for a creation time that names no date.
 
 ## Compare runs
 

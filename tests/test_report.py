@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import json
+import math
+from datetime import datetime
+from pathlib import Path
 
 import pytest
 
 import training_tracker as tt
-from training_tracker.report import write_log_entry, write_report
+from training_tracker.report import _free_path, write_log_entry, write_report
+from training_tracker.report.common import fmt_duration, nice_ticks
+from training_tracker.report.svg import Series, line_chart, stacked_bars
+from training_tracker.report.text import log_filename
 from training_tracker.store import RunReader
 
 
@@ -204,3 +210,54 @@ def test_run_without_metrics(monkeypatch, tmp_path):
     assert html_path.exists() and md_path.exists()
     entry = write_log_entry(reader, None, tmp_path / "log")
     assert "| Metric | Baseline | This run |" in read(entry)
+
+
+def test_ticks_for_spans_a_float_cannot_hold_or_divide():
+    """A metric can log values further apart than a float holds, or closer than it divides."""
+    for low, high in [(-1e308, 1e308), (1.7e308, 1.7e308), (0.0, 1e-323), (0.0, 4e-323)]:
+        assert nice_ticks(low, high) == [0.0, 1.0]
+    assert nice_ticks(0.0, 10.0) == [0.0, 2.5, 5.0, 7.5, 10.0]
+
+
+def test_a_chart_of_values_further_apart_than_a_float_holds_is_not_drawn():
+    far = [(0.0, -1.7e308), (1.0, 1.7e308)]
+    assert line_chart("loss", [Series("a", 0, far)], "step", "loss") == ""
+    assert line_chart("loss", [Series("a", 0, [(y, x) for x, y in far])], "step", "loss") == ""
+    # Each part of the step is a float, and their sum is not.
+    assert stacked_bars("step time", [("a", [("data", 1e308), ("compute", 1e308)])], "ms") == ""
+    assert "<svg" in line_chart("loss", [Series("a", 0, [(0.0, 1.0), (1.0, 0.5)])], "step", "loss")
+
+
+def test_a_duration_too_long_for_a_float_is_not_recorded():
+    assert fmt_duration(math.inf) == fmt_duration(-math.inf) == fmt_duration(None) == "—"
+    assert (fmt_duration(5.0), fmt_duration(90.0), fmt_duration(3725.0)) == (
+        "5.0 s",
+        "1m 30s",
+        "1h 02m 05s",
+    )
+
+
+def test_a_long_name_names_the_log_entry_until_the_file_name_would_be_too_long(
+    monkeypatch, tmp_path
+):
+    """255 characters is the longest file name that Linux, macOS and Windows all take."""
+    fits = make_run(monkeypatch, tmp_path, "n" * 241, [1.0])
+    day = datetime.fromtimestamp(fits.meta()["created"]).date().isoformat()
+    assert log_filename(fits) == f"{day}-{'n' * 241}.md"
+    assert len(log_filename(fits)) == 255
+    longer = make_run(monkeypatch, tmp_path, "n" * 242, [1.0])
+    day = datetime.fromtimestamp(longer.meta()["created"]).date().isoformat()
+    assert log_filename(longer) == f"{day}-{longer.id}.md"
+    path = write_log_entry(longer, None, tmp_path / "log")
+    assert path.name == log_filename(longer)
+
+
+def test_the_counter_of_a_taken_name_keeps_it_as_short_as_a_file_name_must_be(monkeypatch):
+    """A second entry of a run whose name is as long as a file name can be still gets one."""
+    taken = Path("log") / f"2026-01-02-{'n' * 241}.md"
+    # Faked, because a whole path that long is too long for Windows without long paths.
+    monkeypatch.setattr(Path, "exists", lambda path: path == taken)
+    assert _free_path(taken).name == f"2026-01-02-{'n' * 239}-2.md"
+    short = Path("log") / "2026-01-02-alpha.md"
+    monkeypatch.setattr(Path, "exists", lambda path: path == short)
+    assert _free_path(short).name == "2026-01-02-alpha-2.md"
