@@ -859,7 +859,9 @@ def cmd_ls(args: argparse.Namespace) -> int:
         else:
             print(f"showing 0 of {total} runs (-n N to show more)")
         return 0
-    headers = ["ID", "NAME", "PROJECT", "STATE", "BACKEND", "STEPS", "METRIC", "TIME", "FLAGS"]
+    # STEP is the last step logged, which is a count of steps only for a script that numbers
+    # them from 1. TRAINED is the script's own time, without the launch: see `tt show`.
+    headers = ["ID", "NAME", "PROJECT", "STATE", "BACKEND", "STEP", "METRIC", "TRAINED", "FLAGS"]
     print(_table(headers, [row for _, row in shown]))
     if len(shown) < total:
         print(f"showing {len(shown)} of {total} runs (-n N to show more)")
@@ -957,6 +959,37 @@ def _show_energy(energy: dict[str, Any]) -> None:
         print("  sources      " + sources)
 
 
+def _code_text(code: dict[str, Any]) -> str:
+    """What `tt show` says of a run's code: its commit, or why it has none.
+
+    A run started outside any repository and one started in a repository with no commit
+    yet both record no commit. They are told apart, since only the second has a working
+    tree that could have been clean.
+    """
+    commit = code.get("commit")
+    if commit:
+        text = str(commit)[:12]
+    elif code.get("available") is False:
+        return "not a git repository"
+    elif code.get("available"):
+        text = "no commits yet"
+    else:
+        return "not recorded"
+    return text + (" +uncommitted changes" if code.get("dirty") else "")
+
+
+def _hardware_text(hardware: dict[str, Any]) -> str:
+    """What `tt show` says of the machine: the GPU and its driver, or the CPU where no GPU
+    was found. A part that was not recorded is left out, not printed as the word None."""
+    fingerprint = f" [{hardware['fingerprint']}]" if hardware.get("fingerprint") else ""
+    if hardware.get("gpu"):
+        driver = f" driver {hardware['gpu_driver']}" if hardware.get("gpu_driver") else ""
+        return f"{hardware['gpu']}{driver}{fingerprint}"
+    if hardware.get("cpu"):
+        return f"{hardware['cpu']} (no GPU recorded){fingerprint}"
+    return f"not recorded{fingerprint}"
+
+
 def _show_text(
     reader: RunReader, info: dict[str, Any], energy: dict[str, Any] | None = None
 ) -> None:
@@ -985,7 +1018,14 @@ def _show_text(
         f"  project      {info['project']}" + (f"  group {info['group']}" if info["group"] else "")
     )
     duration = stale_duration_text(info, _fmt_duration) or _fmt_duration(info["duration_s"])
-    print(f"  started      {_fmt_time(info['started_at'])}   ran {duration}")
+    # `ran` counts from the launch, with the environment's start and the imports, and
+    # `tt ls` shows the script's own stretches. Where the two differ both are named.
+    trained = _fmt_duration(training_duration(reader, None))
+    both = trained != "-" and trained != duration and info["state"] != "stale"
+    print(
+        f"  started      {_fmt_time(info['started_at'])}   ran {duration}"
+        + (f" (trained {trained})" if both else "")
+    )
     if remaining := remaining_estimate(reader, info):
         print(f"  estimate     {_remaining_text(remaining)}")
     print(f"  directory    {reader.paths.root}")
@@ -1030,12 +1070,10 @@ def _show_text(
         print("  no device registration in this session")
 
     print("\nprovenance")
-    commit = str(code.get("commit") or "no commits")[:12]
-    print(f"  code         {commit}{' +uncommitted changes' if code.get('dirty') else ''}")
+    print(f"  code         {_code_text(code)}")
     print(f"  environment  {environment.get('kind')}:{environment.get('name')} "
           f"python {environment.get('python')} [{environment.get('fingerprint')}]")  # fmt: skip
-    print(f"  hardware     {hardware.get('gpu')} driver {hardware.get('gpu_driver')} "
-          f"[{hardware.get('fingerprint')}]")  # fmt: skip
+    print(f"  hardware     {_hardware_text(hardware)}")
     for alias, fingerprint in provenance_section(provenance, "datasets").items():
         fingerprint = fingerprint if isinstance(fingerprint, dict) else {}
         print(f"  dataset      {alias}: {fingerprint.get('files')} files, "
@@ -1420,9 +1458,13 @@ def cmd_compare(args: argparse.Namespace) -> int:
     if any(r["id"].startswith(_TRASH) for r in result["runs"]):
         # Two copies of one run agree on almost everything; how far each got is what tells
         # them apart.
-        rows += [["steps", *[_fmt_number(r["last_step"]) for r in result["runs"]]]]
+        rows += [["last step", *[_fmt_number(r["last_step"]) for r in result["runs"]]]]
     rows += [["backend", *[backend_label(r, short=True) for r in result["runs"]]]]
-    rows += [["time", *[_fmt_duration(r["duration_s"]) for r in result["runs"]]]]
+    # Two durations, each under its name: from launch to end with every wait between
+    # sessions, and the script's own training stretches. Unlabelled, one run's 8 s in
+    # `tt ls` stood beside its 24 s here (2026-12-21).
+    rows += [["wall time", *[_fmt_duration(r["duration_s"]) for r in result["runs"]]]]
+    rows += [["trained", *[_fmt_duration(training_duration(reader, None)) for reader in readers]]]
 
     energies = result["energy"]
     any_measured = any(e["measured"] for e in energies)

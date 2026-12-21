@@ -177,7 +177,7 @@ Unknown recorded fields are null. No optional local identity block is added here
 | `archived` | boolean |
 | `created`, `started_at`, `ended_at` | number or null, Unix seconds |
 | `duration_s` | number or null, seconds; ls/show include live elapsed time; compare uses recorded endpoints |
-| `last_step` | integer or null; ls/show include latest live scalar step |
+| `last_step` | integer or null: the step of the last point logged, not a count of steps. ls/show read it from the points for a running run, and for one that ended without recording it (its process was killed). A run recorded by an earlier build may hold the next step's index, which is one more |
 | `exit_code` | integer or null, training process exit code |
 | `stop_requested` | string (`step` or `epoch`) or null |
 | `failure` | recorded JSON object or null, normally `type` and `message` strings; additional recorded keys pass through. The `traceback` the SDK records in `status.json` is left out here; read it with `logs --traceback` |
@@ -298,7 +298,7 @@ is meant, `metric` (string).
 
 | Section | Extra keys and facts |
 |---|---|
-| `completion` | `state` (string, `stale` immediately when a running run's recorded local processes are certainly gone; otherwise after its idle timeout, or when one recorded as created never started), `exit_code` (integer or null), `duration_s` (number or null), `failure` (`{type, message}` or null), `failed` (boolean). Facts: `state` (also `started_at`, `ended_at`), `process_gone` (`process_alive` boolean or null, `last_activity` Unix seconds), `stop` (`requested` boolean, `kind` string or null), `failure` (`type`, `message`), `failure_location` (`frame`: `{file, line, function}` or null when no frame is in the script's own code; `source` is the file the traceback came from, `stdout.log`, `stderr.log`, `status.json` or `events.jsonl`), `note` |
+| `completion` | `state` (string, `stale` immediately when a running run's recorded local processes are certainly gone; otherwise after its idle timeout, or when one recorded as created never started), `exit_code` (integer or null), `duration_s` (number or null), `failure` (`{type, message}` or null), `failed` (boolean). Facts: `state` (also `started_at`, `ended_at`, and `training_s`: the seconds of the script's own sessions, from each `tt.init` to its end, or null when the run's events do not record every session completely; `duration_s` counts from the launch and includes the environment's start, the imports and any wait between sessions), `process_gone` (`process_alive` boolean or null, `last_activity` Unix seconds), `stop` (`requested` boolean, `kind` string or null), `failure` (`type`, `message`), `failure_location` (`frame`: `{file, line, function}` or null when no frame is in the script's own code; `source` is the file the traceback came from, `stdout.log`, `stderr.log`, `status.json` or `events.jsonl`), `note` |
 | `numbers` | `metrics_checked` (integer), `nonfinite` (array of `{metric, count, of, first_step}`). Facts: `nonfinite` |
 | `backend` | `backend` (string or null), `status` (`unverified`, `reported`, `confirmed`, `failed`, `fallback` or `mixed`), `verified` (boolean, true only for `confirmed`). Facts: `backend` (`requested`, `fallback_from`, `device_name`, `framework`), `backend_fallback_events` (`count`, `first_requested`, `first_used`; only when some were recorded), `operator_fallbacks` (`count`, `first_operators`, at most five distinct names) |
 | `declared` | `task`, `primary` (strings or null), `metrics` (object keyed by metric name: `direction`, `split`, `reduction`, `unit`, `declared_by`, `points`, `first`, `last`, `best` (each `{value, step}`, `best` null when no finite value) and `last_minus_best`; an unlogged metric has null `first`, `last`, `best` and `last_minus_best`, plus a string `reason`). Facts: `nothing_declared`, `metric` (the same keys), `checkpoint` (`metric`, `exists`, `step`; `file` when it exists; `was_saved` and `nearest` (`{step, file}` or null) when it does not) |
@@ -307,7 +307,9 @@ is meant, `metric` (string).
 | `step_time` | `recorded` (boolean). Fact `step_time`: `profiled_steps`, `total_s`, `seconds` and `shares` (objects with `data`, `transfer`, `compute`, every other phase the run timed, and `other`; a share is a fraction of `total_s`, null when the phase was not recorded), `synced`, `mixed_backends` |
 
 `not_assessed` at the top level is every entry of the sections, in order. `checks` is
-`{ran, total}`. The check names are `completion.state`, `completion.stop`,
+`{ran, total, partly}`: `partly` is how many of the checks counted in `ran` also have an
+entry in `not_assessed`, and the text form says `N of M checks could run, K of them only
+in part`. The check names are `completion.state`, `completion.stop`,
 `completion.failure` and `completion.failure_location` (counted only for a failed
 run), `numbers.nonfinite`, `backend.reported`, `backend.operator_fallbacks`,
 `declared.best_values`, `declared.checkpoint`, `validation.logged`,
@@ -418,7 +420,7 @@ A `diagnose` completion fact may have `id: "machine_stop"`, with the usual `text
 and `source` fields, when an unreadable record tail includes NUL bytes. Checkpoint events may include `checkpoint_damaged`
 with `file`, `step`, `recorded_size` and `size_found`.
 
-Search records optionally hold `cut_window` (default 1 when absent) and a `score` on each candidate cut, the mean used for ranking; `value` remains the last metric value. Noise records optionally hold `config`, the redacted configuration measured. Search report JSON includes the seed-noise qualification and audit coverage in `sentences`. In run listing JSON, `duration_s` is wall-clock time; the text TIME column uses training stretches when available.
+Search records optionally hold `cut_window` (default 1 when absent) and a `score` on each candidate cut, the mean used for ranking; `value` remains the last metric value. Noise records optionally hold `config`, the redacted configuration measured. Search report JSON includes the seed-noise qualification and audit coverage in `sentences`. In run listing JSON, `duration_s` is wall-clock time; the text TRAINED column uses training stretches when available.
 
 Stale runs optionally include `last_write_at` (Unix seconds, or null when no
 activity file exists) in ls/show summaries, status run rows and diagnose completion.

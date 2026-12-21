@@ -429,8 +429,58 @@ def _code_identity(code: dict[str, Any]) -> dict[str, Any]:
     return known
 
 
+def _environment_identity(environments: list[dict[str, Any]]) -> list[Any]:
+    """What decides whether the runs' environments differ: one value for each run.
+
+    A pixi environment's fingerprint hashes the whole lockfile, which covers every
+    environment of the project: adding a second one changed the fingerprint of the first,
+    and two runs with the same packages were listed as differing in their environment
+    (2026-12-21). Where every run recorded the lockfile's entry for its own environment,
+    that entry and the environment's name decide. Otherwise the fingerprint does, as before.
+    """
+    parts = [e.get("lock_environment_sha256") for e in environments]
+    if all(isinstance(part, str) and part for part in parts):
+        return [
+            [e.get("kind"), e.get("name"), part]
+            for e, part in zip(environments, parts, strict=True)
+        ]
+    return [e.get("fingerprint") for e in environments]
+
+
+def _lockfile_caution(readers: list[RunReader], provenances: list[dict]) -> list[dict]:
+    """Said once when the fingerprints differ and the recorded Python packages do not.
+
+    Runs from before the lockfile's entry was recorded cannot be told apart any better:
+    the lockfile may have changed for another environment, or in a package that is not a
+    Python one. The difference stays listed, with what is known about it.
+    """
+    environments = [provenance_section(p, "environment") for p in provenances]
+    identity = _environment_identity(environments)
+    frozen = [e.get("freeze_sha256") for e in environments]
+    if (
+        not _differing(identity)
+        or identity != [e.get("fingerprint") for e in environments]
+        or any(e.get("kind") != "pixi" for e in environments)
+        or not all(isinstance(value, str) and value for value in frozen)
+        or _differing(frozen)
+        or _differing([e.get("name") for e in environments])
+    ):
+        return []
+    text = (
+        "The environment fingerprints differ, but these runs recorded the same list of "
+        "installed Python packages. A pixi lockfile covers every environment of its project, "
+        "so a change to another environment changes this fingerprint too. A package that is "
+        "not a Python package may still differ."
+    )
+    # One for each run, as every caution names the run it is about.
+    return [
+        {"run": reader.id, "section": "environment", "kind": "lockfile_only", "text": text}
+        for reader in readers
+    ]
+
+
 def _provenance_cautions(readers: list[RunReader], provenances: list[dict]) -> list[dict]:
-    cautions = []
+    cautions = _lockfile_caution(readers, provenances)
     for reader, provenance in zip(readers, provenances, strict=True):
         code = provenance_section(provenance, "code")
         found = []
@@ -599,9 +649,15 @@ def _difference_rows(
         "gpu_driver": [h.get("gpu_driver_fingerprint") or h.get("gpu_driver") for h in hardwares],
     }
 
+    environment_identity = _environment_identity(
+        [provenance_section(p, "environment") for p in provenances]
+    )
+
     def differs(section: str, name: str, values: list[Any]) -> bool:
         if section == "hardware" and name in hardware_identity:
             return _differing(hardware_identity[name])
+        if section == "environment" and name == "fingerprint":
+            return _differing(environment_identity)
         # A run from before the code identity was recorded has nothing to compare.
         unknowable = section == "code" and name in _CODE_IDENTITY
         return _differing_known(values) if unknowable else _differing(values)

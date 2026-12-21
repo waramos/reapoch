@@ -100,10 +100,14 @@ ANALYSES = {
 #   judge          a number to judge an intervention by: metric, forward with targets, or loss_fn
 #   checkpoints:N  N checkpoints still in the run (or as many states in `trajectory`)
 #   history        activations recorded during training, or 3 checkpoints with inputs and layers
-# An analysis can still be skipped for what the data turns out to be (inputs that are not
-# images, a layer with no active unit); this is only what the spec has to provide.
+#   inputs:image   `inputs` shaped (N, C, H, W) or (N, H, W): the result is drawn on them
+#   inputs:picture `inputs` shaped (N, 1 or 3, H, W)
+# An analysis can still be skipped for what the data turns out to be (a layer with no
+# active unit); this is what the spec has to provide. The shape of `inputs` is part of
+# it: a spec for a table was told that attribution and SHAP had what they needed, and
+# each was then skipped for inputs that are not images (2026-12-21).
 _LOSS = ("loss_fn", "loader")
-_SHAP = ("forward", "inputs", "background")
+_SHAP = ("forward", "inputs:image", "background")
 _PATCH = ("layers", "clean_inputs", "corrupted_inputs", "judge")
 NEEDS: dict[str, tuple[str, ...]] = {
     "sharpness": _LOSS,
@@ -111,7 +115,7 @@ NEEDS: dict[str, tuple[str, ...]] = {
     "landscape_2d": _LOSS,
     "interpolation": (*_LOSS, "checkpoints:2"),
     "trajectory": (*_LOSS, "checkpoints:3"),
-    "attribution": ("forward", "inputs"),
+    "attribution": ("forward", "inputs:image"),
     "token_attribution": ("forward", "embedding_layer", "token_ids"),
     "gradient_shap": _SHAP,
     "kernel_shap": _SHAP,
@@ -125,7 +129,7 @@ NEEDS: dict[str, tuple[str, ...]] = {
     "top_examples": ("layers", "loader"),
     "unit_attribution": ("layers", "inputs"),
     "ablation": ("layers", "loader", "metric|loss_fn"),
-    "feature_visualization": ("layers", "inputs"),
+    "feature_visualization": ("layers", "inputs:picture"),
     "dead_units": ("layers", "loader"),
     "activation_patching": _PATCH,
     "attribution_patching": _PATCH,
@@ -174,9 +178,39 @@ def missing(context: Context, name: str, checkpoints: int = 0, recorded_steps: i
                     "activations recorded during training (ActivationRecorder), or 3 "
                     "checkpoints with inputs and layers"
                 )
+        elif need.startswith("inputs:"):
+            wanted = _INPUT_SHAPES[need]
+            if not _has(context, "inputs"):
+                lacking.append("inputs")
+            elif not _inputs_fit(context.inputs, need):
+                lacking.append(f"inputs shaped {wanted} (the spec's are {_shape_text(context)})")
         elif not any(_has(context, option) for option in need.split("|")):
             lacking.append(need.replace("|", " or "))
     return lacking
+
+
+_INPUT_SHAPES = {
+    "inputs:image": "(N, C, H, W) or (N, H, W)",
+    "inputs:picture": "(N, 1 or 3, H, W)",
+}
+
+
+def _inputs_fit(inputs: Any, need: str) -> bool:
+    """Whether `inputs` have the shape the analyses behind `need` ask for when they start."""
+    shape = getattr(inputs, "shape", None)
+    if not hasattr(inputs, "dim") or shape is None:
+        return False
+    if need == "inputs:image":
+        return len(shape) in (3, 4)
+    floating = getattr(inputs, "is_floating_point", lambda: False)()
+    return len(shape) == 4 and shape[1] in (1, 3) and floating
+
+
+def _shape_text(context: Context) -> str:
+    shape = getattr(context.inputs, "shape", None)
+    if shape is None:
+        return f"a {type(context.inputs).__name__}"
+    return "(" + ", ".join(["N", *[str(size) for size in tuple(shape)[1:]]]) + ")"
 
 
 def check(context: Context, checkpoints: int = 0, recorded_steps: int = 0) -> dict[str, list]:

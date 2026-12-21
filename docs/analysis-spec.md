@@ -104,13 +104,14 @@ the spec says:
 |---|---|
 | `sharpness`, `landscape_1d`, `landscape_2d` | `loss_fn`, `loader` |
 | `interpolation`, `trajectory` | the same, and 2 or 3 checkpoints still in the run |
-| `attribution` | `forward`, `inputs` |
-| `gradient_shap`, `kernel_shap`, `deep_shap` | `forward`, `inputs`, `background` (and Captum for `deep_shap`) |
+| `attribution` | `forward`, and `inputs` shaped (N, C, H, W) or (N, H, W) |
+| `gradient_shap`, `kernel_shap`, `deep_shap` | `forward`, `inputs` of the same shapes, `background` (and Captum for `deep_shap`) |
 | `token_attribution` | `forward`, `embedding_layer`, `token_ids` |
 | `representation`, `cka`, `top_examples`, `dead_units` | `loader`, `layers` |
 | `probe` | `labelled_loader`, `layers` |
 | `embedding` | `layers`, and `labelled_loader` or `loader` |
-| `unit_attribution`, `feature_visualization` | `layers`, `inputs` |
+| `unit_attribution` | `layers`, `inputs` |
+| `feature_visualization` | `layers`, and floating point `inputs` shaped (N, 1 or 3, H, W) |
 | `ablation`, `sparse_autoencoder` | `layers`, `loader`, and `metric` or `loss_fn` |
 | `activation_patching`, `attribution_patching` | `layers`, `clean_inputs`, `corrupted_inputs`, and a number to judge by |
 | `steering` | `layers`, `inputs`, `positive_inputs`, `negative_inputs`, and a number to judge by |
@@ -119,7 +120,7 @@ the spec says:
 | `latent` | `posterior`, `loader` |
 | `m_phate` | activations recorded during training, or 3 checkpoints with `inputs` and `layers` |
 
-"A number to judge by" is `metric`, or `forward` with `targets`, or `loss_fn`. When it is `loss_fn` and the loss needs targets, patching takes them from `targets`, or from `intervention_targets` where `targets` is left empty so that attribution is not handed classes to explain; the ready-made specs fill it in. The table is `NEEDS` in `analysis/runner.py`, and a test runs every analysis against four specs to check that what the table calls ready runs and what it calls lacking is skipped. An analysis can still be skipped for what the data turns out to be: inputs that are not images, a metric with no gradient.
+"A number to judge by" is `metric`, or `forward` with `targets`, or `loss_fn`. When it is `loss_fn` and the loss needs targets, patching takes them from `targets`, or from `intervention_targets` where `targets` is left empty so that attribution is not handed classes to explain; the ready-made specs fill it in. The table is `NEEDS` in `analysis/runner.py`, and a test runs every analysis against five specs, one of them for a table, to check that what the table calls ready runs and what it calls lacking is skipped. The shape of `inputs` is part of what a spec provides: for a table, `--check` lists attribution, the SHAP analyses and feature visualisation as lacking `inputs shaped (N, C, H, W) or (N, H, W) (the spec's are (N, 14))`, where it used to call them ready and each was then skipped. Those analyses draw their result on the input image and have no form for a table yet. An analysis can still be skipped for what the data turns out to be: a metric with no gradient, a layer with no active unit.
 
 ## Conventions every spec follows
 

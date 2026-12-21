@@ -449,6 +449,15 @@ def reproduce(reader: RunReader, cwd: Path | None = None) -> dict[str, Any]:
             "status": "differs" if not now_code.get("dirty") else "unknown",
             "note": note,
         })  # fmt: skip
+    elif code.get("available") is False:
+        # Outside a repository there was no working tree to be clean. Listed as recorded
+        # clean, the run read as one whose code is known.
+        check(
+            "working tree clean",
+            None,
+            not now_code.get("dirty") if now_code.get("available") else None,
+            "the run was started outside a git repository and recorded nothing about its code",
+        )
     else:
         check(
             "working tree clean",

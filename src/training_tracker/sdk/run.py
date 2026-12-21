@@ -196,6 +196,8 @@ class Run:
         # Whether this session has written its `resume` event.
         self._resume_logged = False
         self._step = 0
+        # The step of the last point this session wrote, or None while it has written none.
+        self._last_logged: int | None = None
         self._warned: set[str] = set()
         self._stop_checked_at = 0.0
         self._stop_requested: StopKind | None = None
@@ -292,6 +294,7 @@ class Run:
                 values[str(key)] = encode_number(number)
             if values:
                 self._scalars.append({"step": step, "t": now(), "m": values})
+                self._last_logged = step
         except Exception as exc:  # noqa: BLE001
             self._warn_once("log", f"log() failed and the record was dropped: {exc!r}")
 
@@ -813,8 +816,13 @@ class Run:
                 "state": status,
                 "ended_at": now(),
                 "failure": self._failure,
-                "last_step": self._step,
             }
+            # The step of the last point logged, not the index the next one would have had:
+            # a script that numbers its steps from 1 was listed with one step more than it
+            # logged, and a running run with one fewer than the same run once finished. A
+            # session that logged nothing leaves what an earlier one recorded.
+            if self._last_logged is not None:
+                changes["last_step"] = self._last_logged
             if self._epochs is not None:
                 changes["epochs"] = self._epochs
             if peaks:

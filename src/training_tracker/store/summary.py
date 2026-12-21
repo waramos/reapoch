@@ -12,13 +12,17 @@ from .reader import RunReader, _number, without_aborted_resumes
 
 def summarize(reader: RunReader) -> dict[str, Any]:
     row = stored_summary(reader)
-    if row["state"] not in TERMINAL_STATES:
+    live = row["state"] not in TERMINAL_STATES
+    # A run whose process was killed has an end the supervisor wrote and no last step, which
+    # only the script's own ending records. The points it logged are still there.
+    if live or row["last_step"] is None:
         points = reader.scalars()
         if points:
             step = points[-1].get("step", row["last_step"])
-            row["last_step"] = step if isinstance(step, int) else row["last_step"]
-        if row["started_at"] is not None:
-            row["duration_s"] = max(0.0, time.time() - row["started_at"])
+            if isinstance(step, int) and not isinstance(step, bool):
+                row["last_step"] = step
+    if live and row["started_at"] is not None:
+        row["duration_s"] = max(0.0, time.time() - row["started_at"])
     if row["state"] == "stale":
         row["last_write_at"] = reader.last_activity() or None
     return row

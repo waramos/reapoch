@@ -101,7 +101,7 @@ def test_a_copy_in_the_trash_is_compared_where_it_lies(runs, capsys):
 
     assert main(["compare", b.id, f"trash:{a.id}"]) == 0
     out = capsys.readouterr().out
-    assert f"trash:{a.id[-4:]}" in out and "steps" in out and "what differs: config" in out
+    assert f"trash:{a.id[-4:]}" in out and "last step" in out and "what differs: config" in out
     assert main(["compare", b.id, f"trash:{a.id}", "--json"]) == 0
     result = json.loads(capsys.readouterr().out)
     assert [run["id"] for run in result["runs"]] == [b.id, f"trash:{a.id}"]

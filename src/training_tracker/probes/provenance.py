@@ -138,6 +138,35 @@ def command_info(git_root: str | None = None) -> dict[str, Any]:
     }
 
 
+def pixi_lock_part(lock: Path, name: str) -> str | None:
+    """Hash of what a pixi lockfile says of the environment `name`, or None if it has no
+    such entry or cannot be read.
+
+    One lockfile covers every environment of a project. An environment's entry under
+    `environments:` lists its channels and the exact package files it installs for each
+    platform, so it changes when that environment does and not when another is added.
+    The entry is taken as text, by its indentation: the standard library reads no YAML,
+    and pixi writes the file in one layout.
+    """
+    try:
+        lines = lock.read_text(encoding="utf-8").splitlines()
+        start = lines.index("environments:")
+    except (OSError, ValueError):
+        return None
+    part: list[str] | None = None
+    for line in lines[start + 1 :]:
+        if line and not line.startswith(" "):
+            break  # the next top-level key
+        if line.startswith("  ") and not line.startswith("   "):
+            if part is not None:
+                break  # the next environment
+            if line.strip() in (f"{name}:", f"'{name}':", f'"{name}":'):
+                part = []
+        elif part is not None:
+            part.append(line.rstrip())
+    return sha256_text("\n".join(part)) if part else None
+
+
 def environment_info() -> dict[str, Any]:
     """Which environment this interpreter belongs to, and a hash that pins it."""
     # Each `dist.metadata` reads and parses the file again, and `dist.version` is one more.
@@ -157,6 +186,10 @@ def environment_info() -> dict[str, Any]:
         info["name"] = pixi_env
         lock = Path(manifest).parent / "pixi.lock"
         info["lock_sha256"] = sha256_file(lock) if lock.is_file() else None
+        # The file's own hash, and so the fingerprint, changes when any environment of the
+        # project does. This one is of the environment the run used, and is what two runs
+        # are compared by.
+        info["lock_environment_sha256"] = pixi_lock_part(lock, pixi_env)
         info["fingerprint"] = sha256_text(f"pixi|{pixi_env}|{info['lock_sha256']}")[:12]
     else:
         info["kind"] = "venv" if sys.prefix != sys.base_prefix else "python"

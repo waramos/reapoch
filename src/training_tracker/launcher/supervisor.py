@@ -201,6 +201,20 @@ def _package_only_dir(package: Path, home: Path | None) -> Path:
     return root
 
 
+def _script_pid(status_json: Path, child_pid: int) -> int | None:
+    """The process id the script's own SDK wrote to the status, or None until it has.
+
+    The supervisor writes its child's id there when it starts the child. Under `pixi run`,
+    `conda run` or `uv run` that child is the tool, and the training is a process below
+    it: the child's id read back from the status is not the script's, and taken for it
+    the memory of a 30 MB wrapper was recorded as the training's (2026-12-21).
+    """
+    pid = (read_json(status_json, {}) or {}).get("pid")
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return None
+    return None if pid in (child_pid, os.getpid()) else pid
+
+
 def _hidden_in_output(command: list[str]) -> list[bytes]:
     """Credential values of a command line to replace in captured output, longest first."""
     hidden = set()
@@ -694,9 +708,7 @@ def _launch_locked(
             # Under `pixi run` the direct child is pixi, not Python. The SDK writes
             # its own PID to status.json, which is the one to measure.
             if tracked["pid"] is None:
-                pid = (read_json(paths.status_json, {}) or {}).get("pid")
-                if pid and pid != os.getpid():
-                    tracked["pid"] = pid
+                tracked["pid"] = _script_pid(paths.status_json, proc.pid)
             return tracked["pid"] or proc.pid
 
         sampler = None
