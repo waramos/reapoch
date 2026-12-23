@@ -222,6 +222,60 @@ The dashboard shows the same comparison: what differs in a sentence, the curves 
   <img src="assets/screenshots/energy-light.webp" alt="A run's Energy tab: energy measured from the GPU's own sensor, its cost and carbon, and the generation mix the electricity came from" width="900">
 </picture>
 
+## How it fits together
+
+```mermaid
+flowchart TB
+    subgraph launch["Launch"]
+        envs["envs/<br/>Python environments"]
+        probes["probes/<br/>CPU and GPU sensors"]
+        launcher["tt run<br/>launcher/ supervisor"]
+    end
+    subgraph train["Training process"]
+        script["Your training script"]
+        trainer["trainer/<br/>optional epoch loop"]
+        device["torch/, backends/<br/>device, checkpoints"]
+        sdk["sdk/<br/>tt.init, run.log"]
+    end
+    remote["Runs on<br/>another machine"]
+    pull["tt pull<br/>remote/"]
+    run[("Run directory<br/>JSON, JSONL and logs<br/>layout in store/")]
+    subgraph readers["Readers"]
+        cli["tt show, compare, logs<br/>launcher/"]
+        share["tt report, tt export<br/>report/, store/"]
+        server["tt serve<br/>server/"]
+        web["Browser dashboard<br/>web/"]
+        analysis["tt analyze<br/>analysis/"]
+    end
+
+    envs -->|"environment"| launcher
+    probes -->|"readings"| launcher
+    launcher -->|"starts"| train
+    script --> sdk
+    script --> trainer
+    script --> device
+    trainer --> device
+    trainer --> sdk
+    device --> sdk
+    remote -->|"ssh"| pull
+
+    launcher ==>|"status, output, telemetry"| run
+    sdk ==>|"config, metrics, checkpoints"| run
+    pull ==>|"copies"| run
+
+    run -.-> cli
+    run -.-> share
+    run -.-> server
+    run -.-> analysis
+    run -.-> launcher
+    run -.->|"stop requests, last checkpoint"| sdk
+    server ==>|"stop requests, tags, notes"| run
+    analysis ==>|"results"| run
+    server <-->|"HTTP, live events"| web
+```
+
+Every run is a directory of plain files. Thick arrows write to it, dotted arrows read from it, and thin arrows are everything else. `tt run` and the SDK read it too: that is how a stop request reaches a training. A name that ends in `/` is a folder of `src/training_tracker/`, except `web/`, which is at the top of the repository. Of the readers drawn, only the dashboard's server (stop requests, tags, notes and archiving) and `tt analyze` (its results) write anything back; `tt stop` and `tt tag` write the same two things from the command line. [ARCHITECTURE.md](ARCHITECTURE.md) has the details.
+
 ## What does not work yet
 
 Reapoch was built on one Windows 11 machine with a Radeon RX 5700 XT. The short list is below; [docs/limits.md](docs/limits.md) says what was and was not tested for each.
@@ -231,10 +285,9 @@ Reapoch was built on one Windows 11 machine with a Radeon RX 5700 XT. The short 
 - **GPU sensors are tested on one AMD card and one NVIDIA card.** Temperature, power, fan and clocks are read on Windows for AMD cards and on Windows and Linux for NVIDIA cards. The Windows AMD path ran on one RX 5700 XT at idle. The Linux AMD path read temperature, power, VRAM and utilisation on the same card, idle and under load. The NVIDIA probe's readings agreed with `nvidia-smi` on one Colab T4; on Windows it is tested against fake libraries only.
 - **Apple Silicon (MPS) is written and not yet run on a Mac.** The backend and the macOS probes are tested against fakes only.
 - **Intel XPU (`xpu`) is tested against fakes only** and has never run on an Intel GPU. A check kit for someone who owns one is in `scripts/remote_check/`.
-- **Agent mode (`TT_AGENT=1`), its launch lock and its budgets are tested with stand-in commands on Linux**, never with a real GPU job, and not on Windows.
+- **Agent mode (`TT_AGENT=1`), its launch lock and its budgets are tested with stand-in commands on Linux**, never with a real GPU job. On Windows only its refusal of a delete has been tried by hand.
 - **ONNX export and Trainer mixed precision are tested on CPU only.**
 - **Transformers and Lightning callbacks have run on Linux only**, by hand on the CPU (Transformers 5.23.0 and Lightning 2.6.6) and on hosted NVIDIA cards; Windows, macOS, multi-process runs, PEFT and `pytorch_lightning` are untested.
-- **Read commands (`tt metrics`, `tt logs`, `tt wait`, `tt status`) are tested and run by hand on Linux**, and not yet run by hand on Windows.
 - **`tt energy` measures the GPU only**, checked against five recorded Linux and Colab runs; it has not been used on Intel, Apple or Windows machines.
 - **A search with cuts has run on one model, on a CPU and on a GPU.** `tt sweep --cuts` trains candidates in stages and says how far its answer can be trusted; its sampling is a grid, random, or Optuna when that is installed. In the one GPU search, the one cut it called clear dropped the candidate that was best at the end ([docs/limits.md](docs/limits.md) has the account).
 - **Model analyses are exercised on small models**, and cost scales with model and data size (`--option max_batches=N`, `--option points=N`).
