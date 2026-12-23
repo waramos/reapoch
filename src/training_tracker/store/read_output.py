@@ -23,6 +23,11 @@ def safe_text(text: str) -> str:
     return _CONTROL.sub(lambda match: f"\\x{ord(match.group()):02x}", text)
 
 
+def safe_json(document: str) -> str:
+    """A JSON document with the same characters escaped as JSON escapes them."""
+    return _CONTROL.sub(lambda match: f"\\u{ord(match.group()):04x}", document)
+
+
 class SafeStream:
     """A text stream that writes `safe_text` of everything it is given."""
 

@@ -303,7 +303,7 @@ export function RunDetail({ id, theme }: { id: string; theme: string }) {
         <span>{run.framework}</span>
         <span>started {fmtTime(run.started_at)}</span>
         <RunElapsed run={run} />
-        <span>{fmtNum(run.last_step)} steps</span>
+        <span>last step {fmtNum(run.last_step)}</span>
       </div>
 
       {actionError && (

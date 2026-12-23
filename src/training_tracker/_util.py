@@ -738,7 +738,14 @@ def run_git(
     tracker asks git about directories that may have arrived as someone else's
     archive, so git is told to start none of them: no file-system monitor, no
     fetching of objects the repository says it is missing (which would run the
-    transport its configuration names), no transport of any kind, no prompt.
+    transport its configuration names), no transport of any kind, no prompt. A
+    directory that is itself laid out as a repository, with no `.git`, is not
+    taken for one (git 2.38 and later).
+
+    One way is left: a command that compares files, such as `status` or `diff`,
+    runs the `clean` or `process` filter the configuration names for them. Only
+    a caller about to run the directory's own code may ask for one of those;
+    `provenance.read_only_git_info` is for the others.
     Returns None if git is missing or does not finish.
     """
     env = dict(os.environ)
@@ -754,7 +761,10 @@ def run_git(
     git = program_on_path("git")
     if git is None:
         return None
-    command = [git, "-c", "core.fsmonitor=false", "-c", "protocol.allow=never", *args]
+    command = [git]
+    for setting in ("core.fsmonitor=false", "protocol.allow=never", "safe.bareRepository=explicit"):
+        command += ["-c", setting]
+    command += args
     try:
         return subprocess.run(
             command,

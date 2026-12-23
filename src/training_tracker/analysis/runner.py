@@ -36,6 +36,7 @@ from .. import settings
 from .._util import safe_join
 from ..sdk.config import Config, parse_value
 from ..store import registry
+from ..store.read_output import safe_text
 from ..store.reader import RunReader
 from ..store.trash import StoreBusy
 from ..torch import load_checkpoint, select_device
@@ -392,6 +393,8 @@ def main(argv: list[str] | None = None) -> int:
             config = Config(reader.config())
     except (RunMoved, StoreBusy) as exc:
         raise SystemExit(str(exc)) from None
+    except LookupError as exc:  # no such checkpoint; the text can hold a name from the manifest
+        raise SystemExit(safe_text(str(exc.args[0] if exc.args else exc))) from None
     request = Request(
         run=reader,
         config=config,
@@ -402,7 +405,8 @@ def main(argv: list[str] | None = None) -> int:
         step=int(entry["step"]) if entry else None,
     )
     if not (args.check and args.json):
-        print(f"backend: {backend.name} on {backend.device_name}; checkpoint: {request.checkpoint}")
+        shown = safe_text(str(request.checkpoint))  # a file name out of the run's manifest
+        print(f"backend: {backend.name} on {backend.device_name}; checkpoint: {shown}")
     context = _load_spec(args.spec)(request)
     if not isinstance(context, Context):
         raise SystemExit("the spec function must return a training_tracker.analysis.Context")

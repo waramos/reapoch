@@ -198,6 +198,8 @@ class Run:
         self._step = 0
         # The step of the last point this session wrote, or None while it has written none.
         self._last_logged: int | None = None
+        # Given back at the end by a session that logged nothing of its own.
+        self._earlier_step = previous_status.get("last_step") if resumed else None
         self._warned: set[str] = set()
         self._stop_checked_at = 0.0
         self._stop_requested: StopKind | None = None
@@ -760,10 +762,13 @@ class Run:
                 warn(f"a run that did not start could not be closed cleanly: {exc!r}")
         if self._resume_logged:
             self.event("resume_aborted")
+        earlier = {} if self._earlier_step is None else {"last_step": self._earlier_step}
         try:
             if record:
                 self.event("run_end", status="failed", failure=failure)
-                self._write_status(state="failed", ended_at=now(), failure=failure)
+                self._write_status(state="failed", ended_at=now(), failure=failure, **earlier)
+            elif earlier:  # the rest is the supervisor's to write
+                self._write_status(**earlier)
         finally:
             self._closed = True
 
@@ -821,8 +826,9 @@ class Run:
             # a script that numbers its steps from 1 was listed with one step more than it
             # logged, and a running run with one fewer than the same run once finished. A
             # session that logged nothing leaves what an earlier one recorded.
-            if self._last_logged is not None:
-                changes["last_step"] = self._last_logged
+            last = self._earlier_step if self._last_logged is None else self._last_logged
+            if last is not None:
+                changes["last_step"] = last
             if self._epochs is not None:
                 changes["epochs"] = self._epochs
             if peaks:
@@ -1242,6 +1248,10 @@ def _init(
             # exit code is the supervisor's to write: a reader waits for it to appear.
             **({} if supervised else {"supervisor_pid": None}),
             **({"exit_code": None} if not supervised and "exit_code" in previous else {}),
+            # The earlier session's, and only this one's own ending would replace it: a
+            # resumed run that was killed was listed at the step it had been resumed from.
+            # Where none is recorded, readers take the last point logged.
+            **({"last_step": None} if "last_step" in previous else {}),
             ended_at=None,
             failure=None,
             supervised=supervised,

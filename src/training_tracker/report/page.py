@@ -132,7 +132,7 @@ def _run_table(summaries: list[dict[str, Any]]) -> str:
         "Device",
         "Framework",
         "Duration",
-        "Steps",
+        "Last step",
         "Flags",
     ]
     rows = []

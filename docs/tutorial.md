@@ -192,6 +192,8 @@ for epoch in range(1, cfg.epochs + 1):
         run.log({"train/loss": loss})  # one point per call
         if run.should_stop():  # true after `tt stop`
             break
+    if run.should_stop():  # `break` above left the inner loop only
+        break
     run.log({"val/loss": evaluate()})
 run.finish()
 ```

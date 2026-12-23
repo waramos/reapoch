@@ -20,7 +20,7 @@ import socket
 import tempfile
 import zipfile
 import zlib
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -317,7 +317,7 @@ def export_run(
             name = _PREFIX + (scrubber.name(rel) if scrubber else rel)
             if rel.startswith("control/") or rel.endswith(".tmp"):
                 continue
-            if any(_unsafe_part(part) for part in rel.split("/")):
+            if _unsafe_path(rel.split("/")):
                 # An import would refuse the whole bundle for this one name.
                 warn(f"left {rel} out of the bundle: a bundle may not hold a file of that name")
                 continue
@@ -415,6 +415,15 @@ def _bundle_run_id(archive: zipfile.ZipFile, label: str) -> str:
     return run_id
 
 
+# Mac disks in the older HFS+ format leave these out when they compare names, so that `HEAD`
+# with one inside opens `HEAD`. They are invisible, and git refuses `.git` with them too.
+_IGNORED_BY_HFS = frozenset(
+    chr(code)
+    for first, last in ((0x200C, 0x200F), (0x202A, 0x202E), (0x206A, 0x206F), (0xFEFF, 0xFEFF))
+    for code in range(first, last + 1)
+)
+
+
 def _unsafe_part(part: str) -> bool:
     """True for a path component that could leave the run directory or name a device.
 
@@ -427,10 +436,22 @@ def _unsafe_part(part: str) -> bool:
         or ":" in part  # a drive letter, or an alternate data stream
         or "\\" in part
         or part != part.rstrip(". ")  # Windows drops these, so the name would land elsewhere
-        or any(ord(char) < 32 for char in part)
+        or any(ord(char) < 32 or 127 <= ord(char) < 160 for char in part)  # drives a terminal
+        or not _IGNORED_BY_HFS.isdisjoint(part)
         or is_windows_device(part)
         or part.lower() in (".git", "git~1")  # the second is its short name on Windows
     )
+
+
+def _unsafe_path(parts: Sequence[str]) -> bool:
+    """True for a path inside a run that has an unsafe component, or is a file named `HEAD`.
+
+    Git takes any directory that holds `HEAD`, `objects/` and `refs/` for a repository,
+    whatever its name, and then does what the `config` beside them says. It asks for
+    `HEAD` first, so a run without a file of that name cannot be one. A directory may be
+    called `head`, as a model's part can be.
+    """
+    return any(_unsafe_part(part) for part in parts) or parts[-1].lower() == "head"
 
 
 def _checked_members(infos: list[zipfile.ZipInfo]) -> list[tuple[zipfile.ZipInfo, tuple[str, ...]]]:
@@ -450,7 +471,7 @@ def _checked_members(infos: list[zipfile.ZipInfo]) -> list[tuple[zipfile.ZipInfo
         if not info.filename.startswith(_PREFIX) or info.filename.endswith("/"):
             continue
         parts = tuple(info.filename[len(_PREFIX) :].split("/"))
-        if any(_unsafe_part(part) for part in parts):
+        if _unsafe_path(parts):
             raise ValueError(f"unsafe path in bundle: {info.filename!r}")
         # Folded: `run.json` and `RUN.JSON` are one file where case is not kept, and the
         # second would replace the one that was checked.
@@ -517,9 +538,9 @@ def import_run(bundle: Path, home: Path | None = None, force: bool = False) -> R
 
     A bundle is not trusted. It is refused, before anything is written, if its
     run id is not shaped like one, if any member name is absolute, contains
-    `..`, a colon, a backslash, a Windows device name or a `.git` directory, if
-    it has more than `MAX_BUNDLE_MEMBERS` members, or if it would unpack to
-    more than `MAX_BUNDLE_BYTES`. Refusals raise ValueError.
+    `..`, a colon, a backslash, a Windows device name or a `.git` directory or
+    is a file called `HEAD`, if it has more than `MAX_BUNDLE_MEMBERS` members, or
+    if it would unpack to more than `MAX_BUNDLE_BYTES`. Refusals raise ValueError.
 
     The imported run is marked: `launch.json` gets `"imported": true` and loses
     `environment` and `cwd`, and its `command` moves to `recorded_command`.

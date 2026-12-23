@@ -8,6 +8,7 @@ import pytest
 from test_energy import _write_run
 
 from training_tracker import settings
+from training_tracker._util import atomic_write_json
 from training_tracker.launcher.cli import main
 from training_tracker.store import grid, prices, regions
 from training_tracker.store.energy import carbon_table, energy_account
@@ -167,6 +168,46 @@ def test_region_price_and_explicit_price_source(store, monkeypatch):
     result = energy_account(reader(store), region="DEU/DE-LU", price_source="energinet:DK1")
     assert seen[-1] == "energinet:DK1"
     assert "from_region" not in result["live_price"]
+
+
+def regions_price(code):
+    try:
+        return regions.resolve(code)["price"]
+    except ValueError:
+        return None
+
+
+def test_the_region_an_imported_run_brings_fetches_no_price(store, monkeypatch):
+    """Looking at a run from someone else must not send a request nobody here asked for."""
+    seen = []
+
+    def fake(samples, source, *args):
+        seen.append(source)
+        return {"source": source, "cost": 1, "mean_price_per_kwh": 0.5, "currency": "EUR",
+                "days": {}, "fallback_kwh": 0}  # fmt: skip
+
+    monkeypatch.setattr(prices, "price_samples", fake)
+    run = reader(store)
+    grid = {"schema_version": 2, "created_at": 1, "settings": {"region": "DEU/DE-LU"}}
+    atomic_write_json(run.paths.grid_json, grid)
+    # The control: a run recorded here has the region its owner chose.
+    energy_account(run)
+    assert seen == ["energy-charts:DE-LU"]
+    atomic_write_json(run.paths.launch_json, {"imported": True})
+    run = RunReader(run.paths.root)
+    result = energy_account(run)
+    assert seen == ["energy-charts:DE-LU"] and result["cost"] is None
+    assert result["table"]["iso3"] == "DEU"
+    assert any("no price was fetched" in hint for hint in result["hints"])
+    # With a region of one's own, or one named for this run, prices have been asked for.
+    energy_account(run, region="USA/CAISO-NP15")
+    energy_account(run, region="DEU/DE-LU", location_override=True)
+    assert len(seen) == 3
+    # One that has no price zone, or is none, has never asked for any.
+    for here in ("GBR/13", "WLD", "nowhere", " "):
+        assert regions_price(here) is None
+        energy_account(run, region=here)
+    assert len(seen) == 3
 
 
 def test_bad_configured_region_is_reported(store, capsys):

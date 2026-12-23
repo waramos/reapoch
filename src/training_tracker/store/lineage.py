@@ -410,7 +410,7 @@ def reproduce(reader: RunReader, cwd: Path | None = None) -> dict[str, Any]:
     starting it. For a pixi environment the lockfile hash is compared instead.
     """
     from ..probes.hardware import system_info
-    from ..probes.provenance import git_info
+    from ..probes.provenance import read_only_git_info
     from ..sdk.config import REDACTED, redact_argv
     from ..sdk.datasets import fingerprint_path, resolve_alias
 
@@ -435,7 +435,9 @@ def reproduce(reader: RunReader, cwd: Path | None = None) -> dict[str, Any]:
 
     if cwd is None and isinstance(recorded_cwd, str) and recorded_cwd:
         cwd = Path(recorded_cwd)
-    now_code, _ = git_info(cwd)
+    now_code = read_only_git_info(cwd)
+    changed_now = now_code.get("dirty")
+    clean_now = None if changed_now is None else not changed_now
     check("commit", code.get("commit"), now_code.get("commit"))
     if code.get("dirty"):
         if patch_saved(reader):
@@ -445,25 +447,34 @@ def reproduce(reader: RunReader, cwd: Path | None = None) -> dict[str, Any]:
         else:
             note = "the run had uncommitted changes; no patch of them was saved"
         checks.append({
-            "name": "uncommitted changes", "recorded": True, "current": now_code.get("dirty"),
-            "status": "differs" if not now_code.get("dirty") else "unknown",
+            "name": "uncommitted changes", "recorded": True, "current": changed_now,
+            "status": "differs" if changed_now is False else "unknown",
             "note": note,
         })  # fmt: skip
-    elif code.get("available") is False:
-        # Outside a repository there was no working tree to be clean. Listed as recorded
-        # clean, the run read as one whose code is known.
-        check(
-            "working tree clean",
-            None,
-            not now_code.get("dirty") if now_code.get("available") else None,
-            "the run was started outside a git repository and recorded nothing about its code",
-        )
-    else:
+    elif code.get("dirty") is False and code.get("available") is not False:
+        unread = now_code.get("available") and clean_now is None
         check(
             "working tree clean",
             True,
-            not now_code.get("dirty") if now_code.get("available") else None,
-        )  # noqa: E501
+            clean_now,
+            "not compared: git would run any program that this repository's configuration, "
+            "or a submodule's, names for its files"
+            if unread
+            else None,
+        )
+    else:
+        # Outside a repository there was no working tree to be clean, and a run killed early
+        # recorded nothing at all. Listed as recorded clean, such a run read as one whose
+        # code is known.
+        outside = code.get("available") is False
+        check(
+            "working tree clean",
+            None,
+            clean_now,
+            "the run was started outside a git repository and recorded nothing about its code"
+            if outside
+            else "the run recorded nothing about its code",
+        )
 
     hardware = provenance_section(provenance, "hardware")
     current_hardware = system_info()

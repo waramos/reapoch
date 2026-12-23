@@ -270,11 +270,13 @@ def test_git_is_given_no_way_to_start_a_program(monkeypatch, tmp_path):
     monkeypatch.setattr(_util, "program_on_path", lambda name: f"/tools/{name}")
     _util.run_git(["ls-files"], tmp_path)
     assert Path(seen["command"][0]).stem == "git"
-    assert seen["command"][1:5] == [
+    assert seen["command"][1:7] == [
         "-c",
         "core.fsmonitor=false",
         "-c",
         "protocol.allow=never",
+        "-c",
+        "safe.bareRepository=explicit",
     ]
     assert seen["env"]["GIT_NO_LAZY_FETCH"] == "1" and seen["env"]["GIT_ALLOW_PROTOCOL"] == ""
     assert seen["env"]["GIT_TERMINAL_PROMPT"] == "0"

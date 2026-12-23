@@ -12,6 +12,7 @@ from .declarations import best as best_declared
 from .declarations import load as load_declarations
 from .declarations import primary_result
 from .energy import configured_energy_settings, run_energy
+from .layout import TERMINAL_STATES
 from .reader import RunReader, _number
 from .shareable import shareable_name
 
@@ -128,6 +129,19 @@ def _failure_summary(failure: Any) -> Any:
     return failure
 
 
+def _last_step(reader: RunReader, state: str, recorded: Any) -> Any:
+    """The step a run ended on: the one recorded at its end, or else that of its last point.
+
+    Only the script's own ending records one. A run that is still going, or that was
+    killed, has none or an old one, and the points it logged are there.
+    """
+    if recorded is not None and state in TERMINAL_STATES:
+        return recorded
+    points = reader.scalars()
+    step = points[-1].get("step") if points else None
+    return step if isinstance(step, int) and not isinstance(step, bool) else recorded
+
+
 def summarize(reader: RunReader) -> dict[str, Any]:
     """The fields of a run that every listing and comparison needs.
 
@@ -176,6 +190,7 @@ def summarize(reader: RunReader) -> dict[str, Any]:
         }
     )
     source = reader.untrusted_source()
+    state = reader.state()
     summary = {
         "summary_version": SUMMARY_VERSION,
         "result": primary_result(reader),
@@ -187,7 +202,7 @@ def summarize(reader: RunReader) -> dict[str, Any]:
         "note": annotations["note"],
         "archived": annotations["archived"],
         "created": meta.get("created"),
-        "state": reader.state(),
+        "state": state,
         "stop_requested": read_stop(reader.paths.stop_file),
         "started_at": started,
         "ended_at": ended,
@@ -195,7 +210,7 @@ def summarize(reader: RunReader) -> dict[str, Any]:
         "exit_code": status.get("exit_code"),
         # The traceback stays in status.json: listings and the index need only the summary.
         "failure": _failure_summary(status.get("failure")),
-        "last_step": status.get("last_step"),
+        "last_step": _last_step(reader, state, status.get("last_step")),
         "peaks": peaks,
         "question": meta.get("question"),
         "prediction": meta.get("prediction"),

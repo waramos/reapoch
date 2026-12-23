@@ -169,8 +169,12 @@ def cmd_pull(args: argparse.Namespace) -> int:
                 # Said once: while following, the same file is left out on every pull.
                 if (run, rel) not in told:
                     told.add((run, rel))
-                    print(f"[tt] {stamp} {run}: {rel} ({_bytes(size)}) was not copied: it is "
-                          f"over the {_bytes(MAX_FILE_BYTES)} one pull brings of one file",
+                    why = (
+                        f"it is over the {_bytes(MAX_FILE_BYTES)} one pull brings of one file"
+                        if size > MAX_FILE_BYTES
+                        else "a pull brings no file of that name"
+                    )
+                    print(f"[tt] {stamp} {run}: {rel} ({_bytes(size)}) was not copied: {why}",
                           file=sys.stderr, flush=True)  # fmt: skip
             # While following, the next pull brings the rest without being asked.
             if entry.get("more") and not args.follow:

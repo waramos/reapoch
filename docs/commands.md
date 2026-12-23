@@ -335,7 +335,7 @@ tt verify <run>                # do checkpoints and artifacts still match their 
 tt repro <run>                 # what would differ if this run were repeated now?
 ```
 
-A run declares what it starts from with `run.use_model("name")`, `run.use_checkpoint(path)` or `run.use_run(other, role="teacher")`. Outputs need no declaration: every checkpoint and artifact is already recorded with its hash. `tt repro` compares the recorded code, hardware, datasets and input models with their present state, and warns when an unpinned model reference would now load a newer version.
+A run declares what it starts from with `run.use_model("name")`, `run.use_checkpoint(path)` or `run.use_run(other, role="teacher")`. Outputs need no declaration: every checkpoint and artifact is already recorded with its hash. `tt repro` compares the recorded code, hardware, datasets and input models with their present state, and warns when an unpinned model reference would now load a newer version. Where the repository's own configuration names a filter program (`filter.NAME.clean` or `process`), git would run it to compare the files, so whether the working tree is clean is reported as unknown; a filter in your own git configuration, as `git lfs install` sets, does not count.
 
 ### Records after a machine stop
 
@@ -477,8 +477,8 @@ is then the innermost one in the script that the run's command names; if none is
 that file, the outermost frame, which the text says cannot be told to be the user's.
 `frame_basis` in the JSON says which case applied. Text that came from a run is
 printed with control characters other than newline and tab (ESC, BEL, the C1 range)
-written as `\x1b`, in `ls`, `show`, `metrics`, `compare`, `status`, `wait`, `logs`,
-`diagnose` and `energy`; `--json` output is unchanged. `tt ls -n 0` prints no run.
+written as `\x1b`, by every command; `--json` output is unchanged, and so is what a
+training started by `tt run` prints itself. `tt ls -n 0` prints no run.
 
 `--follow` first prints the bounded tail, then polls every 0.2 seconds. A run
 started with `tt run` that has not made its log files yet is waited for, until they

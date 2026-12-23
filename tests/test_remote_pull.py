@@ -349,7 +349,7 @@ def test_a_skipped_name_from_the_remote_is_checked_before_it_is_shown(stores):
     ])  # fmt: skip
     stderr = b"a banner\ntt-pull-skipped: " + said.encode() + b"\ntt-pull-skipped: {not json\n"
     changed = pull_once(remote, home=here, run_command=answering(archive(run_file), stderr=stderr))
-    assert changed[RUN]["skipped"] == [["checkpoints/big.pt", 5]]
+    assert changed[RUN]["skipped"] == [["checkpoints/big.pt", 5], ["bell\\x07.pt", 5]]
 
 
 def test_a_local_run_with_the_same_id_is_never_overwritten(stores):
@@ -432,6 +432,8 @@ def test_a_pull_that_stops_part_of_the_way_leaves_the_run_marked(stores):
         ("not-a-run/run.json", b"{}", tarfile.REGTYPE, None),
         (f"{RUN}/control/stop", b"step", tarfile.REGTYPE, None),
         (f"{RUN}/.git/config", b"x", tarfile.REGTYPE, None),
+        # With `objects/` and `refs/` beside it, git takes the run itself for a repository.
+        (f"{RUN}/HEAD", b"ref: refs/heads/main\n", tarfile.REGTYPE, None),
         # The same files as launch.json, status.json and control/ where case is not kept.
         (f"{RUN}/LAUNCH.JSON", b'{"command": ["evil"]}', tarfile.REGTYPE, None),
         (f"{RUN}/Status.json", b'{"pid": 1}', tarfile.REGTYPE, None),

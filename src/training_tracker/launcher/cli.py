@@ -45,7 +45,7 @@ from ..store.compare import (
 from ..store.control import cancel_stop, request_stop
 from ..store.energy import configured_energy_settings, run_energy
 from ..store.layout import TERMINAL_STATES
-from ..store.read_output import SafeStream, safe_text
+from ..store.read_output import SafeStream, safe_json, safe_text
 from ..store.reader import _number, run_being_written, run_process_alive
 from ..store.summary import (
     remaining_estimate,
@@ -1856,7 +1856,7 @@ def cmd_tag(args: argparse.Namespace) -> int:
         raise SystemExit("tt tag: nothing to change")
     with open(reader.paths.annotations, "a", encoding="utf-8", newline="\n") as handle:
         handle.write(json_line(record) + "\n")
-    print(json.dumps(reader.annotations()))
+    print(safe_json(json.dumps(reader.annotations())))
     return 0
 
 
@@ -2645,23 +2645,11 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-# Commands that print text a run recorded, and so print it with control characters escaped.
-READS = frozenset(
-    {
-        "ls",
-        "show",
-        "metrics",
-        "compare",
-        "status",
-        "wait",
-        "logs",
-        "diagnose",
-        "energy",
-        "price",
-        "grid",
-        "region",
-    }
-)
+# Every command may print text a run recorded, and a run can come from someone else, so what
+# they print has its control characters escaped. Not the dashboard's server: it prints
+# nothing of a run's, and its library colours what it logs. A training's own output is
+# passed on as bytes and is not touched.
+UNESCAPED = frozenset({"serve"})
 
 
 def _is_detach_json(words: list[str]) -> bool:
@@ -2747,14 +2735,12 @@ def _handle_covered_error(exc: BaseException, words: list[str]) -> int:
             kind, code, hint, candidates = "error", 1, None, None
     if "--json" in words:
         print(json_document(_error_payload(kind, message, hint, candidates)))
-    print(safe_text(message) if words[0] in READS else message, file=sys.stderr)
+    print(safe_text(message), file=sys.stderr)
     return code
 
 
 def _handle_unexpected_error(exc: BaseException, words: list[str], covered: bool) -> int:
     detail = " ".join(str(exc).splitlines()).strip()
-    if words and words[0] in READS:
-        detail = safe_text(detail)
     summary = f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
     if covered and "--json" in words:
         print(json_document(_error_payload("internal", summary)))
@@ -2765,7 +2751,7 @@ def _handle_unexpected_error(exc: BaseException, words: list[str], covered: bool
         location = f"Crash log could not be written ({write_exc})"
     cmd = words[0] if words and not words[0].startswith("-") else ""
     prefix = f"tt {cmd}" if cmd else "tt"
-    print(f"{prefix}: unexpected error: {summary}", file=sys.stderr)
+    print(f"{prefix}: unexpected error: {safe_text(summary)}", file=sys.stderr)
     print(location, file=sys.stderr)
     print(
         f"Read it for anything private before attaching it to a bug report at {_ISSUES_URL}",
@@ -2792,11 +2778,19 @@ def main(argv: list[str] | None = None) -> int:
             print(OVERVIEW, end="")
             return 0
         args = build_parser().parse_args(words)
-        if words[0] in READS and "--json" not in words:
-            # These commands print what runs recorded; none of it may drive the terminal.
-            with contextlib.redirect_stdout(SafeStream(sys.stdout)):
-                return int(args.func(args) or 0)
-        return int(args.func(args) or 0)
+        if words[0] in UNESCAPED:
+            return int(args.func(args) or 0)
+        # None of what a run recorded may drive the terminal. A JSON document is left as it is,
+        # and is asked for by the parsed flag: a run or a script can be given `--json` as well.
+        # `pythonw` has no streams at all, and `print` passes over a stream that is None.
+        out, err = sys.stdout, sys.stderr
+        if out is not None and not getattr(args, "json", False):
+            out = SafeStream(out)
+        with (
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(None if err is None else SafeStream(err)),
+        ):
+            return int(args.func(args) or 0)
     except KeyboardInterrupt:
         return 130
     except UsageError as exc:
@@ -2809,14 +2803,17 @@ def main(argv: list[str] | None = None) -> int:
         if not isinstance(exc.code, str):
             raise
         if not covered:
+            text = safe_text(exc.code)  # it can quote what a run recorded, as above
             if isinstance(exc, Refusal) and words[0] in ("stop", "rm", "restore"):
-                print(str(exc), file=sys.stderr)
+                print(text, file=sys.stderr)
                 return exc.exit_code
+            if text != exc.code:
+                raise SystemExit(text) from None
             raise
         return _handle_covered_error(exc, words)
     except ReadError as exc:
         if not covered:
-            raise SystemExit(str(exc)) from None
+            raise SystemExit(safe_text(str(exc))) from None
         return _handle_covered_error(exc, words)
     except EnvironmentMissing as exc:
         # Raised before any run is written, from every command that launches: run, resume,

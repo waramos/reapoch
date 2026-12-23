@@ -84,6 +84,8 @@ def main():
             step += 1
             if run.should_stop():
                 break
+        if run.should_stop():  # `break` above left the inner loop only
+            break
     run.finish()
 
 
