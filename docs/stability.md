@@ -1,6 +1,6 @@
 # Stability
 
-Reapoch is in `0.x` (`0.1.0`, Alpha). Any part of the public surface may change between minor versions (`0.1` to `0.2`) as the tool matures. This page defines what counts as the public surface, what stays stable within a minor version, and how deprecations work.
+Reapoch is in `0.x` (`0.1.0a1`, a pre-release, Alpha). Any part of the public surface may change between minor versions (`0.1` to `0.2`) as the tool matures. This page defines what counts as the public surface, what stays stable within a minor version, and how deprecations work.
 
 ## What counts as the public surface
 

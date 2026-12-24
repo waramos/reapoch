@@ -3,7 +3,7 @@ authors = ["waramos"]
 channels = ["conda-forge"]
 name = "reapoch"
 platforms = ["win-64", "linux-64"]
-version = "0.1.0"
+version = "0.1.0a1"
 description = "Local-first training tracker for PyTorch that records which backend really ran, on the GPU you own"
 
 # The package itself, editable, in every environment. It has no runtime

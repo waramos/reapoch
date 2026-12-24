@@ -29,7 +29,9 @@ These need the repository to be public, so they wait for that day.
    ```
 
 5. Rehearse on TestPyPI: on GitHub, Actions, then "Publish", then "Run workflow", with the target `testpypi`. Install from TestPyPI into a clean environment and run `tt demo`.
-6. Tag the commit (`v0.1.0`) and publish a GitHub release for the tag. That starts the `publish.yml` workflow, which builds once, and uploads to PyPI after the reviewer approves. It stops if the tag is not `v` and the version in `src/training_tracker/__init__.py`, and a release marked as a pre-release is built and not uploaded.
+6. Tag the commit with `v` and the version (`v0.1.0`) and publish a GitHub release for the tag. That starts the `publish.yml` workflow, which builds once, and uploads to PyPI after the reviewer approves. It stops if the tag is not `v` and the version in `src/training_tracker/__init__.py`, and a release marked as a pre-release is built and not uploaded.
+
+   For a pre-release version (`0.1.0a1`), mark the GitHub release as a pre-release too, then upload by hand: Actions, then "Publish", then "Run workflow", with the tag chosen under "Use workflow from" and the target `pypi`. The reviewer approves it as before. `pip install reapoch` takes a pre-release only while no final version is on PyPI; after that it needs `--pre`.
 7. Check the project's page on PyPI: the description, the links, and that the files carry attestations.
 
 ## What a release promises

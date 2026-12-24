@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [0.1.0] - unreleased
+## [0.1.0a1] - unreleased
 
 - `examples/lausanne_mra/` trains a small 3D U-Net to find intracranial aneurysms in TOF-MRA (OpenNeuro ds003949), split by subject, with detection metrics per lesion and per subject on whole held-out scans, and a driver that runs it on a Colab GPU and follows it with `tt pull`. Tested offline on synthetic scans, and trained twice on a Colab T4 (seed 0) and scored once more; neither model is a usable detector.
 
@@ -36,7 +36,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - A resumed run that is killed is listed at the last step it logged, not at the one its earlier session ended on. `tt report`, `tt compare --json` and `/api/compare` read a killed run's last step from its points, as `tt ls` does; they had none.
   - `tt report`, `tt log-entry` and the dashboard call the last step that. They showed it as a number of steps, so a run of one step had 0.
   - The first scripts in the README and the tutorial stop at `tt stop`. They left the batch loop only and went on with the next epoch.
-  - The publishing workflow uploads to PyPI only from the tag of the version it builds, and not for a pre-release.
+  - The publishing workflow uploads to PyPI only from the tag of the version it builds, and not for a GitHub release marked as a pre-release.
 
 - A run whose sessions are recorded over the same time (a clock set back between them) has no energy total: its samples were summed as one stretch and the shared time counted once.
 - `tt analyze` lets through a model that is on more than one kind of device, and refuses only one that is wholly elsewhere than its context says.

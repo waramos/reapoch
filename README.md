@@ -298,7 +298,7 @@ Reapoch was built on one Windows 11 machine with a Radeon RX 5700 XT. The short 
 
 ## Stability
 
-Reapoch is at `0.1.0` (`0.x`), so any part of the public surface may change between minor versions (`0.1` to `0.2`). The public surface is the `tt` commands and options, the `--json` schemas of [docs/json.md](docs/json.md), the read-command exit codes, the SDK and local API calls of [docs/api.md](docs/api.md), and the run directory format of [ARCHITECTURE.md section 6](ARCHITECTURE.md#6-run-directory-specification).
+Reapoch is at `0.1.0a1`, a pre-release of `0.1.0`, so any part of the public surface may change between minor versions (`0.1` to `0.2`). The public surface is the `tt` commands and options, the `--json` schemas of [docs/json.md](docs/json.md), the read-command exit codes, the SDK and local API calls of [docs/api.md](docs/api.md), and the run directory format of [ARCHITECTURE.md section 6](ARCHITECTURE.md#6-run-directory-specification).
 
 Within `0.x`, the project promises that:
 
@@ -332,7 +332,7 @@ See [docs/stability.md](docs/stability.md) for the full policy.
 - [ARCHITECTURE.md](ARCHITECTURE.md): System design, run directory format, backend interface, telemetry probes, and milestone status.
 - [CONTRIBUTING.md](CONTRIBUTING.md): Development setup, `pixi` checks, rules for changes, and pull-request conventions.
 - [SECURITY.md](SECURITY.md): Supported versions, private vulnerability reporting, and trust boundaries.
-- [CHANGELOG.md](CHANGELOG.md): Release notes for `0.1.0`.
+- [CHANGELOG.md](CHANGELOG.md): Release notes.
 
 ## Licence
 

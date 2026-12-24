@@ -81,8 +81,8 @@ python -c "import shutil; shutil.make_archive('dist/examples', 'zip', '.', 'exam
 In a notebook with a GPU runtime, upload the wheel, `examples.zip` and `scripts/remote_check/job.py` to `/content/reapoch_check/` with the Files panel, write the settings and run the job:
 
 ```python
-import json
-json.dump({"wheel": "/content/reapoch_check/reapoch-0.1.0-py3-none-any.whl",
+import glob, json
+json.dump({"wheel": glob.glob("/content/reapoch_check/reapoch-*.whl")[0],
            "examples_zip": "/content/reapoch_check/examples.zip",
            "quick": True}, open("/content/reapoch_check/config.json", "w"))
 %run /content/reapoch_check/job.py

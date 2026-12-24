@@ -12,7 +12,7 @@ into any training environment regardless of its torch build or Python version.
 
 from .sdk import Callback, Config, NullRun, Run, active_run, init, seed_everything
 
-__version__ = "0.1.0"
+__version__ = "0.1.0a1"
 
 __all__ = [
     "Callback",
