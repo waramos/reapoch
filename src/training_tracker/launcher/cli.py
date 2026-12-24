@@ -45,7 +45,7 @@ from ..store.compare import (
 from ..store.control import cancel_stop, request_stop
 from ..store.energy import configured_energy_settings, run_energy
 from ..store.layout import TERMINAL_STATES
-from ..store.read_output import SafeStream, safe_text
+from ..store.read_output import SafeStream, safe_json, safe_text
 from ..store.reader import _number, run_being_written, run_process_alive
 from ..store.summary import (
     remaining_estimate,
@@ -859,7 +859,9 @@ def cmd_ls(args: argparse.Namespace) -> int:
         else:
             print(f"showing 0 of {total} runs (-n N to show more)")
         return 0
-    headers = ["ID", "NAME", "PROJECT", "STATE", "BACKEND", "STEPS", "METRIC", "TIME", "FLAGS"]
+    # STEP is the last step logged, which is a count of steps only for a script that numbers
+    # them from 1. TRAINED is the script's own time, without the launch: see `tt show`.
+    headers = ["ID", "NAME", "PROJECT", "STATE", "BACKEND", "STEP", "METRIC", "TRAINED", "FLAGS"]
     print(_table(headers, [row for _, row in shown]))
     if len(shown) < total:
         print(f"showing {len(shown)} of {total} runs (-n N to show more)")
@@ -957,6 +959,37 @@ def _show_energy(energy: dict[str, Any]) -> None:
         print("  sources      " + sources)
 
 
+def _code_text(code: dict[str, Any]) -> str:
+    """What `tt show` says of a run's code: its commit, or why it has none.
+
+    A run started outside any repository and one started in a repository with no commit
+    yet both record no commit. They are told apart, since only the second has a working
+    tree that could have been clean.
+    """
+    commit = code.get("commit")
+    if commit:
+        text = str(commit)[:12]
+    elif code.get("available") is False:
+        return "not a git repository"
+    elif code.get("available"):
+        text = "no commits yet"
+    else:
+        return "not recorded"
+    return text + (" +uncommitted changes" if code.get("dirty") else "")
+
+
+def _hardware_text(hardware: dict[str, Any]) -> str:
+    """What `tt show` says of the machine: the GPU and its driver, or the CPU where no GPU
+    was found. A part that was not recorded is left out, not printed as the word None."""
+    fingerprint = f" [{hardware['fingerprint']}]" if hardware.get("fingerprint") else ""
+    if hardware.get("gpu"):
+        driver = f" driver {hardware['gpu_driver']}" if hardware.get("gpu_driver") else ""
+        return f"{hardware['gpu']}{driver}{fingerprint}"
+    if hardware.get("cpu"):
+        return f"{hardware['cpu']} (no GPU recorded){fingerprint}"
+    return f"not recorded{fingerprint}"
+
+
 def _show_text(
     reader: RunReader, info: dict[str, Any], energy: dict[str, Any] | None = None
 ) -> None:
@@ -985,7 +1018,14 @@ def _show_text(
         f"  project      {info['project']}" + (f"  group {info['group']}" if info["group"] else "")
     )
     duration = stale_duration_text(info, _fmt_duration) or _fmt_duration(info["duration_s"])
-    print(f"  started      {_fmt_time(info['started_at'])}   ran {duration}")
+    # `ran` counts from the launch, with the environment's start and the imports, and
+    # `tt ls` shows the script's own stretches. Where the two differ both are named.
+    trained = _fmt_duration(training_duration(reader, None))
+    both = trained != "-" and trained != duration and info["state"] != "stale"
+    print(
+        f"  started      {_fmt_time(info['started_at'])}   ran {duration}"
+        + (f" (trained {trained})" if both else "")
+    )
     if remaining := remaining_estimate(reader, info):
         print(f"  estimate     {_remaining_text(remaining)}")
     print(f"  directory    {reader.paths.root}")
@@ -1030,12 +1070,10 @@ def _show_text(
         print("  no device registration in this session")
 
     print("\nprovenance")
-    commit = str(code.get("commit") or "no commits")[:12]
-    print(f"  code         {commit}{' +uncommitted changes' if code.get('dirty') else ''}")
+    print(f"  code         {_code_text(code)}")
     print(f"  environment  {environment.get('kind')}:{environment.get('name')} "
           f"python {environment.get('python')} [{environment.get('fingerprint')}]")  # fmt: skip
-    print(f"  hardware     {hardware.get('gpu')} driver {hardware.get('gpu_driver')} "
-          f"[{hardware.get('fingerprint')}]")  # fmt: skip
+    print(f"  hardware     {_hardware_text(hardware)}")
     for alias, fingerprint in provenance_section(provenance, "datasets").items():
         fingerprint = fingerprint if isinstance(fingerprint, dict) else {}
         print(f"  dataset      {alias}: {fingerprint.get('files')} files, "
@@ -1420,9 +1458,13 @@ def cmd_compare(args: argparse.Namespace) -> int:
     if any(r["id"].startswith(_TRASH) for r in result["runs"]):
         # Two copies of one run agree on almost everything; how far each got is what tells
         # them apart.
-        rows += [["steps", *[_fmt_number(r["last_step"]) for r in result["runs"]]]]
+        rows += [["last step", *[_fmt_number(r["last_step"]) for r in result["runs"]]]]
     rows += [["backend", *[backend_label(r, short=True) for r in result["runs"]]]]
-    rows += [["time", *[_fmt_duration(r["duration_s"]) for r in result["runs"]]]]
+    # Two durations, each under its name: from launch to end with every wait between
+    # sessions, and the script's own training stretches. Unlabelled, one run's 8 s in
+    # `tt ls` stood beside its 24 s here (2026-12-21).
+    rows += [["wall time", *[_fmt_duration(r["duration_s"]) for r in result["runs"]]]]
+    rows += [["trained", *[_fmt_duration(training_duration(reader, None)) for reader in readers]]]
 
     energies = result["energy"]
     any_measured = any(e["measured"] for e in energies)
@@ -1814,7 +1856,7 @@ def cmd_tag(args: argparse.Namespace) -> int:
         raise SystemExit("tt tag: nothing to change")
     with open(reader.paths.annotations, "a", encoding="utf-8", newline="\n") as handle:
         handle.write(json_line(record) + "\n")
-    print(json.dumps(reader.annotations()))
+    print(safe_json(json.dumps(reader.annotations())))
     return 0
 
 
@@ -2603,23 +2645,11 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-# Commands that print text a run recorded, and so print it with control characters escaped.
-READS = frozenset(
-    {
-        "ls",
-        "show",
-        "metrics",
-        "compare",
-        "status",
-        "wait",
-        "logs",
-        "diagnose",
-        "energy",
-        "price",
-        "grid",
-        "region",
-    }
-)
+# Every command may print text a run recorded, and a run can come from someone else, so what
+# they print has its control characters escaped. Not the dashboard's server: it prints
+# nothing of a run's, and its library colours what it logs. A training's own output is
+# passed on as bytes and is not touched.
+UNESCAPED = frozenset({"serve"})
 
 
 def _is_detach_json(words: list[str]) -> bool:
@@ -2705,14 +2735,12 @@ def _handle_covered_error(exc: BaseException, words: list[str]) -> int:
             kind, code, hint, candidates = "error", 1, None, None
     if "--json" in words:
         print(json_document(_error_payload(kind, message, hint, candidates)))
-    print(safe_text(message) if words[0] in READS else message, file=sys.stderr)
+    print(safe_text(message), file=sys.stderr)
     return code
 
 
 def _handle_unexpected_error(exc: BaseException, words: list[str], covered: bool) -> int:
     detail = " ".join(str(exc).splitlines()).strip()
-    if words and words[0] in READS:
-        detail = safe_text(detail)
     summary = f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
     if covered and "--json" in words:
         print(json_document(_error_payload("internal", summary)))
@@ -2723,7 +2751,7 @@ def _handle_unexpected_error(exc: BaseException, words: list[str], covered: bool
         location = f"Crash log could not be written ({write_exc})"
     cmd = words[0] if words and not words[0].startswith("-") else ""
     prefix = f"tt {cmd}" if cmd else "tt"
-    print(f"{prefix}: unexpected error: {summary}", file=sys.stderr)
+    print(f"{prefix}: unexpected error: {safe_text(summary)}", file=sys.stderr)
     print(location, file=sys.stderr)
     print(
         f"Read it for anything private before attaching it to a bug report at {_ISSUES_URL}",
@@ -2750,11 +2778,19 @@ def main(argv: list[str] | None = None) -> int:
             print(OVERVIEW, end="")
             return 0
         args = build_parser().parse_args(words)
-        if words[0] in READS and "--json" not in words:
-            # These commands print what runs recorded; none of it may drive the terminal.
-            with contextlib.redirect_stdout(SafeStream(sys.stdout)):
-                return int(args.func(args) or 0)
-        return int(args.func(args) or 0)
+        if words[0] in UNESCAPED:
+            return int(args.func(args) or 0)
+        # None of what a run recorded may drive the terminal. A JSON document is left as it is,
+        # and is asked for by the parsed flag: a run or a script can be given `--json` as well.
+        # `pythonw` has no streams at all, and `print` passes over a stream that is None.
+        out, err = sys.stdout, sys.stderr
+        if out is not None and not getattr(args, "json", False):
+            out = SafeStream(out)
+        with (
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(None if err is None else SafeStream(err)),
+        ):
+            return int(args.func(args) or 0)
     except KeyboardInterrupt:
         return 130
     except UsageError as exc:
@@ -2767,14 +2803,17 @@ def main(argv: list[str] | None = None) -> int:
         if not isinstance(exc.code, str):
             raise
         if not covered:
+            text = safe_text(exc.code)  # it can quote what a run recorded, as above
             if isinstance(exc, Refusal) and words[0] in ("stop", "rm", "restore"):
-                print(str(exc), file=sys.stderr)
+                print(text, file=sys.stderr)
                 return exc.exit_code
+            if text != exc.code:
+                raise SystemExit(text) from None
             raise
         return _handle_covered_error(exc, words)
     except ReadError as exc:
         if not covered:
-            raise SystemExit(str(exc)) from None
+            raise SystemExit(safe_text(str(exc))) from None
         return _handle_covered_error(exc, words)
     except EnvironmentMissing as exc:
         # Raised before any run is written, from every command that launches: run, resume,

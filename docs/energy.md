@@ -254,7 +254,9 @@ A run that was recorded on another machine and brought here by `tt pull` or
 `tt import` is in the same position when that machine had no region set: it is
 given this machine's region, and the account says so in a line, because a rented
 machine is seldom where your desk is. Name where it ran with
-`tt energy RUN --region CODE`, or set the region on the machine that trains.
+`tt energy RUN --region CODE`, or set the region on the machine that trains. A
+region that came with such a run gives its carbon figure; its price is fetched only
+if this machine has a region with a price zone set or `--region` names one.
 The file travels with export and import and is covered by the trash seal like
 other optional JSON documents. `tt verify` treats it like declarations and
 provenance, which also have no individual creation-time hashes.

@@ -41,9 +41,10 @@ from .._util import (
     private_mkdir,
     program_on_path,
     read_json,
+    when_free,
 )
 from ..paths import ensure_store, runs_dir
-from ..store.bundle import _unsafe_part
+from ..store.bundle import _unsafe_path
 from ..store.layout import valid_run_id
 from ..store.shareable import LOCAL_STATUS_KEYS
 from ..store.trash import store_lock_if_free
@@ -162,7 +163,9 @@ _SKIPPED_MARK = "tt-pull-skipped: "
 
 
 def _skipped(stderr: bytes, excluded: set[str]) -> dict[str, list[list[Any]]]:
-    """The files the remote said were too large to send: `{run: [[path, size], ...]}`.
+    """The files the remote said it left out: `{run: [[path, size], ...]}`.
+
+    They are too large for a pull, or have a name `_unsafe_path` refuses.
 
     The line comes from the remote machine, so each entry is checked like a member's name
     before it is shown: it is only ever printed, never opened.
@@ -183,9 +186,11 @@ def _skipped(stderr: bytes, excluded: set[str]) -> dict[str, list[list[Any]]]:
                 continue
             run, _, rel = name.partition("/")
             parts = rel.split("/")
-            if not valid_run_id(run) or run in excluded or not rel.isprintable():
+            if not valid_run_id(run) or run in excluded:
                 continue
-            if "\\" in rel or any(_unsafe_part(part) for part in parts):
+            if not rel.isprintable():  # left out for that, so it is still named
+                rel = ascii(rel)[1:-1]
+            if any(part in ("", ".", "..") for part in parts):
                 continue
             out.setdefault(run, []).append([rel, size])
     return out
@@ -247,7 +252,7 @@ def _apply(
         run, *parts = member.name.split("/")
         if not valid_run_id(run) or run in excluded:
             raise PullError(f"refused: {member.name!r} is not a run this pull may write")
-        if not parts or any(_unsafe_part(part) for part in parts) or parts[0] in NEVER_SENT:
+        if not parts or _unsafe_path(parts) or parts[0] in NEVER_SENT:
             raise PullError(f"refused: unsafe path {member.name!r}")
         if wanted and run not in wanted:
             raise PullError(f"refused: {member.name!r} is not a run this pull asked for")
@@ -320,7 +325,15 @@ def _apply(
             temporary.unlink(missing_ok=True)
             with open(temporary, "xb") as handle:
                 handle.write(data)
-            os.replace(temporary, target)
+            # The dashboard may have the file open, which Windows takes as a reason to refuse.
+            try:
+                when_free(os.replace, temporary, target)
+            except PermissionError as exc:
+                # Not noted as pulled, so the next pull brings it again.
+                raise PullError(
+                    f"{member.name!r} could not be replaced here ({exc.strerror}); "
+                    "another program may have it open"
+                ) from None
         known[rel] = [size, mtime]
         entry = changed.setdefault(run, {"files": 0, "bytes": 0})
         entry["files"] += 1

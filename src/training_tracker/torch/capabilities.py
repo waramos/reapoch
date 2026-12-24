@@ -122,7 +122,11 @@ def _run_child(
     backend_name: str, only: list[str] | None, index: int = 0
 ) -> tuple[dict[str, Any] | None, int]:
     """Run checks in a child interpreter. Returns (result or None, exit code)."""
-    package_parent = str(Path(__file__).resolve().parents[2])
+    # Not `resolve()`: under `tt run` from an installed wheel this package is reached through
+    # a link in a directory of its own (`supervisor._sdk_path`). Following the link gives the
+    # launcher's site-packages, whose torch the child would import and check in place of the
+    # training environment's, and that answer is then stored for the device.
+    package_parent = str(Path(os.path.abspath(__file__)).parents[2])
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join(p for p in (package_parent, env.get("PYTHONPATH", "")) if p)
     command = [sys.executable, "-m", "training_tracker.torch.capabilities", backend_name]

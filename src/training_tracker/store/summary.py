@@ -12,13 +12,9 @@ from .reader import RunReader, _number, without_aborted_resumes
 
 def summarize(reader: RunReader) -> dict[str, Any]:
     row = stored_summary(reader)
-    if row["state"] not in TERMINAL_STATES:
-        points = reader.scalars()
-        if points:
-            step = points[-1].get("step", row["last_step"])
-            row["last_step"] = step if isinstance(step, int) else row["last_step"]
-        if row["started_at"] is not None:
-            row["duration_s"] = max(0.0, time.time() - row["started_at"])
+    live = row["state"] not in TERMINAL_STATES
+    if live and row["started_at"] is not None:
+        row["duration_s"] = max(0.0, time.time() - row["started_at"])
     if row["state"] == "stale":
         row["last_write_at"] = reader.last_activity() or None
     return row

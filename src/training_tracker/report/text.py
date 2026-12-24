@@ -11,6 +11,7 @@ from ..probes.metrics import metric_unit
 from ..store.compare import _object, provenance_section
 from ..store.reader import RunReader, _number
 from ..store.shareable import shareable_argv
+from ..store.summary import stale_duration_text, summarize
 from .common import (
     DASH,
     backend_label,
@@ -25,7 +26,6 @@ from .common import (
     last_values,
     metric_order,
     run_label,
-    summarize,
     timing_ms,
     timing_rows,
     what_changed_line,
@@ -78,7 +78,17 @@ def build_markdown(
 
     out += ["## Runs", ""]
     out += _table(
-        ["Run", "Name", "State", "Backend", "Device", "Framework", "Duration", "Steps", "Flags"],
+        [
+            "Run",
+            "Name",
+            "State",
+            "Backend",
+            "Device",
+            "Framework",
+            "Duration",
+            "Last step",
+            "Flags",
+        ],
         [
             [
                 s["id"],
@@ -264,16 +274,19 @@ def build_log_entry(reader: RunReader, baseline: RunReader | None) -> str:
     seed_text = "not recorded" if seed is None else str(seed)
     env_kind = summary.get("environment_kind") or "unknown"
     env_name = summary.get("environment") or "unknown"
-    # Used inside sentences ("... steps in 4 min on rocm"), so a short form.
+    # Used inside sentences ("... for 4 min on rocm"), so a short form.
     backend = (
         backend_label(summary, short=True) if summary.get("backend") else "an unverified backend"
     )
     device = summary.get("device_name") or "unknown device"
 
     steps = summary.get("last_step")
-    step_text = "an unknown number of" if steps is None else str(steps)
+    # Not how many steps were taken: a script that counts from 0 has taken one more.
+    step_text = "no step was logged" if steps is None else f"the last step logged was {steps}"
     duration = fmt_duration(summary.get("duration_s"))
     duration_text = "an unknown time" if duration == DASH else duration
+    if summary["state"] == "stale":  # to its last write: nobody saw it end
+        duration_text = stale_duration_text(summary, fmt_duration, short=True) or "an unknown time"
 
     launch = reader.launch()
     # A command that is not a list, or overrides that are not an object, are not recorded.
@@ -349,7 +362,7 @@ def build_log_entry(reader: RunReader, baseline: RunReader | None) -> str:
 
 ## What I actually did
 
-{step_text} steps in {duration_text} on {backend}
+Ran for {duration_text} on {backend}; {step_text}.
 
 ```
 {command_text}

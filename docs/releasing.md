@@ -17,7 +17,7 @@ These need the repository to be public, so they wait for that day.
 2. Set the version in `src/training_tracker/__init__.py`. It is the only place; the package metadata and `tt --version` read it from there.
 3. For the first release only, in the same commit: change every place that says the package is not on a package index. Until the name is yours on PyPI these stay as they are on purpose, because installing by name would fetch whatever a stranger had published under it.
    - `README.md`, "Install": give `pip install reapoch` and `pip install "reapoch[server]"` first, and the checkout route second.
-   - `docs/tutorial.md`, step 1, and `ARCHITECTURE.md` sections 18 and 21 ("not on a package index").
+   - `docs/tutorial.md`, step 1, and `ARCHITECTURE.md` sections 18 and 21 ("not on a package index"), and `docs/limits.md`, the entry on the package as built.
    - The message `tt serve` prints without its dependencies (`cmd_serve` in `src/training_tracker/launcher/cli.py`), and the test that pins it (`test_serve_without_its_dependencies_does_not_name_a_package_index` in `tests/test_privacy_capture.py`).
 4. Run the checks in [CONTRIBUTING.md](../CONTRIBUTING.md), then build and try the package as a stranger would:
 
@@ -29,7 +29,9 @@ These need the repository to be public, so they wait for that day.
    ```
 
 5. Rehearse on TestPyPI: on GitHub, Actions, then "Publish", then "Run workflow", with the target `testpypi`. Install from TestPyPI into a clean environment and run `tt demo`.
-6. Tag the commit (`v0.1.0`) and publish a GitHub release for the tag. That starts the `publish.yml` workflow, which builds once, and uploads to PyPI after the reviewer approves.
+6. Tag the commit with `v` and the version (`v0.1.0`) and publish a GitHub release for the tag. That starts the `publish.yml` workflow, which builds once, and uploads to PyPI after the reviewer approves. It stops if the tag is not `v` and the version in `src/training_tracker/__init__.py`, and a release marked as a pre-release is built and not uploaded.
+
+   For a pre-release version (`0.1.0a1`), mark the GitHub release as a pre-release too, then upload by hand: Actions, then "Publish", then "Run workflow", with the tag chosen under "Use workflow from" and the target `pypi`. The reviewer approves it as before. `pip install reapoch` takes a pre-release only while no final version is on PyPI; after that it needs `--pre`.
 7. Check the project's page on PyPI: the description, the links, and that the files carry attestations.
 
 ## What a release promises

@@ -16,7 +16,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from .._util import decode_number, private_mkdir, read_jsonl_from
+from .._util import decode_number, private_mkdir, read_jsonl_from, when_free
 from ..paths import ensure_store, index_path, runs_dir
 from ..sdk.config import flatten
 from ..store.compare import SUMMARY_VERSION
@@ -64,7 +64,7 @@ def _records_before(path: Path, end: int) -> list[Any]:
     if end <= 0:
         return []
     try:
-        with open(path, "rb") as handle:
+        with when_free(open, path, "rb") as handle:
             data = handle.read(end)
     except OSError:
         return []

@@ -18,7 +18,7 @@ from .._util import read_json
 from ..paths import queue_dir
 from ..store.control import read_stop
 from ..store.layout import TERMINAL_STATES
-from ..store.read_output import safe_text
+from ..store.read_output import safe_json, safe_text
 from ..store.reader import (
     MetricNotFound,
     RunAmbiguous,
@@ -195,7 +195,7 @@ def json_document(value: Any) -> str:
     try:
         # Most documents hold no non-finite number and are written as they are. json.dumps
         # refuses one that does, and the walk below replaces it and records where it was.
-        return json.dumps(value, ensure_ascii=False, allow_nan=False, default=str)
+        return safe_json(json.dumps(value, ensure_ascii=False, allow_nan=False, default=str))
     except ValueError:
         pass
 
@@ -220,7 +220,7 @@ def json_document(value: Any) -> str:
         return result
 
     result = [document(item) for item in value] if isinstance(value, list) else document(value)
-    return json.dumps(result, ensure_ascii=False, allow_nan=False, default=str)
+    return safe_json(json.dumps(result, ensure_ascii=False, allow_nan=False, default=str))
 
 
 def positive(text: str) -> int:

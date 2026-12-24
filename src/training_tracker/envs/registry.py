@@ -28,7 +28,7 @@ from types import ModuleType
 from typing import Any
 
 from .. import settings
-from .._util import atomic_write_json, is_link, warn
+from .._util import atomic_write_json, is_link, read_text, warn
 from ..launcher import envspec
 from .model import MARKER_FILE, REGISTRY_FILE, TOOLS
 
@@ -93,7 +93,7 @@ def registry_path() -> Path:
 def _load(path: Path) -> tuple[dict[str, Any], str | None]:
     """Every record in the file as it is written, and what is wrong with the file, if anything."""
     try:
-        text = path.read_text(encoding="utf-8")
+        text = read_text(path)
     except FileNotFoundError:
         return {}, None
     except OSError as exc:

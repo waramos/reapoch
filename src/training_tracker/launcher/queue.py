@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import settings
-from .._util import atomic_write_json, new_run_id, now, private_mkdir, read_json
+from .._util import atomic_write_json, new_run_id, now, private_mkdir, read_json, when_free
 from ..paths import ensure_store, queue_dir, runs_dir
 from ..sdk.config import redact, redact_argv
 from ..store.control import request_stop as request_run_stop
@@ -337,7 +337,7 @@ def _release_lock(lock: Path) -> None:
             info = read_json(lock, {})
             mine = isinstance(info, dict) and info.get("pid") == os.getpid()
             if mine and info.get("host") == socket.gethostname():
-                lock.unlink(missing_ok=True)
+                when_free(lock.unlink, True)
     except (RuntimeError, OSError):
         pass
 
@@ -506,7 +506,7 @@ def run_worker(
         idle_since: float | None = None
         while True:
             if _stop_path().exists():
-                _stop_path().unlink(missing_ok=True)
+                when_free(_stop_path().unlink, True)  # `tt queue stop` may still have it open
                 break
             if max_jobs is not None and len(ran) >= max_jobs:
                 break

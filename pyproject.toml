@@ -87,6 +87,7 @@ include = [
   "/CHANGELOG.md",
   "/.githooks",
   "/.secrets.baseline",
+  "/.github/workflows/publish.yml",
 ]
 
 [tool.ruff]

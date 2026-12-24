@@ -297,11 +297,17 @@ def _contexts():
     segmentation = spec.segmentation(
         request(), segmenter(), masks_x, masks_y, loss=dice_loss, groups=kinds
     )
+    torch.manual_seed(0)
+    table = torch.rand(24, 5, generator=torch.Generator().manual_seed(3))
+    mlp = torch.nn.Sequential(torch.nn.Linear(5, 8), torch.nn.ReLU(), torch.nn.Linear(8, 1))
     return {
         "bare": Context(model=classifier(), device="cpu"),
         "classification": spec.classification(request(), classifier(), images, labels),
         "classification with patching, steering and checkpoints": full,
         "segmentation": segmentation,
+        "regression on a table": spec.regression(
+            request(), mlp, table, table.sum(dim=1, keepdim=True)
+        ),
     }
 
 
@@ -311,6 +317,9 @@ def test_every_analysis_has_its_needs_listed():
         assert needs, name
         for need in needs:
             if need in ("judge", "history") or need.startswith(("checkpoints:", "extra.")):
+                continue
+            if need.startswith("inputs:"):
+                assert need in runner._INPUT_SHAPES, (name, need)
                 continue
             for field in need.split("|"):
                 assert field in Context.__dataclass_fields__, (name, field)
@@ -341,6 +350,15 @@ def test_the_check_agrees_with_what_the_analyses_do(tmp_path, which):
         assert plan["m_phate"][0].startswith("activations recorded during training")
     if which.endswith("checkpoints"):
         assert {"activation_patching", "steering", "trajectory", "timeline", "m_phate"} <= ready
+    if which.endswith("table"):
+        # A table has no image to draw a map on: the check says so before anything runs.
+        assert {"sharpness", "ablation", "dead_units", "unit_attribution"} <= ready
+        wanted = "inputs shaped (N, C, H, W) or (N, H, W) (the spec's are (N, 5))"
+        for name in ("attribution", "gradient_shap", "kernel_shap", "deep_shap"):
+            assert plan[name] == [wanted]
+        assert plan["feature_visualization"] == [
+            "inputs shaped (N, 1 or 3, H, W) (the spec's are (N, 5))"
+        ]
 
 
 def test_the_check_counts_the_runs_checkpoints_and_recorded_activations():

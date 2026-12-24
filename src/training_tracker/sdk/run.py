@@ -29,6 +29,7 @@ from .._util import (
     new_run_id,
     now,
     private_mkdir,
+    read_for_change,
     read_json,
     safe_join,
     sha256_file,
@@ -37,7 +38,7 @@ from .._util import (
 from ..paths import runs_dir
 from ..probes import Sampler
 from ..probes import provenance as prov
-from ..store.control import StopKind, read_stop
+from ..store.control import StopKind, cancel_stop, read_stop
 from ..store.layout import SCHEMA_VERSION, RunPaths
 from ..store.reader import find_run, run_being_written
 from ..store.trash import StoreBusy, _try_lock, _unlock, run_lock_if_free, store_lock
@@ -196,6 +197,10 @@ class Run:
         # Whether this session has written its `resume` event.
         self._resume_logged = False
         self._step = 0
+        # The step of the last point this session wrote, or None while it has written none.
+        self._last_logged: int | None = None
+        # Given back at the end by a session that logged nothing of its own.
+        self._earlier_step = previous_status.get("last_step") if resumed else None
         self._warned: set[str] = set()
         self._stop_checked_at = 0.0
         self._stop_requested: StopKind | None = None
@@ -292,6 +297,7 @@ class Run:
                 values[str(key)] = encode_number(number)
             if values:
                 self._scalars.append({"step": step, "t": now(), "m": values})
+                self._last_logged = step
         except Exception as exc:  # noqa: BLE001
             self._warn_once("log", f"log() failed and the record was dropped: {exc!r}")
 
@@ -540,7 +546,7 @@ class Run:
 
     def _amend_provenance(self, key: str, value: Any, *, clip: bool = True) -> None:
         try:
-            current = read_json(self.paths.provenance_json, {}) or {}
+            current = read_for_change(self.paths.provenance_json)
             current[key] = self._record_value(value) if clip else value
             atomic_write_json(self.paths.provenance_json, current)
         except Exception as exc:  # noqa: BLE001
@@ -725,7 +731,7 @@ class Run:
     # --- lifecycle -----------------------------------------------------------
 
     def _write_status(self, **changes: Any) -> None:
-        status = read_json(self.paths.status_json, {}) or {}
+        status = read_for_change(self.paths.status_json)
         status.update(changes)
         atomic_write_json(self.paths.status_json, status)
 
@@ -757,10 +763,13 @@ class Run:
                 warn(f"a run that did not start could not be closed cleanly: {exc!r}")
         if self._resume_logged:
             self.event("resume_aborted")
+        earlier = {} if self._earlier_step is None else {"last_step": self._earlier_step}
         try:
             if record:
                 self.event("run_end", status="failed", failure=failure)
-                self._write_status(state="failed", ended_at=now(), failure=failure)
+                self._write_status(state="failed", ended_at=now(), failure=failure, **earlier)
+            elif earlier:  # the rest is the supervisor's to write
+                self._write_status(**earlier)
         finally:
             self._closed = True
 
@@ -813,8 +822,14 @@ class Run:
                 "state": status,
                 "ended_at": now(),
                 "failure": self._failure,
-                "last_step": self._step,
             }
+            # The step of the last point logged, not the index the next one would have had:
+            # a script that numbers its steps from 1 was listed with one step more than it
+            # logged, and a running run with one fewer than the same run once finished. A
+            # session that logged nothing leaves what an earlier one recorded.
+            last = self._earlier_step if self._last_logged is None else self._last_logged
+            if last is not None:
+                changes["last_step"] = last
             if self._epochs is not None:
                 changes["epochs"] = self._epochs
             if peaks:
@@ -1234,6 +1249,10 @@ def _init(
             # exit code is the supervisor's to write: a reader waits for it to appear.
             **({} if supervised else {"supervisor_pid": None}),
             **({"exit_code": None} if not supervised and "exit_code" in previous else {}),
+            # The earlier session's, and only this one's own ending would replace it: a
+            # resumed run that was killed was listed at the step it had been resumed from.
+            # Where none is recorded, readers take the last point logged.
+            **({"last_step": None} if "last_step" in previous else {}),
             ended_at=None,
             failure=None,
             supervised=supervised,
@@ -1259,7 +1278,7 @@ def _init(
         # the launcher it has been removed already, before this process began, and one that
         # is here now was made for this session: a time limit that ran out during imports.
         if not supervised:
-            paths.stop_file.unlink(missing_ok=True)
+            cancel_stop(paths.stop_file)
         latest = run.checkpoints.latest_step()
         run.resume_step = latest
         from_step = latest if latest is not None else 0

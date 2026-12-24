@@ -16,7 +16,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
-from .._util import atomic_write_json, now, pid_alive, private_mkdir, read_json
+from .._util import atomic_write_json, now, pid_alive, private_mkdir, read_json, when_free
 from ..paths import runs_dir
 from ..store.layout import RunPaths, launch_lock_path
 from ..store.reader import run_process_alive
@@ -301,4 +301,4 @@ def launch_lock(run_id: str, backend: str | None) -> Iterator[None]:
                 and info.get("pid") == os.getpid()
                 and info.get("run_id") == run_id
             ):
-                lock.unlink(missing_ok=True)
+                when_free(lock.unlink, True)  # another launch may be reading whose it is

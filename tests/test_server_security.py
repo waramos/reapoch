@@ -801,7 +801,8 @@ def test_run_detail_has_no_host_user_process_id_or_local_path(private):
     recorded = private.run.status()
     assert (recorded["host"], recorded["pid"]) == (HOST, TRAINING_PID), "the file is kept"
     status = detail["status"]
-    assert status["state"] == "finished" and status["last_step"] == 1
+    # The one point it logged was at step 0.
+    assert status["state"] == "finished" and status["last_step"] == 0
     assert not {"host", "pid", "supervisor_pid"} & set(status)
     assert status["failure"]["message"] == "boom"
 

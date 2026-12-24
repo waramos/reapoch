@@ -35,6 +35,16 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+      # What is uploaded has the version this commit declares, whatever the tag says, and a
+      # version on PyPI can never be replaced. TestPyPI is a rehearsal and takes any branch.
+      - name: Check that the tag names the package's version
+        if: github.event_name == 'release' || inputs.target == 'pypi'
+        run: |
+          version=$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' src/training_tracker/__init__.py)
+          if [ "$GITHUB_REF_TYPE" != tag ] || [ -z "$version" ] || [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::PyPI takes the tag v$version of this commit, not $GITHUB_REF_TYPE $GITHUB_REF_NAME"
+            exit 1
+          fi
       - name: Install build tools
         run: python -m pip install build twine
       - name: Build sdist and wheel
@@ -67,7 +77,7 @@ jobs:
 
   publish_pypi:
     needs: build
-    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.target == 'pypi')
+    if: (github.event_name == 'release' && !github.event.release.prerelease) || (github.event_name == 'workflow_dispatch' && inputs.target == 'pypi')
     runs-on: ubuntu-latest
     environment: pypi
     permissions:

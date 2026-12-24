@@ -16,7 +16,7 @@ import tarfile
 
 import pytest
 
-from training_tracker import settings
+from training_tracker import _util, settings
 from training_tracker.launcher.cli import main
 from training_tracker.remote import pull as pull_mod
 from training_tracker.remote.pull import PullError, follow, pull_once
@@ -148,6 +148,48 @@ def test_a_second_pull_sends_only_what_is_new(stores):
     changed = pull_once(remote, home=here)
     assert changed == {RUN: {"files": 1, "bytes": len(line)}}  # the tail, not the file
     assert (here / "runs" / RUN / "metrics" / "scalars.jsonl").read_text().count("\n") == 4
+
+
+def test_a_pull_waits_for_a_file_the_dashboard_reads(stores, monkeypatch):
+    """Windows refuses to replace a file that another process has open at that moment."""
+    far, here, remote = stores
+    write_run(far)
+    status = here / "runs" / RUN / "status.json"
+    replace, refused = os.replace, []
+
+    def in_use(source, target):
+        if target == status and len(refused) < 2:
+            refused.append(target)
+            raise PermissionError(13, "Permission denied", str(target))
+        replace(source, target)
+
+    monkeypatch.setattr(_util, "_REFUSED_TRIES", 40)
+    monkeypatch.setattr(_util, "_REFUSED_DELAY_S", 0.0)
+    monkeypatch.setattr(os, "replace", in_use)
+    pull_once(remote, home=here)
+    assert len(refused) == 2 and status.is_file()
+
+
+def test_following_goes_on_after_a_file_that_stayed_in_use(stores, monkeypatch):
+    far, here, remote = stores
+    write_run(far)
+    status, replace, heard = here / "runs" / RUN / "status.json", os.replace, []
+
+    def in_use(source, target):
+        if target == status and not heard:
+            raise PermissionError(13, "Permission denied", str(target))
+        replace(source, target)
+
+    monkeypatch.setattr(os, "replace", in_use)
+    ended = follow(
+        remote,
+        lambda changed, error: heard.append((changed, error)),
+        interval=0,
+        stop=lambda: len(heard) >= 2,
+        home=here,
+    )
+    assert ended == 0 and "status.json' could not be replaced here" in heard[0][1]
+    assert heard[1][1] is None and status.is_file()
 
 
 def test_checkpoints_come_only_when_asked(stores):
@@ -349,7 +391,7 @@ def test_a_skipped_name_from_the_remote_is_checked_before_it_is_shown(stores):
     ])  # fmt: skip
     stderr = b"a banner\ntt-pull-skipped: " + said.encode() + b"\ntt-pull-skipped: {not json\n"
     changed = pull_once(remote, home=here, run_command=answering(archive(run_file), stderr=stderr))
-    assert changed[RUN]["skipped"] == [["checkpoints/big.pt", 5]]
+    assert changed[RUN]["skipped"] == [["checkpoints/big.pt", 5], ["bell\\x07.pt", 5]]
 
 
 def test_a_local_run_with_the_same_id_is_never_overwritten(stores):
@@ -432,6 +474,8 @@ def test_a_pull_that_stops_part_of_the_way_leaves_the_run_marked(stores):
         ("not-a-run/run.json", b"{}", tarfile.REGTYPE, None),
         (f"{RUN}/control/stop", b"step", tarfile.REGTYPE, None),
         (f"{RUN}/.git/config", b"x", tarfile.REGTYPE, None),
+        # With `objects/` and `refs/` beside it, git takes the run itself for a repository.
+        (f"{RUN}/HEAD", b"ref: refs/heads/main\n", tarfile.REGTYPE, None),
         # The same files as launch.json, status.json and control/ where case is not kept.
         (f"{RUN}/LAUNCH.JSON", b'{"command": ["evil"]}', tarfile.REGTYPE, None),
         (f"{RUN}/Status.json", b'{"pid": 1}', tarfile.REGTYPE, None),

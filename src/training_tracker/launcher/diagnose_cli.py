@@ -54,7 +54,11 @@ def render(report: dict[str, Any]) -> str:
     else:
         lines.append("  nothing")
     checks = report["checks"]
-    lines.append(f"  {checks['ran']} of {checks['total']} checks could run")
+    partly = checks.get("partly") or 0
+    lines.append(
+        f"  {checks['ran']} of {checks['total']} checks could run"
+        + (f", {partly} of them only in part (listed above)" if partly else "")
+    )
     run = report["run"]
     lines.append(f"\n  next: tt metrics {run} NAME for a curve,")
     lines.append(f"    tt compare {run} OTHER to set it beside another run")

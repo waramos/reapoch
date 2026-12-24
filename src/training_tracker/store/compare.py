@@ -12,6 +12,7 @@ from .declarations import best as best_declared
 from .declarations import load as load_declarations
 from .declarations import primary_result
 from .energy import configured_energy_settings, run_energy
+from .layout import TERMINAL_STATES
 from .reader import RunReader, _number
 from .shareable import shareable_name
 
@@ -128,6 +129,19 @@ def _failure_summary(failure: Any) -> Any:
     return failure
 
 
+def _last_step(reader: RunReader, state: str, recorded: Any) -> Any:
+    """The step a run ended on: the one recorded at its end, or else that of its last point.
+
+    Only the script's own ending records one. A run that is still going, or that was
+    killed, has none or an old one, and the points it logged are there.
+    """
+    if recorded is not None and state in TERMINAL_STATES:
+        return recorded
+    points = reader.scalars()
+    step = points[-1].get("step") if points else None
+    return step if isinstance(step, int) and not isinstance(step, bool) else recorded
+
+
 def summarize(reader: RunReader) -> dict[str, Any]:
     """The fields of a run that every listing and comparison needs.
 
@@ -176,6 +190,7 @@ def summarize(reader: RunReader) -> dict[str, Any]:
         }
     )
     source = reader.untrusted_source()
+    state = reader.state()
     summary = {
         "summary_version": SUMMARY_VERSION,
         "result": primary_result(reader),
@@ -187,7 +202,7 @@ def summarize(reader: RunReader) -> dict[str, Any]:
         "note": annotations["note"],
         "archived": annotations["archived"],
         "created": meta.get("created"),
-        "state": reader.state(),
+        "state": state,
         "stop_requested": read_stop(reader.paths.stop_file),
         "started_at": started,
         "ended_at": ended,
@@ -195,7 +210,7 @@ def summarize(reader: RunReader) -> dict[str, Any]:
         "exit_code": status.get("exit_code"),
         # The traceback stays in status.json: listings and the index need only the summary.
         "failure": _failure_summary(status.get("failure")),
-        "last_step": status.get("last_step"),
+        "last_step": _last_step(reader, state, status.get("last_step")),
         "peaks": peaks,
         "question": meta.get("question"),
         "prediction": meta.get("prediction"),
@@ -429,8 +444,58 @@ def _code_identity(code: dict[str, Any]) -> dict[str, Any]:
     return known
 
 
+def _environment_identity(environments: list[dict[str, Any]]) -> list[Any]:
+    """What decides whether the runs' environments differ: one value for each run.
+
+    A pixi environment's fingerprint hashes the whole lockfile, which covers every
+    environment of the project: adding a second one changed the fingerprint of the first,
+    and two runs with the same packages were listed as differing in their environment
+    (2026-12-21). Where every run recorded the lockfile's entry for its own environment,
+    that entry and the environment's name decide. Otherwise the fingerprint does, as before.
+    """
+    parts = [e.get("lock_environment_sha256") for e in environments]
+    if all(isinstance(part, str) and part for part in parts):
+        return [
+            [e.get("kind"), e.get("name"), part]
+            for e, part in zip(environments, parts, strict=True)
+        ]
+    return [e.get("fingerprint") for e in environments]
+
+
+def _lockfile_caution(readers: list[RunReader], provenances: list[dict]) -> list[dict]:
+    """Said once when the fingerprints differ and the recorded Python packages do not.
+
+    Runs from before the lockfile's entry was recorded cannot be told apart any better:
+    the lockfile may have changed for another environment, or in a package that is not a
+    Python one. The difference stays listed, with what is known about it.
+    """
+    environments = [provenance_section(p, "environment") for p in provenances]
+    identity = _environment_identity(environments)
+    frozen = [e.get("freeze_sha256") for e in environments]
+    if (
+        not _differing(identity)
+        or identity != [e.get("fingerprint") for e in environments]
+        or any(e.get("kind") != "pixi" for e in environments)
+        or not all(isinstance(value, str) and value for value in frozen)
+        or _differing(frozen)
+        or _differing([e.get("name") for e in environments])
+    ):
+        return []
+    text = (
+        "The environment fingerprints differ, but these runs recorded the same list of "
+        "installed Python packages. A pixi lockfile covers every environment of its project, "
+        "so a change to another environment changes this fingerprint too. A package that is "
+        "not a Python package may still differ."
+    )
+    # One for each run, as every caution names the run it is about.
+    return [
+        {"run": reader.id, "section": "environment", "kind": "lockfile_only", "text": text}
+        for reader in readers
+    ]
+
+
 def _provenance_cautions(readers: list[RunReader], provenances: list[dict]) -> list[dict]:
-    cautions = []
+    cautions = _lockfile_caution(readers, provenances)
     for reader, provenance in zip(readers, provenances, strict=True):
         code = provenance_section(provenance, "code")
         found = []
@@ -599,9 +664,15 @@ def _difference_rows(
         "gpu_driver": [h.get("gpu_driver_fingerprint") or h.get("gpu_driver") for h in hardwares],
     }
 
+    environment_identity = _environment_identity(
+        [provenance_section(p, "environment") for p in provenances]
+    )
+
     def differs(section: str, name: str, values: list[Any]) -> bool:
         if section == "hardware" and name in hardware_identity:
             return _differing(hardware_identity[name])
+        if section == "environment" and name == "fingerprint":
+            return _differing(environment_identity)
         # A run from before the code identity was recorded has nothing to compare.
         unknowable = section == "code" and name in _CODE_IDENTITY
         return _differing_known(values) if unknowable else _differing(values)

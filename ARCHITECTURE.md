@@ -628,7 +628,7 @@ Written once to `provenance.json` at init:
 |---|---|
 | Code | Git commit, branch, dirty flag, the SHA-256 of the uncommitted diff, the number of untracked files with a hash over their names and sizes (never the names or the contents), and the diff itself saved as `artifacts/dirty.patch` when it is not empty, it is at most 5 MB and `capture.git_patch` is on; on a machine with no checkout, the commit and dirty flag a launcher passes in `REAPOCH_LAUNCH_GIT_COMMIT` and `REAPOCH_LAUNCH_GIT_DIRTY`, recorded with `source: "launcher"` and with no branch, diff or patch |
 | Command | Argument vector with credential values replaced (section 19), working directory relative to the repo root, entry script |
-| Environment | Environment kind (`pixi`, `venv`, `python`), its name without a directory, SHA-256 of `pixi.lock` or of the installed-package list, Python version, installed package list with versions |
+| Environment | Environment kind (`pixi`, `venv`, `python`), its name without a directory, SHA-256 of `pixi.lock` and of that file's entry for the environment the run used (`lock_environment_sha256`), or of the installed-package list, Python version, installed package list with versions |
 | Hardware | CPU model and core counts, RAM size and speed, GPU name, driver version, VRAM, OS build |
 | Backend | The descriptor from section 8, which carries the torch version and build string |
 | Environment variables | Those on the allow-list below that are not in `VIRTUAL_ENV`, `TT_HOME`, or `TT_RUN_DIR` and whose value does not hold a local path, with credential values replaced by `<redacted>` |
@@ -637,7 +637,7 @@ Written once to `provenance.json` at init:
 | Settings | The capture, checkpoint and run settings in effect, and the names of the settings layers they came from. The `[capture]` settings can leave the diff, the package list, the environment variables and the `local` block out of this snapshot (docs/configuration.md). |
 | `local` | What identifies the machine and the user: see below |
 
-A **hardware fingerprint** (hash of GPU, driver, OS family and CPU) and an **environment fingerprint** (hash of the pixi environment name and lockfile, or of the environment kind and installed-package list) let the dashboard group runs by machine state and show exactly which of code, config, environment, or hardware differs between two runs.
+A **hardware fingerprint** (hash of GPU, driver, OS family and CPU) and an **environment fingerprint** (hash of the pixi environment name and lockfile, or of the environment kind and installed-package list) let the dashboard group runs by machine state and show exactly which of code, config, environment, or hardware differs between two runs. One `pixi.lock` covers every environment of a project, so its hash, and the fingerprint, change when any of them does. Whether two runs' environments differ is therefore decided by `lock_environment_sha256` and the environment's name where every run compared recorded it, and by the fingerprint otherwise; runs from before it was recorded whose fingerprints differ and whose installed Python packages are the same are listed as differing, with a caution that says so.
 
 Environment variables are captured from an allow-list only: `PIXI_ENVIRONMENT_NAME`, `CUDA_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES`, `VIRTUAL_ENV`, and names starting with `PYTORCH_` or `TT_`. Nothing else from the environment is recorded.
 

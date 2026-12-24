@@ -98,6 +98,62 @@ def git_info(cwd: Path | None = None) -> tuple[dict[str, Any], str | None]:
     return info, patch
 
 
+def _names_a_filter(cwd: Path) -> bool:
+    """Whether the repository's own configuration names a program that filters file contents.
+
+    True when git does not say, as one older than 2.26 cannot. A filter in the user's own
+    configuration, where `git lfs install` puts its, is the user's choice and does not count.
+    Git LFS then starts the extensions it finds configured, so one the repository names does.
+    """
+    pattern = r"^(filter|lfs\.extension)\..*\.(clean|process)$"
+    listed = run_git(["config", "--show-scope", "--name-only", "--get-regexp", pattern], cwd)
+    if listed is None or listed.returncode not in (0, 1):  # 1: no such key
+        return True
+    scopes = {line.split("\t", 1)[0] for line in listed.stdout.splitlines() if line}
+    return not scopes <= {"system", "global", "command"}
+
+
+def _has_a_submodule(root: Path) -> bool:
+    """Whether another repository is checked out inside this one. True when git does not say."""
+    listed = run_git(["ls-files", "--stage", "-z"], root)
+    if listed is None or listed.returncode != 0:
+        return True
+    places = [
+        root / entry.split("\t", 1)[-1]
+        for entry in listed.stdout.split("\0")
+        if entry.startswith("160000 ")
+    ]
+    # One that is not checked out is an empty directory. A name that was not read as git
+    # wrote it (on Windows, outside UTF-8 mode) leads nowhere, and that says nothing either.
+    return any(not place.is_dir() or (place / ".git").exists() for place in places)
+
+
+def read_only_git_info(cwd: Path | None = None) -> dict[str, Any]:
+    """The commit of a directory and whether its files are changed, for a command that only reads.
+
+    To compare a file with what was committed, git runs the filter program the repository's
+    configuration names for it. A launch is about to run the directory's code in any case;
+    `tt repro` and the dashboard are not, and the directory may be someone else's archive.
+    So where the repository names such a program the files are not compared, and `dirty` is
+    None. Nor is git sent into a submodule, which has a configuration of its own: with one
+    checked out, a repository that shows no change is not known to be clean.
+    """
+    cwd = Path(cwd or Path.cwd())
+    # The way up to its top (`../..`, or nothing) and not the path, which outside UTF-8 mode
+    # is misread on Windows when a folder's name has an accent.
+    up = _git(["rev-parse", "--show-cdup"], cwd)
+    if up is None or _git(["rev-parse", "--show-toplevel"], cwd) is None:
+        return {"available": False}
+    dirty = None
+    if not _names_a_filter(cwd):
+        status = _git(["status", "--porcelain", "--ignore-submodules=dirty"], cwd)
+        if status:
+            dirty = True
+        elif status is not None and not _has_a_submodule(cwd / up):
+            dirty = False
+    return {"available": True, "commit": _git(["rev-parse", "HEAD"], cwd), "dirty": dirty}
+
+
 def capture_code(cwd: Path | None = None) -> tuple[dict[str, Any], str | None]:
     """Record code for a run, accepting a launcher's report outside a checkout."""
     code, patch = git_info(cwd)
@@ -138,6 +194,35 @@ def command_info(git_root: str | None = None) -> dict[str, Any]:
     }
 
 
+def pixi_lock_part(lock: Path, name: str) -> str | None:
+    """Hash of what a pixi lockfile says of the environment `name`, or None if it has no
+    such entry or cannot be read.
+
+    One lockfile covers every environment of a project. An environment's entry under
+    `environments:` lists its channels and the exact package files it installs for each
+    platform, so it changes when that environment does and not when another is added.
+    The entry is taken as text, by its indentation: the standard library reads no YAML,
+    and pixi writes the file in one layout.
+    """
+    try:
+        lines = lock.read_text(encoding="utf-8").splitlines()
+        start = lines.index("environments:")
+    except (OSError, ValueError):
+        return None
+    part: list[str] | None = None
+    for line in lines[start + 1 :]:
+        if line and not line.startswith(" "):
+            break  # the next top-level key
+        if line.startswith("  ") and not line.startswith("   "):
+            if part is not None:
+                break  # the next environment
+            if line.strip() in (f"{name}:", f"'{name}':", f'"{name}":'):
+                part = []
+        elif part is not None:
+            part.append(line.rstrip())
+    return sha256_text("\n".join(part)) if part else None
+
+
 def environment_info() -> dict[str, Any]:
     """Which environment this interpreter belongs to, and a hash that pins it."""
     # Each `dist.metadata` reads and parses the file again, and `dist.version` is one more.
@@ -157,6 +242,10 @@ def environment_info() -> dict[str, Any]:
         info["name"] = pixi_env
         lock = Path(manifest).parent / "pixi.lock"
         info["lock_sha256"] = sha256_file(lock) if lock.is_file() else None
+        # The file's own hash, and so the fingerprint, changes when any environment of the
+        # project does. This one is of the environment the run used, and is what two runs
+        # are compared by.
+        info["lock_environment_sha256"] = pixi_lock_part(lock, pixi_env)
         info["fingerprint"] = sha256_text(f"pixi|{pixi_env}|{info['lock_sha256']}")[:12]
     else:
         info["kind"] = "venv" if sys.prefix != sys.base_prefix else "python"

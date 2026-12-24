@@ -237,7 +237,7 @@ The same checks apply to names read from files in a run directory, which may hav
   "provenance": {
     "code": {available, commit, branch, dirty, changed_files, source?},
     "command": {argv, entry, cwd_in_repo},
-    "environment": {kind, name, python, fingerprint, freeze_sha256, lock_sha256?, package_count, launched_as?: {kind, name?}},
+    "environment": {kind, name, python, fingerprint, freeze_sha256, lock_sha256?, lock_environment_sha256?, package_count, launched_as?: {kind, name?}},
     "hardware": {gpu, gpu_driver, gpu_vram_mb, cpu, cpu_cores, cpu_threads, ram_gb, os, os_name, fingerprint, ...},
     "env_vars": {...},
     "datasets": {alias: {sha256, files, bytes, method}},

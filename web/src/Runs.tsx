@@ -341,7 +341,7 @@ export function Runs() {
                 {header("backend", "Backend")}
                 {header("device_name", "Device")}
                 {header("duration", "Time", true)}
-                {header("last_step", "Steps", true)}
+                {header("last_step", "Last step", true)}
                 {columns.map((column) => (
                   <th key={column} className="num sortable">
                     <button

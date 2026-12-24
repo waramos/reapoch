@@ -371,6 +371,7 @@ def energy_account(
         reader = gpu_or_reader
     gpu = gpu_energy(gpu_or_reader) if isinstance(gpu_or_reader, RunReader) else dict(gpu_or_reader)
     settings_from = "option" if location_override or intensity_override else "configuration"
+    region_here, region_from_run = region, False
     if reader is not None and not location_override:
         recorded = reader.grid()
         if (
@@ -384,6 +385,7 @@ def energy_account(
             region = region if isinstance(region, str) else None
             country = country if isinstance(country, str) else None
             settings_from = "option" if intensity_override else "run"
+            region_from_run = True
     plan = None
     region_problem = None
     if region or country:
@@ -395,6 +397,17 @@ def energy_account(
             region_problem = str(exc)
     ignored_country = bool(plan and region and country)
     from_region = bool(plan and plan["price"] and not price_source and not suppress_region_price)
+    # Prices are fetched for a region somebody here picked. One that came with another
+    # person's run is not, or looking at that run would send a request nobody asked for.
+    # Nor does one picked here that has no price zone ask for prices.
+    region_unasked = False
+    if from_region and region_from_run and reader.is_imported():
+        try:
+            region_unasked = not (region_here and regions.resolve(region_here)["price"])
+        except ValueError:
+            region_unasked = True
+    if region_unasked:
+        from_region = False
     if from_region:
         price_source = plan["price"]["source"]
     other_w = _validate_non_negative("other_watts", other_watts)
@@ -487,6 +500,11 @@ def energy_account(
         hints.append(region_problem)
     if ignored_country:
         hints.append("energy.country is ignored in favour of energy.region.")
+    if region_unasked:
+        hints.append(
+            "The region came with this run from another machine, so no price was fetched for "
+            "it (tt energy RUN --region CODE fetches one)."
+        )
     if (
         reader is not None
         and settings_from == "configuration"

@@ -273,6 +273,7 @@ def test_the_example_trains_on_a_share_of_its_data_and_records_it(tiny, monkeypa
         "seed": 0,
     }
     # Two batches of four an epoch in place of four: four steps in two epochs, not eight.
-    assert run.status()["last_step"] == 4
+    # They are numbered from 0, so the last one logged is step 3.
+    assert run.status()["last_step"] == 3
     with pytest.raises(ValueError, match="unknown schedule"):
         train(monkeypatch, tiny, "schedule=cosine")

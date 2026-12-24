@@ -724,9 +724,9 @@ def test_reproduce_does_not_follow_places_an_imported_run_recorded(store, tmp_pa
 
     def fake_git_info(cwd=None):  # noqa: ANN001, ANN202
         asked.append(cwd)
-        return {"available": False}, None
+        return {"available": False}
 
-    monkeypatch.setattr(provenance_probe, "git_info", fake_git_info)
+    monkeypatch.setattr(provenance_probe, "read_only_git_info", fake_git_info)
 
     atomic_write_json(reader.paths.launch_json, {"cwd": str(elsewhere), "command": ["a", "b"]})
     checks = {check["name"] for check in lineage.reproduce(reader)["checks"]}

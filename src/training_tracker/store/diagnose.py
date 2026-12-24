@@ -25,7 +25,7 @@ from .declarations import load as load_declarations
 from .read_output import frame_info, read_logs, recorded_traceback, traceback_info
 from .reader import RunReader, _number, run_process_alive
 from .retention import saves
-from .summary import stale_duration_text, summarize
+from .summary import stale_duration_text, summarize, training_duration
 
 SCHEMA = 1
 MESSAGE_LIMIT = 300
@@ -254,16 +254,26 @@ def _completion(reader: RunReader, info: dict[str, Any]) -> dict[str, Any]:
         parts.append(f"exit code {data(exit_code)}")
     elif state in ("failed", "finished", "stopped"):
         parts.append("no exit code recorded")
+    # Two durations: from the launch to the end, with the environment's start, the imports
+    # and any wait between sessions, and the script's own stretches from `tt.init` to its
+    # end, which is what `tt ls` lists. One of them alone read as a disagreement with the
+    # other command (2026-12-21).
+    trained = training_duration(reader, None) if state != "stale" else None
+    both = duration is not None and trained is not None and abs(duration - trained) >= 1.0
     if duration is not None:
-        parts.append(f"ran {stale_duration_text(info, seconds) or seconds(duration)}")
+        text = f"ran {stale_duration_text(info, seconds) or seconds(duration)}"
+        if both:
+            text += f" from launch to end ({seconds(trained)} of it in the script's own sessions)"
+        parts.append(text)
     facts.append(
         _fact(
             "state",
             "The run is " + ", ".join(parts) + ".",
-            "status.json",
+            "status.json; events.jsonl" if both else "status.json",
             state=state,
             exit_code=exit_code,
             duration_s=duration,
+            training_s=trained,
             started_at=info["started_at"],
             ended_at=info["ended_at"],
         )
@@ -1198,14 +1208,17 @@ def diagnose(reader: RunReader) -> dict[str, Any]:
         if sections["completion"]["failed"]
         or c not in ("completion.failure", "completion.failure_location")
     ]
-    # A check that ran for some metrics and not others still ran.
+    # A check that ran for some metrics and not others still ran. It is counted apart as
+    # well: "11 of 11 checks could run" under an entry that says what one of them could
+    # not assess read as a contradiction (2026-12-21).
     ran = [c for c in applicable if c not in failed_checks or _partly_ran(c, sections)]
+    partly = [c for c in ran if c in failed_checks]
     result = {
         "schema": SCHEMA,
         "run": reader.id,
         **sections,
         "not_assessed": skipped,
-        "checks": {"ran": len(ran), "total": len(applicable)},
+        "checks": {"ran": len(ran), "total": len(applicable), "partly": len(partly)},
     }
     source = reader.untrusted_source()
     if source is not None:

@@ -19,8 +19,9 @@ store's run directories since the last pull:
 
 Each tar member is named `RUN_ID/PATH` and carries its offset, the file's
 size and its modification time in PAX headers. The request's limits bound
-how much one pull may send. A file with more to send than one file's limit is
-left out and named on standard error, in one line that starts `tt-pull-skipped: `.
+how much one pull may send. A file with more to send than one file's limit, or
+with a name the receiver refuses, is left out and named on standard error, in one
+line that starts `tt-pull-skipped: `.
 """
 
 import io
@@ -39,6 +40,37 @@ NEVER_SENT = ("control",)
 LEFT_MEMBER = "tt-checkpoints-left"
 
 
+_DEVICE = re.compile(
+    r"(con|prn|aux|nul|conin\$|conout\$|(com|lpt)[0-9\u00b9\u00b2\u00b3]) *(\..*)?"
+)
+_SHORT_NAME = re.compile(r"[^.~]{1,6}~[0-9]")
+_HIDDEN = re.compile("[\x00-\x1f\x7f-\x9f\u200c-\u200f\u202a-\u202e\u206a-\u206f\ufeff]")
+
+
+def _refused(rel):
+    """Whether the receiver takes no file of this name.
+
+    The rules are those of `_unsafe_path` in `store/bundle.py` and `_apply` in `pull.py`. One
+    such file would end the pull, and every pull after it, with the rest unsent.
+    """
+    parts = rel.split("/")
+    folded = rel.lower()
+    if folded != rel and (
+        folded in ("launch.json", "status.json") or folded.split("/")[0] in NEVER_SENT
+    ):
+        return True
+    return parts[-1].lower() == "head" or any(
+        ":" in part
+        or "\\" in part
+        or part != part.rstrip(". ")
+        or _HIDDEN.search(part) is not None
+        or _SHORT_NAME.match(part) is not None
+        or _DEVICE.fullmatch(part.lower()) is not None
+        or part.lower() in (".git", "git~1")
+        for part in parts
+    )
+
+
 def _is_link(path):
     """A symbolic link, or on Windows a junction or other redirection."""
     try:
@@ -51,8 +83,8 @@ def _is_link(path):
 def _changes(run_dir, known, checkpoints, max_file_bytes, skipped, left=None):
     """`(relative path, path, offset, size, mtime_ns)` for each file to send.
 
-    A file too large to send is added to `skipped` as `(relative path, size)`. `left`, when
-    given, counts the checkpoint files that stay behind.
+    One too large to send, or whose name the receiver refuses, is added to `skipped` as
+    `(relative path, size)`. `left`, when given, counts the checkpoint files that stay behind.
     """
     out = []
     for dirpath, dirnames, filenames in os.walk(run_dir, followlinks=False):
@@ -92,7 +124,7 @@ def _changes(run_dir, known, checkpoints, max_file_bytes, skipped, left=None):
                 offset = previous[0]
             # The limit is on what is sent, not on the file: a log that has grown past it
             # still sends its new lines.
-            if size - offset > max_file_bytes:
+            if size - offset > max_file_bytes or _refused(rel):
                 skipped.append((rel, size))
                 continue
             out.append((rel, path, offset, size, mtime))
