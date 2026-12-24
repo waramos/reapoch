@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from typing import Literal
 
-from .._util import atomic_write_json, private_mkdir
+from .._util import atomic_write_json, private_mkdir, read_text, when_free
 
 StopKind = Literal["step", "epoch"]
 
@@ -14,7 +14,7 @@ StopKind = Literal["step", "epoch"]
 def read_stop(path: Path) -> StopKind | None:
     """Read a request, preserving empty legacy files and failing safe on bad content."""
     try:
-        content = path.read_text(encoding="utf-8")
+        content = read_text(path)
     except FileNotFoundError:
         return None
     except (OSError, UnicodeError):
@@ -39,7 +39,7 @@ def request_stop(path: Path, kind: StopKind = "step") -> None:
 def cancel_stop(path: Path) -> bool:
     """Withdraw a request, returning whether there was a control file to remove."""
     try:
-        path.unlink()
+        when_free(path.unlink)  # Windows refuses while the training reads it
     except FileNotFoundError:
         return False
     return True

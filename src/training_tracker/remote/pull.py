@@ -41,6 +41,7 @@ from .._util import (
     private_mkdir,
     program_on_path,
     read_json,
+    when_free,
 )
 from ..paths import ensure_store, runs_dir
 from ..store.bundle import _unsafe_path
@@ -324,7 +325,15 @@ def _apply(
             temporary.unlink(missing_ok=True)
             with open(temporary, "xb") as handle:
                 handle.write(data)
-            os.replace(temporary, target)
+            # The dashboard may have the file open, which Windows takes as a reason to refuse.
+            try:
+                when_free(os.replace, temporary, target)
+            except PermissionError as exc:
+                # Not noted as pulled, so the next pull brings it again.
+                raise PullError(
+                    f"{member.name!r} could not be replaced here ({exc.strerror}); "
+                    "another program may have it open"
+                ) from None
         known[rel] = [size, mtime]
         entry = changed.setdefault(run, {"files": 0, "bytes": 0})
         entry["files"] += 1

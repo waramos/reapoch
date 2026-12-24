@@ -15,11 +15,13 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
+
+_T = TypeVar("_T")
 
 _ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz"
 
@@ -185,12 +187,63 @@ def _brackets(raw: str | bytes) -> int:
     return raw.count("[") + raw.count("{")
 
 
+# Windows refuses to open a file while another process replaces or deletes it, and to
+# replace or delete one that another process has open. Either lasts milliseconds, so a
+# refusal is asked about again: 40 times over a fifth of a second. Elsewhere a refusal is
+# about permissions and stays.
+_REFUSED_TRIES = 40 if os.name == "nt" else 1
+_REFUSED_DELAY_S = 0.005
+
+
+def when_free(
+    action: Callable[..., _T], *args: Any, tries: int | None = None, delay: float | None = None
+) -> _T:
+    """Do `action(*args)`, again for a short while if it raises PermissionError."""
+    for _ in range((_REFUSED_TRIES if tries is None else tries) - 1):
+        try:
+            return action(*args)
+        except PermissionError:
+            time.sleep(_REFUSED_DELAY_S if delay is None else delay)
+    return action(*args)
+
+
+def read_text(path: Path, encoding: str = "utf-8", delay: float | None = None) -> str:
+    """The text of a file that another process may be replacing at this moment."""
+    path = Path(path)
+
+    def read() -> str:
+        try:
+            return path.read_text(encoding=encoding)
+        except PermissionError:
+            # Windows says the same of a directory, which no waiting makes a file.
+            if path.is_dir():
+                raise IsADirectoryError(errno.EISDIR, "is a directory", str(path)) from None
+            raise
+
+    return when_free(read, delay=delay)
+
+
 def read_json(path: Path, default: Any = None) -> Any:
     """Read a JSON file, returning `default` if it is missing, unreadable or too deep."""
     try:
-        return loads(Path(path).read_text(encoding="utf-8"))
+        return loads(read_text(path))
     except (OSError, ValueError):
         return default
+
+
+def read_for_change(path: Path) -> dict[str, Any]:
+    """The JSON object in a file that is about to be changed and written back.
+
+    Empty if the file is missing or is not JSON. A file Windows refuses is neither: written
+    back as an empty one it would lose every field but those being changed. So this waits as
+    long as `atomic_write_text` does, and then raises PermissionError as that would.
+    """
+    try:
+        return loads(read_text(path, delay=0.05)) or {}
+    except (OSError, ValueError) as exc:
+        if isinstance(exc, PermissionError) and _REFUSED_TRIES > 1:
+            raise
+        return {}
 
 
 # --- paths -----------------------------------------------------------------
@@ -325,7 +378,10 @@ def durable_replace(tmp: Path, final: Path, replace=None) -> OSError | None:
             os.fsync(handle.fileno())
     except OSError as exc:
         error = exc
-    (replace or os.replace)(tmp, final)
+    if replace is None:
+        when_free(os.replace, tmp, final, delay=0.05)
+    else:
+        replace(tmp, final)
     if os.name != "nt":
         try:
             descriptor = os.open(final.parent, os.O_RDONLY)
@@ -353,15 +409,11 @@ def atomic_write_text(path: Path, text: str, retries: int = 40, delay: float = 0
     # requests to the server can, must not write over each other's unfinished copy.
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     tmp.write_text(text, encoding="utf-8", newline="\n")
-    for attempt in range(retries):
-        try:
-            os.replace(tmp, path)
-            return
-        except PermissionError:
-            if attempt == retries - 1:
-                tmp.unlink(missing_ok=True)
-                raise
-            time.sleep(delay)
+    try:
+        when_free(os.replace, tmp, path, tries=retries, delay=delay)
+    except PermissionError:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def atomic_write_json(path: Path, obj: Any) -> None:
@@ -382,7 +434,7 @@ def read_jsonl_from(
     # adds a tenth to the time it takes to read a long line of metrics.
     parse = json.loads if any_depth else loads
     try:
-        with open(path, "rb") as handle:
+        with when_free(open, path, "rb") as handle:
             handle.seek(offset)
             data = handle.read()
     except OSError:

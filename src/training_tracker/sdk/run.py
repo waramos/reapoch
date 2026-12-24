@@ -29,6 +29,7 @@ from .._util import (
     new_run_id,
     now,
     private_mkdir,
+    read_for_change,
     read_json,
     safe_join,
     sha256_file,
@@ -37,7 +38,7 @@ from .._util import (
 from ..paths import runs_dir
 from ..probes import Sampler
 from ..probes import provenance as prov
-from ..store.control import StopKind, read_stop
+from ..store.control import StopKind, cancel_stop, read_stop
 from ..store.layout import SCHEMA_VERSION, RunPaths
 from ..store.reader import find_run, run_being_written
 from ..store.trash import StoreBusy, _try_lock, _unlock, run_lock_if_free, store_lock
@@ -545,7 +546,7 @@ class Run:
 
     def _amend_provenance(self, key: str, value: Any, *, clip: bool = True) -> None:
         try:
-            current = read_json(self.paths.provenance_json, {}) or {}
+            current = read_for_change(self.paths.provenance_json)
             current[key] = self._record_value(value) if clip else value
             atomic_write_json(self.paths.provenance_json, current)
         except Exception as exc:  # noqa: BLE001
@@ -730,7 +731,7 @@ class Run:
     # --- lifecycle -----------------------------------------------------------
 
     def _write_status(self, **changes: Any) -> None:
-        status = read_json(self.paths.status_json, {}) or {}
+        status = read_for_change(self.paths.status_json)
         status.update(changes)
         atomic_write_json(self.paths.status_json, status)
 
@@ -1277,7 +1278,7 @@ def _init(
         # the launcher it has been removed already, before this process began, and one that
         # is here now was made for this session: a time limit that ran out during imports.
         if not supervised:
-            paths.stop_file.unlink(missing_ok=True)
+            cancel_stop(paths.stop_file)
         latest = run.checkpoints.latest_step()
         run.resume_step = latest
         from_step = latest if latest is not None else 0

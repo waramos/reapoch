@@ -1170,6 +1170,52 @@ def test_a_run_renamed_while_its_writers_lingered_is_let_go_where_it_is_next_see
         assert key in supervisor._unfinished
 
 
+def test_a_run_that_ended_well_stays_so_when_its_last_write_is_refused(
+    store, tmp_path, monkeypatch
+):
+    """Windows refuses a record that another program has open; that is no failed training."""
+    from training_tracker.launcher import supervisor
+
+    monkeypatch.setattr(supervisor, "_unfinished", {})
+    command, real, refused = _script(tmp_path, "pass"), supervisor.read_for_change, []
+
+    def in_use(path):
+        status = real(path)
+        if not refused and status.get("exit_code") == 0:
+            refused.append(path)
+            raise PermissionError(13, "Permission denied", str(path))
+        return status
+
+    monkeypatch.setattr(supervisor, "read_for_change", in_use)
+    reader, result = _launch(command)
+    assert refused and result.state == "finished" and result.exit_code == 0
+    assert (reader.status()["state"], reader.status()["failure"]) == ("finished", None)
+    # Not let go of yet, and not forgotten: this process's next launch does it.
+    assert reader.status()["supervisor_pid"] == os.getpid()
+    _launch(command)
+    assert reader.status()["supervisor_pid"] is None and supervisor._unfinished == {}
+
+
+def test_a_run_that_cannot_be_read_when_let_go_of_is_remembered(store, tmp_path, monkeypatch):
+    from training_tracker.launcher import supervisor
+
+    monkeypatch.setattr(supervisor, "_unfinished", {})
+    reader, _ = _launch(_script(tmp_path, "pass"))
+    path, real = reader.paths.status_json, supervisor.read_for_change
+    path.write_text(json.dumps({**reader.status(), "supervisor_pid": os.getpid()}))
+
+    def in_use(path):
+        raise PermissionError(13, "Permission denied", str(path))
+
+    monkeypatch.setattr(supervisor, "read_for_change", in_use)
+    supervisor._let_go_unstarted(reader.paths.root)
+    supervisor._release_finished()
+    assert supervisor._run_key(reader.paths.root) in supervisor._unfinished
+    monkeypatch.setattr(supervisor, "read_for_change", real)
+    supervisor._release_finished()
+    assert supervisor._unfinished == {} and reader.status()["supervisor_pid"] is None
+
+
 def test_a_launch_let_go_of_at_once_leaves_nothing_remembered(store, tmp_path, monkeypatch):
     from training_tracker._util import atomic_write_json
     from training_tracker.launcher import supervisor

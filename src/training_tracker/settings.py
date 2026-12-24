@@ -46,6 +46,7 @@ from ._util import (
     now,
     private_mkdir,
     read_json,
+    read_text,
     run_git,
     safe_join,
     warn,
@@ -939,7 +940,7 @@ def _read_toml(path: Path) -> tuple[dict[str, Any] | None, str | None]:
             return None, "it is far larger than a settings file should be"
         # utf-8-sig: editors on Windows often write a byte-order mark, which
         # the TOML parser rejects.
-        return tomllib.loads(path.read_text(encoding="utf-8-sig")), None
+        return tomllib.loads(read_text(path, "utf-8-sig")), None
     except tomllib.TOMLDecodeError as exc:
         return None, f"it is not valid TOML ({exc})"
     except RecursionError:

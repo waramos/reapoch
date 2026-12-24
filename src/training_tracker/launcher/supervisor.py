@@ -33,6 +33,7 @@ from .._util import (
     now,
     own_process_group,
     private_mkdir,
+    read_for_change,
     read_json,
     windows_kill_event,
 )
@@ -40,7 +41,7 @@ from ..paths import runs_dir, tt_home
 from ..probes import Sampler
 from ..probes import provenance as prov
 from ..sdk.config import REDACTED, redact_argv, redacted_values
-from ..store.control import read_stop, request_stop
+from ..store.control import cancel_stop, read_stop, request_stop
 from ..store.layout import SCHEMA_VERSION, TERMINAL_STATES, RunPaths
 from ..store.reader import run_process_alive
 from ..store.shareable import shareable_argv, shareable_launch, shareable_text
@@ -300,7 +301,7 @@ def _let_go_unstarted(root: Path) -> None:
         return
     try:
         status_json = RunPaths(root).status_json
-        status = read_json(status_json, {}) or {}
+        status = read_for_change(status_json)
         if status.get("supervisor_pid") != os.getpid():
             return
         if status.get("state", "created") in ("created", "running"):
@@ -332,7 +333,7 @@ def _release_finished(only: Path | None = None) -> None:
                 continue
             status_json = RunPaths(root).status_json
             with run_lock_if_free(root):
-                status = read_json(status_json, {}) or {}
+                status = read_for_change(status_json)
                 if status.get("supervisor_pid") == os.getpid():
                     atomic_write_json(status_json, {**status, "supervisor_pid": None})
         except Exception:  # noqa: BLE001 - asked, and written, again at the next launch
@@ -509,7 +510,7 @@ def _launch_locked(
             # session that holds the run, and before the claim: a request that cannot be
             # removed leaves the record as it was, and one made once the claim can be
             # seen is this session's to obey.
-            paths.stop_file.unlink(missing_ok=True)
+            cancel_stop(paths.stop_file)
         atomic_write_json(
             paths.status_json,
             {
@@ -570,7 +571,7 @@ def _launch_locked(
             atomic_write_json(
                 paths.status_json,
                 {
-                    **(read_json(paths.status_json, {}) or {}),
+                    **read_for_change(paths.status_json),
                     "state": "failed",
                     "ended_at": now(),
                     "exit_code": None,
@@ -587,7 +588,7 @@ def _launch_locked(
             try:
                 atomic_write_json(
                     paths.status_json,
-                    {**(read_json(paths.status_json, {}) or {}), "supervisor_pid": None},
+                    {**read_for_change(paths.status_json), "supervisor_pid": None},
                 )
             except OSError:
                 pass  # the error that stopped the record is the one to report
@@ -654,7 +655,7 @@ def _launch_locked(
     try:
         # The child's process id goes into the record at once, so that a run whose script never
         # calls the SDK can still be found and ended.
-        status = read_json(paths.status_json, {}) or {}
+        status = read_for_change(paths.status_json)
         if status.get("pid") in (None, previous.get("pid")):
             status["pid"] = proc.pid
         if not resuming:
@@ -774,7 +775,7 @@ def _launch_locked(
             sampler.stop()
         exit_code = proc.returncode
 
-        status = read_json(paths.status_json, {}) or {}
+        status = read_for_change(paths.status_json)
         if status.get("supervisor_pid") not in (None, os.getpid()):
             # Another session has taken the run over since this one began. Its record is
             # not this supervisor's to end.
@@ -824,15 +825,19 @@ def _launch_locked(
         _finalize_uninstrumented(
             paths, request, effective, capture_settings, strict_device, code_at_start
         )
-        if writers_done():
+        held = not writers_done()
+        if not held:
             # The last write: nothing more is written for this run, and the record says so.
             # A queue worker lives on to its next job, and would otherwise hold this one.
             # While something of the supervisor's may yet write, the run stays held.
-            atomic_write_json(
-                paths.status_json,
-                {**(read_json(paths.status_json, {}) or {}), "supervisor_pid": None},
-            )
-        else:
+            try:
+                atomic_write_json(
+                    paths.status_json,
+                    {**read_for_change(paths.status_json), "supervisor_pid": None},
+                )
+            except PermissionError:
+                held = True  # another program has the file; how the run ended is recorded
+        if held:
             # Asked again at this process's next launch, and before this run is resumed.
             _unfinished[_run_key(paths.root)] = writers_done
         return LaunchResult(paths.run_id, paths.root, state, exit_code)
@@ -859,7 +864,7 @@ def _launch_locked(
         atomic_write_json(
             paths.status_json,
             {
-                **(read_json(paths.status_json, {}) or {}),
+                **read_for_change(paths.status_json),
                 "state": "failed",
                 "ended_at": now(),
                 "exit_code": proc.returncode,
